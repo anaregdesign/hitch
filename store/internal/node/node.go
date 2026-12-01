@@ -177,11 +177,11 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 			}
 		}
 	}
-	node.startTopology()
-	node.startRecovery()
 	node.operations = node.StartMaintenance(MaintenanceOptions{
 		Suspended: func() bool { return cfg.BackupCutID != "" },
 	})
+	node.startTopology()
+	node.startRecovery()
 	node.backupReady = true
 	return node, nil
 }
@@ -913,7 +913,9 @@ func (n *Node) allocate(ctx context.Context) (uint64, error) {
 	return 0, proposalError(failure)
 }
 
-func (n *Node) allocatePeer(ctx context.Context, peer *peer) (uint64, error) {
+func (n *Node) allocatePeer(ctx context.Context, peer *peer) (_ uint64, err error) {
+	finish := n.operations.startTimestampRequest("peer")
+	defer func() { finish(err) }()
 	resp, err := peer.catalog.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
 	if err != nil {
 		return 0, err
@@ -924,7 +926,9 @@ func (n *Node) allocatePeer(ctx context.Context, peer *peer) (uint64, error) {
 	return resp.Msg.Timestamp, nil
 }
 
-func (n *Node) allocateLocal(ctx context.Context) (uint64, error) {
+func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
+	finish := n.operations.startTimestampRequest("local")
+	defer func() { finish(err) }()
 	current := n.Group(catalogID)
 	if current == nil {
 		return 0, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")

@@ -167,6 +167,7 @@ func baselineOutcome(err error) string {
 
 type baselineSignals struct {
 	allocateCount, allocateSeconds, maintenanceCount, maintenanceBytes, maxApplyLag float64
+	localCount, localSeconds                                                        float64
 }
 
 func scrapeBaseline(t *testing.T, client *http.Client) baselineSignals {
@@ -193,6 +194,10 @@ func scrapeBaseline(t *testing.T, client *http.Client) baselineSignals {
 				signals.allocateCount += value
 			case strings.HasPrefix(name, `hitch_store_rpc_duration_seconds_sum{operation="allocate_timestamp",outcome="ok"`):
 				signals.allocateSeconds += value
+			case name == `hitch_store_timestamp_duration_seconds_count{path="local",outcome="ok"}`:
+				signals.localCount += value
+			case name == `hitch_store_timestamp_duration_seconds_sum{path="local",outcome="ok"}`:
+				signals.localSeconds += value
 			case strings.HasPrefix(name, "hitch_store_maintenance_duration_seconds_count{"):
 				signals.maintenanceCount += value
 			case name == "hitch_store_maintenance_unlinked_bytes_total":
@@ -215,6 +220,11 @@ func reportBaseline(t *testing.T, run int, samples []baselineSample, elapsed tim
 	t.Logf("run=%d elapsed=%s requests=%d attempted_ops_s=%.1f tso_ops_s=%.1f tso_mean_ms=%.3f sort_attempts=%.0f sort_unlinked_bytes=%.0f sampled_apply_lag=%.0f",
 		run+1, elapsed.Round(time.Millisecond), len(samples), float64(len(samples))/elapsed.Seconds(), count/elapsed.Seconds(), 1000*allocateMean,
 		after.maintenanceCount-before.maintenanceCount, after.maintenanceBytes-before.maintenanceBytes, max(before.maxApplyLag, after.maxApplyLag))
+	requests := after.localCount - before.localCount
+	if requests <= 0 {
+		t.Fatal("baseline did not observe local timestamp allocation metrics")
+	}
+	t.Logf("run=%d tso_local_ops_s=%.1f tso_local_mean_ms=%.3f", run+1, requests/elapsed.Seconds(), 1000*(after.localSeconds-before.localSeconds)/requests)
 	for category, name := range []string{"read", "1pc", "2pc"} {
 		var latencies []time.Duration
 		outcomes := make(map[string]int)

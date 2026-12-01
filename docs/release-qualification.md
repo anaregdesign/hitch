@@ -34,6 +34,52 @@ The three-Store, one-Gateway recovery drill began with an outstanding two-phase 
 
 The drill rejected a backup without a quorum and a repeat capture into a completed destination. With separate copies it rejected a manifest declaring format 49 and a catalog image with a changed byte length. The completed source cut remained usable. The Raft storage check verifies that an unsupported format marker is preserved after startup rejects it. See the [operations guide](operations.md) and [Compose recovery drill](../deploy/compose/README.md#operations-and-recovery).
 
+## Performance
+
+Qualify on an Apple M3 Max with macOS 26.7.3, Docker Engine 29.9.3, Compose v5.7.1 and a Linux arm64 VM reporting 16 CPUs and 15.59 GiB of memory. No per-container CPU or memory limits were applied. The three Stores used independent local Docker volumes. Both Gateways ran and the SDK used its preferred healthy endpoint. The fixture contains 512 nine-byte keys, 256 in each of the two initial ranges. A worker issues one request at a time. A 1PC request writes one key and a 2PC request writes the paired keys in opposite ranges. Uniform tests select all 256 key positions uniformly. Skew tests select 90% of operations from 16 hot positions and the remainder from the full range.
+
+Baseline mixes are 85/10/5 for read-heavy, 10/60/30 for write-heavy and 55/30/15 for mixed, in read/1PC/2PC order. They use eight workers and 256-byte values. The held-out write mix uses 30/25/45, 16 workers, uniform keys and 1 KiB values. The held-out read mix uses 70/15/15, four workers, skewed keys and 1 KiB values. Use a four-second submission window and drain outstanding requests before the next repetition. Run each mix three times with seeded requests.
+
+### Initial baseline
+
+The table shows the median of the three repetition rates and percentiles. Latency is in milliseconds for successful operations. Each latency cell contains p50/p95/p99. `TSO` is the median of per-window means from remote `AllocateTimestamp` RPCs. It omits co-located timestamp allocations on the catalog leader.
+
+| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | TSO mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 75.6 | 63.5 / 6.9 / 3.2 | 90 / 140 / 162 | 140 / 179 / 209 | 266 / 330 / 330 | 45.5 |
+| Write-heavy uniform | 18.7 | 2.2 / 12.2 / 3.2 | 188 / 213 / 213 | 359 / 556 / 667 | 651 / 769 / 769 | 124.7 |
+| Mixed uniform | 18.1 | 10.9 / 4.1 / 0.9 | 272 / 769 / 769 | 330 / 626 / 626 | 776 / 812 / 812 | 181.1 |
+| Read-heavy skew | 59.1 | 51.9 / 3.4 / 0.2 | 93 / 226 / 289 | 139 / 158 / 158 | 245 / 301 / 301 | 57.3 |
+| Write-heavy skew | 50.3 | 4.9 / 15.9 / 1.5 | 188 / 262 / 262 | 139 / 185 / 202 | 234 / 258 / 258 | 56.2 |
+| Mixed skew | 26.5 | 12.9 / 5.4 / 0.2 | 219 / 751 / 806 | 173 / 481 / 503 | 232 / 234 / 234 | 108.1 |
+| Held-out write mix | 28.9 | 9.3 / 6.1 / 8.8 | 216 / 640 / 2,287 | 283 / 495 / 531 | 557 / 757 / 779 | 127.5 |
+| Held-out read mix | 40.9 | 28.3 / 3.4 / 1.0 | 73 / 149 / 187 | 78 / 98 / 104 | 148 / 160 / 160 | 29.1 |
+
+The initial benchmark reported 3,602 successes, 815 transaction conflicts, 16 unavailable responses and 12 unknown commit outcomes. No conditions were supplied in this workload. One mixed-skew repetition had no successful 2PC, so its 2PC latency percentiles are absent. The largest sampled Store used 92.8 MiB and 27.4% of one CPU. The largest sampled Gateway used 41.3 MiB and 4.8% of one CPU. Two physical ordering runs unlinked 1.15 MB. The largest sampled apply lag was four entries. Window-to-window variability on Docker Desktop limits conclusions about production capacity.
+
+### Candidate targets
+
+Evaluate bounded coalescing of concurrent timestamp allocations in one Raft proposal. The offer to batch applies only to overlapping arrivals. Every returned timestamp must be covered by a committed catalog entry. Keep the same transaction and read ordering, and rerun the fault suites. The target for this experiment is at least 15% higher successful throughput in two of the six baseline mixes, with no more than 20% regression in median 2PC p99 for either held-out mix. Compare outcome counts too. Treat small differences as inconclusive when the observed run ranges overlap.
+
+The fault qualification targets zero lost acknowledgements and zero partial commits. Use six seconds from fault injection to sustained read/write service and ten seconds from restore start to a verified read/write in these local fixtures. The recorded fault and restore runs met those limits.
+
+### Timestamp batching experiment
+
+The candidate shared a catalog Raft proposal among up to 64 concurrent requests with a 225 µs maximum collection window for the first arrival. It returned timestamps only after apply. The comparison below uses median successful throughput summed across operation classes within each repetition, 2PC p99, and mean successful allocation batch size. Both sides used the same Compose deployment and six baseline and two held-out scenarios.
+
+| Scenario | Successes/s before → candidate | Change | 2PC p99 before → candidate | Mean batch size |
+| --- | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 75.4 → 108.9 | +44% | 330 → 195 ms | 2.8 |
+| Write-heavy uniform | 17.0 → 31.7 | +86% | 769 → 756 ms | 2.9 |
+| Mixed uniform | 15.7 → 49.2 | +213% | 812 → 241 ms | 2.8 |
+| Read-heavy skew | 55.5 → 24.6 | −56% | 301 → 680 ms | 2.7 |
+| Write-heavy skew | 21.8 → 23.9 | +10% | 258 → 233 ms | 2.9 |
+| Mixed skew | 18.8 → 19.3 | +3% | 234 → 548 ms | 2.8 |
+| Held-out write mix | 25.0 → 12.5 | −50% | 779 → 723 ms | 5.1 |
+| Held-out read mix | 32.9 → 8.0 | −76% | 160 → 147 ms | 1.4 |
+
+The candidate met the uniform throughput target and the selected 2PC tail thresholds, but two held-out read-mix repetitions had no successful 2PC and therefore contributed no latency sample. It returned 88 unknown commit outcomes, compared with 12 in the initial baseline. Store memory peaked at 168.3 MiB and 32.9% of one CPU in the candidate run. The held-out throughput and outcome regressions rule out shipping the candidate. The release keeps one scalar timestamp allocation per catalog proposal and adds local allocation metrics. Clock-model changes remain a separate evaluation with real-time read ordering as a requirement.
+
 ## Reproduce
 
 Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Store services and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.

@@ -59,7 +59,7 @@ be correlated with a change in its series.
 | --- | --- |
 | Public RPC outcomes, request latency and route refreshes | `hitch_gateway_rpc_requests_total`, `hitch_gateway_rpc_duration_seconds`, `hitch_gateway_route_refreshes_total` |
 | Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
-| Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`. Select `operation="allocate_timestamp"` in the RPC histogram. |
+| Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for execution on the catalog Store, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
 | Pressure and maintenance | `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
@@ -69,6 +69,8 @@ conflict (`transaction_conflict`) also publishes no mutations. An unknown
 commit (`unknown_commit`) requires receipt reconciliation before retrying the
 business operation. Compare Gateway Apply paths independently to the Store
 timestamp allocation histogram and Raft lag when investigating tail latency.
+A forwarded request can appear in both timestamp paths. Count allocations using
+the local path.
 
 Each Store checks for physical key-order work every 30 seconds and visits one
 eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk
