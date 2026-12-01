@@ -137,6 +137,8 @@ Publish a versioned manifest last. Include the source incarnation, catalog state
 
 Verify all images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed fresh catalog and data Raft groups in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and cursors. Issue revisions under the new incarnation while preserving the stored version timestamps. Compare a digest over ordered (Keyspace ID, logical key, value) tuples with length-delimited byte fields against the backup cut before admitting clients. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 
+Bind the effective restore incarnation to the verified backup manifest and the operator's new incarnation input. A Store initialized from a different cut or through ordinary bootstrap cannot participate in the restored quorum using the same input. Persist the effective incarnation so the restored Store can reopen without the backup directory.
+
 ## Repository structure and dependencies
 
 Use Clean Architecture. Split the repository into subprojects with explicit responsibilities and clear dependency direction. Keep domain and use case code independent of transport and storage implementations. Connect RPC, Raft, and Tarp integrations belong at adapter boundaries.

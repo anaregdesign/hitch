@@ -108,7 +108,9 @@ attempt for comparison with foreground latency and apply lag.
    while allowing Raft, recovery and existing topology work to finish.
 2. Wait for active topology operations to reach a terminal state and for
    unresolved intents to drain. Keep the source fenced. Stop all source Stores
-   gracefully. A successful shutdown writes the cut seal for that Store.
+   gracefully. Internal transaction recovery can allocate timestamps while it
+   drains. Shutdown seals the final allocator position; a successful shutdown
+   writes the cut seal for that Store.
 3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
    a matching durable majority of the catalog and of every published shard.
    If capture fails or stops partway, retain the previous completed cut. Bring
@@ -120,6 +122,11 @@ attempt for comparison with foreground latency and apply lag.
    before installing the image. Wait for quorums and verify reads and a new
    conditional write before reconnecting clients. Point the clients at the
    restored Gateways and discard old revisions, read views and cursors.
+
+The restored cluster derives the incarnation advertised in placement and used
+by peers from the configured incarnation input and the verified manifest. This
+fences a seed that starts with a different cut or with ordinary empty bootstrap
+settings. Keep the configured input unchanged when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
 identifies the timestamp and per-group positions covered by the backup. Its

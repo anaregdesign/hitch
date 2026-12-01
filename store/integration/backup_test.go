@@ -116,6 +116,10 @@ func TestClusterBackupCompose(t *testing.T) {
 	if !found {
 		t.Fatal("backup did not report its logical digest")
 	}
+	output, err = composeBackup(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
+	if err == nil || !strings.Contains(output, "create fresh backup destination") {
+		t.Fatalf("recapture attempted to replace the completed backup: %v\n%s", err, output)
+	}
 	cut("--profile", "*", "down")
 	project, found := strings.CutPrefix(strings.SplitN(string(readOpsFile(t, sourceEnv)), "\n", 2)[0], "COMPOSE_PROJECT_NAME=")
 	if !found || project == "" {
@@ -162,6 +166,12 @@ func TestClusterBackupCompose(t *testing.T) {
 	}
 	t.Logf("last acknowledged write age at shutdown=%s; restore first read=%s; verified conditional write and peer fence=%s",
 		cutoffAge.Round(time.Millisecond), readReady.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
+	if output, err := composeBackup(ctx, restoreEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3"); err != nil {
+		t.Fatalf("restart restored Stores without the artifact mount: %v\n%s", err, output)
+	}
+	if record := awaitGateway(t, ctx, restored, key).GetRecord(); string(record.GetValue()) != "written after restore" {
+		t.Fatalf("restored cluster lost its latest write across restart: %v", record)
+	}
 }
 
 func verifyRejectedBackup(t *testing.T, ctx context.Context, restoreEnv, original string) {

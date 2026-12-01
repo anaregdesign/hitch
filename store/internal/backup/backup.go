@@ -47,6 +47,9 @@ func Capture(ctx context.Context, directories []string, destination, cutID strin
 	}
 	logical := sha256.New()
 	for _, route := range placement.Routes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cut, payload, err := captureShard(ctx, stores, route, placement.Timestamp)
 		if err != nil {
 			return nil, fmt.Errorf("capture shard %d: %w", route.Target.ShardId, err)
@@ -63,6 +66,9 @@ func Capture(ctx context.Context, directories []string, destination, cutID strin
 	copy(manifest.LogicalHash[:], logical.Sum(nil))
 	body, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if err := writeAtomic(filepath.Join(destination, manifestName), append(body, '\n')); err != nil {

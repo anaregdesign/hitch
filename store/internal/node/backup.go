@@ -21,6 +21,7 @@ const restoreLayoutName = "RESTORED-LAYOUT.json"
 
 type restoredLayout struct {
 	Format      int
+	Requested   []byte
 	Incarnation []byte
 	Backup      [sha256.Size]byte
 	Splits      [][]byte
@@ -38,7 +39,8 @@ func prepareRestore(cfg *config.Config) (*backup.Verified, error) {
 		if err := json.Unmarshal(raw, &prior); err != nil {
 			return nil, fmt.Errorf("read restored layout: %w", err)
 		}
-		if !cfg.Bootstrap || prior.Format != 1 || !bytes.Equal(prior.Incarnation, cfg.Incarnation) {
+		if !cfg.Bootstrap || prior.Format != 1 || !bytes.Equal(prior.Requested, cfg.Incarnation) ||
+			!bytes.Equal(prior.Incarnation, restoreIncarnation(prior.Requested, prior.Backup)) {
 			return nil, errors.New("restored layout belongs to another Store startup incarnation")
 		}
 		cfg.InitialSplits = prior.Splits
@@ -48,6 +50,7 @@ func prepareRestore(cfg *config.Config) (*backup.Verified, error) {
 			if _, err := os.Stat(filepath.Join(cfg.DataDir, "INITIALIZED")); err != nil {
 				return nil, errors.New("unfinished restore requires the original HITCH_STORE_RESTORE_BACKUP_DIR")
 			}
+			cfg.Incarnation = prior.Incarnation
 		}
 		return nil, nil
 	}
@@ -65,7 +68,8 @@ func prepareRestore(cfg *config.Config) (*backup.Verified, error) {
 	if err != nil {
 		return nil, err
 	}
-	next := restoredLayout{Format: 1, Incarnation: cfg.Incarnation, Backup: sha256.Sum256(body)}
+	next := restoredLayout{Format: 1, Requested: cfg.Incarnation, Backup: sha256.Sum256(body)}
+	next.Incarnation = restoreIncarnation(next.Requested, next.Backup)
 	for _, shard := range verified.Manifest.Shards[1:] {
 		next.Splits = append(next.Splits, shard.Route.Range.Start)
 	}
@@ -73,6 +77,7 @@ func prepareRestore(cfg *config.Config) (*backup.Verified, error) {
 		if next.Backup != prior.Backup {
 			return nil, errors.New("new backup does not match the Store's restored layout")
 		}
+		cfg.Incarnation = prior.Incarnation
 		return verified, nil
 	}
 	items, err := os.ReadDir(cfg.DataDir)
@@ -93,7 +98,16 @@ func prepareRestore(cfg *config.Config) (*backup.Verified, error) {
 		return nil, err
 	}
 	cfg.InitialSplits = next.Splits
+	cfg.Incarnation = next.Incarnation
 	return verified, nil
+}
+
+func restoreIncarnation(requested []byte, backupDigest [sha256.Size]byte) []byte {
+	identity := sha256.New()
+	_, _ = identity.Write([]byte("hitch-restore-incarnation-v1\x00"))
+	_, _ = identity.Write(requested)
+	_, _ = identity.Write(backupDigest[:])
+	return identity.Sum(nil)[:16]
 }
 
 func (n *Node) seedRestoredReplica(index int, record *replicaAssignment) error {

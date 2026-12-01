@@ -296,6 +296,18 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 		time.Sleep(50 * time.Millisecond)
 	}
 	stageOpsFile(t, filepath.Join(root, name, "cert.pem"), cert)
+	loseReply := &rotationReplyLoss{transport: transport}
+	lossClient := adminv1connect.NewCredentialAdminServiceClient(&http.Client{Transport: loseReply}, url)
+	for cut := time.Now().Add(5 * time.Second); ; {
+		_, err := lossClient.RotateCredentials(ctx, connect.NewRequest(&admin.RotateCredentialsRequest{Target: target, DesiredGeneration: next[:]}))
+		if errors.Is(err, errRotationReplyLost) {
+			break
+		}
+		if err == nil || time.Now().After(cut) {
+			t.Fatalf("could not intercept the successfully applied rotation response: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	activate := func(desired [32]byte) {
 		t.Helper()
 		for cut := time.Now().Add(5 * time.Second); ; {
@@ -310,10 +322,6 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 		}
 	}
 	activate(next)
-	response, err := request(next)
-	if err != nil || !bytes.Equal(response.Msg.GetActiveGeneration(), next[:]) {
-		t.Fatalf("retry active generation = %v, %v", response, err)
-	}
 	block, _ := pem.Decode(cert)
 	if block == nil {
 		t.Fatal("replacement certificate is missing")
@@ -346,6 +354,20 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 	if !matchesRotationFailure(err, rollover, mismatch) {
 		t.Fatalf("want rotation failure %v with active generation %x, got %v", mismatch, rollover, err)
 	}
+}
+
+var errRotationReplyLost = errors.New("discarded the successfully applied credential rotation response")
+
+type rotationReplyLoss struct{ transport http.RoundTripper }
+
+func (r *rotationReplyLoss) RoundTrip(request *http.Request) (*http.Response, error) {
+	response, err := r.transport.RoundTrip(request)
+	if err != nil || response.StatusCode != http.StatusOK {
+		return response, err
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	_ = response.Body.Close()
+	return nil, errRotationReplyLost
 }
 
 func matchesRotationFailure(err error, active [32]byte, reason admin.CredentialRotationFailureReason) bool {
