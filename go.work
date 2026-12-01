@@ -1,0 +1,8 @@
+go 1.26.11
+
+use (
+	./gateway
+	./pb
+	./sdk
+	./store
+)
