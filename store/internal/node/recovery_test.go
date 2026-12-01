@@ -3,14 +3,18 @@ package node
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
@@ -57,7 +61,7 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 		}
 		running = append(running, task)
 	}
-	recovery.release(running[0])
+	recovery.finishTurn(running[0], false, nil)
 	if task, ok := recovery.next(ctx); !ok || task.group != first || task.txn.StartTs != recoveryShardWorkers+1 {
 		t.Fatalf("first shard did not resume in order: %+v", task)
 	}
@@ -88,65 +92,152 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	}
 }
 
+func TestRecoveryYieldsBetweenRangesAndKeepsProgressAcrossRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	instance, primary, target := openRecoveryTestPrimary(t, ctx)
+	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
+		PrimaryKey: []byte("a"), CoordinatorId: "gateway"}
+	keys := [][]byte{txn.PrimaryKey}
+	for key := byte('b'); key <= 'z'; key++ {
+		keys = append(keys, []byte{key})
+	}
+	prepareRecoveryTestPrimary(t, ctx, primary.group, target, txn, keys)
+	commitRecoveryTestPrimary(t, ctx, primary.group, target, txn)
+	endpoint := &cluster.StoreEndpoint{StoreId: 2, Origin: "https://recovery.test"}
+	remote := &recoveryTestPeer{incarnation: target.ClusterIncarnation, endpoint: endpoint, calls: make(chan byte, 8)}
+	remote.stall.Store(true)
+	mux := http.NewServeMux()
+	mux.Handle(clusterv1connect.NewPlacementServiceHandler(remote))
+	mux.Handle(clusterv1connect.NewTransactionServiceHandler(remote))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	fixturePeer := &peer{id: endpoint.StoreId, origin: endpoint.Origin,
+		catalog: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
+		txn:     clusterv1connect.NewTransactionServiceClient(server.Client(), server.URL)}
+	instance.peers = map[uint64]*peer{endpoint.StoreId: fixturePeer}
+	instance.seeds = []*peer{fixturePeer}
+
+	r := &instance.txnRecovery
+	r.prepare()
+	other := new(shard)
+	schedule := func(group *shard, transaction *cluster.TxnRef) {
+		r.schedule(recoveryTask{group: group, txn: transaction, source: recoveryDecision, queuedAt: time.Now()})
+	}
+	next := func(want *shard) recoveryTask {
+		t.Helper()
+		task, ok := r.next(ctx)
+		if !ok || task.group != want {
+			t.Fatalf("got %+v, expected shard %p", task, want)
+		}
+		return task
+	}
+	schedule(primary, txn)
+	schedule(other, &cluster.TxnRef{StartTs: 2})
+	task := next(primary)
+	more, err := instance.recoverTransaction(&task)
+	if !more || err != nil || task.progress.resolved != 1 {
+		t.Fatalf("one turn did not stop after the first owning range: more=%t progress=%d err=%v", more, task.progress.resolved, err)
+	}
+	if len(remote.calls) != 1 || <-remote.calls != 'b' {
+		t.Fatal("one turn advanced more than the first participant")
+	}
+	r.finishTurn(task, more, err)
+	r.finishTurn(next(other), false, nil)
+	task = next(primary)
+	if task.progress.resolved != 1 {
+		t.Fatal("requeued transaction lost its acknowledged prefix")
+	}
+	type result struct {
+		task recoveryTask
+		more bool
+		err  error
+	}
+	stalled := make(chan result, 1)
+	go func(task recoveryTask) {
+		more, err := instance.recoverTransaction(&task)
+		stalled <- result{task: task, more: more, err: err}
+	}(task)
+	select {
+	case key := <-remote.calls:
+		if key != 'c' {
+			t.Fatalf("stalled turn retried an acknowledged key: %q", key)
+		}
+	case <-ctx.Done():
+		t.Fatal("stalled participant was never contacted")
+	}
+	schedule(other, &cluster.TxnRef{StartTs: 3})
+	r.finishTurn(next(other), false, nil)
+	select {
+	case result := <-stalled:
+		if !result.more || connect.CodeOf(result.err) != connect.CodeDeadlineExceeded || result.task.progress.resolved != 1 {
+			t.Fatalf("stalled range did not yield with its acknowledged prefix: %+v", result)
+		}
+		r.finishTurn(result.task, result.more, result.err)
+	case <-ctx.Done():
+		t.Fatal("stalled participant exhausted the Store recovery turn budget")
+	}
+	remote.stall.Store(false)
+	task = next(primary)
+	more, err = instance.recoverTransaction(&task)
+	if !more || err != nil || task.progress.resolved != 2 {
+		t.Fatalf("retry did not resume from its unresolved participant: more=%t progress=%d err=%v", more, task.progress.resolved, err)
+	}
+	newTarget := proto.CloneOf(task.progress.target)
+	newTarget.RangeEpoch++
+	task.progress.bind(task.progress.term, newTarget)
+	if task.progress.resolved != 0 {
+		t.Fatal("recovery progress survived a primary ownership change")
+	}
+}
+
+type recoveryTestPeer struct {
+	clusterv1connect.UnimplementedPlacementServiceHandler
+	clusterv1connect.UnimplementedTransactionServiceHandler
+	incarnation []byte
+	endpoint    *cluster.StoreEndpoint
+	stall       atomic.Bool
+	calls       chan byte
+}
+
+func (p *recoveryTestPeer) LookupShard(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
+	key := req.Msg.PhysicalKey[4]
+	route := &cluster.ShardRoute{
+		Target:   &cluster.ShardTarget{ShardId: uint64(key), RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: p.incarnation},
+		Range:    &cluster.PhysicalKeyRange{Start: mvcc.Address(1, []byte{key}), End: mvcc.Address(1, []byte{key + 1})},
+		Replicas: []*cluster.ShardReplica{{ReplicaId: 2, Store: p.endpoint}}, LeaderReplicaId: 2,
+	}
+	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
+}
+
+func (p *recoveryTestPeer) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
+	if len(req.Msg.Keys) != 1 {
+		return nil, rpcError(connect.CodeInvalidArgument, "wrong fixture participant range")
+	}
+	key := req.Msg.Keys[0][0]
+	p.calls <- key
+	if key == 'c' && p.stall.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return connect.NewResponse(&cluster.ResolveLocksResponse{}), nil
+}
+
 func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	dir := t.TempDir()
-	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test incarnation")}
-	db, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	group, err := consensus.Open(consensus.Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft"),
-		Apply: db.Apply, RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer group.Close()
-	campaignForMetricsTest(t, ctx, group)
-	local := &shard{group: group, data: db, replicaID: 1}
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation}, groups: map[uint64]*shard{2: local}}
+	instance, local, target := openRecoveryTestPrimary(t, ctx)
+	group := local.group
 	store := instance.storeCaller(ctx)
 	gateway := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
 	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
 		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
 	request := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn}
-	prepare, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
-		Target: target, Transaction: txn,
-		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("primary"), []byte("secondary")}},
-		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{{Key: []byte("primary"),
-			Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := group.Propose(ctx, prepare)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := mvcc.DecodePrewrite(result)
-	if err != nil || prepared.GetPrepared() == nil {
-		t.Fatalf("did not prepare primary: %v, %v", prepared, err)
-	}
+	prepareRecoveryTestPrimary(t, ctx, group, target, txn, [][]byte{[]byte("primary"), []byte("secondary")})
 	if _, err := instance.GetPrimaryStatus(store, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("pending primary bypassed the missing catalog: %v", err)
 	}
-	commit, err := mvcc.FinishPrimaryCommand(&cluster.FinishPrimaryRequest{Target: target, Transaction: txn,
-		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 2}}}, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err = group.Propose(ctx, commit)
-	if err != nil {
-		t.Fatal(err)
-	}
-	finished, err := mvcc.DecodeFinishPrimary(result)
-	if err != nil || finished.GetStatus().GetCommitted() == nil {
-		t.Fatalf("did not commit primary: %v, %v", finished, err)
-	}
+	commitRecoveryTestPrimary(t, ctx, group, target, txn)
 	if reply, err := instance.GetPrimaryStatus(store, connect.NewRequest(request)); err != nil || reply.Msg.GetStatus().GetCommitted().GetCommitTs() != 2 {
 		t.Fatalf("exact terminal primary required the missing catalog: %v, %v", reply, err)
 	}
@@ -160,5 +251,68 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	}
 	if instance.txnRecovery.statusTerminal.Load() != 1 || instance.txnRecovery.statusFenced.Load() != 1 {
 		t.Fatal("recovery status path counters did not distinguish the real lookup paths")
+	}
+}
+
+func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *shard, *cluster.ShardTarget) {
+	t.Helper()
+	dir := t.TempDir()
+	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test incarnation")}
+	db, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	group, err := consensus.Open(consensus.Config{
+		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+		Apply: db.Apply, RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	campaignForMetricsTest(t, ctx, group)
+	local := &shard{group: group, data: db, replicaID: 1}
+	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation}, groups: map[uint64]*shard{2: local}}
+	return instance, local, target
+}
+
+func prepareRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Group,
+	target *cluster.ShardTarget, txn *cluster.TxnRef, keys [][]byte,
+) {
+	t.Helper()
+	prepare, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
+		Target: target, Transaction: txn,
+		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: keys},
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{{Key: txn.PrimaryKey,
+			Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := group.Propose(ctx, prepare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := mvcc.DecodePrewrite(result)
+	if err != nil || prepared.GetPrepared() == nil {
+		t.Fatalf("did not prepare primary: %v, %v", prepared, err)
+	}
+}
+
+func commitRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Group, target *cluster.ShardTarget, txn *cluster.TxnRef) {
+	t.Helper()
+	commit, err := mvcc.FinishPrimaryCommand(&cluster.FinishPrimaryRequest{Target: target, Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 2}}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := group.Propose(ctx, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished, err := mvcc.DecodeFinishPrimary(result)
+	if err != nil || finished.GetStatus().GetCommitted() == nil {
+		t.Fatalf("did not commit primary: %v, %v", finished, err)
 	}
 }

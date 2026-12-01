@@ -81,37 +81,32 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	return connect.NewResponse(response), nil
 }
 
-func (n *Node) resolveSecondaries(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) error {
-	for len(keys) != 0 {
-		remaining, err := callTxnOwner(ctx, n, txn.KeyspaceId, keys[0],
-			func(ctx context.Context, route *cluster.ShardRoute, remote *peer) ([][]byte, error) {
-				batch, rest := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
-				request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
-				var err error
-				if remote == nil {
-					_, err = n.ResolveLocks(n.storeCaller(ctx), request)
-				} else {
-					_, err = remote.txn.ResolveLocks(ctx, request)
-				}
-				return rest, err
-			})
-		if err != nil {
-			return err
-		}
-		keys = remaining
-	}
-	return nil
+// resolveSecondaryBatch advances one participant range. Each retry locates
+// the first unresolved key again, so split ranges can reduce the batch.
+func (n *Node) resolveSecondaryBatch(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) (int, error) {
+	return callTxnOwner(ctx, n, txn.KeyspaceId, keys[0],
+		func(ctx context.Context, route *cluster.ShardRoute, remote *peer) (int, error) {
+			batch, _ := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
+			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
+			var err error
+			if remote == nil {
+				_, err = n.ResolveLocks(n.storeCaller(ctx), request)
+			} else {
+				_, err = remote.txn.ResolveLocks(ctx, request)
+			}
+			return len(batch), err
+		})
 }
 
-func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [][]byte) (owned, other [][]byte) {
-	for _, key := range keys {
-		if mvcc.Contains(bounds, mvcc.Address(keyspace, key)) {
-			owned = append(owned, key)
-		} else {
-			other = append(other, key)
+func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [][]byte) (owned, remaining [][]byte) {
+	// Manifests are stored in key order. A contiguous prefix permits recovery
+	// to retain only an offset between activations rather than a copy of keys.
+	for i, key := range keys {
+		if !mvcc.Contains(bounds, mvcc.Address(keyspace, key)) {
+			return keys[:i], keys[i:]
 		}
 	}
-	return owned, other
+	return keys, nil
 }
 
 func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {

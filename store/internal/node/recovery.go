@@ -128,10 +128,25 @@ const (
 )
 
 type recoveryTask struct {
-	group    *shard
-	txn      *cluster.TxnRef
-	source   recoverySource
-	queuedAt time.Time
+	group      *shard
+	txn        *cluster.TxnRef
+	source     recoverySource
+	queuedAt   time.Time
+	retryAfter time.Time
+	progress   recoveryProgress
+}
+
+type recoveryProgress struct {
+	term                uint64
+	target              *cluster.ShardTarget
+	resolved            int
+	secondariesObserved bool
+}
+
+func (p *recoveryProgress) bind(term uint64, target *cluster.ShardTarget) {
+	if p.term != term || !proto.Equal(p.target, target) {
+		*p = recoveryProgress{term: term, target: target}
+	}
 }
 
 func (r *recoveryState) schedule(task recoveryTask) {
@@ -171,8 +186,16 @@ func (r *recoveryState) signal() {
 func (r *recoveryState) next(ctx context.Context) (recoveryTask, bool) {
 	for ctx.Err() == nil {
 		r.mu.Lock()
+		now := time.Now()
+		var nextRetry time.Time
 		for i, task := range r.queue {
 			if r.running[task.group] >= recoveryShardWorkers {
+				continue
+			}
+			if task.retryAfter.After(now) {
+				if nextRetry.IsZero() || task.retryAfter.Before(nextRetry) {
+					nextRetry = task.retryAfter
+				}
 				continue
 			}
 			copy(r.queue[i:], r.queue[i+1:])
@@ -186,20 +209,43 @@ func (r *recoveryState) next(ctx context.Context) (recoveryTask, bool) {
 			return task, true
 		}
 		r.mu.Unlock()
+		var timer *time.Timer
+		var retry <-chan time.Time
+		if !nextRetry.IsZero() {
+			timer = time.NewTimer(time.Until(nextRetry))
+			retry = timer.C
+		}
 		select {
 		case <-ctx.Done():
 		case <-r.wake:
+		case <-retry:
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 	}
 	return recoveryTask{}, false
 }
 
-func (r *recoveryState) release(task recoveryTask) {
+func (r *recoveryState) finishTurn(task recoveryTask, more bool, err error) {
+	if err == nil {
+		task.retryAfter = time.Time{}
+	} else {
+		r.retries.Add(1)
+		// Retry once with the current offset. Release the bounded slot on
+		// persistent failure so a periodic scan can rediscover the manifest.
+		more = more && task.retryAfter.IsZero()
+		task.retryAfter = time.Now().Add(recoveryInterval)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.active, leaseKey{group: task.group, startTs: task.txn.StartTs})
-	if r.outstanding[task.group]--; r.outstanding[task.group] == 0 {
-		delete(r.outstanding, task.group)
+	if more {
+		r.queue = append(r.queue, task)
+	} else {
+		delete(r.active, leaseKey{group: task.group, startTs: task.txn.StartTs})
+		if r.outstanding[task.group]--; r.outstanding[task.group] == 0 {
+			delete(r.outstanding, task.group)
+		}
 	}
 	if r.running[task.group]--; r.running[task.group] == 0 {
 		delete(r.running, task.group)
@@ -238,10 +284,8 @@ func (n *Node) startRecovery() {
 				if !ok {
 					return
 				}
-				if err := n.recoverTransaction(task); err != nil {
-					r.retries.Add(1)
-				}
-				r.release(task)
+				more, err := n.recoverTransaction(&task)
+				r.finishTurn(task, more, err)
 			}
 		})
 	}
@@ -302,19 +346,19 @@ func (n *Node) scanRecovery(ctx context.Context, current *shard, cursor *recover
 	}
 }
 
-func (n *Node) recoverTransaction(task recoveryTask) error {
+func (n *Node) recoverTransaction(task *recoveryTask) (more bool, err error) {
 	current := task.group
 	ctx, cancel := context.WithTimeout(n.ctx, recoveryGroupBudget)
+	defer cancel()
 	state, err := current.group.Status(ctx)
 	if err != nil || state.Lead != current.replicaID {
-		cancel()
-		return err
+		return false, err
 	}
 	target := current.data.Target()
+	task.progress.bind(state.GetTerm(), target)
 	item, err := current.data.FindRecoveryWork(ctx, target, task.txn)
 	if err != nil || item == nil {
-		cancel()
-		return err
+		return false, err
 	}
 	if item.Status.GetPending() != nil {
 		request := &cluster.FinishPrimaryRequest{
@@ -325,34 +369,41 @@ func (n *Node) recoverTransaction(task recoveryTask) error {
 		}
 		response, err := n.expirePending(ctx, current, request, state.GetTerm())
 		if err != nil {
-			cancel()
-			return err
+			return false, err
 		}
 		item.Status = response.Status
 	}
-	cancel()
 	if item.Status.GetCommitted() == nil && item.Status.GetRolledBack() == nil {
-		return nil
+		return false, nil
 	}
 	n.txnRecovery.forget(current, task.txn)
-	if err := n.resolveSecondaries(n.ctx, task.txn, item.Keys); err != nil {
-		return err
+	progress := &task.progress
+	if progress.resolved < len(item.Keys) {
+		count, err := n.resolveSecondaryBatch(ctx, task.txn, item.Keys[progress.resolved:])
+		if err != nil {
+			return progress.resolved != 0, err
+		}
+		progress.resolved += count
+		if progress.resolved < len(item.Keys) {
+			return true, nil
+		}
 	}
-	n.txnRecovery.observe(task, recoverySecondaries)
+	if !progress.secondariesObserved {
+		n.txnRecovery.observe(*task, recoverySecondaries)
+		progress.secondariesObserved = true
+	}
 	command, err := mvcc.RecoveryCompleteCommand(target, task.txn)
 	if err != nil {
-		return err
+		return false, err
 	}
-	ctx, cancel = context.WithTimeout(n.ctx, recoveryGroupBudget)
-	defer cancel()
 	result, err := current.group.ProposeIfTerm(ctx, state.GetTerm(), command)
 	if err != nil {
-		return err
+		return progress.resolved != 0, err
 	}
 	if err := mvcc.CheckOutcome(result); err != nil {
-		return err
+		return false, err
 	}
-	n.txnRecovery.observe(task, recoveryCompletion)
+	n.txnRecovery.observe(*task, recoveryCompletion)
 	n.txnRecovery.completed.Add(1)
-	return nil
+	return false, nil
 }
