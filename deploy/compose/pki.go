@@ -76,6 +76,9 @@ func generate() error {
 		{dir: "store-2", role: "store", id: "2"},
 		{dir: "store-3", role: "store", id: "3"},
 		{dir: "gateway", role: "gateway", id: "test-gateway"},
+		{dir: "gateway-1", role: "gateway", id: "gateway-1"},
+		{dir: "gateway-2", role: "gateway", id: "gateway-2"},
+		{dir: "client", role: "client", id: "test-client"},
 	} {
 		dest := filepath.Join(pkiDir, instance.dir)
 		leaf := &x509.Certificate{
@@ -84,10 +87,13 @@ func generate() error {
 			NotBefore:    ca.NotBefore,
 			NotAfter:     ca.NotAfter,
 			KeyUsage:     x509.KeyUsageDigitalSignature,
-			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-			DNSNames:     []string{instance.dir, "localhost"},
-			IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback},
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 			URIs:         []*url.URL{{Scheme: "hitch", Host: instance.role, Path: "/" + instance.id}},
+		}
+		if instance.role == "store" || instance.role == "gateway" {
+			leaf.ExtKeyUsage = append(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+			leaf.DNSNames = []string{instance.dir, "localhost"}
+			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
 		}
 		if err := writeCredentials(dest, ca, caKey, caPEM, leaf); err != nil {
 			return err
