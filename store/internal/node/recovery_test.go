@@ -38,10 +38,11 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	var recovery recoveryState
 	recovery.prepare()
 	first, second := new(shard), new(shard)
-	for i := 1; i <= recoveryShardLimit+1; i++ {
+	for i := 1; i <= recoveryShardLimit; i++ {
 		recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: uint64(i)}, source: recoveryDecision})
 	}
 	recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: 1}, source: recoveryScan})
+	recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: recoveryShardLimit}, source: recoveryScan})
 	recovery.schedule(recoveryTask{group: second, txn: &cluster.TxnRef{StartTs: 10}, source: recoveryScan})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
@@ -63,16 +64,22 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	var published bytes.Buffer
 	recovery.writeMetrics(&published)
 	for _, line := range []string{
-		`hitch_store_recovery_admissions_total{source="decision",outcome="queued"} 8`,
+		`hitch_store_recovery_admissions_total{source="decision",outcome="queued"} 7`,
 		`hitch_store_recovery_admissions_total{source="decision",outcome="full"} 1`,
 		`hitch_store_recovery_admissions_total{source="scan",outcome="duplicate"} 1`,
-		`hitch_store_recovery_admissions_total{source="scan",outcome="queued"} 1`,
+		`hitch_store_recovery_admissions_total{source="scan",outcome="queued"} 2`,
 	} {
 		if !strings.Contains(published.String(), line+"\n") {
 			t.Errorf("missing queue metric %q", line)
 		}
 	}
 	for i := 0; i < recoveryQueueLimit; i++ {
+		recovery.schedule(recoveryTask{group: new(shard), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryDecision})
+	}
+	if len(recovery.active) != recoveryQueueLimit-recoveryWorkers {
+		t.Fatalf("prompt notifications did not leave room for a scan: active=%d", len(recovery.active))
+	}
+	for i := 0; i <= recoveryWorkers; i++ {
 		recovery.schedule(recoveryTask{group: new(shard), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryScan})
 	}
 	if len(recovery.active) != recoveryQueueLimit || len(recovery.queue)+len(running) != recoveryQueueLimit ||

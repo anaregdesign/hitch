@@ -142,7 +142,13 @@ func (r *recoveryState) schedule(task recoveryTask) {
 		r.queued[task.source][recoveryDuplicate]++
 		return
 	}
-	if r.wake == nil || len(r.active) >= recoveryQueueLimit || r.outstanding[task.group] >= recoveryShardLimit {
+	storeLimit, shardLimit := recoveryQueueLimit, recoveryShardLimit
+	if task.source == recoveryDecision {
+		// Reserve scan admission under a continuous stream of new decisions.
+		storeLimit -= recoveryWorkers
+		shardLimit--
+	}
+	if r.wake == nil || len(r.active) >= storeLimit || r.outstanding[task.group] >= shardLimit {
 		r.queued[task.source][recoveryFull]++
 		return
 	}
