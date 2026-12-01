@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/kv/v1/kv.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// StoreEndpoint identifies a Store and the HTTPS origin of its internal RPCs.
+// The peer certificate must authenticate this store_id.
+message StoreEndpoint {
+  uint64 store_id = 1;
+  string origin = 2;
+}
+
+message ShardReplica {
+  uint64 replica_id = 1;
+  StoreEndpoint store = 2;
+  bool learner = 3;
+}
+
+// ShardTarget fences routed requests against the Store's applied shard state.
+// All three fields are required and nonzero.
+message ShardTarget {
+  uint64 shard_id = 1;
+  // Changes when the shard's range changes.
+  uint64 range_epoch = 2;
+  // Changes when the shard's Raft membership changes.
+  uint64 membership_version = 3;
+}
+
+message ShardRoute {
+  ShardTarget target = 1;
+  hitch.kv.v1.KeyRange range = 2;
+  repeated ShardReplica replicas = 3;
+  // A routing hint. Zero means no leader is known.
+  uint64 leader_replica_id = 4;
+}
+
+enum RoutingFailureReason {
+  ROUTING_FAILURE_REASON_UNSPECIFIED = 0;
+  ROUTING_FAILURE_REASON_NOT_LEADER = 1;
+  ROUTING_FAILURE_REASON_STALE_SHARD_TARGET = 2;
+  ROUTING_FAILURE_REASON_WRONG_SHARD = 3;
+}
+
+// RoutingFailure is a Connect error detail for a definite routing rejection.
+// The Store rejects the request before evaluating user preconditions.
+// For a write, the Store certifies that the attempt made no mutation, either
+// because it was rejected before proposal or because ordered application
+// deterministically rejected its target. Refresh or replace the cached route.
+message RoutingFailure {
+  RoutingFailureReason reason = 1;
+  // Optional hint. A subsequent Store still validates the target.
+  ShardRoute route_hint = 2;
+}

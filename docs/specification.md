@@ -16,7 +16,7 @@ Flashlight owns documents, secondary indexes, and query execution. Hitch owns or
 
 Define the domain model and RPC contracts in Protobuf before implementing the service behavior. Specify the public KV API used by the SDK and the internal RPCs used by Gateway and Store. The contract must define key and range semantics, revisions and preconditions, read consistency and snapshot scope, write atomicity, errors, and retry behavior.
 
-The initial API direction is point and batch reads, ordered range reads, and a conditional `Apply` that supports puts and deletes. Linearizable reads and single-shard conditional `Apply` are starting proposals. A timeout can leave the commit result unknown. The API must distinguish an unknown outcome from a definite rejection. This lets callers reconcile an uncertain write before retrying it. Decide the exact RPC methods and request shapes in the API design Issue.
+The v0.1 API provides linearizable point and batch reads, ordered range scans with shard-local pages, optimistic read views, and single-shard conditional `Apply`. A timeout can leave the commit result unknown. The API distinguishes that outcome from a definite rejection so callers can reconcile an uncertain write before retrying it. See the [RPC contract](rpc-contract.md) for the wire types, limits, and behavior.
 
 ## Storage and routing
 
@@ -100,7 +100,6 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 
 ## Decisions to resolve during API and implementation design
 
-- Determine whether the first usable Flashlight integration must distribute writes within one Flint issuer. Map the key sets used by actual Flint conditional updates before choosing a co-location rule, legal split boundaries, or cross-shard transaction support.
-- Determine the read view needed for Flashlight queries. Its current engine reads index entries and documents from the same snapshot. Decide the scope of that guarantee on Hitch and how the KV API exposes it. [Flashlight database design](https://github.com/anaregdesign/flashlight/blob/main/docs/database-design.md)
+- Validate the initial Flashlight key layout and its single-issuer capacity with representative workloads. Use those results to choose legal split boundaries and evaluate whether future versions need wider transactions.
 - Choose how to bootstrap, replicate, and publish shard placement metadata. A dedicated metadata Raft group on the existing Stores is one option. Define split activation, stale route handling, and the initial degree of automation for splits and replica movement.
 - Set measurable failover and scale-out targets. Define cluster backup and restore, including metadata, and set recovery time and data loss objectives for a cluster-wide outage.
