@@ -7,7 +7,6 @@
 package clusterv1
 
 import (
-	v1 "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -189,7 +188,7 @@ func (x *ShardReplica) GetLearner() bool {
 }
 
 // ShardTarget fences routed requests against the Store's applied shard state.
-// All three fields are required and nonzero.
+// All IDs and versions are nonzero. The incarnation is nonempty.
 type ShardTarget struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	ShardId uint64                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
@@ -197,8 +196,11 @@ type ShardTarget struct {
 	RangeEpoch uint64 `protobuf:"varint,2,opt,name=range_epoch,json=rangeEpoch,proto3" json:"range_epoch,omitempty"`
 	// Changes when the shard's Raft membership changes.
 	MembershipVersion uint64 `protobuf:"varint,3,opt,name=membership_version,json=membershipVersion,proto3" json:"membership_version,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Restoring a cluster starts a new incarnation, even if IDs and versions
+	// in the restored catalog equal those in a former route.
+	ClusterIncarnation []byte `protobuf:"bytes,4,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ShardTarget) Reset() {
@@ -252,10 +254,74 @@ func (x *ShardTarget) GetMembershipVersion() uint64 {
 	return 0
 }
 
+func (x *ShardTarget) GetClusterIncarnation() []byte {
+	if x != nil {
+		return x.ClusterIncarnation
+	}
+	return nil
+}
+
+// Half-open range in unsigned byte order across the cluster. A physical
+// position is a four-byte, big-endian, nonzero Keyspace ID followed by up to
+// 16 KiB of logical key bytes. The bare prefix is a legal boundary.
+type PhysicalKeyRange struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Omission starts at the beginning of the physical key domain (prefix 1).
+	Start []byte `protobuf:"bytes,1,opt,name=start,proto3,oneof" json:"start,omitempty"`
+	// Omission extends through the last Keyspace (0xffffffff).
+	End           []byte `protobuf:"bytes,2,opt,name=end,proto3,oneof" json:"end,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PhysicalKeyRange) Reset() {
+	*x = PhysicalKeyRange{}
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PhysicalKeyRange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PhysicalKeyRange) ProtoMessage() {}
+
+func (x *PhysicalKeyRange) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PhysicalKeyRange.ProtoReflect.Descriptor instead.
+func (*PhysicalKeyRange) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_routing_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *PhysicalKeyRange) GetStart() []byte {
+	if x != nil {
+		return x.Start
+	}
+	return nil
+}
+
+func (x *PhysicalKeyRange) GetEnd() []byte {
+	if x != nil {
+		return x.End
+	}
+	return nil
+}
+
 type ShardRoute struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Target   *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	Range    *v1.KeyRange           `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
+	Range    *PhysicalKeyRange      `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	Replicas []*ShardReplica        `protobuf:"bytes,3,rep,name=replicas,proto3" json:"replicas,omitempty"`
 	// A routing hint. Zero means no leader is known.
 	LeaderReplicaId uint64 `protobuf:"varint,4,opt,name=leader_replica_id,json=leaderReplicaId,proto3" json:"leader_replica_id,omitempty"`
@@ -265,7 +331,7 @@ type ShardRoute struct {
 
 func (x *ShardRoute) Reset() {
 	*x = ShardRoute{}
-	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[3]
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -277,7 +343,7 @@ func (x *ShardRoute) String() string {
 func (*ShardRoute) ProtoMessage() {}
 
 func (x *ShardRoute) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[3]
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -290,7 +356,7 @@ func (x *ShardRoute) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardRoute.ProtoReflect.Descriptor instead.
 func (*ShardRoute) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_routing_proto_rawDescGZIP(), []int{3}
+	return file_hitch_cluster_v1_routing_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ShardRoute) GetTarget() *ShardTarget {
@@ -300,7 +366,7 @@ func (x *ShardRoute) GetTarget() *ShardTarget {
 	return nil
 }
 
-func (x *ShardRoute) GetRange() *v1.KeyRange {
+func (x *ShardRoute) GetRange() *PhysicalKeyRange {
 	if x != nil {
 		return x.Range
 	}
@@ -323,8 +389,8 @@ func (x *ShardRoute) GetLeaderReplicaId() uint64 {
 
 // RoutingFailure is a Connect error detail for a definite routing rejection.
 // The Store certifies that this internal request had no effect. Other phases
-// of the public Apply may have progressed. Resolve the relevant logical keys
-// again before retrying a phase with the same transaction identity.
+// of the public Apply may have progressed. Recompute the physical route from
+// the original Keyspace and logical keys before retrying the same transaction.
 type RoutingFailure struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Reason RoutingFailureReason   `protobuf:"varint,1,opt,name=reason,proto3,enum=hitch.cluster.v1.RoutingFailureReason" json:"reason,omitempty"`
@@ -336,7 +402,7 @@ type RoutingFailure struct {
 
 func (x *RoutingFailure) Reset() {
 	*x = RoutingFailure{}
-	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[4]
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -348,7 +414,7 @@ func (x *RoutingFailure) String() string {
 func (*RoutingFailure) ProtoMessage() {}
 
 func (x *RoutingFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[4]
+	mi := &file_hitch_cluster_v1_routing_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -361,7 +427,7 @@ func (x *RoutingFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RoutingFailure.ProtoReflect.Descriptor instead.
 func (*RoutingFailure) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_routing_proto_rawDescGZIP(), []int{4}
+	return file_hitch_cluster_v1_routing_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RoutingFailure) GetReason() RoutingFailureReason {
@@ -382,7 +448,7 @@ var File_hitch_cluster_v1_routing_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_routing_proto_rawDesc = "" +
 	"\n" +
-	"\x1ehitch/cluster/v1/routing.proto\x12\x10hitch.cluster.v1\x1a\x14hitch/kv/v1/kv.proto\"B\n" +
+	"\x1ehitch/cluster/v1/routing.proto\x12\x10hitch.cluster.v1\"B\n" +
 	"\rStoreEndpoint\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x16\n" +
 	"\x06origin\x18\x02 \x01(\tR\x06origin\"~\n" +
@@ -390,16 +456,22 @@ const file_hitch_cluster_v1_routing_proto_rawDesc = "" +
 	"\n" +
 	"replica_id\x18\x01 \x01(\x04R\treplicaId\x125\n" +
 	"\x05store\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.StoreEndpointR\x05store\x12\x18\n" +
-	"\alearner\x18\x03 \x01(\bR\alearner\"x\n" +
+	"\alearner\x18\x03 \x01(\bR\alearner\"\xa9\x01\n" +
 	"\vShardTarget\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\x04R\ashardId\x12\x1f\n" +
 	"\vrange_epoch\x18\x02 \x01(\x04R\n" +
 	"rangeEpoch\x12-\n" +
-	"\x12membership_version\x18\x03 \x01(\x04R\x11membershipVersion\"\xd8\x01\n" +
+	"\x12membership_version\x18\x03 \x01(\x04R\x11membershipVersion\x12/\n" +
+	"\x13cluster_incarnation\x18\x04 \x01(\fR\x12clusterIncarnation\"V\n" +
+	"\x10PhysicalKeyRange\x12\x19\n" +
+	"\x05start\x18\x01 \x01(\fH\x00R\x05start\x88\x01\x01\x12\x15\n" +
+	"\x03end\x18\x02 \x01(\fH\x01R\x03end\x88\x01\x01B\b\n" +
+	"\x06_startB\x06\n" +
+	"\x04_end\"\xe5\x01\n" +
 	"\n" +
 	"ShardRoute\x125\n" +
-	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12+\n" +
-	"\x05range\x18\x02 \x01(\v2\x15.hitch.kv.v1.KeyRangeR\x05range\x12:\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x128\n" +
+	"\x05range\x18\x02 \x01(\v2\".hitch.cluster.v1.PhysicalKeyRangeR\x05range\x12:\n" +
 	"\breplicas\x18\x03 \x03(\v2\x1e.hitch.cluster.v1.ShardReplicaR\breplicas\x12*\n" +
 	"\x11leader_replica_id\x18\x04 \x01(\x04R\x0fleaderReplicaId\"\x8d\x01\n" +
 	"\x0eRoutingFailure\x12>\n" +
@@ -425,23 +497,23 @@ func file_hitch_cluster_v1_routing_proto_rawDescGZIP() []byte {
 }
 
 var file_hitch_cluster_v1_routing_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_hitch_cluster_v1_routing_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_hitch_cluster_v1_routing_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_hitch_cluster_v1_routing_proto_goTypes = []any{
 	(RoutingFailureReason)(0), // 0: hitch.cluster.v1.RoutingFailureReason
 	(*StoreEndpoint)(nil),     // 1: hitch.cluster.v1.StoreEndpoint
 	(*ShardReplica)(nil),      // 2: hitch.cluster.v1.ShardReplica
 	(*ShardTarget)(nil),       // 3: hitch.cluster.v1.ShardTarget
-	(*ShardRoute)(nil),        // 4: hitch.cluster.v1.ShardRoute
-	(*RoutingFailure)(nil),    // 5: hitch.cluster.v1.RoutingFailure
-	(*v1.KeyRange)(nil),       // 6: hitch.kv.v1.KeyRange
+	(*PhysicalKeyRange)(nil),  // 4: hitch.cluster.v1.PhysicalKeyRange
+	(*ShardRoute)(nil),        // 5: hitch.cluster.v1.ShardRoute
+	(*RoutingFailure)(nil),    // 6: hitch.cluster.v1.RoutingFailure
 }
 var file_hitch_cluster_v1_routing_proto_depIdxs = []int32{
 	1, // 0: hitch.cluster.v1.ShardReplica.store:type_name -> hitch.cluster.v1.StoreEndpoint
 	3, // 1: hitch.cluster.v1.ShardRoute.target:type_name -> hitch.cluster.v1.ShardTarget
-	6, // 2: hitch.cluster.v1.ShardRoute.range:type_name -> hitch.kv.v1.KeyRange
+	4, // 2: hitch.cluster.v1.ShardRoute.range:type_name -> hitch.cluster.v1.PhysicalKeyRange
 	2, // 3: hitch.cluster.v1.ShardRoute.replicas:type_name -> hitch.cluster.v1.ShardReplica
 	0, // 4: hitch.cluster.v1.RoutingFailure.reason:type_name -> hitch.cluster.v1.RoutingFailureReason
-	4, // 5: hitch.cluster.v1.RoutingFailure.route_hint:type_name -> hitch.cluster.v1.ShardRoute
+	5, // 5: hitch.cluster.v1.RoutingFailure.route_hint:type_name -> hitch.cluster.v1.ShardRoute
 	6, // [6:6] is the sub-list for method output_type
 	6, // [6:6] is the sub-list for method input_type
 	6, // [6:6] is the sub-list for extension type_name
@@ -454,13 +526,14 @@ func file_hitch_cluster_v1_routing_proto_init() {
 	if File_hitch_cluster_v1_routing_proto != nil {
 		return
 	}
+	file_hitch_cluster_v1_routing_proto_msgTypes[3].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_routing_proto_rawDesc), len(file_hitch_cluster_v1_routing_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

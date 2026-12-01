@@ -129,7 +129,7 @@ func (ErrorReason) EnumDescriptor() ([]byte, []int) {
 }
 
 // KeyRange is a half-open range ordered lexicographically by unsigned byte.
-// Omit start or end for the corresponding unbounded endpoint.
+// Omit start or end for the corresponding edge of the selected Keyspace.
 type KeyRange struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Start         []byte                 `protobuf:"bytes,1,opt,name=start,proto3,oneof" json:"start,omitempty"`
@@ -246,10 +246,11 @@ func (x *Record) GetRevision() []byte {
 }
 
 type GetRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Key   []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	// When supplied, the read must observe this shard state.
-	ReadView      []byte `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	Key        []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	// When supplied, the read must observe this shard state in this Keyspace.
+	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -282,6 +283,13 @@ func (x *GetRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use GetRequest.ProtoReflect.Descriptor instead.
 func (*GetRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GetRequest) GetKeyspaceId() uint32 {
+	if x != nil {
+		return x.KeyspaceId
+	}
+	return 0
 }
 
 func (x *GetRequest) GetKey() []byte {
@@ -354,10 +362,11 @@ func (x *GetResponse) GetReadView() []byte {
 }
 
 type BatchGetRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
 	// Supply 1 to 128 keys belonging to one shard.
-	Keys          [][]byte `protobuf:"bytes,1,rep,name=keys,proto3" json:"keys,omitempty"`
-	ReadView      []byte   `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	Keys          [][]byte `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
+	ReadView      []byte   `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -390,6 +399,13 @@ func (x *BatchGetRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use BatchGetRequest.ProtoReflect.Descriptor instead.
 func (*BatchGetRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *BatchGetRequest) GetKeyspaceId() uint32 {
+	if x != nil {
+		return x.KeyspaceId
+	}
+	return 0
 }
 
 func (x *BatchGetRequest) GetKeys() [][]byte {
@@ -506,13 +522,15 @@ func (x *BatchGetResult) GetRecord() *Record {
 }
 
 type ScanRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	Range *KeyRange              `protobuf:"bytes,1,opt,name=range,proto3" json:"range,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	Range      *KeyRange              `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	// The maximum number of records in this page, up to 128.
-	Limit uint32 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
-	// The previous response's continuation token. Reuse the original range.
-	PageToken     []byte `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
-	ReadView      []byte `protobuf:"bytes,4,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	Limit uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	// The previous response's continuation token. Reuse the Keyspace and range.
+	// Any Gateway in the same cluster incarnation can resume the scan.
+	PageToken     []byte `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	ReadView      []byte `protobuf:"bytes,5,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -545,6 +563,13 @@ func (x *ScanRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ScanRequest.ProtoReflect.Descriptor instead.
 func (*ScanRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ScanRequest) GetKeyspaceId() uint32 {
+	if x != nil {
+		return x.KeyspaceId
+	}
+	return 0
 }
 
 func (x *ScanRequest) GetRange() *KeyRange {
@@ -639,11 +664,12 @@ func (x *ScanResponse) GetReadView() []byte {
 }
 
 type ApplyRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
 	// Supply at most 128 checks and mutations combined. Hitch resolves each
-	// key's shard and applies mutations atomically across all participating shards.
-	Checks        []*Check    `protobuf:"bytes,1,rep,name=checks,proto3" json:"checks,omitempty"`
-	Mutations     []*Mutation `protobuf:"bytes,2,rep,name=mutations,proto3" json:"mutations,omitempty"`
+	// key in this Keyspace and commits atomically across participating shards.
+	Checks        []*Check    `protobuf:"bytes,2,rep,name=checks,proto3" json:"checks,omitempty"`
+	Mutations     []*Mutation `protobuf:"bytes,3,rep,name=mutations,proto3" json:"mutations,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -676,6 +702,13 @@ func (x *ApplyRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ApplyRequest.ProtoReflect.Descriptor instead.
 func (*ApplyRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ApplyRequest) GetKeyspaceId() uint32 {
+	if x != nil {
+		return x.KeyspaceId
+	}
+	return 0
 }
 
 func (x *ApplyRequest) GetChecks() []*Check {
@@ -1038,7 +1071,7 @@ func (x *Applied) GetRevision() []byte {
 
 type ConditionFailed struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The zero-based request index of a failed check. No mutations took effect.
+	// The zero-based request index of any failed check. No mutations took effect.
 	CheckIndex    uint32 `protobuf:"varint,1,opt,name=check_index,json=checkIndex,proto3" json:"check_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1139,35 +1172,43 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\x06Record\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1a\n" +
-	"\brevision\x18\x03 \x01(\fR\brevision\";\n" +
+	"\brevision\x18\x03 \x01(\fR\brevision\"\\\n" +
 	"\n" +
-	"GetRequest\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1b\n" +
-	"\tread_view\x18\x02 \x01(\fR\breadView\"W\n" +
+	"GetRequest\x12\x1f\n" +
+	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
+	"keyspaceId\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\x12\x1b\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"W\n" +
 	"\vGetResponse\x12+\n" +
 	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\x12\x1b\n" +
-	"\tread_view\x18\x02 \x01(\fR\breadView\"B\n" +
-	"\x0fBatchGetRequest\x12\x12\n" +
-	"\x04keys\x18\x01 \x03(\fR\x04keys\x12\x1b\n" +
-	"\tread_view\x18\x02 \x01(\fR\breadView\"f\n" +
+	"\tread_view\x18\x02 \x01(\fR\breadView\"c\n" +
+	"\x0fBatchGetRequest\x12\x1f\n" +
+	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
+	"keyspaceId\x12\x12\n" +
+	"\x04keys\x18\x02 \x03(\fR\x04keys\x12\x1b\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"f\n" +
 	"\x10BatchGetResponse\x125\n" +
 	"\aresults\x18\x01 \x03(\v2\x1b.hitch.kv.v1.BatchGetResultR\aresults\x12\x1b\n" +
 	"\tread_view\x18\x02 \x01(\fR\breadView\"=\n" +
 	"\x0eBatchGetResult\x12+\n" +
-	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\"\x8c\x01\n" +
-	"\vScanRequest\x12+\n" +
-	"\x05range\x18\x01 \x01(\v2\x15.hitch.kv.v1.KeyRangeR\x05range\x12\x14\n" +
-	"\x05limit\x18\x02 \x01(\rR\x05limit\x12\x1d\n" +
+	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\"\xad\x01\n" +
+	"\vScanRequest\x12\x1f\n" +
+	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
+	"keyspaceId\x12+\n" +
+	"\x05range\x18\x02 \x01(\v2\x15.hitch.kv.v1.KeyRangeR\x05range\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\rR\x05limit\x12\x1d\n" +
 	"\n" +
-	"page_token\x18\x03 \x01(\fR\tpageToken\x12\x1b\n" +
-	"\tread_view\x18\x04 \x01(\fR\breadView\"\x82\x01\n" +
+	"page_token\x18\x04 \x01(\fR\tpageToken\x12\x1b\n" +
+	"\tread_view\x18\x05 \x01(\fR\breadView\"\x82\x01\n" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"o\n" +
-	"\fApplyRequest\x12*\n" +
-	"\x06checks\x18\x01 \x03(\v2\x12.hitch.kv.v1.CheckR\x06checks\x123\n" +
-	"\tmutations\x18\x02 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\"|\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"\x90\x01\n" +
+	"\fApplyRequest\x12\x1f\n" +
+	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
+	"keyspaceId\x12*\n" +
+	"\x06checks\x18\x02 \x03(\v2\x12.hitch.kv.v1.CheckR\x06checks\x123\n" +
+	"\tmutations\x18\x03 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\"|\n" +
 	"\x05Check\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x126\n" +
 	"\texistence\x18\x02 \x01(\x0e2\x16.hitch.kv.v1.ExistenceH\x00R\texistence\x12\x1c\n" +

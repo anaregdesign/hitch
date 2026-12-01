@@ -27,6 +27,7 @@ const (
 	CredentialRotationFailureReason_CREDENTIAL_ROTATION_FAILURE_REASON_UNSPECIFIED             CredentialRotationFailureReason = 0
 	CredentialRotationFailureReason_CREDENTIAL_ROTATION_FAILURE_REASON_INVALID_REPLACEMENT     CredentialRotationFailureReason = 1
 	CredentialRotationFailureReason_CREDENTIAL_ROTATION_FAILURE_REASON_REPLACEMENT_UNAVAILABLE CredentialRotationFailureReason = 2
+	CredentialRotationFailureReason_CREDENTIAL_ROTATION_FAILURE_REASON_GENERATION_MISMATCH     CredentialRotationFailureReason = 3
 )
 
 // Enum value maps for CredentialRotationFailureReason.
@@ -35,11 +36,13 @@ var (
 		0: "CREDENTIAL_ROTATION_FAILURE_REASON_UNSPECIFIED",
 		1: "CREDENTIAL_ROTATION_FAILURE_REASON_INVALID_REPLACEMENT",
 		2: "CREDENTIAL_ROTATION_FAILURE_REASON_REPLACEMENT_UNAVAILABLE",
+		3: "CREDENTIAL_ROTATION_FAILURE_REASON_GENERATION_MISMATCH",
 	}
 	CredentialRotationFailureReason_value = map[string]int32{
 		"CREDENTIAL_ROTATION_FAILURE_REASON_UNSPECIFIED":             0,
 		"CREDENTIAL_ROTATION_FAILURE_REASON_INVALID_REPLACEMENT":     1,
 		"CREDENTIAL_ROTATION_FAILURE_REASON_REPLACEMENT_UNAVAILABLE": 2,
+		"CREDENTIAL_ROTATION_FAILURE_REASON_GENERATION_MISMATCH":     3,
 	}
 )
 
@@ -156,9 +159,12 @@ type RotateCredentialsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The receiving instance must match this target. Credentials are read from
 	// the paths configured on that instance at startup.
-	Target        *InstanceTarget `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Target *InstanceTarget `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// Required 32-byte SHA-256 digest of the intended public certificate chain
+	// and trust bundle, encoded as defined in the RPC contract.
+	DesiredGeneration []byte `protobuf:"bytes,2,opt,name=desired_generation,json=desiredGeneration,proto3" json:"desired_generation,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *RotateCredentialsRequest) Reset() {
@@ -198,10 +204,16 @@ func (x *RotateCredentialsRequest) GetTarget() *InstanceTarget {
 	return nil
 }
 
+func (x *RotateCredentialsRequest) GetDesiredGeneration() []byte {
+	if x != nil {
+		return x.DesiredGeneration
+	}
+	return nil
+}
+
 type RotateCredentialsResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Opaque identifier derived from the active public certificate and trust
-	// material. This field contains no private key material.
+	// The 32-byte generation digest active at completion of this rotation.
 	ActiveGeneration []byte `protobuf:"bytes,1,opt,name=active_generation,json=activeGeneration,proto3" json:"active_generation,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
@@ -308,18 +320,20 @@ const file_hitch_admin_v1_credentials_proto_rawDesc = "" +
 	"\n" +
 	"gateway_id\x18\x02 \x01(\tH\x00R\tgatewayIdB\n" +
 	"\n" +
-	"\binstance\"R\n" +
+	"\binstance\"\x81\x01\n" +
 	"\x18RotateCredentialsRequest\x126\n" +
-	"\x06target\x18\x01 \x01(\v2\x1e.hitch.admin.v1.InstanceTargetR\x06target\"H\n" +
+	"\x06target\x18\x01 \x01(\v2\x1e.hitch.admin.v1.InstanceTargetR\x06target\x12-\n" +
+	"\x12desired_generation\x18\x02 \x01(\fR\x11desiredGeneration\"H\n" +
 	"\x19RotateCredentialsResponse\x12+\n" +
 	"\x11active_generation\x18\x01 \x01(\fR\x10activeGeneration\"\x91\x01\n" +
 	"\x19CredentialRotationFailure\x12G\n" +
 	"\x06reason\x18\x01 \x01(\x0e2/.hitch.admin.v1.CredentialRotationFailureReasonR\x06reason\x12+\n" +
-	"\x11active_generation\x18\x02 \x01(\fR\x10activeGeneration*\xd1\x01\n" +
+	"\x11active_generation\x18\x02 \x01(\fR\x10activeGeneration*\x8d\x02\n" +
 	"\x1fCredentialRotationFailureReason\x122\n" +
 	".CREDENTIAL_ROTATION_FAILURE_REASON_UNSPECIFIED\x10\x00\x12:\n" +
 	"6CREDENTIAL_ROTATION_FAILURE_REASON_INVALID_REPLACEMENT\x10\x01\x12>\n" +
-	":CREDENTIAL_ROTATION_FAILURE_REASON_REPLACEMENT_UNAVAILABLE\x10\x022\x82\x01\n" +
+	":CREDENTIAL_ROTATION_FAILURE_REASON_REPLACEMENT_UNAVAILABLE\x10\x02\x12:\n" +
+	"6CREDENTIAL_ROTATION_FAILURE_REASON_GENERATION_MISMATCH\x10\x032\x82\x01\n" +
 	"\x16CredentialAdminService\x12h\n" +
 	"\x11RotateCredentials\x12(.hitch.admin.v1.RotateCredentialsRequest\x1a).hitch.admin.v1.RotateCredentialsResponseB9Z7github.com/anaregdesign/hitch/pb/hitch/admin/v1;adminv1b\x06proto3"
 

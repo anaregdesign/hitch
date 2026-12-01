@@ -97,9 +97,11 @@ type SendMessagesRequest struct {
 	TargetStoreId uint64                 `protobuf:"varint,2,opt,name=target_store_id,json=targetStoreId,proto3" json:"target_store_id,omitempty"`
 	// One to 128 messages, with an 8 MiB encoded request limit. Snapshot payloads
 	// use InstallSnapshot.
-	Messages      []*RaftMessage `protobuf:"bytes,3,rep,name=messages,proto3" json:"messages,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Messages []*RaftMessage `protobuf:"bytes,3,rep,name=messages,proto3" json:"messages,omitempty"`
+	// Check the nonempty local incarnation before delivering any message.
+	ClusterIncarnation []byte `protobuf:"bytes,4,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *SendMessagesRequest) Reset() {
@@ -149,6 +151,13 @@ func (x *SendMessagesRequest) GetTargetStoreId() uint64 {
 func (x *SendMessagesRequest) GetMessages() []*RaftMessage {
 	if x != nil {
 		return x.Messages
+	}
+	return nil
+}
+
+func (x *SendMessagesRequest) GetClusterIncarnation() []byte {
+	if x != nil {
+		return x.ClusterIncarnation
 	}
 	return nil
 }
@@ -243,7 +252,8 @@ func (x *RaftPeer) GetReplicaId() uint64 {
 
 type SnapshotHeader struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Shard identity and topology at the snapshot's applied index.
+	// Shard identity and topology at the snapshot's applied index. Verify the
+	// incarnation against local durable state before staging or installing it.
 	Shard             *ShardTarget `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
 	Source            *RaftPeer    `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
 	Target            *RaftPeer    `protobuf:"bytes,3,opt,name=target,proto3" json:"target,omitempty"`
@@ -493,11 +503,12 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\bshard_id\x18\x01 \x01(\x04R\ashardId\x12*\n" +
 	"\x11source_replica_id\x18\x02 \x01(\x04R\x0fsourceReplicaId\x12*\n" +
 	"\x11target_replica_id\x18\x03 \x01(\x04R\x0ftargetReplicaId\x12\x18\n" +
-	"\apayload\x18\x04 \x01(\fR\apayload\"\xa0\x01\n" +
+	"\apayload\x18\x04 \x01(\fR\apayload\"\xd1\x01\n" +
 	"\x13SendMessagesRequest\x12&\n" +
 	"\x0fsource_store_id\x18\x01 \x01(\x04R\rsourceStoreId\x12&\n" +
 	"\x0ftarget_store_id\x18\x02 \x01(\x04R\rtargetStoreId\x129\n" +
-	"\bmessages\x18\x03 \x03(\v2\x1d.hitch.cluster.v1.RaftMessageR\bmessages\"\x16\n" +
+	"\bmessages\x18\x03 \x03(\v2\x1d.hitch.cluster.v1.RaftMessageR\bmessages\x12/\n" +
+	"\x13cluster_incarnation\x18\x04 \x01(\fR\x12clusterIncarnation\"\x16\n" +
 	"\x14SendMessagesResponse\"D\n" +
 	"\bRaftPeer\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1d\n" +

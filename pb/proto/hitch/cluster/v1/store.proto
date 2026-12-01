@@ -39,18 +39,22 @@ message BatchGetResponse {
 
 message ScanRequest {
   ShardTarget target = 1;
-  // The requested range clipped to the target shard's range.
-  hitch.kv.v1.KeyRange range = 2;
-  uint32 limit = 3;
-  // When present, begin strictly after this key within the clipped range.
-  optional bytes after_key = 4;
-  // Optional optimistic read-view check for this shard.
-  bytes read_view = 5;
+  uint32 keyspace_id = 2;
+  // Intersect the physical public range with the applied shard bounds.
+  // A prefix-only endpoint can denote a Keyspace boundary.
+  PhysicalKeyRange physical_range = 3;
+  uint32 limit = 4;
+  // Resume strictly after this complete physical record key.
+  optional bytes physical_after_key = 5;
+  // Optional optimistic read-view check for this Keyspace and shard.
+  bytes read_view = 6;
 }
 
 message ScanResponse {
+  // Each record carries the logical key with the Keyspace prefix removed.
   repeated hitch.kv.v1.Record records = 1;
   // True when more records remain within the clipped range in this read.
+  // A response with has_more set includes at least one record.
   bool has_more = 2;
   bytes read_view = 3;
 }
@@ -58,6 +62,7 @@ message ScanResponse {
 message ApplyRequest {
   ShardTarget target = 1;
   hitch.kv.v1.ApplyRequest request = 2;
+  // Must select the same Keyspace as request.
   TxnRef transaction = 3;
   // The proposed commit timestamp from the same incarnation as the start
   // timestamp. Ordered application fences it against read and write ordering.
@@ -65,5 +70,12 @@ message ApplyRequest {
 }
 
 message ApplyResponse {
-  hitch.kv.v1.ApplyResponse response = 1;
+  oneof result {
+    hitch.kv.v1.ApplyResponse response = 1;
+    // The primary durably rolled back this attempt because the proposed commit
+    // timestamp failed the read fence. The Gateway may start a new transaction.
+    OnePhaseRetry retry = 2;
+  }
 }
+
+message OnePhaseRetry {}

@@ -215,15 +215,17 @@ func (x *BatchGetResponse) GetResponse() *v1.BatchGetResponse {
 }
 
 type ScanRequest struct {
-	state  protoimpl.MessageState `protogen:"open.v1"`
-	Target *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	// The requested range clipped to the target shard's range.
-	Range *v1.KeyRange `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
-	Limit uint32       `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	// When present, begin strictly after this key within the clipped range.
-	AfterKey []byte `protobuf:"bytes,4,opt,name=after_key,json=afterKey,proto3,oneof" json:"after_key,omitempty"`
-	// Optional optimistic read-view check for this shard.
-	ReadView      []byte `protobuf:"bytes,5,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Target     *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	KeyspaceId uint32                 `protobuf:"varint,2,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	// Intersect the physical public range with the applied shard bounds.
+	// A prefix-only endpoint can denote a Keyspace boundary.
+	PhysicalRange *PhysicalKeyRange `protobuf:"bytes,3,opt,name=physical_range,json=physicalRange,proto3" json:"physical_range,omitempty"`
+	Limit         uint32            `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
+	// Resume strictly after this complete physical record key.
+	PhysicalAfterKey []byte `protobuf:"bytes,5,opt,name=physical_after_key,json=physicalAfterKey,proto3,oneof" json:"physical_after_key,omitempty"`
+	// Optional optimistic read-view check for this Keyspace and shard.
+	ReadView      []byte `protobuf:"bytes,6,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -265,9 +267,16 @@ func (x *ScanRequest) GetTarget() *ShardTarget {
 	return nil
 }
 
-func (x *ScanRequest) GetRange() *v1.KeyRange {
+func (x *ScanRequest) GetKeyspaceId() uint32 {
 	if x != nil {
-		return x.Range
+		return x.KeyspaceId
+	}
+	return 0
+}
+
+func (x *ScanRequest) GetPhysicalRange() *PhysicalKeyRange {
+	if x != nil {
+		return x.PhysicalRange
 	}
 	return nil
 }
@@ -279,9 +288,9 @@ func (x *ScanRequest) GetLimit() uint32 {
 	return 0
 }
 
-func (x *ScanRequest) GetAfterKey() []byte {
+func (x *ScanRequest) GetPhysicalAfterKey() []byte {
 	if x != nil {
-		return x.AfterKey
+		return x.PhysicalAfterKey
 	}
 	return nil
 }
@@ -294,9 +303,11 @@ func (x *ScanRequest) GetReadView() []byte {
 }
 
 type ScanResponse struct {
-	state   protoimpl.MessageState `protogen:"open.v1"`
-	Records []*v1.Record           `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Each record carries the logical key with the Keyspace prefix removed.
+	Records []*v1.Record `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
 	// True when more records remain within the clipped range in this read.
+	// A response with has_more set includes at least one record.
 	HasMore       bool   `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -355,10 +366,11 @@ func (x *ScanResponse) GetReadView() []byte {
 }
 
 type ApplyRequest struct {
-	state       protoimpl.MessageState `protogen:"open.v1"`
-	Target      *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	Request     *v1.ApplyRequest       `protobuf:"bytes,2,opt,name=request,proto3" json:"request,omitempty"`
-	Transaction *TxnRef                `protobuf:"bytes,3,opt,name=transaction,proto3" json:"transaction,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Target  *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Request *v1.ApplyRequest       `protobuf:"bytes,2,opt,name=request,proto3" json:"request,omitempty"`
+	// Must select the same Keyspace as request.
+	Transaction *TxnRef `protobuf:"bytes,3,opt,name=transaction,proto3" json:"transaction,omitempty"`
 	// The proposed commit timestamp from the same incarnation as the start
 	// timestamp. Ordered application fences it against read and write ordering.
 	ProposedCommitTs uint64 `protobuf:"varint,4,opt,name=proposed_commit_ts,json=proposedCommitTs,proto3" json:"proposed_commit_ts,omitempty"`
@@ -425,8 +437,12 @@ func (x *ApplyRequest) GetProposedCommitTs() uint64 {
 }
 
 type ApplyResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Response      *v1.ApplyResponse      `protobuf:"bytes,1,opt,name=response,proto3" json:"response,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*ApplyResponse_Response
+	//	*ApplyResponse_Retry
+	Result        isApplyResponse_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -461,11 +477,83 @@ func (*ApplyResponse) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{7}
 }
 
-func (x *ApplyResponse) GetResponse() *v1.ApplyResponse {
+func (x *ApplyResponse) GetResult() isApplyResponse_Result {
 	if x != nil {
-		return x.Response
+		return x.Result
 	}
 	return nil
+}
+
+func (x *ApplyResponse) GetResponse() *v1.ApplyResponse {
+	if x != nil {
+		if x, ok := x.Result.(*ApplyResponse_Response); ok {
+			return x.Response
+		}
+	}
+	return nil
+}
+
+func (x *ApplyResponse) GetRetry() *OnePhaseRetry {
+	if x != nil {
+		if x, ok := x.Result.(*ApplyResponse_Retry); ok {
+			return x.Retry
+		}
+	}
+	return nil
+}
+
+type isApplyResponse_Result interface {
+	isApplyResponse_Result()
+}
+
+type ApplyResponse_Response struct {
+	Response *v1.ApplyResponse `protobuf:"bytes,1,opt,name=response,proto3,oneof"`
+}
+
+type ApplyResponse_Retry struct {
+	// The primary durably rolled back this attempt because the proposed commit
+	// timestamp failed the read fence. The Gateway may start a new transaction.
+	Retry *OnePhaseRetry `protobuf:"bytes,2,opt,name=retry,proto3,oneof"`
+}
+
+func (*ApplyResponse_Response) isApplyResponse_Result() {}
+
+func (*ApplyResponse_Retry) isApplyResponse_Result() {}
+
+type OnePhaseRetry struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OnePhaseRetry) Reset() {
+	*x = OnePhaseRetry{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OnePhaseRetry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OnePhaseRetry) ProtoMessage() {}
+
+func (x *OnePhaseRetry) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OnePhaseRetry.ProtoReflect.Descriptor instead.
+func (*OnePhaseRetry) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{8}
 }
 
 var File_hitch_cluster_v1_store_proto protoreflect.FileDescriptor
@@ -483,15 +571,16 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
 	"\arequest\x18\x02 \x01(\v2\x1c.hitch.kv.v1.BatchGetRequestR\arequest\"M\n" +
 	"\x10BatchGetResponse\x129\n" +
-	"\bresponse\x18\x01 \x01(\v2\x1d.hitch.kv.v1.BatchGetResponseR\bresponse\"\xd4\x01\n" +
+	"\bresponse\x18\x01 \x01(\v2\x1d.hitch.kv.v1.BatchGetResponseR\bresponse\"\xad\x02\n" +
 	"\vScanRequest\x125\n" +
-	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12+\n" +
-	"\x05range\x18\x02 \x01(\v2\x15.hitch.kv.v1.KeyRangeR\x05range\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\rR\x05limit\x12 \n" +
-	"\tafter_key\x18\x04 \x01(\fH\x00R\bafterKey\x88\x01\x01\x12\x1b\n" +
-	"\tread_view\x18\x05 \x01(\fR\breadViewB\f\n" +
-	"\n" +
-	"_after_key\"u\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12\x1f\n" +
+	"\vkeyspace_id\x18\x02 \x01(\rR\n" +
+	"keyspaceId\x12I\n" +
+	"\x0ephysical_range\x18\x03 \x01(\v2\".hitch.cluster.v1.PhysicalKeyRangeR\rphysicalRange\x12\x14\n" +
+	"\x05limit\x18\x04 \x01(\rR\x05limit\x121\n" +
+	"\x12physical_after_key\x18\x05 \x01(\fH\x00R\x10physicalAfterKey\x88\x01\x01\x12\x1b\n" +
+	"\tread_view\x18\x06 \x01(\fR\breadViewB\x15\n" +
+	"\x13_physical_after_key\"u\n" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x1b\n" +
@@ -500,9 +589,12 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x123\n" +
 	"\arequest\x18\x02 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\x12:\n" +
 	"\vtransaction\x18\x03 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x12,\n" +
-	"\x12proposed_commit_ts\x18\x04 \x01(\x04R\x10proposedCommitTs\"G\n" +
-	"\rApplyResponse\x126\n" +
-	"\bresponse\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseR\bresponse2\xb8\x02\n" +
+	"\x12proposed_commit_ts\x18\x04 \x01(\x04R\x10proposedCommitTs\"\x8c\x01\n" +
+	"\rApplyResponse\x128\n" +
+	"\bresponse\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseH\x00R\bresponse\x127\n" +
+	"\x05retry\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.OnePhaseRetryH\x00R\x05retryB\b\n" +
+	"\x06result\"\x0f\n" +
+	"\rOnePhaseRetry2\xb8\x02\n" +
 	"\x0eStoreKVService\x12B\n" +
 	"\x03Get\x12\x1c.hitch.cluster.v1.GetRequest\x1a\x1d.hitch.cluster.v1.GetResponse\x12Q\n" +
 	"\bBatchGet\x12!.hitch.cluster.v1.BatchGetRequest\x1a\".hitch.cluster.v1.BatchGetResponse\x12E\n" +
@@ -521,7 +613,7 @@ func file_hitch_cluster_v1_store_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_store_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_store_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_hitch_cluster_v1_store_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_hitch_cluster_v1_store_proto_goTypes = []any{
 	(*GetRequest)(nil),          // 0: hitch.cluster.v1.GetRequest
 	(*GetResponse)(nil),         // 1: hitch.cluster.v1.GetResponse
@@ -531,44 +623,46 @@ var file_hitch_cluster_v1_store_proto_goTypes = []any{
 	(*ScanResponse)(nil),        // 5: hitch.cluster.v1.ScanResponse
 	(*ApplyRequest)(nil),        // 6: hitch.cluster.v1.ApplyRequest
 	(*ApplyResponse)(nil),       // 7: hitch.cluster.v1.ApplyResponse
-	(*ShardTarget)(nil),         // 8: hitch.cluster.v1.ShardTarget
-	(*v1.GetRequest)(nil),       // 9: hitch.kv.v1.GetRequest
-	(*v1.GetResponse)(nil),      // 10: hitch.kv.v1.GetResponse
-	(*v1.BatchGetRequest)(nil),  // 11: hitch.kv.v1.BatchGetRequest
-	(*v1.BatchGetResponse)(nil), // 12: hitch.kv.v1.BatchGetResponse
-	(*v1.KeyRange)(nil),         // 13: hitch.kv.v1.KeyRange
-	(*v1.Record)(nil),           // 14: hitch.kv.v1.Record
-	(*v1.ApplyRequest)(nil),     // 15: hitch.kv.v1.ApplyRequest
-	(*TxnRef)(nil),              // 16: hitch.cluster.v1.TxnRef
-	(*v1.ApplyResponse)(nil),    // 17: hitch.kv.v1.ApplyResponse
+	(*OnePhaseRetry)(nil),       // 8: hitch.cluster.v1.OnePhaseRetry
+	(*ShardTarget)(nil),         // 9: hitch.cluster.v1.ShardTarget
+	(*v1.GetRequest)(nil),       // 10: hitch.kv.v1.GetRequest
+	(*v1.GetResponse)(nil),      // 11: hitch.kv.v1.GetResponse
+	(*v1.BatchGetRequest)(nil),  // 12: hitch.kv.v1.BatchGetRequest
+	(*v1.BatchGetResponse)(nil), // 13: hitch.kv.v1.BatchGetResponse
+	(*PhysicalKeyRange)(nil),    // 14: hitch.cluster.v1.PhysicalKeyRange
+	(*v1.Record)(nil),           // 15: hitch.kv.v1.Record
+	(*v1.ApplyRequest)(nil),     // 16: hitch.kv.v1.ApplyRequest
+	(*TxnRef)(nil),              // 17: hitch.cluster.v1.TxnRef
+	(*v1.ApplyResponse)(nil),    // 18: hitch.kv.v1.ApplyResponse
 }
 var file_hitch_cluster_v1_store_proto_depIdxs = []int32{
-	8,  // 0: hitch.cluster.v1.GetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	9,  // 1: hitch.cluster.v1.GetRequest.request:type_name -> hitch.kv.v1.GetRequest
-	10, // 2: hitch.cluster.v1.GetResponse.response:type_name -> hitch.kv.v1.GetResponse
-	8,  // 3: hitch.cluster.v1.BatchGetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	11, // 4: hitch.cluster.v1.BatchGetRequest.request:type_name -> hitch.kv.v1.BatchGetRequest
-	12, // 5: hitch.cluster.v1.BatchGetResponse.response:type_name -> hitch.kv.v1.BatchGetResponse
-	8,  // 6: hitch.cluster.v1.ScanRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	13, // 7: hitch.cluster.v1.ScanRequest.range:type_name -> hitch.kv.v1.KeyRange
-	14, // 8: hitch.cluster.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
-	8,  // 9: hitch.cluster.v1.ApplyRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	15, // 10: hitch.cluster.v1.ApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
-	16, // 11: hitch.cluster.v1.ApplyRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	17, // 12: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
-	0,  // 13: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
-	2,  // 14: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
-	4,  // 15: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
-	6,  // 16: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
-	1,  // 17: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
-	3,  // 18: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
-	5,  // 19: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
-	7,  // 20: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
-	17, // [17:21] is the sub-list for method output_type
-	13, // [13:17] is the sub-list for method input_type
-	13, // [13:13] is the sub-list for extension type_name
-	13, // [13:13] is the sub-list for extension extendee
-	0,  // [0:13] is the sub-list for field type_name
+	9,  // 0: hitch.cluster.v1.GetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	10, // 1: hitch.cluster.v1.GetRequest.request:type_name -> hitch.kv.v1.GetRequest
+	11, // 2: hitch.cluster.v1.GetResponse.response:type_name -> hitch.kv.v1.GetResponse
+	9,  // 3: hitch.cluster.v1.BatchGetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	12, // 4: hitch.cluster.v1.BatchGetRequest.request:type_name -> hitch.kv.v1.BatchGetRequest
+	13, // 5: hitch.cluster.v1.BatchGetResponse.response:type_name -> hitch.kv.v1.BatchGetResponse
+	9,  // 6: hitch.cluster.v1.ScanRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	14, // 7: hitch.cluster.v1.ScanRequest.physical_range:type_name -> hitch.cluster.v1.PhysicalKeyRange
+	15, // 8: hitch.cluster.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
+	9,  // 9: hitch.cluster.v1.ApplyRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	16, // 10: hitch.cluster.v1.ApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
+	17, // 11: hitch.cluster.v1.ApplyRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	18, // 12: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
+	8,  // 13: hitch.cluster.v1.ApplyResponse.retry:type_name -> hitch.cluster.v1.OnePhaseRetry
+	0,  // 14: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
+	2,  // 15: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
+	4,  // 16: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
+	6,  // 17: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
+	1,  // 18: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
+	3,  // 19: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
+	5,  // 20: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
+	7,  // 21: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
+	18, // [18:22] is the sub-list for method output_type
+	14, // [14:18] is the sub-list for method input_type
+	14, // [14:14] is the sub-list for extension type_name
+	14, // [14:14] is the sub-list for extension extendee
+	0,  // [0:14] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_store_proto_init() }
@@ -579,13 +673,17 @@ func file_hitch_cluster_v1_store_proto_init() {
 	file_hitch_cluster_v1_routing_proto_init()
 	file_hitch_cluster_v1_transaction_proto_init()
 	file_hitch_cluster_v1_store_proto_msgTypes[4].OneofWrappers = []any{}
+	file_hitch_cluster_v1_store_proto_msgTypes[7].OneofWrappers = []any{
+		(*ApplyResponse_Response)(nil),
+		(*ApplyResponse_Retry)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_store_proto_rawDesc), len(file_hitch_cluster_v1_store_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

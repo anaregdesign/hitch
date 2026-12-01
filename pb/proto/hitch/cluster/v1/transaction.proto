@@ -8,7 +8,8 @@ import "hitch/kv/v1/kv.proto";
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
 // TransactionService exposes the Store phases of Percolator two-phase commit
-// to authenticated Gateways and Store peers.
+// to authenticated Gateways and Store peers. Encoded messages are limited to
+// 8 MiB to accommodate the public Apply and its participant manifest.
 service TransactionService {
   // Persist the participant's locks and provisional writes through Raft.
   rpc Prewrite(PrewriteRequest) returns (PrewriteResponse);
@@ -20,14 +21,18 @@ service TransactionService {
   rpc ResolveLocks(ResolveLocksRequest) returns (ResolveLocksResponse);
 }
 
-// TxnRef identifies a transaction independently of shard placement.
+// TxnRef identifies a transaction independently of shard placement. All fields
+// are required. The start timestamp is nonzero and belongs to this incarnation.
 message TxnRef {
-  uint64 start_ts = 1;
-  bytes primary_key = 2;
-  bytes cluster_incarnation = 3;
+  // All primary, check, mutation, participant and resolution keys are logical
+  // keys scoped to this nonzero Keyspace ID.
+  uint32 keyspace_id = 1;
+  uint64 start_ts = 2;
+  bytes primary_key = 3;
+  bytes cluster_incarnation = 4;
   // Stable Gateway identity. The primary verifies it against mTLS when the
   // coordinator prepares the primary or requests an explicit decision.
-  string coordinator_id = 4;
+  string coordinator_id = 5;
 }
 
 message IndexedCheck {
@@ -74,9 +79,15 @@ message CommitPrimary {
 }
 
 message RollbackPrimary {
-  // Recovery may abort only when the primary owner has checked expiry and
-  // fenced delayed writes with a durable rollback decision.
-  bool only_if_expired = 1;
+  // Required. The primary verifies coordinator identity or lease expiry
+  // according to the requested mode before recording a rollback.
+  RollbackMode mode = 1;
+}
+
+enum RollbackMode {
+  ROLLBACK_MODE_UNSPECIFIED = 0;
+  ROLLBACK_MODE_COORDINATOR = 1;
+  ROLLBACK_MODE_IF_EXPIRED = 2;
 }
 
 message FinishPrimaryRequest {
@@ -109,7 +120,8 @@ message PrimaryStatus {
     // An unknown or missing result does not certify rollback.
     Unknown unknown = 4;
   }
-  // Present for a completed one-phase Apply that produced a public result.
+  // A completed one-phase Apply stores applied for a commit or
+  // condition_failed for a failed check.
   hitch.kv.v1.ApplyResponse one_phase_result = 5;
 }
 

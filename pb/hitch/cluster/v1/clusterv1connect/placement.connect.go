@@ -23,6 +23,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// PlacementServiceName is the fully-qualified name of the PlacementService service.
 	PlacementServiceName = "hitch.cluster.v1.PlacementService"
+	// TopologyAdminServiceName is the fully-qualified name of the TopologyAdminService service.
+	TopologyAdminServiceName = "hitch.cluster.v1.TopologyAdminService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -39,12 +41,23 @@ const (
 	// PlacementServiceAllocateTimestampProcedure is the fully-qualified name of the PlacementService's
 	// AllocateTimestamp RPC.
 	PlacementServiceAllocateTimestampProcedure = "/hitch.cluster.v1.PlacementService/AllocateTimestamp"
+	// PlacementServiceReconcileStoreProcedure is the fully-qualified name of the PlacementService's
+	// ReconcileStore RPC.
+	PlacementServiceReconcileStoreProcedure = "/hitch.cluster.v1.PlacementService/ReconcileStore"
+	// TopologyAdminServiceSubmitTopologyChangeProcedure is the fully-qualified name of the
+	// TopologyAdminService's SubmitTopologyChange RPC.
+	TopologyAdminServiceSubmitTopologyChangeProcedure = "/hitch.cluster.v1.TopologyAdminService/SubmitTopologyChange"
+	// TopologyAdminServiceGetTopologyChangeProcedure is the fully-qualified name of the
+	// TopologyAdminService's GetTopologyChange RPC.
+	TopologyAdminServiceGetTopologyChangeProcedure = "/hitch.cluster.v1.TopologyAdminService/GetTopologyChange"
 )
 
 // PlacementServiceClient is a client for the hitch.cluster.v1.PlacementService service.
 type PlacementServiceClient interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
+	// A registered Store polls for work and may acknowledge its previous step.
+	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)
 }
 
 // NewPlacementServiceClient constructs a client for the hitch.cluster.v1.PlacementService service.
@@ -70,6 +83,12 @@ func NewPlacementServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
 			connect.WithClientOptions(opts...),
 		),
+		reconcileStore: connect.NewClient[v1.ReconcileStoreRequest, v1.ReconcileStoreResponse](
+			httpClient,
+			baseURL+PlacementServiceReconcileStoreProcedure,
+			connect.WithSchema(placementServiceMethods.ByName("ReconcileStore")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -77,6 +96,7 @@ func NewPlacementServiceClient(httpClient connect.HTTPClient, baseURL string, op
 type placementServiceClient struct {
 	lookupShard       *connect.Client[v1.LookupShardRequest, v1.LookupShardResponse]
 	allocateTimestamp *connect.Client[v1.AllocateTimestampRequest, v1.AllocateTimestampResponse]
+	reconcileStore    *connect.Client[v1.ReconcileStoreRequest, v1.ReconcileStoreResponse]
 }
 
 // LookupShard calls hitch.cluster.v1.PlacementService.LookupShard.
@@ -89,10 +109,17 @@ func (c *placementServiceClient) AllocateTimestamp(ctx context.Context, req *con
 	return c.allocateTimestamp.CallUnary(ctx, req)
 }
 
+// ReconcileStore calls hitch.cluster.v1.PlacementService.ReconcileStore.
+func (c *placementServiceClient) ReconcileStore(ctx context.Context, req *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error) {
+	return c.reconcileStore.CallUnary(ctx, req)
+}
+
 // PlacementServiceHandler is an implementation of the hitch.cluster.v1.PlacementService service.
 type PlacementServiceHandler interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
+	// A registered Store polls for work and may acknowledge its previous step.
+	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)
 }
 
 // NewPlacementServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -114,12 +141,20 @@ func NewPlacementServiceHandler(svc PlacementServiceHandler, opts ...connect.Han
 		connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
 		connect.WithHandlerOptions(opts...),
 	)
+	placementServiceReconcileStoreHandler := connect.NewUnaryHandler(
+		PlacementServiceReconcileStoreProcedure,
+		svc.ReconcileStore,
+		connect.WithSchema(placementServiceMethods.ByName("ReconcileStore")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/hitch.cluster.v1.PlacementService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case PlacementServiceLookupShardProcedure:
 			placementServiceLookupShardHandler.ServeHTTP(w, r)
 		case PlacementServiceAllocateTimestampProcedure:
 			placementServiceAllocateTimestampHandler.ServeHTTP(w, r)
+		case PlacementServiceReconcileStoreProcedure:
+			placementServiceReconcileStoreHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -135,4 +170,107 @@ func (UnimplementedPlacementServiceHandler) LookupShard(context.Context, *connec
 
 func (UnimplementedPlacementServiceHandler) AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.AllocateTimestamp is not implemented"))
+}
+
+func (UnimplementedPlacementServiceHandler) ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.ReconcileStore is not implemented"))
+}
+
+// TopologyAdminServiceClient is a client for the hitch.cluster.v1.TopologyAdminService service.
+type TopologyAdminServiceClient interface {
+	// Return the durably recorded operation, including on an identical replay.
+	SubmitTopologyChange(context.Context, *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error)
+	GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error)
+}
+
+// NewTopologyAdminServiceClient constructs a client for the hitch.cluster.v1.TopologyAdminService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewTopologyAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) TopologyAdminServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	topologyAdminServiceMethods := v1.File_hitch_cluster_v1_placement_proto.Services().ByName("TopologyAdminService").Methods()
+	return &topologyAdminServiceClient{
+		submitTopologyChange: connect.NewClient[v1.SubmitTopologyChangeRequest, v1.SubmitTopologyChangeResponse](
+			httpClient,
+			baseURL+TopologyAdminServiceSubmitTopologyChangeProcedure,
+			connect.WithSchema(topologyAdminServiceMethods.ByName("SubmitTopologyChange")),
+			connect.WithClientOptions(opts...),
+		),
+		getTopologyChange: connect.NewClient[v1.GetTopologyChangeRequest, v1.GetTopologyChangeResponse](
+			httpClient,
+			baseURL+TopologyAdminServiceGetTopologyChangeProcedure,
+			connect.WithSchema(topologyAdminServiceMethods.ByName("GetTopologyChange")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// topologyAdminServiceClient implements TopologyAdminServiceClient.
+type topologyAdminServiceClient struct {
+	submitTopologyChange *connect.Client[v1.SubmitTopologyChangeRequest, v1.SubmitTopologyChangeResponse]
+	getTopologyChange    *connect.Client[v1.GetTopologyChangeRequest, v1.GetTopologyChangeResponse]
+}
+
+// SubmitTopologyChange calls hitch.cluster.v1.TopologyAdminService.SubmitTopologyChange.
+func (c *topologyAdminServiceClient) SubmitTopologyChange(ctx context.Context, req *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error) {
+	return c.submitTopologyChange.CallUnary(ctx, req)
+}
+
+// GetTopologyChange calls hitch.cluster.v1.TopologyAdminService.GetTopologyChange.
+func (c *topologyAdminServiceClient) GetTopologyChange(ctx context.Context, req *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error) {
+	return c.getTopologyChange.CallUnary(ctx, req)
+}
+
+// TopologyAdminServiceHandler is an implementation of the hitch.cluster.v1.TopologyAdminService
+// service.
+type TopologyAdminServiceHandler interface {
+	// Return the durably recorded operation, including on an identical replay.
+	SubmitTopologyChange(context.Context, *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error)
+	GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error)
+}
+
+// NewTopologyAdminServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewTopologyAdminServiceHandler(svc TopologyAdminServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	topologyAdminServiceMethods := v1.File_hitch_cluster_v1_placement_proto.Services().ByName("TopologyAdminService").Methods()
+	topologyAdminServiceSubmitTopologyChangeHandler := connect.NewUnaryHandler(
+		TopologyAdminServiceSubmitTopologyChangeProcedure,
+		svc.SubmitTopologyChange,
+		connect.WithSchema(topologyAdminServiceMethods.ByName("SubmitTopologyChange")),
+		connect.WithHandlerOptions(opts...),
+	)
+	topologyAdminServiceGetTopologyChangeHandler := connect.NewUnaryHandler(
+		TopologyAdminServiceGetTopologyChangeProcedure,
+		svc.GetTopologyChange,
+		connect.WithSchema(topologyAdminServiceMethods.ByName("GetTopologyChange")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.TopologyAdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case TopologyAdminServiceSubmitTopologyChangeProcedure:
+			topologyAdminServiceSubmitTopologyChangeHandler.ServeHTTP(w, r)
+		case TopologyAdminServiceGetTopologyChangeProcedure:
+			topologyAdminServiceGetTopologyChangeHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedTopologyAdminServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedTopologyAdminServiceHandler struct{}
+
+func (UnimplementedTopologyAdminServiceHandler) SubmitTopologyChange(context.Context, *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopologyAdminService.SubmitTopologyChange is not implemented"))
+}
+
+func (UnimplementedTopologyAdminServiceHandler) GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopologyAdminService.GetTopologyChange is not implemented"))
 }

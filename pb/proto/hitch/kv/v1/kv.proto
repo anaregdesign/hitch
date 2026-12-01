@@ -4,8 +4,9 @@ package hitch.kv.v1;
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/kv/v1;kvv1";
 
-// KVService exposes ordered byte-key storage. Encoded requests and responses
-// are limited to 4 MiB.
+// KVService exposes ordered byte-key storage within a caller-selected
+// Keyspace. Each request requires a nonzero keyspace_id. Keys and range bounds
+// are logical bytes within that Keyspace. Encoded messages are limited to 4 MiB.
 service KVService {
   rpc Get(GetRequest) returns (GetResponse);
   rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
@@ -14,7 +15,7 @@ service KVService {
 }
 
 // KeyRange is a half-open range ordered lexicographically by unsigned byte.
-// Omit start or end for the corresponding unbounded endpoint.
+// Omit start or end for the corresponding edge of the selected Keyspace.
 message KeyRange {
   optional bytes start = 1;
   optional bytes end = 2;
@@ -30,9 +31,10 @@ message Record {
 }
 
 message GetRequest {
-  bytes key = 1;
-  // When supplied, the read must observe this shard state.
-  bytes read_view = 2;
+  uint32 keyspace_id = 1;
+  bytes key = 2;
+  // When supplied, the read must observe this shard state in this Keyspace.
+  bytes read_view = 3;
 }
 
 message GetResponse {
@@ -44,9 +46,10 @@ message GetResponse {
 }
 
 message BatchGetRequest {
+  uint32 keyspace_id = 1;
   // Supply 1 to 128 keys belonging to one shard.
-  repeated bytes keys = 1;
-  bytes read_view = 2;
+  repeated bytes keys = 2;
+  bytes read_view = 3;
 }
 
 message BatchGetResponse {
@@ -62,12 +65,14 @@ message BatchGetResult {
 }
 
 message ScanRequest {
-  KeyRange range = 1;
+  uint32 keyspace_id = 1;
+  KeyRange range = 2;
   // The maximum number of records in this page, up to 128.
-  uint32 limit = 2;
-  // The previous response's continuation token. Reuse the original range.
-  bytes page_token = 3;
-  bytes read_view = 4;
+  uint32 limit = 3;
+  // The previous response's continuation token. Reuse the Keyspace and range.
+  // Any Gateway in the same cluster incarnation can resume the scan.
+  bytes page_token = 4;
+  bytes read_view = 5;
 }
 
 message ScanResponse {
@@ -80,10 +85,11 @@ message ScanResponse {
 }
 
 message ApplyRequest {
+  uint32 keyspace_id = 1;
   // Supply at most 128 checks and mutations combined. Hitch resolves each
-  // key's shard and applies mutations atomically across all participating shards.
-  repeated Check checks = 1;
-  repeated Mutation mutations = 2;
+  // key in this Keyspace and commits atomically across participating shards.
+  repeated Check checks = 2;
+  repeated Mutation mutations = 3;
 }
 
 message Check {
@@ -124,7 +130,7 @@ message Applied {
 }
 
 message ConditionFailed {
-  // The zero-based request index of a failed check. No mutations took effect.
+  // The zero-based request index of any failed check. No mutations took effect.
   uint32 check_index = 1;
 }
 
