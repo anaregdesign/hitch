@@ -1,0 +1,52 @@
+# Hitch workload benchmarks
+
+Run the suite from the repository root with Go, Docker Compose, Python 3.9+
+and `curl` on the development workstation. The fixture starts three Stores,
+two Gateways and Prometheus. It uses the Compose fixture's local Store and
+Gateway ports, so run one fixture at a time. Each run builds from the checkout,
+creates its own volumes and deletes those volumes when it exits. Prometheus
+exposes a temporary port on loopback.
+
+```sh
+HITCH_WORKLOAD_DURATION=8s HITCH_WORKLOAD_REPEATS=2 HITCH_WORKLOAD_PAUSE=3s \
+  ./benchmarks/run.sh /tmp/hitch-workloads
+```
+
+Use a new or empty results directory. The default workload runs every profile.
+Set `HITCH_WORKLOAD_PROFILES` to a comma-separated subset for a focused run. The
+Go test has a 15-minute overall timeout. Limit the product of profile count,
+duration and repetitions for longer investigations. If the Docker daemon's
+default address pool is full, `HITCH_BENCHMARK_SUBNET` accepts an unused Docker
+network CIDR.
+
+The SDK seeds two key ranges with 16 tenants, document values, smaller
+summary values, ordered index entries and reservation stock. Workers use the
+public Connect API over mTLS and start the next operation when the previous one
+finishes. The reported rates include in-flight completions after each offer
+window. The run alternates profile order between repetitions.
+
+| Profiles | Workload |
+| --- | --- |
+| `point-1`, `point-8`, `point-32` | Uniform document reads at 1, 8 and 32 concurrent workers |
+| `batch-8`, `batch-32`, `batch-32-projection` | Same-tenant batches of 8 or 32 records. The projection control fetches smaller stored values. |
+| `index-list`, `index-hydrate` | Two ordered index pages per query, with a guarded document BatchGet for each page in the hydration case |
+| `reservation-1pc`, `reservation-2pc` | Two existence checks and two writes to a stock key and a receipt key, routed to one or two ranges |
+| `mixed-uniform`, `mixed-skew` | 70% point reads, 15% batches, 10% same-shard reservations and 5% cross-shard reservations. The skewed profile draws 90% of its starting keys from 16 hot records. |
+
+The runner checks operator access and verifies that client and anonymous
+requests cannot scrape the endpoints. Prometheus then scrapes all five nodes
+over mTLS every second. It preserves the raw sample matrix in
+`prometheus-samples.json.gz` and writes aligned counter deltas and gauge
+summaries to `windows.json`. The collector checks scrape health, histogram
+counts, and Gateway request accounting against the SDK. `workloads.log`
+contains per-operation outcomes, throughput and exact SDK latency quantiles.
+`resources.ndjson` contains separate Docker resource samples.
+
+To verify and rebuild the summaries from an existing capture, run
+`python3 benchmarks/analyze.py summarize /tmp/hitch-workloads`.
+
+Use matching profiles and deployment settings when comparing revisions. Keep
+the SDK outcomes and throughput alongside the latency figures. The SDK counts
+logical value bytes. Prometheus stage histograms can describe nested work, and
+background Raft or recovery work can appear inside a workload window. The
+data-rules and scope for each signal are in the [operations guide](../docs/operations.md#metrics-and-physical-ordering).

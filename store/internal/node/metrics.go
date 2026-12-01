@@ -329,6 +329,7 @@ func (o *Operations) renderMetrics() []byte {
 	o.raftObserved = seen
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
+	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)

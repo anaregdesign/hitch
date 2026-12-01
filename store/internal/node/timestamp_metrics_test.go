@@ -89,7 +89,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Errorf("missing real Tarp phase metric %q", want)
 		}
 	}
-	t.Run("store reads distinguish fence from snapshot", func(t *testing.T) {
+	t.Run("store reads distinguish timestamp, fence and snapshot", func(t *testing.T) {
 		target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: instance.cfg.Incarnation}
 		data, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, instance.tarpMetrics.Database("data", "state"))
 		if err != nil {
@@ -117,9 +117,20 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 				t.Fatalf("get in keyspace %d: %v", keyspace, err)
 			}
 		}
+		catalog := instance.groups[catalogID]
+		delete(instance.groups, catalogID)
+		_, err = instance.Get(auth, connect.NewRequest(&cluster.GetRequest{
+			Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("absent")},
+		}))
+		instance.groups[catalogID] = catalog
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			t.Fatalf("get without a catalog: %v", err)
+		}
 		body := string(ops.renderMetrics())
 		for _, expected := range []string{
 			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 2`,
+			`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="ok"} 2`,
+			`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="unavailable"} 1`,
 			`hitch_store_read_fence_duration_seconds_count{operation="get",outcome="ok"} 1`,
 			`hitch_store_read_fence_duration_seconds_count{operation="get",outcome="invalid_argument"} 1`,
 			`hitch_store_read_snapshot_duration_seconds_count{operation="get",outcome="ok"} 1`,
@@ -130,6 +141,11 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 		if strings.Contains(body, `hitch_store_read_snapshot_duration_seconds_count{operation="get",outcome="invalid_argument"}`) {
 			t.Error("failed read fence unexpectedly counted a snapshot read")
+		}
+		for _, phase := range []string{"fence", "snapshot"} {
+			if strings.Contains(body, `hitch_store_read_`+phase+`_duration_seconds_count{operation="get",outcome="unavailable"}`) {
+				t.Errorf("failed read timestamp unexpectedly counted a %s observation", phase)
+			}
 		}
 	})
 }

@@ -79,7 +79,11 @@ func stateError(err error, current *shard) error {
 }
 
 func (n *Node) read(ctx context.Context, current *shard, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
+	start := time.Now()
 	ts, err := n.allocate(ctx)
+	if o := n.operations; o != nil {
+		o.recordDuration(o.readTimestamp, operation, rpcOutcome(nil, err), time.Since(start))
+	}
 	if err != nil {
 		return nil, err
 	}

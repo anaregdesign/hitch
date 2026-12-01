@@ -82,7 +82,7 @@ def index(series):
     return series['metric'], times, values
 
 
-def summarize_window(window, following, offset, indexed, health):
+def summarize_window(window, following, offset, indexed, health, scrape_durations):
     start = window['started_unix_ms'] / 1000 + offset
     end = window['ended_unix_ms'] / 1000 + offset
     next_start = following['started_unix_ms'] / 1000 + offset if following else math.inf
@@ -92,9 +92,13 @@ def summarize_window(window, following, offset, indexed, health):
     boundaries = {}
     for target in sorted(EXPECTED_TARGETS):
         _, stamps, values = health[target]
-        # Leave room for the scrape to read the exporter after its start stamp.
-        left = bisect_right(stamps, start - 0.15) - 1
-        right = bisect_left(stamps, end + 0.15)
+        # Prometheus stamps the sample at scrape start. The baseline scrape
+        # must finish before traffic starts, with room for clock alignment.
+        duration = scrape_durations[target]
+        left = bisect_right(stamps, start - 0.05) - 1
+        while left >= 0 and stamps[left] + duration[stamps[left]] >= start - 0.05:
+            left -= 1
+        right = bisect_left(stamps, end + 0.05)
         if (left < 0 or right >= len(stamps) or right <= left or
                 stamps[left] < start - 2 or stamps[right] >= min(next_start, end + 2) or
                 any(value != 1 for value in values[left:right + 1]) or
@@ -132,9 +136,11 @@ def summarize_window(window, following, offset, indexed, health):
     check_histograms(deltas)
     return {
         'workload': window,
-        'scrapes': [{'job': job, 'instance': instance, 'before': bounds[0], 'after': bounds[1]}
+        'scrapes': [{'job': job, 'instance': instance, 'before': bounds[0], 'after': bounds[1],
+                     'before_duration_seconds': scrape_durations[job, instance][bounds[0]]}
                     for (job, instance), bounds in boundaries.items()],
         'gateway_rpc_accounting': check_gateway_rpcs(window, deltas),
+        'commit_path_counts': check_commit_paths(window, deltas),
         'counters': deltas,
         'gauges': gauges,
     }
@@ -159,18 +165,23 @@ def check_histograms(deltas):
 
 
 def check_gateway_rpcs(window, deltas):
-    def by_method(name):
+    def counts(name, dimensions):
         result = {}
         for row in deltas:
             labels = row['labels']
             if labels['__name__'] == name:
-                method = labels['method']
-                result[method] = result.get(method, 0) + int(row['delta'])
+                group = tuple(labels[dimension] for dimension in dimensions)
+                result[group] = result.get(group, 0) + int(row['delta'])
         return result
 
-    requests = by_method('hitch_gateway_rpc_requests_total')
-    if requests != by_method('hitch_gateway_rpc_duration_seconds_count'):
+    requests = counts('hitch_gateway_rpc_requests_total', ('method',))
+    if requests != counts('hitch_gateway_rpc_duration_seconds_count', ('method',)):
         raise ValueError(f'Gateway request and duration counters differ: {window["profile"]}')
+    dimensions = ('operation', 'outcome')
+    if counts('hitch_gateway_store_rpc_requests_total', dimensions) != counts(
+            'hitch_gateway_store_rpc_duration_seconds_count', dimensions):
+        raise ValueError(f'Gateway Store RPC and duration counters differ: {window["profile"]}')
+    requests = {method: count for (method,), count in requests.items()}
     accounting = {}
     for method in sorted(window['rpc'].keys() | requests.keys()):
         sdk = window['rpc'].get(method, {})
@@ -179,10 +190,30 @@ def check_gateway_rpcs(window, deltas):
         seen = requests.get(method, 0)
         if seen < successful or attempted == 0:
             raise ValueError(f'Gateway traffic cannot account for SDK {method}: {window["profile"]}')
+        if method == 'Apply' and seen > attempted:
+            raise ValueError(f'Gateway observed more than one Apply per SDK call: {window["profile"]}')
         # SDK reads may retry and transport failures can occur before a Gateway
         # sees a request. Keep both counts so such windows remain diagnosable.
         accounting[method] = {'sdk_calls': attempted, 'gateway_requests': seen}
     return accounting
+
+
+def check_commit_paths(window, deltas):
+    paths = {}
+    for row in deltas:
+        labels = row['labels']
+        if labels['__name__'] == 'hitch_gateway_apply_total':
+            outcomes = paths.setdefault(labels['mode'], {})
+            outcome = labels['outcome']
+            outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
+    for mode in ('1pc', '2pc'):
+        successful = window['operations'].get(f'reservation_{mode}', {}).get('successful', 0)
+        observed = paths.get(mode, {}).get('ok', 0)
+        if successful != observed:
+            raise ValueError(f'{mode} SDK/Gateway successful count differs: {window["profile"]}')
+    if window['profile'] in ('reservation-1pc', 'reservation-2pc') and len(paths) != 1:
+        raise ValueError(f'reservation control used unexpected commit paths: {window["profile"]}')
+    return paths
 
 
 def collect(base, results):
@@ -197,27 +228,43 @@ def collect(base, results):
     with gzip.open(results / 'prometheus-samples.json.gz', 'wt') as file:
         json.dump({'query': query, 'clock_rtt_seconds': rtt, 'clock_offset_seconds': offset,
                    'data': data}, file, separators=(',', ':'))
+    summarize(results, windows, data, rtt, offset)
+
+
+def summarize(results, windows, data, rtt, offset):
+    if rtt >= 0.05:
+        raise ValueError(f'Prometheus clock alignment query took {rtt:.3f} seconds')
     indexed = [index(series) for series in data['result'] if series['values']]
     health = {target_of(labels): (labels, stamps, values) for labels, stamps, values in indexed
               if labels['__name__'] == 'up'}
-    if not EXPECTED_TARGETS <= health.keys():
-        raise ValueError('Prometheus did not record all five target series')
+    durations = {target_of(labels): dict(zip(stamps, values)) for labels, stamps, values in indexed
+                 if labels['__name__'] == 'scrape_duration_seconds'}
+    if not EXPECTED_TARGETS <= health.keys() & durations.keys():
+        raise ValueError('Prometheus did not record scrape health and duration for all five targets')
     measured = [summarize_window(window, windows[i + 1] if i + 1 < len(windows) else None,
-                                 offset, indexed, health) for i, window in enumerate(windows)]
+                                 offset, indexed, health, durations) for i, window in enumerate(windows)]
     write_json(results / 'windows.json', measured)
     print(f'Verified {len(measured)} workload windows with five live Prometheus targets.')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('ready', 'collect'))
-    parser.add_argument('prometheus')
-    parser.add_argument('results', type=Path)
+    commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('ready', 'collect', 'summarize'):
+        command = commands.add_parser(action)
+        if action != 'summarize':
+            command.add_argument('prometheus')
+        command.add_argument('results', type=Path)
     args = parser.parse_args()
     if args.action == 'ready':
         check_targets(args.prometheus, args.results)
-    else:
+    elif args.action == 'collect':
         collect(args.prometheus, args.results)
+    else:
+        with gzip.open(args.results / 'prometheus-samples.json.gz', 'rt') as file:
+            captured = json.load(file)
+        summarize(args.results, read_windows(args.results / 'workloads.log'), captured['data'],
+                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'])
 
 
 if __name__ == '__main__':
