@@ -71,8 +71,8 @@ func readPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStat
 	return result, err
 }
 
-// ReadPin reserves an immutable local snapshot when its corresponding
-// read fence applies. Close releases the reservation and the snapshot.
+// ReadPin owns an immutable local snapshot captured after a quorum barrier or
+// when the corresponding read fence applies. Close releases the pin.
 type ReadPin struct {
 	m         *Machine
 	timestamp uint64
@@ -90,7 +90,7 @@ func (m *Machine) PinRead(timestamp uint64) (*ReadPin, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
-	if len(m.readPins) >= maxReadPins {
+	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
 		return nil, ErrTooLarge
 	}
 	if m.readPins[timestamp] != nil {
@@ -98,6 +98,51 @@ func (m *Machine) PinRead(timestamp uint64) (*ReadPin, error) {
 	}
 	pin := &ReadPin{m: m, timestamp: timestamp}
 	m.readPins[timestamp] = pin
+	return pin, nil
+}
+
+// PinCurrentPointRead is called after the routed Raft group's read barrier.
+// Ownership, intent eligibility, and snapshot capture share the apply lock.
+// A nil pin with no error requests the timestamped path for primary resolution.
+func (m *Machine) PinCurrentPointRead(request proto.Message) (*ReadPin, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil, tarp.ErrClosed
+	}
+	var err error
+	switch request := request.(type) {
+	case *cluster.GetRequest:
+		err = m.checkGet(request)
+	case *cluster.BatchGetRequest:
+		err = m.checkBatchGet(request)
+	default:
+		return nil, ErrInvalid
+	}
+	if err != nil {
+		return nil, err
+	}
+	if m.state.intents != 0 {
+		return nil, nil
+	}
+	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
+		return nil, ErrTooLarge
+	}
+	// MaxUint64 selects all materialized versions in this snapshot. It is
+	// never allocated, proposed as a fence, or published as a revision.
+	command, err := FenceCommand(math.MaxUint64, request)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	pin := &ReadPin{m: m, timestamp: math.MaxUint64, hash: sha256.Sum256(command), snapshot: snapshot}
+	if m.currentPins == nil {
+		m.currentPins = make(map[*ReadPin]struct{})
+	}
+	m.currentPins[pin] = struct{}{}
 	return pin, nil
 }
 
@@ -115,13 +160,19 @@ func (pin *ReadPin) Close() error {
 	if pin.m.readPins[pin.timestamp] == pin {
 		delete(pin.m.readPins, pin.timestamp)
 	}
-	snapshot := pin.snapshot
-	pin.snapshot = nil
+	delete(pin.m.currentPins, pin)
+	snapshot := pin.detachSnapshot()
 	pin.m.mu.Unlock()
 	if snapshot != nil {
 		return snapshot.Close()
 	}
 	return nil
+}
+
+func (pin *ReadPin) detachSnapshot() *tarp.Snapshot {
+	snapshot := pin.snapshot
+	pin.snapshot = nil
+	return snapshot
 }
 
 func (pin *ReadPin) readSnapshot(request proto.Message) (*tarp.Snapshot, error) {
@@ -135,7 +186,7 @@ func (pin *ReadPin) readSnapshot(request proto.Message) (*tarp.Snapshot, error) 
 		return nil, pin.err
 	}
 	if pin.snapshot == nil || pin.hash != sha256.Sum256(command) {
-		return nil, errors.New("read fence did not capture the requested snapshot")
+		return nil, errors.New("no snapshot is pinned for the request")
 	}
 	return pin.snapshot, nil
 }
@@ -162,36 +213,13 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 		if err := unmarshalCommand(payload, request); err != nil {
 			return err
 		}
-		if err := checkTarget(request.Target, m.target); err != nil {
-			return err
-		}
-		if len(request.GetRequest().GetReadView()) > MaxReadViewBytes {
-			return ErrReadView
-		}
-		return m.owns(request.GetRequest().GetKeyspaceId(), request.GetRequest().GetKey())
+		return m.checkGet(request)
 	case fenceBatch:
 		request := new(cluster.BatchGetRequest)
 		if err := unmarshalCommand(payload, request); err != nil {
 			return err
 		}
-		if err := checkTarget(request.Target, m.target); err != nil {
-			return err
-		}
-		input := request.GetRequest()
-		if len(input.GetReadView()) > MaxReadViewBytes {
-			return ErrReadView
-		}
-		if len(input.GetKeys()) == 0 {
-			return ErrInvalid
-		}
-		if len(input.GetKeys()) > MaxOperations || proto.Size(input) > MaxPublicBytes {
-			return ErrTooLarge
-		}
-		for _, key := range input.Keys {
-			if err := m.owns(input.KeyspaceId, key); err != nil {
-				return err
-			}
-		}
+		return m.checkBatchGet(request)
 	case fenceScan:
 		request := new(cluster.ScanRequest)
 		if err := unmarshalCommand(payload, request); err != nil {
@@ -214,6 +242,39 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 			return err
 		}
 		return m.owns(txn.KeyspaceId, txn.PrimaryKey)
+	}
+	return nil
+}
+
+func (m *Machine) checkGet(request *cluster.GetRequest) error {
+	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+		return err
+	}
+	input := request.GetRequest()
+	if len(input.GetReadView()) > MaxReadViewBytes {
+		return ErrReadView
+	}
+	return m.owns(input.GetKeyspaceId(), input.GetKey())
+}
+
+func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
+	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+		return err
+	}
+	input := request.GetRequest()
+	if len(input.GetReadView()) > MaxReadViewBytes {
+		return ErrReadView
+	}
+	if len(input.GetKeys()) == 0 {
+		return ErrInvalid
+	}
+	if len(input.GetKeys()) > MaxOperations || proto.Size(input) > MaxPublicBytes {
+		return ErrTooLarge
+	}
+	for _, key := range input.Keys {
+		if err := m.owns(input.KeyspaceId, key); err != nil {
+			return err
+		}
 	}
 	return nil
 }

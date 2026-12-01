@@ -329,6 +329,7 @@ func (o *Operations) renderMetrics() []byte {
 	o.raftObserved = seen
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
+	writeRequestMetrics(&output, o.readBarrier, "", "hitch_store_read_barrier_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
@@ -370,6 +371,7 @@ func (o *Operations) renderMetrics() []byte {
 	o.node.raftTransport.write(&output)
 	writeTarpCommitMetrics(&output, o.node.tarpMetrics.Snapshot())
 	recovery := o.node.RecoveryStats()
+	o.node.txnRecovery.writeMetrics(&output)
 	writeScalar(&output, "hitch_store_recovery_expiry_decisions_total", "counter", recovery.ExpiryDecisions)
 	writeScalar(&output, "hitch_store_recovery_completed_total", "counter", recovery.Completed)
 	writeScalar(&output, "hitch_store_recovery_failed_attempts_total", "counter", recovery.FailedAttempts)

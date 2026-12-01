@@ -85,7 +85,7 @@ func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "source"))
 	first := transaction(machine, 1, []byte("a"), 1)
 	second := transaction(machine, 1, []byte("b"), 2)
-	prepareTest(t, machine, 1, first, [][]byte{[]byte("a"), []byte("z")}, &cluster.TxnWriteSet{
+	prepareTest(t, machine, 1, first, [][]byte{[]byte("a"), []byte("x"), []byte("z")}, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("a"), []byte("one"))},
 	})
 	prepareTest(t, machine, 2, second, [][]byte{[]byte("b")}, &cluster.TxnWriteSet{
@@ -94,8 +94,18 @@ func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 	work, cursor, err := machine.RecoveryWork(t.Context(), nil, 1)
 	requireNoError(t, err)
 	if len(work) != 1 || !proto.Equal(work[0].Transaction, first) || work[0].Status.GetPending() == nil ||
-		len(work[0].Keys) != 1 || string(work[0].Keys[0]) != "z" || cursor == nil {
+		len(work[0].Keys) != 2 || string(work[0].Keys[0]) != "x" || string(work[0].Keys[1]) != "z" || cursor == nil {
 		t.Fatalf("unexpected first recovery page: %v", work)
+	}
+	exact, err := machine.FindRecoveryWork(t.Context(), machine.Target(), first)
+	requireNoError(t, err)
+	if exact == nil || !proto.Equal(exact.Transaction, first) || exact.Status.GetPending() == nil {
+		t.Fatalf("exact lookup missed pending recovery work: %v", exact)
+	}
+	status, err := machine.TerminalPrimary(t.Context(), machine.Target(), first)
+	requireNoError(t, err)
+	if status != nil {
+		t.Fatalf("pending primary was returned as terminal: %v", status)
 	}
 	next, end, err := machine.RecoveryWork(t.Context(), cursor, 1)
 	requireNoError(t, err)
@@ -112,22 +122,36 @@ func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 	terminal, err := DecodeFinishPrimary(result)
 	requireNoError(t, err)
 	done, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target: machine.Target(), Transaction: first, Keys: [][]byte{[]byte("z")},
+		Target: machine.Target(), Transaction: first, Keys: [][]byte{[]byte("x"), []byte("z")},
 	}, terminal.Status)
 	requireNoError(t, err)
 	applyTopologyTest(t, machine, 4, done)
+	// A lost reply can repeat the same durable secondary resolution.
+	applyTopologyTest(t, machine, 5, done)
 	complete, err := RecoveryCompleteCommand(machine.Target(), first)
 	requireNoError(t, err)
-	applyTopologyTest(t, machine, 5, complete)
-	snapshot, err := machine.Snapshot(5)
+	applyTopologyTest(t, machine, 6, complete)
+	snapshot, err := machine.Snapshot(6)
 	requireNoError(t, err)
 	restored := openTestMachine(t, filepath.Join(t.TempDir(), "restored"))
-	requireNoError(t, restored.Restore(5, snapshot))
-	applyTopologyTest(t, restored, 6, complete)
+	requireNoError(t, restored.Restore(6, snapshot))
+	applyTopologyTest(t, restored, 7, complete)
 	work, end, err = restored.RecoveryWork(t.Context(), nil, 2)
 	requireNoError(t, err)
 	if len(work) != 1 || !proto.Equal(work[0].Transaction, second) || end != nil {
 		t.Fatalf("completed recovery work reappeared after restore: %v", work)
+	}
+	exact, err = restored.FindRecoveryWork(t.Context(), restored.Target(), first)
+	requireNoError(t, err)
+	status, err = restored.TerminalPrimary(t.Context(), restored.Target(), first)
+	requireNoError(t, err)
+	if exact != nil || status.GetRolledBack() == nil {
+		t.Fatalf("restore changed completed work or its decision: %v, %v", exact, status)
+	}
+	stale := restored.Target()
+	stale.RangeEpoch++
+	if status, err := restored.TerminalPrimary(t.Context(), stale, first); !errors.Is(err, ErrStaleTarget) || status != nil {
+		t.Fatalf("terminal response ignored target epoch: %v, %v", status, err)
 	}
 	late, err := PrewriteCommand(&cluster.PrewriteRequest{
 		Target: restored.Target(), Transaction: first, WriteSet: &cluster.TxnWriteSet{
@@ -135,7 +159,7 @@ func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 		},
 	})
 	requireNoError(t, err)
-	outcome, err := restored.Apply(7, late)
+	outcome, err := restored.Apply(8, late)
 	requireNoError(t, err)
 	if _, err := DecodePrewrite(outcome); !errors.Is(err, ErrTxnConflict) {
 		t.Fatalf("delayed prewrite crossed the durable rollback fence: %v", err)

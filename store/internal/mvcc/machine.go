@@ -60,15 +60,16 @@ func decodeState(raw []byte) (state, error) {
 }
 
 type Machine struct {
-	mu         sync.Mutex
-	dir        string
-	generation string
-	db         *tarp.DB
-	dbMetrics  telemetry.TarpDatabase
-	target     *cluster.ShardTarget
-	bounds     *cluster.PhysicalKeyRange
-	state      state
-	readPins   map[uint64]*ReadPin
+	mu          sync.Mutex
+	dir         string
+	generation  string
+	db          *tarp.DB
+	dbMetrics   telemetry.TarpDatabase
+	target      *cluster.ShardTarget
+	bounds      *cluster.PhysicalKeyRange
+	state       state
+	readPins    map[uint64]*ReadPin
+	currentPins map[*ReadPin]struct{}
 }
 
 func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
@@ -194,12 +195,17 @@ func (m *Machine) Close() error {
 	}
 	var err error
 	for _, pin := range m.readPins {
-		if pin.snapshot != nil {
-			err = errors.Join(err, pin.snapshot.Close())
-			pin.snapshot = nil
+		if snapshot := pin.detachSnapshot(); snapshot != nil {
+			err = errors.Join(err, snapshot.Close())
+		}
+	}
+	for pin := range m.currentPins {
+		if snapshot := pin.detachSnapshot(); snapshot != nil {
+			err = errors.Join(err, snapshot.Close())
 		}
 	}
 	clear(m.readPins)
+	clear(m.currentPins)
 	err = errors.Join(err, m.dbMetrics.Close(m.db))
 	m.db = nil
 	return err

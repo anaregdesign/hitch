@@ -86,16 +86,80 @@ func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]
 		if record.mode != twoPhaseMode || !bytes.Equal(workKey(record.txn), key) || len(record.manifest.GetParticipantKeys()) == 0 {
 			return nil, nil, errCorrupt
 		}
-		item := RecoveryItem{Transaction: record.txn, Status: record.status}
-		for _, participant := range record.manifest.ParticipantKeys {
-			if !bytes.Equal(participant, record.txn.PrimaryKey) {
-				item.Keys = append(item.Keys, participant)
-			}
-		}
-		items = append(items, item)
+		items = append(items, makeRecoveryItem(record))
 		cursor = bytes.Clone(key)
 	}
 	return items, nil, nil
+}
+
+func makeRecoveryItem(record *primaryRecord) RecoveryItem {
+	item := RecoveryItem{Transaction: record.txn, Status: record.status}
+	for _, participant := range record.manifest.ParticipantKeys {
+		if !bytes.Equal(participant, record.txn.PrimaryKey) {
+			item.Keys = append(item.Keys, participant)
+		}
+	}
+	return item
+}
+
+func (m *Machine) recoverySnapshot(target *cluster.ShardTarget, txn *cluster.TxnRef) (*tarp.Snapshot, error) {
+	if err := validateTxn(target, txn); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil, tarp.ErrClosed
+	}
+	if err := checkTarget(target, m.target); err != nil {
+		return nil, err
+	}
+	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+		return nil, err
+	}
+	return m.db.Snapshot()
+}
+
+// FindRecoveryWork reads one currently owned, outstanding manifest from the
+// same snapshot as its primary decision. A completed manifest has no work key.
+func (m *Machine) FindRecoveryWork(ctx context.Context, target *cluster.ShardTarget, txn *cluster.TxnRef) (*RecoveryItem, error) {
+	snapshot, err := m.recoverySnapshot(target, txn)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	work, err := lookup(ctx, snapshot, workKey(txn))
+	if err != nil || work == nil {
+		return nil, err
+	}
+	record, err := loadPrimary(ctx, snapshot, txn)
+	if err != nil {
+		return nil, err
+	}
+	if record == nil || record.mode != twoPhaseMode || len(record.manifest.GetParticipantKeys()) == 0 {
+		return nil, errCorrupt
+	}
+	item := makeRecoveryItem(record)
+	return &item, nil
+}
+
+// TerminalPrimary returns an immutable decision already committed and applied
+// for the exact transaction. A pending or absent decision requires the normal
+// linearizable status path.
+func (m *Machine) TerminalPrimary(ctx context.Context, target *cluster.ShardTarget, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+	snapshot, err := m.recoverySnapshot(target, txn)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	record, err := loadPrimary(ctx, snapshot, txn)
+	if err != nil || record == nil {
+		return nil, err
+	}
+	if record.status.GetCommitted() != nil || record.status.GetRolledBack() != nil {
+		return record.status, nil
+	}
+	return nil, nil
 }
 
 func RecoveryCompleteCommand(target *cluster.ShardTarget, txn *cluster.TxnRef) ([]byte, error) {

@@ -22,8 +22,8 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 		return nil, err
 	}
 	return callTxnOwner(ctx, n, txn.KeyspaceId, txn.PrimaryKey,
-		func(ctx context.Context, target *cluster.ShardTarget, remote *peer) (*cluster.PrimaryStatus, error) {
-			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn})
+		func(ctx context.Context, route *cluster.ShardRoute, remote *peer) (*cluster.PrimaryStatus, error) {
+			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: txn})
 			var response *connect.Response[cluster.GetPrimaryStatusResponse]
 			var err error
 			if remote == nil {
@@ -81,19 +81,37 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	return connect.NewResponse(response), nil
 }
 
-func (n *Node) resolveSecondary(ctx context.Context, txn *cluster.TxnRef, key []byte) error {
-	_, err := callTxnOwner(ctx, n, txn.KeyspaceId, key,
-		func(ctx context.Context, target *cluster.ShardTarget, remote *peer) (struct{}, error) {
-			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: [][]byte{key}})
-			var err error
-			if remote == nil {
-				_, err = n.ResolveLocks(n.storeCaller(ctx), request)
-			} else {
-				_, err = remote.txn.ResolveLocks(ctx, request)
-			}
-			return struct{}{}, err
-		})
-	return err
+func (n *Node) resolveSecondaries(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) error {
+	for len(keys) != 0 {
+		remaining, err := callTxnOwner(ctx, n, txn.KeyspaceId, keys[0],
+			func(ctx context.Context, route *cluster.ShardRoute, remote *peer) ([][]byte, error) {
+				batch, rest := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
+				request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
+				var err error
+				if remote == nil {
+					_, err = n.ResolveLocks(n.storeCaller(ctx), request)
+				} else {
+					_, err = remote.txn.ResolveLocks(ctx, request)
+				}
+				return rest, err
+			})
+		if err != nil {
+			return err
+		}
+		keys = remaining
+	}
+	return nil
+}
+
+func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [][]byte) (owned, other [][]byte) {
+	for _, key := range keys {
+		if mvcc.Contains(bounds, mvcc.Address(keyspace, key)) {
+			owned = append(owned, key)
+		} else {
+			other = append(other, key)
+		}
+	}
+	return owned, other
 }
 
 func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
@@ -108,7 +126,7 @@ func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
 }
 
 func callTxnOwner[T any](ctx context.Context, n *Node, keyspace uint32, key []byte,
-	invoke func(context.Context, *cluster.ShardTarget, *peer) (T, error),
+	invoke func(context.Context, *cluster.ShardRoute, *peer) (T, error),
 ) (T, error) {
 	var result T
 	var failure error
@@ -137,7 +155,7 @@ func callTxnOwner[T any](ctx context.Context, n *Node, keyspace uint32, key []by
 				}
 			}
 			hop, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
-			result, err = invoke(hop, route.Target, remote)
+			result, err = invoke(hop, route, remote)
 			cancel()
 			if err == nil {
 				return result, nil
@@ -193,9 +211,7 @@ func (n *Node) lookupTxnRoute(ctx context.Context, address []byte) (*cluster.Sha
 
 func (n *Node) acceptTxnRoute(address []byte, route *cluster.ShardRoute) (*cluster.ShardRoute, error) {
 	bounds := route.GetRange()
-	if route.GetTarget().GetShardId() <= catalogID || bounds == nil ||
-		(bounds.Start != nil && bytes.Compare(address, bounds.Start) < 0) ||
-		(bounds.End != nil && bytes.Compare(address, bounds.End) >= 0) {
+	if route.GetTarget().GetShardId() <= catalogID || bounds == nil || !mvcc.Contains(bounds, address) {
 		return nil, rpcError(connect.CodeDataLoss, "catalog returned an invalid transaction route")
 	}
 	if err := n.UpdatePeers(route); err != nil {
@@ -251,6 +267,9 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 	response, err := n.expirePending(ctx, current, request, state.GetTerm())
 	if err != nil {
 		return nil, err
+	}
+	if response.GetStatus().GetRolledBack() != nil || response.GetStatus().GetCommitted() != nil {
+		n.notifyRecovery(current, request.Transaction)
 	}
 	return connect.NewResponse(response), nil
 }

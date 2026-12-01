@@ -78,6 +78,38 @@ func stateError(err error, current *shard) error {
 	}
 }
 
+func (n *Node) readPoint(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+	start := time.Now()
+	pin, err := n.pinCurrentPointRead(ctx, current, target, req)
+	if o := n.operations; o != nil {
+		outcome := rpcOutcome(nil, err)
+		if pin == nil && err == nil {
+			outcome = "intents"
+		}
+		o.recordDuration(o.readBarrier, operation, outcome, time.Since(start))
+	}
+	if pin != nil || err != nil {
+		return pin, err
+	}
+	return n.read(ctx, current, req, operation)
+}
+
+func (n *Node) pinCurrentPointRead(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message) (*mvcc.ReadPin, error) {
+	if err := current.group.ReadBarrier(ctx); err != nil {
+		return nil, proposalError(err)
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if n.closed || n.groups[target.ShardId] != current {
+		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
+	}
+	if !current.group.IsLeader() {
+		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
+	}
+	pin, err := current.data.PinCurrentPointRead(req)
+	return pin, stateError(err, current)
+}
+
 func (n *Node) read(ctx context.Context, current *shard, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
 	start := time.Now()
 	ts, err := n.allocate(ctx)
@@ -123,7 +155,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "get"
-	pin, err := n.read(ctx, current, req.Msg, operation)
+	pin, err := n.readPoint(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +182,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "batch_get"
-	pin, err := n.read(ctx, current, req.Msg, operation)
+	pin, err := n.readPoint(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -280,16 +312,33 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 	if resp.GetStatus().GetPending() == nil {
 		n.txnRecovery.forget(current, req.Msg.Transaction)
 	}
+	if resp.GetStatus().GetCommitted() != nil || resp.GetStatus().GetRolledBack() != nil {
+		n.notifyRecovery(current, req.Msg.Transaction)
+	}
 	return connect.NewResponse(resp), nil
 }
 
 func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
-	if _, err := permit(ctx, "gateway", "store"); err != nil {
+	id, err := permit(ctx, "gateway", "store")
+	if err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
 	if err != nil {
 		return nil, err
+	}
+	if id.Role == "store" {
+		// An applied terminal outcome for this exact transaction is immutable.
+		// Pending and absent records still need a fresh, durable read fence.
+		status, err := current.data.TerminalPrimary(ctx, req.Msg.Target, req.Msg.Transaction)
+		if err != nil {
+			return nil, stateError(err, current)
+		}
+		if status != nil {
+			n.txnRecovery.statusTerminal.Add(1)
+			return connect.NewResponse(&cluster.GetPrimaryStatusResponse{Status: status}), nil
+		}
+		n.txnRecovery.statusFenced.Add(1)
 	}
 	const operation = "get_primary_status"
 	pin, err := n.read(ctx, current, req.Msg, operation)

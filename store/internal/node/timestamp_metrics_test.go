@@ -11,7 +11,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
-	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
@@ -109,41 +108,44 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		campaignForMetricsTest(t, ctx, group)
 		instance.groups[target.ShardId] = &shard{data: data, group: group, replicaID: 1}
 		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
-		for _, keyspace := range []uint32{1, 0} {
-			_, err := instance.Get(auth, connect.NewRequest(&cluster.GetRequest{
-				Target: target, Request: &kv.GetRequest{KeyspaceId: keyspace, Key: []byte("absent")},
+		scan := func(keyspace uint32) error {
+			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
+				Target: target, KeyspaceId: keyspace,
+				PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(keyspace, nil), End: mvcc.Address(2, nil)},
 			}))
+			return err
+		}
+		for _, keyspace := range []uint32{1, 0} {
+			err := scan(keyspace)
 			if (keyspace == 1 && err != nil) || (keyspace == 0 && connect.CodeOf(err) != connect.CodeInvalidArgument) {
-				t.Fatalf("get in keyspace %d: %v", keyspace, err)
+				t.Fatalf("scan in keyspace %d: %v", keyspace, err)
 			}
 		}
 		catalog := instance.groups[catalogID]
 		delete(instance.groups, catalogID)
-		_, err = instance.Get(auth, connect.NewRequest(&cluster.GetRequest{
-			Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("absent")},
-		}))
+		err = scan(1)
 		instance.groups[catalogID] = catalog
 		if connect.CodeOf(err) != connect.CodeUnavailable {
-			t.Fatalf("get without a catalog: %v", err)
+			t.Fatalf("scan without a catalog: %v", err)
 		}
 		body := string(ops.renderMetrics())
 		for _, expected := range []string{
 			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 2`,
-			`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="ok"} 2`,
-			`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="unavailable"} 1`,
-			`hitch_store_read_fence_duration_seconds_count{operation="get",outcome="ok"} 1`,
-			`hitch_store_read_fence_duration_seconds_count{operation="get",outcome="invalid_argument"} 1`,
-			`hitch_store_read_snapshot_duration_seconds_count{operation="get",outcome="ok"} 1`,
+			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="ok"} 2`,
+			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="unavailable"} 1`,
+			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="ok"} 1`,
+			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="invalid_argument"} 1`,
+			`hitch_store_read_snapshot_duration_seconds_count{operation="scan",outcome="ok"} 1`,
 		} {
 			if !strings.Contains(body, expected+"\n") {
 				t.Errorf("missing metric %q", expected)
 			}
 		}
-		if strings.Contains(body, `hitch_store_read_snapshot_duration_seconds_count{operation="get",outcome="invalid_argument"}`) {
+		if strings.Contains(body, `hitch_store_read_snapshot_duration_seconds_count{operation="scan",outcome="invalid_argument"}`) {
 			t.Error("failed read fence unexpectedly counted a snapshot read")
 		}
 		for _, phase := range []string{"fence", "snapshot"} {
-			if strings.Contains(body, `hitch_store_read_`+phase+`_duration_seconds_count{operation="get",outcome="unavailable"}`) {
+			if strings.Contains(body, `hitch_store_read_`+phase+`_duration_seconds_count{operation="scan",outcome="unavailable"}`) {
 				t.Errorf("failed read timestamp unexpectedly counted a %s observation", phase)
 			}
 		}
