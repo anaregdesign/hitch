@@ -246,8 +246,9 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		}
 		child := n.Group(childRoute.Target.ShardId)
 		if child == nil {
-			seed, err := parent.data.SplitSeed(childRoute)
-			if err != nil {
+			// Export runs locally and can outlast a catalog poll's deadline.
+			seed, err := parent.data.SplitSeed(n.ctx, childRoute)
+			if err != nil || n.ctx.Err() != nil {
 				return false
 			}
 			child, err = n.OpenDataReplica(childRoute, seed, false)
