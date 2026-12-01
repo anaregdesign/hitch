@@ -209,6 +209,8 @@ def check_commit_paths(window, deltas):
             outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
     for mode in ('1pc', '2pc'):
         successful = window['operations'].get(f'reservation_{mode}', {}).get('successful', 0)
+        if mode == '1pc':
+            successful += window['operations'].get('put_1pc', {}).get('successful', 0)
         observed = paths.get(mode, {}).get('ok', 0)
         if successful != observed:
             raise ValueError(f'{mode} SDK/Gateway successful count differs: {window["profile"]}')
@@ -218,7 +220,7 @@ def check_commit_paths(window, deltas):
 
 
 def offers_writes(window):
-    return any(offer['operation'].startswith('reservation_') for offer in window['mix_percent'])
+    return any(offer['operation'].endswith(('_1pc', '_2pc')) for offer in window['mix_percent'])
 
 
 def summarize_intent_drain(end, cutoff, intents, health, scrape_durations):

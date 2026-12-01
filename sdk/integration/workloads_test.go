@@ -23,13 +23,13 @@ import (
 )
 
 const (
-	workloadTenants          = 16
-	workloadTenantDocs       = 96
-	workloadDocumentLen      = 1024
-	workloadSummaryLen       = 64
-	workloadPageSize         = 16
-	workloadPages            = 2
-	workloadReservationLimit = 4096
+	workloadTenants     = 16
+	workloadTenantDocs  = 96
+	workloadDocumentLen = 1024
+	workloadSummaryLen  = 64
+	workloadPageSize    = 16
+	workloadPages       = 2
+	workloadWriteLimit  = 4096
 )
 
 type workloadProfile struct {
@@ -52,6 +52,7 @@ const (
 	workloadBatch      = "batch_get"
 	workloadList       = "index_list"
 	workloadHydrate    = "index_hydrate"
+	workloadPut        = "put_1pc"
 	workloadReserve    = "reservation_1pc"
 	workloadReserve2PC = "reservation_2pc"
 	workloadBadFixture = "fixture_mismatch"
@@ -68,6 +69,7 @@ func workloadProfiles() []workloadProfile {
 		{name: "batch-32-cross-shard", workers: 8, batch: 32, readKind: 'd', crossShardBatch: true, mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "index-list", workers: 8, mix: []workloadShare{{workloadList, 100}}},
 		{name: "index-hydrate", workers: 8, mix: []workloadShare{{workloadHydrate, 100}}},
+		{name: "put-1", workers: 1, mix: []workloadShare{{workloadPut, 100}}},
 		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
 		{name: "reservation-2pc", workers: 8, mix: []workloadShare{{workloadReserve2PC, 100}}},
 		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
@@ -125,7 +127,7 @@ func TestComposeWorkloads(t *testing.T) {
 		"keyspace": 1, "gateways": []string{first, second}, "tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
 		"index_records_per_page": workloadPageSize, "duration_ms": duration.Milliseconds(), "quiet_ms": pause.Milliseconds(),
-		"repetitions": repeats, "reservation_limit_per_worker": workloadReservationLimit, "operation_timeout_ms": 6000,
+		"repetitions": repeats, "write_limit_per_worker": workloadWriteLimit, "operation_timeout_ms": 6000,
 	})
 	window := 0
 	// Alternate the default order. An explicit sequence can exercise carryover.
@@ -193,11 +195,8 @@ func seedWorkload(t *testing.T, space *sdk.Keyspace) {
 		for start := 0; start < workloadTenantDocs; start += 24 {
 			request := &kv.ApplyRequest{}
 			for document := start; document < start+24; document++ {
-				value := make([]byte, workloadDocumentLen)
 				rng := rand.New(rand.NewPCG(uint64(tenant+1), uint64(document+1)))
-				for offset := 0; offset < len(value); offset += 8 {
-					binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
-				}
+				value := workloadDocumentValue(rng)
 				key := workloadDocumentKey(tenant, 'd', document)
 				request.Mutations = append(request.Mutations,
 					baselinePut(key, value),
@@ -212,6 +211,14 @@ func seedWorkload(t *testing.T, space *sdk.Keyspace) {
 			}
 		}
 	}
+}
+
+func workloadDocumentValue(rng *rand.Rand) []byte {
+	value := make([]byte, workloadDocumentLen)
+	for offset := 0; offset < len(value); offset += 8 {
+		binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
+	}
+	return value
 }
 
 type workloadCall struct {
@@ -230,7 +237,7 @@ type workloadWorker struct {
 	rpcs                []workloadCall
 	nonce               [8]byte
 	window, id, attempt int
-	reservations        int
+	writes              int
 }
 
 func (w *workloadWorker) noteRPC(operation string, started time.Time, err error) string {
@@ -290,8 +297,11 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 		}
 	case workloadList, workloadHydrate:
 		sample = w.index(ctx, tenant, operation == workloadHydrate)
+	case workloadPut:
+		w.writes++
+		sample = w.put(ctx, workloadDocumentKey(tenant, 'd', document))
 	case workloadReserve, workloadReserve2PC:
-		w.reservations++
+		w.writes++
 		if len(profile.mix) == 1 {
 			// Disjoint stock keys isolate the protocol difference in the paired control.
 			document = (document/profile.workers)*profile.workers + w.id
@@ -300,6 +310,20 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 	}
 	sample.operation, sample.latency = operation, time.Since(started)
 	w.operations = append(w.operations, sample)
+}
+
+func (w *workloadWorker) put(ctx context.Context, key []byte) workloadCall {
+	value := workloadDocumentValue(w.rng)
+	started := time.Now()
+	response, err := w.space.Apply(ctx, &kv.ApplyRequest{Mutations: []*kv.Mutation{baselinePut(key, value)}})
+	outcome := w.noteRPC("Apply", started, err)
+	if err != nil {
+		return workloadCall{outcome: outcome}
+	}
+	if len(response.GetApplied().GetRevision()) == 0 {
+		return workloadCall{outcome: workloadBadFixture}
+	}
+	return workloadCall{outcome: outcome, records: 1, bytes: len(value)}
 }
 
 func workloadSelect(draw int, mix []workloadShare) string {
@@ -554,7 +578,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 			nonce: nonce, window: window, id: id,
 		}
 		go func() {
-			for worker.reservations < workloadReservationLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
+			for worker.writes < workloadWriteLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
 				worker.invoke(ctx, profile)
 				worker.attempt++
 			}
@@ -567,7 +591,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 		worker := <-completed
 		operations = append(operations, worker.operations...)
 		rpcs = append(rpcs, worker.rpcs...)
-		if worker.reservations == workloadReservationLimit {
+		if worker.writes == workloadWriteLimit {
 			limited++
 		}
 	}

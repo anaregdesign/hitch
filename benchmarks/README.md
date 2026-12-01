@@ -31,6 +31,7 @@ window. The run alternates profile order between repetitions.
 | `point-1`, `point-8`, `point-32` | Uniform document reads at 1, 8 and 32 concurrent workers |
 | `batch-8`, `batch-32`, `batch-32-projection`, `batch-32-cross-shard` | Same-tenant batches of 8 or 32 records. The projection control fetches smaller stored values. The cross-shard control interleaves two shards and verifies the typed rejection. |
 | `index-list`, `index-hydrate` | Two ordered index pages per query, with a guarded document BatchGet for each page in the hydration case |
+| `put-1` | One worker overwrites one existing 1 KiB document per Apply, with one mutation and no condition |
 | `reservation-1pc`, `reservation-2pc` | Two existence checks and two writes to a stock key and a receipt key, routed to one or two ranges |
 | `mixed-uniform`, `mixed-skew` | 70% point reads, 15% batches, 10% same-shard reservations and 5% cross-shard reservations. The skewed profile draws 90% of its starting keys from 16 hot records. |
 | `write-heavy-skew` | Sixteen workers with skewed keys and 30% point reads, 10% batches, 25% same-shard reservations, and 35% cross-shard reservations. |
