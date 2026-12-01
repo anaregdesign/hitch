@@ -20,6 +20,7 @@ type raftTransportMetrics struct {
 	rejected [raftGroupRoles][peerOfferResults]uint64
 	messages [raftGroupRoles]uint64
 	sent     map[rpcMetricKey]durationMetric
+	admitted map[rpcMetricKey]durationMetric
 }
 
 func (m *raftTransportMetrics) observeQueue(role raftGroupRole, entries []delivery) {
@@ -50,6 +51,18 @@ func (m *raftTransportMetrics) observeSend(role raftGroupRole, outcome string, e
 	m.sent[key] = metric
 }
 
+func (m *raftTransportMetrics) observeAdmission(role raftGroupRole, outcome string, elapsed time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.admitted == nil {
+		m.admitted = make(map[rpcMetricKey]durationMetric)
+	}
+	key := rpcMetricKey{raftGroups[role], outcome}
+	metric := m.admitted[key]
+	metric.add(elapsed)
+	m.admitted[key] = metric
+}
+
 func (m *raftTransportMetrics) write(output *bytes.Buffer) {
 	const queue = "hitch_store_raft_peer_queue_duration_seconds"
 	const rejections = "hitch_store_raft_peer_queue_rejections_total"
@@ -59,6 +72,10 @@ func (m *raftTransportMetrics) write(output *bytes.Buffer) {
 	sent := make(map[rpcMetricKey]*durationMetric, len(m.sent))
 	for key, metric := range m.sent {
 		sent[key] = &metric
+	}
+	admitted := make(map[rpcMetricKey]*durationMetric, len(m.admitted))
+	for key, metric := range m.admitted {
+		admitted[key] = &metric
 	}
 	m.mu.Unlock()
 	writeType(output, queue, "histogram")
@@ -77,4 +94,5 @@ func (m *raftTransportMetrics) write(output *bytes.Buffer) {
 		fmt.Fprintf(output, "%s{group=%q} %d\n", messageCount, group, messages[role])
 	}
 	writeRequestMetrics(output, sent, "", "hitch_store_raft_peer_send_duration_seconds", "group")
+	writeRequestMetrics(output, admitted, "", "hitch_store_raft_peer_admission_duration_seconds", "group")
 }
