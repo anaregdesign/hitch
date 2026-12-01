@@ -80,6 +80,23 @@ The candidate shared a catalog Raft proposal among up to 64 concurrent requests 
 
 The candidate met the uniform throughput target and the selected 2PC tail thresholds, but two held-out read-mix repetitions had no successful 2PC and therefore contributed no latency sample. It returned 88 unknown commit outcomes, compared with 12 in the initial baseline. Store memory peaked at 168.3 MiB and 32.9% of one CPU in the candidate run. The held-out throughput and outcome regressions rule out shipping the candidate. The release keeps one scalar timestamp allocation per catalog proposal and adds local allocation metrics. Clock-model changes remain a separate evaluation with real-time read ordering as a requirement.
 
+### Release rerun
+
+The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from co-located data shard leaders. Other units match the initial baseline.
+
+| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | Local TSO ops/s / mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 77.2 | 65.6 / 7.9 / 3.2 | 85 / 125 / 141 | 137 / 198 / 222 | 239 / 283 / 283 | 92.8 / 53.7 |
+| Write-heavy uniform | 44.0 | 4.6 / 21.8 / 10.5 | 98 / 175 / 221 | 154 / 222 / 267 | 258 / 332 / 351 | 85.4 / 58.8 |
+| Mixed uniform | 54.1 | 30.1 / 13.7 / 2.8 | 90 / 246 / 286 | 143 / 230 / 261 | 255 / 386 / 386 | 80.6 / 59.4 |
+| Read-heavy skew | 27.8 | 24.9 / 1.9 / 0.7 | 138 / 2,066 / 2,367 | 188 / 293 / 293 | 274 / 396 / 396 | 40.0 / 88.7 |
+| Write-heavy skew | 40.9 | 4.1 / 13.1 / 1.7 | 113 / 290 / 290 | 165 / 295 / 350 | 249 / 351 / 351 | 74.2 / 74.8 |
+| Mixed skew | 45.2 | 23.3 / 7.7 / 0.0 | 196 / 288 / 336 | 162 / 212 / 223 | 281 / 281 / 281 | 76.9 / 70.7 |
+| Held-out write mix | 44.7 | 13.6 / 8.8 / 9.8 | 181 / 508 / 576 | 298 / 375 / 393 | 505 / 662 / 683 | 72.8 / 133.3 |
+| Held-out read mix | 12.6 | 8.2 / 1.4 / 0.5 | 254 / 506 / 511 | 281 / 345 / 345 | 481 / 532 / 532 | 22.0 / 103.5 |
+
+The release rerun recorded 3,651 successes and 849 transaction conflicts. It returned zero unavailable or unknown outcomes in these windows. Two mixed-skew repetitions had no successful 2PC. The largest sampled Store used 110.8 MiB and 28.0% of one CPU. The largest sampled Gateway used 47.0 MiB and 5.3% of one CPU. One observed ordering run unlinked 812,942 bytes, and sampled apply lag peaked at three entries. The high skew tails and scarce 2PC progress identify work for later releases.
+
 ## Reproduce
 
 Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Store services and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
