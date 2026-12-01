@@ -1,4 +1,4 @@
-# Local Store integration fixture
+# Local Hitch integration fixture
 
 Run these commands from the repository root on a development workstation with Docker Compose and Go 1.26.11.
 
@@ -28,3 +28,14 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" down
 ```
 
 The final command removes the selected project's containers and network and preserves its data volumes.
+
+## Gateway and SDK
+
+Start one Gateway for the basic SDK suite. Select both Gateways to exercise client failover.
+
+```sh
+sh deploy/compose/hitch-compose.sh "$fixture_env" build gateway-1
+sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gateway-2
+```
+
+Configure the SDK with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.

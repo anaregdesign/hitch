@@ -1,7 +1,7 @@
 # Hitch configuration
 
-Pass startup configuration through environment variables. The Store command
-rejects command-line arguments. The Go configuration applies the defaults below.
+Pass startup configuration through environment variables. Gateway and Store
+reject command-line arguments. The Go configuration applies the defaults below.
 
 ## Store
 
@@ -20,5 +20,21 @@ rejects command-line arguments. The Go configuration applies the defaults below.
 
 Provision a Store certificate for both server and client TLS authentication.
 Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
-the form `hitch://store/1`, with its own Store ID. Gateway and operator
-identities use `hitch://gateway/<name>` and `hitch://operator/<name>`.
+the form `hitch://store/1`, with its own Store ID.
+
+## Gateway
+
+| Variable | Required or default | Format and purpose |
+| --- | --- | --- |
+| `HITCH_GATEWAY_ID` | Required | Gateway instance name. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens, beginning with a letter or digit. It must match the Gateway certificate identity. |
+| `HITCH_GATEWAY_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. The Gateway binds the listener after catalog discovery. |
+| `HITCH_GATEWAY_REQUEST_TIMEOUT` | `10s` | Positive Go duration. It bounds each accepted public operation, including routing and retries. |
+| `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list as the Stores. |
+| `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
+| `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
+| `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
+
+Provision a Gateway certificate with both server and client TLS authentication,
+the DNS or IP SANs for the Gateway's public origins, and one Hitch URI SAN of the
+form `hitch://gateway/<name>`. Use `hitch://client/<name>` for public API clients
+and `hitch://operator/<name>` for operators.

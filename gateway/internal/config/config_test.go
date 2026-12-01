@@ -1,0 +1,43 @@
+package config
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestGatewayStartupSettings(t *testing.T) {
+	vars := map[string]string{
+		"HITCH_GATEWAY_ID":    "gateway-1",
+		"HITCH_STORE_SEEDS":   "1=https://A:443/,2=https://b:18442,3=https://[::1]:18443",
+		"HITCH_TLS_CA_FILE":   "ca.pem",
+		"HITCH_TLS_CERT_FILE": "cert.pem",
+		"HITCH_TLS_KEY_FILE":  "key.pem",
+	}
+	lookup := func(name string) (string, bool) {
+		value, ok := vars[name]
+		return value, ok
+	}
+	cfg, err := Parse(nil, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.Seeds[0].Origin != "https://a" || cfg.Seeds[2].Origin != "https://[::1]:18443" {
+		t.Fatalf("noncanonical seed origins: %v", cfg.Seeds)
+	}
+	if _, err := Parse([]string{"--help"}, lookup); err == nil || !strings.Contains(err.Error(), "command-line arguments") {
+		t.Fatalf("expected argument rejection, got %v", err)
+	}
+	vars["HITCH_GATEWAY_REQUEST_TIMEOUT"] = "0s"
+	if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_GATEWAY_REQUEST_TIMEOUT") {
+		t.Fatalf("expected timeout rejection, got %v", err)
+	}
+	vars["HITCH_GATEWAY_REQUEST_TIMEOUT"] = "3s"
+	vars["HITCH_STORE_SEEDS"] = "1=https://A:443/,2=https://a,3=https://b"
+	if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("expected duplicate seed rejection, got %v", err)
+	}
+}
