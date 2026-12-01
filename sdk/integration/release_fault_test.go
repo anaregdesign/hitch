@@ -1,0 +1,466 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
+)
+
+type releaseFixture struct {
+	t       *testing.T
+	env     string
+	roots   *x509.CertPool
+	client  tls.Certificate
+	admin   tls.Certificate
+	nonce   string
+	origins []string
+}
+
+func releaseFixtureFor(t *testing.T) *releaseFixture {
+	t.Helper()
+	env := os.Getenv("HITCH_COMPOSE_RELEASE_ENV")
+	if env == "" {
+		t.Skip("set HITCH_COMPOSE_RELEASE_ENV to a running three-Store, two-Gateway Compose fixture")
+	}
+	dir := filepath.Dir(env)
+	return &releaseFixture{
+		t: t, env: env, roots: loadRoots(t, dir),
+		client:  loadCertificate(t, filepath.Join(dir, "client")),
+		admin:   loadCertificate(t, filepath.Join(dir, "operator")),
+		nonce:   fmt.Sprintf("%d", time.Now().UnixNano()),
+		origins: []string{"https://localhost:18451", "https://localhost:18452"},
+	}
+}
+
+func (f *releaseFixture) namespace(origins ...string) *sdk.Keyspace {
+	f.t.Helper()
+	if len(origins) == 0 {
+		origins = f.origins
+	}
+	return keyspace(f.t, newClient(f.t, f.roots, f.client, origins...), 1)
+}
+
+func (f *releaseFixture) command(ctx context.Context, name string, args ...string) (string, error) {
+	command := exec.CommandContext(ctx, name, args...)
+	out, err := command.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%s %v: %w\n%s", name, args, err, out)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func (f *releaseFixture) dockerCompose(ctx context.Context, args ...string) (string, error) {
+	return f.command(ctx, "sh", append([]string{"../../deploy/compose/hitch-compose.sh", f.env}, args...)...)
+}
+
+func (f *releaseFixture) leader(ctx context.Context, key []byte) string {
+	f.t.Helper()
+	route := f.route(ctx, key)
+	for _, replica := range route.GetReplicas() {
+		if replica.ReplicaId == route.LeaderReplicaId {
+			return fmt.Sprintf("store-%d", replica.GetStore().GetStoreId())
+		}
+	}
+	f.t.Fatal("shard leader is absent from the voter list")
+	return ""
+}
+
+func (f *releaseFixture) route(ctx context.Context, key []byte) *cluster.ShardRoute {
+	f.t.Helper()
+	httpClient := f.operatorHTTP()
+	defer httpClient.CloseIdleConnections()
+	physical := append(binary.BigEndian.AppendUint32(nil, 1), key...)
+	for ctx.Err() == nil {
+		for id := 1; id <= 3; id++ {
+			client := clusterv1connect.NewPlacementServiceClient(httpClient, fmt.Sprintf("https://localhost:%d", 18440+id))
+			hop, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
+			reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
+			cancel()
+			if err != nil {
+				continue
+			}
+			if route := reply.Msg.GetRoute(); route.GetTarget().GetShardId() != 0 && route.GetLeaderReplicaId() != 0 {
+				return route
+			}
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+		}
+	}
+	f.t.Fatalf("could not discover a shard leader: %v", ctx.Err())
+	return nil
+}
+
+func (f *releaseFixture) operatorHTTP() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: f.roots, Certificates: []tls.Certificate{f.admin}}
+	return &http.Client{Transport: transport, Timeout: 700 * time.Millisecond}
+}
+
+func (f *releaseFixture) waitReplicasCaughtUp(ctx context.Context) {
+	f.t.Helper()
+	wait, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	var err error
+	for wait.Err() == nil {
+		for id := 1; id <= 3; id++ {
+			err = caughtUp(wait, client, id)
+			if err != nil {
+				break
+			}
+		}
+		if err == nil {
+			return
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-wait.Done():
+		}
+	}
+	f.t.Fatalf("fixture Stores did not recover their Raft groups: %v", err)
+}
+
+func caughtUp(ctx context.Context, client *http.Client, id int) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://localhost:%d/metrics", 18440+id), nil)
+	if err != nil {
+		return err
+	}
+	reply, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer reply.Body.Close()
+	metrics, err := io.ReadAll(io.LimitReader(reply.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	// This fresh fixture has two shards and one catalog replica per Store.
+	for _, metric := range []string{
+		"hitch_store_raft_groups 3",
+		"hitch_store_raft_groups_without_leader 0",
+		"hitch_store_raft_max_apply_lag_entries 0",
+		"hitch_store_raft_max_replication_lag_entries 0",
+	} {
+		if reply.StatusCode != http.StatusOK || !bytes.Contains(metrics, []byte("\n"+metric+"\n")) {
+			return fmt.Errorf("Store %d /metrics returned %s or did not contain %q", id, reply.Status, metric)
+		}
+	}
+	return nil
+}
+
+type receiptWrite struct {
+	key, receipt, value []byte
+}
+
+func (f *releaseFixture) pair(scenario string, attempt int, crossShard bool) receiptWrite {
+	suffix := fmt.Sprintf("release/%s/%s/%03d", f.nonce, scenario, attempt)
+	receiptPosition := byte(0x10)
+	if crossShard {
+		receiptPosition = 0xf0
+	}
+	return receiptWrite{
+		key: append([]byte{0x10}, "business/"+suffix...), receipt: append([]byte{receiptPosition}, "receipt/"+suffix...),
+		value: []byte(suffix),
+	}
+}
+
+func (w receiptWrite) request() *kv.ApplyRequest {
+	request := new(kv.ApplyRequest)
+	for _, key := range [][]byte{w.key, w.receipt} {
+		request.Checks = append(request.Checks, &kv.Check{
+			Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
+		})
+		request.Mutations = append(request.Mutations, &kv.Mutation{
+			Key: key, Operation: &kv.Mutation_PutValue{PutValue: w.value},
+		})
+	}
+	return request
+}
+
+func (w receiptWrite) verify(ctx context.Context, space *sdk.Keyspace, expectedRevision []byte) (string, error) {
+	a, err := space.Get(ctx, &kv.GetRequest{Key: w.key})
+	if err != nil {
+		return "", err
+	}
+	b, err := space.Get(ctx, &kv.GetRequest{Key: w.receipt})
+	if err != nil {
+		return "", err
+	}
+	if a.Record == nil && b.Record == nil && len(expectedRevision) == 0 {
+		return "receipt absent; outcome may still be pending", nil
+	}
+	if a.Record == nil || b.Record == nil {
+		return "", errors.New("business value and receipt are not both visible")
+	}
+	if !bytes.Equal(a.Record.Value, w.value) || !bytes.Equal(b.Record.Value, w.value) ||
+		len(a.Record.Revision) == 0 || !bytes.Equal(a.Record.Revision, b.Record.Revision) ||
+		(len(expectedRevision) != 0 && !bytes.Equal(b.Record.Revision, expectedRevision)) {
+		return "", errors.New("business and receipt values or committed revisions differ")
+	}
+	return "receipt confirmed", nil
+}
+
+type releaseEvent struct {
+	Sequence   int    `json:"sequence"`
+	ElapsedMS  int64  `json:"elapsed_ms"`
+	Outcome    string `json:"outcome"`
+	Revision   string `json:"revision,omitempty"`
+	Reconciled string `json:"reconciled,omitempty"`
+	Error      string `json:"error,omitempty"`
+
+	write    receiptWrite
+	revision []byte
+}
+
+func classifyOutcome(response *kv.ApplyResponse, err error) string {
+	switch {
+	case response.GetApplied() != nil:
+		return "acknowledged"
+	case response.GetConditionFailed() != nil:
+		return "condition_failed"
+	case errors.Is(err, sdk.ErrTransactionConflict):
+		return "conflict"
+	case errors.Is(err, sdk.ErrUnknownCommit):
+		return "unknown"
+	default:
+		return "unavailable"
+	}
+}
+
+func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected string, fault func() error) {
+	t := f.t
+	t.Helper()
+	space := f.namespace()
+	baseline := f.pair(scenario, 0, true)
+	waitGet(t, ctx, space, baseline.key)
+	reply, err := space.Apply(ctx, baseline.request())
+	if err != nil || len(reply.GetApplied().GetRevision()) == 0 {
+		t.Fatalf("%s baseline Apply: %v, %v", scenario, reply, err)
+	}
+	if _, err := baseline.verify(ctx, space, reply.GetApplied().Revision); err != nil {
+		t.Fatalf("%s baseline readback: %v", scenario, err)
+	}
+	type faultResult struct {
+		finished time.Time
+		err      error
+	}
+	faultDone := make(chan faultResult, 1)
+	start := time.Now()
+	go func() {
+		err := fault()
+		faultDone <- faultResult{time.Now(), err}
+	}()
+	var history []releaseEvent
+	var injected, recovery time.Time
+	defer func() {
+		type faultHistory struct {
+			Scenario   string         `json:"scenario"`
+			Affected   string         `json:"affected"`
+			InjectedMS *int64         `json:"injected_ms,omitempty"`
+			RecoveryMS *int64         `json:"recovery_ms,omitempty"`
+			PreFault   string         `json:"pre_fault_revision"`
+			History    []releaseEvent `json:"history"`
+		}
+		report := faultHistory{Scenario: scenario, Affected: affected,
+			PreFault: hex.EncodeToString(reply.GetApplied().Revision), History: history}
+		if !injected.IsZero() {
+			confirmed := injected.Sub(start).Milliseconds()
+			report.InjectedMS = &confirmed
+		}
+		if !recovery.IsZero() {
+			duration := recovery.Sub(start).Milliseconds()
+			report.RecoveryMS = &duration
+		}
+		raw, err := json.Marshal(report)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		t.Logf("release history %s", raw)
+	}()
+	sustained := 0
+	for attempt := 1; sustained < 3 && ctx.Err() == nil; attempt++ {
+		select {
+		case result := <-faultDone:
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			injected = result.finished
+		default:
+		}
+		write := f.pair(scenario, attempt, true)
+		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		apply, err := space.Apply(probe, write.request())
+		event := releaseEvent{Sequence: attempt, Outcome: classifyOutcome(apply, err), write: write}
+		if err != nil {
+			event.Error = err.Error()
+		}
+		if apply.GetApplied() != nil {
+			event.revision = bytes.Clone(apply.GetApplied().Revision)
+			event.Revision = hex.EncodeToString(event.revision)
+			event.Reconciled, err = write.verify(probe, space, event.revision)
+			if err != nil {
+				event.Error = err.Error()
+			}
+		}
+		cancel()
+		event.ElapsedMS = time.Since(start).Milliseconds()
+		history = append(history, event)
+		if event.Outcome == "acknowledged" && len(event.revision) == 0 {
+			t.Fatal("Apply acknowledged puts without a revision")
+		}
+		if apply.GetApplied() == nil {
+			// A successful read also teaches the SDK which Gateway to use
+			// for its next independent write after loss of the first one.
+			read, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			_, _ = space.Get(read, &kv.GetRequest{Key: baseline.key})
+			cancel()
+		}
+		if !injected.IsZero() && event.Outcome == "acknowledged" && event.Reconciled == "receipt confirmed" {
+			sustained++
+		} else {
+			sustained = 0
+		}
+		if sustained < 3 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if sustained < 3 {
+		t.Fatalf("%s never sustained three consecutive write/read probes", scenario)
+	}
+	recovery = time.Now()
+	if _, err := baseline.verify(ctx, space, reply.GetApplied().Revision); err != nil {
+		t.Fatalf("%s lost the pre-fault acknowledged write: %v", scenario, err)
+	}
+	for i := range history {
+		event := &history[i]
+		event.Reconciled = waitReceipt(t, ctx, space, event.write, event.revision)
+		if event.Reconciled == "receipt confirmed" && (event.Outcome == "condition_failed" || event.Outcome == "conflict") {
+			t.Errorf("sequence %d returned a definite %s but committed a receipt", event.Sequence, event.Outcome)
+		}
+	}
+}
+
+func waitReceipt(t *testing.T, ctx context.Context, space *sdk.Keyspace, write receiptWrite, revision []byte) string {
+	t.Helper()
+	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var err error
+	for deadline.Err() == nil {
+		var verdict string
+		verdict, err = write.verify(deadline, space, revision)
+		if err == nil {
+			return verdict
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("lost an acknowledged write or observed a partial transaction: %v", err)
+	return ""
+}
+
+func TestReleaseFaultHistories(t *testing.T) {
+	fixture := releaseFixtureFor(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	space := fixture.namespace()
+	waitGet(t, ctx, space, []byte{0x10})
+	fixture.waitReplicasCaughtUp(ctx)
+	if fixture.route(ctx, []byte{0x10}).Target.ShardId == fixture.route(ctx, []byte{0xf0}).Target.ShardId {
+		t.Fatal("fixture must start with two shards separating keys 10 and f0")
+	}
+
+	t.Run("minority isolation and rejoin", func(t *testing.T) {
+		f := *fixture
+		f.t = t
+		service := f.leader(ctx, []byte{0x10})
+		container, err := f.dockerCompose(ctx, "ps", "-q", service)
+		if err != nil || container == "" {
+			t.Fatalf("locate minority Store: %q, %v", container, err)
+		}
+		network, err := f.command(ctx, "docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{println .NetworkID}}{{end}}", container)
+		if err != nil || network == "" || strings.Contains(network, "\n") {
+			t.Fatalf("locate minority's fixture network: %q, %v", network, err)
+		}
+		var disconnected atomic.Bool
+		t.Cleanup(func() {
+			if disconnected.Load() {
+				if err := rejoin(ctx, &f, network, service, container); err != nil {
+					t.Errorf("rejoin minority Store: %v", err)
+				}
+			}
+		})
+		f.exerciseFault(ctx, "minority", service, func() error {
+			_, err := f.command(ctx, "docker", "network", "disconnect", network, container)
+			disconnected.Store(err == nil)
+			return err
+		})
+		rejoining := time.Now()
+		if err := rejoin(ctx, &f, network, service, container); err != nil {
+			t.Fatalf("rejoin minority Store: %v", err)
+		}
+		disconnected.Store(false)
+		f.waitReplicasCaughtUp(ctx)
+		t.Logf("minority Store %s caught up %d ms after rejoin began", service, time.Since(rejoining).Milliseconds())
+	})
+	t.Run("one Store process stops", func(t *testing.T) {
+		f := *fixture
+		f.t = t
+		service := f.leader(ctx, []byte{0x10})
+		var stopped atomic.Bool
+		t.Cleanup(func() {
+			if stopped.Load() {
+				compose(t, f.env, "start", service)
+			}
+		})
+		f.exerciseFault(ctx, "store-stop", service, func() error {
+			_, err := f.dockerCompose(ctx, "kill", service)
+			stopped.Store(err == nil)
+			return err
+		})
+		compose(t, f.env, "start", service)
+		stopped.Store(false)
+		f.waitReplicasCaughtUp(ctx)
+	})
+	t.Run("one Gateway process stops", func(t *testing.T) {
+		f := *fixture
+		f.t = t
+		t.Cleanup(func() { compose(t, f.env, "start", "gateway-1") })
+		f.exerciseFault(ctx, "gateway-stop", "gateway-1", func() error {
+			_, err := f.dockerCompose(ctx, "kill", "gateway-1")
+			return err
+		})
+	})
+}
+
+func rejoin(ctx context.Context, f *releaseFixture, network, service, container string) error {
+	f.t.Helper()
+	rejoin, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_, err := f.command(rejoin, "docker", "network", "connect", "--alias", service, network, container)
+	return err
+}

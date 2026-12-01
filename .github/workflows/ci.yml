@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  go:
+    name: Go (${{ matrix.module }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [pb, store, gateway, sdk]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+      - name: Verify standalone module
+        run: |
+          go mod tidy -diff
+          go test -race ./...
+          go vet ./...
+          go build ./...
+
+  protobuf:
+    name: Protobuf
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: pb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: pb/go.mod
+          cache-dependency-path: pb/go.sum
+      - name: Install Buf
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/bufbuild/buf/releases/download/v1.72.0/buf-Linux-x86_64 \
+            --output "$RUNNER_TEMP/buf"
+          printf '%s  %s\n' '8720830e26a733da55bb89bcd3cb44849c0965fc0c44fb5d691cccdc64dca5af' "$RUNNER_TEMP/buf" \
+            | sha256sum --check
+          chmod +x "$RUNNER_TEMP/buf"
+          printf '%s\n' "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Verify schemas and generated Go bindings
+        run: |
+          buf lint
+          buf format --diff --exit-code
+          buf generate --output "$RUNNER_TEMP/bindings"
+          diff -qr "$RUNNER_TEMP/bindings/hitch" hitch -x '*_test.go'

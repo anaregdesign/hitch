@@ -98,14 +98,25 @@ func (o *Operations) startRequest(operation string) (time.Time, func()) {
 		// Store eligible for occasional checkpointing.
 		return start, func() {}
 	case "allocate_timestamp":
-		o.timestampInflight.Add(1)
-		finish := o.beginForeground()
-		return start, func() {
-			finish()
-			o.timestampInflight.Add(-1)
-		}
+		// The allocation itself tracks foreground work, including calls
+		// from a co-located shard that bypass this interceptor.
+		return start, func() {}
 	default:
 		return start, o.beginForeground()
+	}
+}
+
+func (o *Operations) startTimestampRequest(path string) func(error) {
+	if o == nil {
+		return func(error) {}
+	}
+	start := time.Now()
+	o.timestampInflight.Add(1)
+	finish := o.beginForeground()
+	return func(err error) {
+		o.recordDuration(o.timestamp, path, rpcOutcome(nil, err), time.Since(start))
+		finish()
+		o.timestampInflight.Add(-1)
 	}
 }
 
@@ -200,13 +211,17 @@ func rpcOutcome(response any, err error) string {
 }
 
 func (o *Operations) recordRPC(operation, outcome string, duration time.Duration) {
+	o.recordDuration(o.rpc, operation, outcome, duration)
+}
+
+func (o *Operations) recordDuration(series map[rpcMetricKey]*durationMetric, operation, outcome string, duration time.Duration) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	key := rpcMetricKey{operation, outcome}
-	metric := o.rpc[key]
+	metric := series[key]
 	if metric == nil {
 		metric = new(durationMetric)
-		o.rpc[key] = metric
+		series[key] = metric
 	}
 	metric.add(duration)
 }
@@ -311,7 +326,8 @@ func (o *Operations) renderMetrics() []byte {
 		seen[now.group] = now.value
 	}
 	o.raftObserved = seen
-	writeRPCs(&output, o.rpc)
+	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
+	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
 	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
@@ -354,9 +370,7 @@ func (o *Operations) renderMetrics() []byte {
 	return output.Bytes()
 }
 
-func writeRPCs(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric) {
-	const count = "hitch_store_rpc_requests_total"
-	const duration = "hitch_store_rpc_duration_seconds"
+func writeRequestMetrics(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric, count, duration, label string) {
 	keys := slices.SortedFunc(maps.Keys(data), func(a, b rpcMetricKey) int {
 		if a.operation != b.operation {
 			return strings.Compare(a.operation, b.operation)
@@ -365,16 +379,16 @@ func writeRPCs(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric) {
 	})
 	writeType(output, count, "counter")
 	for _, key := range keys {
-		fmt.Fprintf(output, "%s{%s} %d\n", count, rpcLabels(key), data[key].count)
+		fmt.Fprintf(output, "%s{%s} %d\n", count, requestLabels(label, key), data[key].count)
 	}
 	writeType(output, duration, "histogram")
 	for _, key := range keys {
-		writeHistogram(output, duration, rpcLabels(key), data[key])
+		writeHistogram(output, duration, requestLabels(label, key), data[key])
 	}
 }
 
-func rpcLabels(key rpcMetricKey) string {
-	return "operation=" + strconv.Quote(key.operation) + ",outcome=" + strconv.Quote(key.outcome)
+func requestLabels(label string, key rpcMetricKey) string {
+	return label + "=" + strconv.Quote(key.operation) + ",outcome=" + strconv.Quote(key.outcome)
 }
 
 func writeSortedCounters(output *bytes.Buffer, name, label string, counters map[string]uint64) {

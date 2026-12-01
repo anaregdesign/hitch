@@ -1,0 +1,113 @@
+# Hitch v0.1.0 qualification
+
+## Release surface
+
+- The Go SDK release is `github.com/anaregdesign/hitch/sdk@v0.1.0` and uses `github.com/anaregdesign/hitch/pb@v0.1.0`.
+- Gateway and Store use Connect and mTLS. Ship the matching `v0.1.0` service images with those module versions. v0 releases can change the wire contract and persisted formats, including between patch releases.
+- The [v0.1.0 release](https://github.com/anaregdesign/hitch/releases/tag/v0.1.0) records the source commit, tag-triggered workflow and image digests for `linux/amd64` and `linux/arm64`.
+- Deploy using the [Kubernetes reference](../deploy/kubernetes/README.md) or use the same [environment-only configuration](configuration.md) on other hosts.
+
+## Functional and fault tests
+
+The one-Gateway Compose profile exercised the fixed-range Store API, maximum-size Apply, binary keys, namespace-qualified values, durability across a Store leader failure, restart, and rejection of prior-incarnation and incomplete snapshots. The two-Gateway profile exercised SDK reads and failover, ordered pagination, empty values, batch ordering, stale views and Keyspace isolation. The Flashlight fixture separately covered one-time grant consumption, unique account reservation, recovery, and a guarded index lookup. The topology tests split a key range under reads, restarted a missed replica, and moved a voter and leadership to a fourth Store. The transaction tests resolved a prepared primary after its range split, exercised a concurrent reservation, and rolled back an abandoned cross-shard transaction.
+
+The SDK fault suite ran on three Stores and two Gateways. Recovery time starts at fault injection and ends after three consecutive successful cross-shard writes and receipt readbacks. The repetitions below ran in one Compose fixture with independent keys.
+
+| Fault | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| Isolate the minority Store | 1.547 s | 4.525 s | 4.505 s |
+| Rejoin the minority and catch up | 1.807 s | 5.161 s | 4.295 s |
+| Stop a Store | 1.256 s | 1.510 s | 1.319 s |
+| Stop a Gateway | 1.717 s | 0.747 s | 0.676 s |
+
+All 38 acknowledged fault-period writes reconciled with their exact receipt and revision. The three unknown outcomes had absent receipts at reconciliation. Nine pre-fault acknowledgements also survived. The tests observed zero partially committed batches or lost acknowledgements. In 12 deterministic cases, 1PC and 2PC requests lost the reply before forwarding or after confirmed commit. The SDK dispatched each Apply once. Confirmed operations were found by receipt and the deliberately unforwarded operations had no receipt. Use the [SDK receipt pattern](../sdk/README.md) to handle a real unknown outcome.
+
+The isolated kind smoke ran Kubernetes v1.37.0 with Linux arm64 images. Two Gateway Deployments served through one Service. One Gateway went offline while reads continued through the other ready endpoint. A Store Pod came back ready with its original PVC and all acknowledged data. The drill covered process and Pod faults on one node.
+
+## Operations and restore
+
+On the operations fixture, Store metrics recorded a pending secondary, a leader election and transaction recovery. One Store and one Gateway rotated their leaf and trust bundle without restart. The test discarded a successful reply and recovered the active generation by repeating the same request. The TLS tests verified credential changes on new handshakes and disabled session resumption.
+
+Under foreground traffic the physical ordering worker reported deferral after 420 acknowledged point reads in 30.772 seconds. When idle it unlinked 1,200,632 bytes with zero sampled Raft apply lag. All 256 values remained visible in ascending key order. The focused test also checked repeated ordering and cancellation.
+
+The three-Store, one-Gateway recovery drill began with an outstanding two-phase transaction and a split. The final cut had three shards. The last acknowledged source write was 10.520 seconds old at shutdown. The restored cluster served its first read 1.008 seconds after starting Compose and verified a conditional write and the peer-incarnation fence after 1.178 seconds. The public scans matched the cut's ordered SHA-256 `aba5a698e7ee5d9539fea95c62277b9ef750705ef23a2722f2be7341db3e1865`. The same key bytes retained distinct values in two Keyspaces. Old revisions, read views and cursors were rejected. The restored Stores reopened without the artifact mount.
+
+The drill rejected a backup without a quorum and a repeat capture into a completed destination. With separate copies it rejected a manifest declaring format 49 and a catalog image with a changed byte length. The completed source cut remained usable. The Raft storage check verifies that an unsupported format marker is preserved after startup rejects it. See the [operations guide](operations.md) and [Compose recovery drill](../deploy/compose/README.md#operations-and-recovery).
+
+## Performance
+
+Qualify on an Apple M3 Max with macOS 26.7.3, Docker Engine 29.9.3, Compose v5.7.1 and a Linux arm64 VM reporting 16 CPUs and 15.59 GiB of memory. No per-container CPU or memory limits were applied. The three Stores used independent local Docker volumes. Both Gateways ran and the SDK used its preferred healthy endpoint. The fixture contains 512 nine-byte keys, 256 in each of the two initial ranges. A worker issues one request at a time. A 1PC request writes one key and a 2PC request writes the paired keys in opposite ranges. Uniform tests select all 256 key positions uniformly. Skew tests select 90% of operations from 16 hot positions and the remainder from the full range.
+
+Baseline mixes are 85/10/5 for read-heavy, 10/60/30 for write-heavy and 55/30/15 for mixed, in read/1PC/2PC order. They use eight workers and 256-byte values. The held-out write mix uses 30/25/45, 16 workers, uniform keys and 1 KiB values. The held-out read mix uses 70/15/15, four workers, skewed keys and 1 KiB values. Use a four-second submission window and drain outstanding requests before the next repetition. Run each mix three times with seeded requests.
+
+### Initial baseline
+
+The table shows the median of the three repetition rates and percentiles. Latency is in milliseconds for successful operations. Each latency cell contains p50/p95/p99. `TSO` is the median of per-window means from remote `AllocateTimestamp` RPCs. It omits co-located timestamp allocations on the catalog leader.
+
+| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | TSO mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 75.6 | 63.5 / 6.9 / 3.2 | 90 / 140 / 162 | 140 / 179 / 209 | 266 / 330 / 330 | 45.5 |
+| Write-heavy uniform | 18.7 | 2.2 / 12.2 / 3.2 | 188 / 213 / 213 | 359 / 556 / 667 | 651 / 769 / 769 | 124.7 |
+| Mixed uniform | 18.1 | 10.9 / 4.1 / 0.9 | 272 / 769 / 769 | 330 / 626 / 626 | 776 / 812 / 812 | 181.1 |
+| Read-heavy skew | 59.1 | 51.9 / 3.4 / 0.2 | 93 / 226 / 289 | 139 / 158 / 158 | 245 / 301 / 301 | 57.3 |
+| Write-heavy skew | 50.3 | 4.9 / 15.9 / 1.5 | 188 / 262 / 262 | 139 / 185 / 202 | 234 / 258 / 258 | 56.2 |
+| Mixed skew | 26.5 | 12.9 / 5.4 / 0.2 | 219 / 751 / 806 | 173 / 481 / 503 | 232 / 234 / 234 | 108.1 |
+| Held-out write mix | 28.9 | 9.3 / 6.1 / 8.8 | 216 / 640 / 2,287 | 283 / 495 / 531 | 557 / 757 / 779 | 127.5 |
+| Held-out read mix | 40.9 | 28.3 / 3.4 / 1.0 | 73 / 149 / 187 | 78 / 98 / 104 | 148 / 160 / 160 | 29.1 |
+
+The initial benchmark reported 3,602 successes, 815 transaction conflicts, 16 unavailable responses and 12 unknown commit outcomes. No conditions were supplied in this workload. One mixed-skew repetition had no successful 2PC, so its 2PC latency percentiles are absent. The largest sampled Store used 92.8 MiB and 27.4% of one CPU. The largest sampled Gateway used 41.3 MiB and 4.8% of one CPU. Two physical ordering runs unlinked 1.15 MB. The largest sampled apply lag was four entries. Window-to-window variability on Docker Desktop limits conclusions about production capacity.
+
+### Candidate targets
+
+Evaluate bounded coalescing of concurrent timestamp allocations in one Raft proposal. The offer to batch applies only to overlapping arrivals. Every returned timestamp must be covered by a committed catalog entry. Keep the same transaction and read ordering, and rerun the fault suites. The target for this experiment is at least 15% higher successful throughput in two of the six baseline mixes, with no more than 20% regression in median 2PC p99 for either held-out mix. Compare outcome counts too. Treat small differences as inconclusive when the observed run ranges overlap.
+
+The fault qualification targets zero lost acknowledgements and zero partial commits. Use six seconds from fault injection to sustained read/write service and ten seconds from restore start to a verified read/write in these local fixtures. The recorded fault and restore runs met those limits.
+
+### Timestamp batching experiment
+
+The candidate shared a catalog Raft proposal among up to 64 concurrent requests with a 225 µs maximum collection window for the first arrival. It returned timestamps only after apply. The comparison below uses median successful throughput summed across operation classes within each repetition, 2PC p99, and mean successful allocation batch size. Both sides used the same Compose deployment and six baseline and two held-out scenarios.
+
+| Scenario | Successes/s before → candidate | Change | 2PC p99 before → candidate | Mean batch size |
+| --- | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 75.4 → 108.9 | +44% | 330 → 195 ms | 2.8 |
+| Write-heavy uniform | 17.0 → 31.7 | +86% | 769 → 756 ms | 2.9 |
+| Mixed uniform | 15.7 → 49.2 | +213% | 812 → 241 ms | 2.8 |
+| Read-heavy skew | 55.5 → 24.6 | −56% | 301 → 680 ms | 2.7 |
+| Write-heavy skew | 21.8 → 23.9 | +10% | 258 → 233 ms | 2.9 |
+| Mixed skew | 18.8 → 19.3 | +3% | 234 → 548 ms | 2.8 |
+| Held-out write mix | 25.0 → 12.5 | −50% | 779 → 723 ms | 5.1 |
+| Held-out read mix | 32.9 → 8.0 | −76% | 160 → 147 ms | 1.4 |
+
+The candidate met the uniform throughput target and the selected 2PC tail thresholds, but two held-out read-mix repetitions had no successful 2PC and therefore contributed no latency sample. It returned 88 unknown commit outcomes, compared with 12 in the initial baseline. Store memory peaked at 168.3 MiB and 32.9% of one CPU in the candidate run. The held-out throughput and outcome regressions rule out shipping the candidate. The release keeps one scalar timestamp allocation per catalog proposal and adds local allocation metrics. Clock-model changes remain a separate evaluation with real-time read ordering as a requirement.
+
+### Release rerun
+
+The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from co-located data shard leaders. Other units match the initial baseline.
+
+| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | Local TSO ops/s / mean ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Read-heavy uniform | 77.2 | 65.6 / 7.9 / 3.2 | 85 / 125 / 141 | 137 / 198 / 222 | 239 / 283 / 283 | 92.8 / 53.7 |
+| Write-heavy uniform | 44.0 | 4.6 / 21.8 / 10.5 | 98 / 175 / 221 | 154 / 222 / 267 | 258 / 332 / 351 | 85.4 / 58.8 |
+| Mixed uniform | 54.1 | 30.1 / 13.7 / 2.8 | 90 / 246 / 286 | 143 / 230 / 261 | 255 / 386 / 386 | 80.6 / 59.4 |
+| Read-heavy skew | 27.8 | 24.9 / 1.9 / 0.7 | 138 / 2,066 / 2,367 | 188 / 293 / 293 | 274 / 396 / 396 | 40.0 / 88.7 |
+| Write-heavy skew | 40.9 | 4.1 / 13.1 / 1.7 | 113 / 290 / 290 | 165 / 295 / 350 | 249 / 351 / 351 | 74.2 / 74.8 |
+| Mixed skew | 45.2 | 23.3 / 7.7 / 0.0 | 196 / 288 / 336 | 162 / 212 / 223 | 281 / 281 / 281 | 76.9 / 70.7 |
+| Held-out write mix | 44.7 | 13.6 / 8.8 / 9.8 | 181 / 508 / 576 | 298 / 375 / 393 | 505 / 662 / 683 | 72.8 / 133.3 |
+| Held-out read mix | 12.6 | 8.2 / 1.4 / 0.5 | 254 / 506 / 511 | 281 / 345 / 345 | 481 / 532 / 532 | 22.0 / 103.5 |
+
+The release rerun recorded 3,651 successes and 849 transaction conflicts. It returned zero unavailable or unknown outcomes in these windows. Two mixed-skew repetitions had no successful 2PC. The largest sampled Store used 110.8 MiB and 28.0% of one CPU. The largest sampled Gateway used 47.0 MiB and 5.3% of one CPU. One observed ordering run unlinked 812,942 bytes, and sampled apply lag peaked at three entries. The high skew tails and scarce 2PC progress identify work for later releases.
+
+## Reproduce
+
+Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Store services and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
+
+| Suite | Environment variable pointing to the fixture `.env` | Command after `go -C <module> test -count=1 -v ./integration` |
+| --- | --- | --- |
+| One Gateway, Store protocol | `HITCH_COMPOSE_FIXTURE_ENV` | `-run '^TestFixedRangeStore$'` in `store` |
+| Two Gateways, public SDK and Flashlight | `HITCH_COMPOSE_FIXTURE_ENV` | `-run '^Test(Gateway\|Flashlight)Compose$'` in `sdk` |
+| Online topology on a fresh fixture | `HITCH_COMPOSE_TOPOLOGY_ENV` | `-run '^TestOnlineTopology$'` in `store` |
+| Transaction recovery on a fresh fixture | `HITCH_COMPOSE_TXN_ENV` | `-run '^TestPercolatorCompose$'` in `store` |
+| Two-Gateway fault histories and receipt reconciliation | `HITCH_COMPOSE_RELEASE_ENV` | `-run '^TestRelease(FaultHistories\|ReconcilesLostApplyReceipts)$'` in `sdk` |
+| Performance baseline and held-out workloads | `HITCH_COMPOSE_BENCH_ENV` | `-run '^TestComposeBaseline$'` in `sdk` |
+
+Use `GOWORK=off GOTOOLCHAIN=go1.26.11` for module-specific tests. For Kubernetes, run `./deploy/kubernetes/kind-smoke.sh` with Docker, kind, kubectl, Go and OpenSSL. To smoke-test the published artifacts, export the Store and Gateway digest references from the release as `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE`, then run `./deploy/compose/release-smoke.sh`. It pulls the OCI images using a fresh Docker client configuration, checks both platforms, fetches the tagged SDK in a clean Go module, writes and reads over mTLS, and verifies all values after restart.
