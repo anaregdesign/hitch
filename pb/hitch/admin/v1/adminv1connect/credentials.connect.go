@@ -41,8 +41,8 @@ const (
 // CredentialAdminServiceClient is a client for the hitch.admin.v1.CredentialAdminService service.
 type CredentialAdminServiceClient interface {
 	// Authenticates and authorizes an mTLS operator to activate the replacement
-	// credential files configured on the target instance. Validating the same
-	// staged contents again leaves the active generation unchanged.
+	// credential files configured on the target instance. A successful retry
+	// for the already-active generation leaves the instance unchanged.
 	RotateCredentials(context.Context, *connect.Request[v1.RotateCredentialsRequest]) (*connect.Response[v1.RotateCredentialsResponse], error)
 }
 
@@ -80,8 +80,8 @@ func (c *credentialAdminServiceClient) RotateCredentials(ctx context.Context, re
 // service.
 type CredentialAdminServiceHandler interface {
 	// Authenticates and authorizes an mTLS operator to activate the replacement
-	// credential files configured on the target instance. Validating the same
-	// staged contents again leaves the active generation unchanged.
+	// credential files configured on the target instance. A successful retry
+	// for the already-active generation leaves the instance unchanged.
 	RotateCredentials(context.Context, *connect.Request[v1.RotateCredentialsRequest]) (*connect.Response[v1.RotateCredentialsResponse], error)
 }
 

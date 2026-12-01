@@ -6,15 +6,19 @@ import "hitch/cluster/v1/routing.proto";
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
-// PlacementService exposes the shard catalog to authenticated Gateways and Stores.
+// PlacementService exposes catalog lookup to Gateways, Stores, and operators.
+// Timestamp allocation is restricted to Gateways and Stores.
 service PlacementService {
   rpc LookupShard(LookupShardRequest) returns (LookupShardResponse);
   rpc AllocateTimestamp(AllocateTimestampRequest) returns (AllocateTimestampResponse);
+  // A registered Store polls for work and may acknowledge its previous step.
+  rpc ReconcileStore(ReconcileStoreRequest) returns (ReconcileStoreResponse);
 }
 
 message LookupShardRequest {
-  // An absent key selects the first shard for an unbounded scan.
-  optional bytes key = 1;
+  // Required physical position, including the four-byte Keyspace prefix.
+  // The bare prefix selects the start of a Keyspace, including for a scan.
+  bytes physical_key = 1;
 }
 
 message LookupShardResponse {
@@ -29,4 +33,114 @@ message AllocateTimestampResponse {
   uint64 timestamp = 1;
   // Opaque identity of the clock and transaction state for this incarnation.
   bytes cluster_incarnation = 2;
+}
+
+// TopologyAdminService accepts operator identities on catalog Store endpoints.
+service TopologyAdminService {
+  // Return the durably recorded operation, including on an identical replay.
+  rpc SubmitTopologyChange(SubmitTopologyChangeRequest) returns (SubmitTopologyChangeResponse);
+  rpc GetTopologyChange(GetTopologyChangeRequest) returns (GetTopologyChangeResponse);
+}
+
+message TopologyChangeId {
+  // Nonempty incarnation obtained from a current shard lookup.
+  bytes cluster_incarnation = 1;
+  // Caller-generated 16-byte identifier reused after a timeout.
+  bytes request_id = 2;
+}
+
+message SplitShard {
+  ShardTarget target = 1;
+  // Physical boundary strictly inside the current range. A bare Keyspace
+  // prefix is legal. The child owns the boundary and the upper range.
+  bytes physical_split_key = 2;
+}
+
+message MoveReplica {
+  ShardTarget target = 1;
+  uint64 source_replica_id = 2;
+  // A registered Store outside the shard's current membership.
+  uint64 destination_store_id = 3;
+}
+
+message SubmitTopologyChangeRequest {
+  TopologyChangeId id = 1;
+  oneof change {
+    // Bind this Store ID to the verified mTLS endpoint for subsequent moves.
+    StoreEndpoint register_store = 2;
+    SplitShard split_shard = 3;
+    MoveReplica move_replica = 4;
+  }
+}
+
+enum TopologyChangeState {
+  TOPOLOGY_CHANGE_STATE_UNSPECIFIED = 0;
+  TOPOLOGY_CHANGE_STATE_IN_PROGRESS = 1;
+  TOPOLOGY_CHANGE_STATE_SUCCEEDED = 2;
+  TOPOLOGY_CHANGE_STATE_FAILED = 3;
+}
+
+message TopologyChange {
+  TopologyChangeId id = 1;
+  TopologyChangeState state = 2;
+  // Operator-facing diagnostic for a terminal failure.
+  string detail = 3;
+}
+
+message SubmitTopologyChangeResponse {
+  TopologyChange operation = 1;
+}
+
+message GetTopologyChangeRequest {
+  TopologyChangeId id = 1;
+}
+
+message GetTopologyChangeResponse {
+  TopologyChange operation = 1;
+}
+
+enum TopologyStepKind {
+  TOPOLOGY_STEP_KIND_UNSPECIFIED = 0;
+  TOPOLOGY_STEP_KIND_FENCE_PARENT = 1;
+  TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD = 2;
+  TOPOLOGY_STEP_KIND_ADD_LEARNER = 3;
+  TOPOLOGY_STEP_KIND_PROMOTE_LEARNER = 4;
+  TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP = 5;
+  TOPOLOGY_STEP_KIND_REMOVE_VOTER = 6;
+}
+
+message TopologyStepId {
+  TopologyChangeId change = 1;
+  TopologyStepKind kind = 2;
+}
+
+message TopologyStep {
+  TopologyStepId id = 1;
+  // Expected source ownership and membership for this step.
+  ShardRoute source = 2;
+  oneof assignment {
+    // Right-hand child range and allocated peer IDs on the parent Stores.
+    ShardRoute child = 3;
+    // The move's new peer and the ID of the voter it replaces.
+    ReplicaReplacement replacement = 4;
+  }
+}
+
+message ReplicaReplacement {
+  ShardReplica incoming = 1;
+  uint64 outgoing_replica_id = 2;
+}
+
+message ReconcileStoreRequest {
+  // Must match the Store identity authenticated by mTLS.
+  uint64 store_id = 1;
+  bytes cluster_incarnation = 2;
+  // Optional. Report only when this Store has verified the step's durable
+  // completion criteria. Repeated reports are safe.
+  TopologyStepId completed = 3;
+}
+
+message ReconcileStoreResponse {
+  // Absent when this Store has no assigned work. A step can be redelivered.
+  TopologyStep step = 1;
 }

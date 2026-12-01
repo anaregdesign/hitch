@@ -21,10 +21,124 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type TopologyChangeState int32
+
+const (
+	TopologyChangeState_TOPOLOGY_CHANGE_STATE_UNSPECIFIED TopologyChangeState = 0
+	TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS TopologyChangeState = 1
+	TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED   TopologyChangeState = 2
+	TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED      TopologyChangeState = 3
+)
+
+// Enum value maps for TopologyChangeState.
+var (
+	TopologyChangeState_name = map[int32]string{
+		0: "TOPOLOGY_CHANGE_STATE_UNSPECIFIED",
+		1: "TOPOLOGY_CHANGE_STATE_IN_PROGRESS",
+		2: "TOPOLOGY_CHANGE_STATE_SUCCEEDED",
+		3: "TOPOLOGY_CHANGE_STATE_FAILED",
+	}
+	TopologyChangeState_value = map[string]int32{
+		"TOPOLOGY_CHANGE_STATE_UNSPECIFIED": 0,
+		"TOPOLOGY_CHANGE_STATE_IN_PROGRESS": 1,
+		"TOPOLOGY_CHANGE_STATE_SUCCEEDED":   2,
+		"TOPOLOGY_CHANGE_STATE_FAILED":      3,
+	}
+)
+
+func (x TopologyChangeState) Enum() *TopologyChangeState {
+	p := new(TopologyChangeState)
+	*p = x
+	return p
+}
+
+func (x TopologyChangeState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TopologyChangeState) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_placement_proto_enumTypes[0].Descriptor()
+}
+
+func (TopologyChangeState) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_placement_proto_enumTypes[0]
+}
+
+func (x TopologyChangeState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TopologyChangeState.Descriptor instead.
+func (TopologyChangeState) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{0}
+}
+
+type TopologyStepKind int32
+
+const (
+	TopologyStepKind_TOPOLOGY_STEP_KIND_UNSPECIFIED         TopologyStepKind = 0
+	TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT        TopologyStepKind = 1
+	TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD     TopologyStepKind = 2
+	TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER         TopologyStepKind = 3
+	TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER     TopologyStepKind = 4
+	TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP TopologyStepKind = 5
+	TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER        TopologyStepKind = 6
+)
+
+// Enum value maps for TopologyStepKind.
+var (
+	TopologyStepKind_name = map[int32]string{
+		0: "TOPOLOGY_STEP_KIND_UNSPECIFIED",
+		1: "TOPOLOGY_STEP_KIND_FENCE_PARENT",
+		2: "TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD",
+		3: "TOPOLOGY_STEP_KIND_ADD_LEARNER",
+		4: "TOPOLOGY_STEP_KIND_PROMOTE_LEARNER",
+		5: "TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP",
+		6: "TOPOLOGY_STEP_KIND_REMOVE_VOTER",
+	}
+	TopologyStepKind_value = map[string]int32{
+		"TOPOLOGY_STEP_KIND_UNSPECIFIED":         0,
+		"TOPOLOGY_STEP_KIND_FENCE_PARENT":        1,
+		"TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD":     2,
+		"TOPOLOGY_STEP_KIND_ADD_LEARNER":         3,
+		"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER":     4,
+		"TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP": 5,
+		"TOPOLOGY_STEP_KIND_REMOVE_VOTER":        6,
+	}
+)
+
+func (x TopologyStepKind) Enum() *TopologyStepKind {
+	p := new(TopologyStepKind)
+	*p = x
+	return p
+}
+
+func (x TopologyStepKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (TopologyStepKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_placement_proto_enumTypes[1].Descriptor()
+}
+
+func (TopologyStepKind) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_placement_proto_enumTypes[1]
+}
+
+func (x TopologyStepKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use TopologyStepKind.Descriptor instead.
+func (TopologyStepKind) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{1}
+}
+
 type LookupShardRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// An absent key selects the first shard for an unbounded scan.
-	Key           []byte `protobuf:"bytes,1,opt,name=key,proto3,oneof" json:"key,omitempty"`
+	// Required physical position, including the four-byte Keyspace prefix.
+	// The bare prefix selects the start of a Keyspace, including for a scan.
+	PhysicalKey   []byte `protobuf:"bytes,1,opt,name=physical_key,json=physicalKey,proto3" json:"physical_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -59,9 +173,9 @@ func (*LookupShardRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *LookupShardRequest) GetKey() []byte {
+func (x *LookupShardRequest) GetPhysicalKey() []byte {
 	if x != nil {
-		return x.Key
+		return x.PhysicalKey
 	}
 	return nil
 }
@@ -201,23 +315,869 @@ func (x *AllocateTimestampResponse) GetClusterIncarnation() []byte {
 	return nil
 }
 
+type TopologyChangeId struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Nonempty incarnation obtained from a current shard lookup.
+	ClusterIncarnation []byte `protobuf:"bytes,1,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	// Caller-generated 16-byte identifier reused after a timeout.
+	RequestId     []byte `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TopologyChangeId) Reset() {
+	*x = TopologyChangeId{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TopologyChangeId) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TopologyChangeId) ProtoMessage() {}
+
+func (x *TopologyChangeId) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TopologyChangeId.ProtoReflect.Descriptor instead.
+func (*TopologyChangeId) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *TopologyChangeId) GetClusterIncarnation() []byte {
+	if x != nil {
+		return x.ClusterIncarnation
+	}
+	return nil
+}
+
+func (x *TopologyChangeId) GetRequestId() []byte {
+	if x != nil {
+		return x.RequestId
+	}
+	return nil
+}
+
+type SplitShard struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Target *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// Physical boundary strictly inside the current range. A bare Keyspace
+	// prefix is legal. The child owns the boundary and the upper range.
+	PhysicalSplitKey []byte `protobuf:"bytes,2,opt,name=physical_split_key,json=physicalSplitKey,proto3" json:"physical_split_key,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SplitShard) Reset() {
+	*x = SplitShard{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SplitShard) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SplitShard) ProtoMessage() {}
+
+func (x *SplitShard) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SplitShard.ProtoReflect.Descriptor instead.
+func (*SplitShard) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SplitShard) GetTarget() *ShardTarget {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *SplitShard) GetPhysicalSplitKey() []byte {
+	if x != nil {
+		return x.PhysicalSplitKey
+	}
+	return nil
+}
+
+type MoveReplica struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Target          *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	SourceReplicaId uint64                 `protobuf:"varint,2,opt,name=source_replica_id,json=sourceReplicaId,proto3" json:"source_replica_id,omitempty"`
+	// A registered Store outside the shard's current membership.
+	DestinationStoreId uint64 `protobuf:"varint,3,opt,name=destination_store_id,json=destinationStoreId,proto3" json:"destination_store_id,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *MoveReplica) Reset() {
+	*x = MoveReplica{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MoveReplica) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MoveReplica) ProtoMessage() {}
+
+func (x *MoveReplica) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MoveReplica.ProtoReflect.Descriptor instead.
+func (*MoveReplica) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *MoveReplica) GetTarget() *ShardTarget {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *MoveReplica) GetSourceReplicaId() uint64 {
+	if x != nil {
+		return x.SourceReplicaId
+	}
+	return 0
+}
+
+func (x *MoveReplica) GetDestinationStoreId() uint64 {
+	if x != nil {
+		return x.DestinationStoreId
+	}
+	return 0
+}
+
+type SubmitTopologyChangeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    *TopologyChangeId      `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Types that are valid to be assigned to Change:
+	//
+	//	*SubmitTopologyChangeRequest_RegisterStore
+	//	*SubmitTopologyChangeRequest_SplitShard
+	//	*SubmitTopologyChangeRequest_MoveReplica
+	Change        isSubmitTopologyChangeRequest_Change `protobuf_oneof:"change"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitTopologyChangeRequest) Reset() {
+	*x = SubmitTopologyChangeRequest{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitTopologyChangeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitTopologyChangeRequest) ProtoMessage() {}
+
+func (x *SubmitTopologyChangeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitTopologyChangeRequest.ProtoReflect.Descriptor instead.
+func (*SubmitTopologyChangeRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SubmitTopologyChangeRequest) GetId() *TopologyChangeId {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *SubmitTopologyChangeRequest) GetChange() isSubmitTopologyChangeRequest_Change {
+	if x != nil {
+		return x.Change
+	}
+	return nil
+}
+
+func (x *SubmitTopologyChangeRequest) GetRegisterStore() *StoreEndpoint {
+	if x != nil {
+		if x, ok := x.Change.(*SubmitTopologyChangeRequest_RegisterStore); ok {
+			return x.RegisterStore
+		}
+	}
+	return nil
+}
+
+func (x *SubmitTopologyChangeRequest) GetSplitShard() *SplitShard {
+	if x != nil {
+		if x, ok := x.Change.(*SubmitTopologyChangeRequest_SplitShard); ok {
+			return x.SplitShard
+		}
+	}
+	return nil
+}
+
+func (x *SubmitTopologyChangeRequest) GetMoveReplica() *MoveReplica {
+	if x != nil {
+		if x, ok := x.Change.(*SubmitTopologyChangeRequest_MoveReplica); ok {
+			return x.MoveReplica
+		}
+	}
+	return nil
+}
+
+type isSubmitTopologyChangeRequest_Change interface {
+	isSubmitTopologyChangeRequest_Change()
+}
+
+type SubmitTopologyChangeRequest_RegisterStore struct {
+	// Bind this Store ID to the verified mTLS endpoint for subsequent moves.
+	RegisterStore *StoreEndpoint `protobuf:"bytes,2,opt,name=register_store,json=registerStore,proto3,oneof"`
+}
+
+type SubmitTopologyChangeRequest_SplitShard struct {
+	SplitShard *SplitShard `protobuf:"bytes,3,opt,name=split_shard,json=splitShard,proto3,oneof"`
+}
+
+type SubmitTopologyChangeRequest_MoveReplica struct {
+	MoveReplica *MoveReplica `protobuf:"bytes,4,opt,name=move_replica,json=moveReplica,proto3,oneof"`
+}
+
+func (*SubmitTopologyChangeRequest_RegisterStore) isSubmitTopologyChangeRequest_Change() {}
+
+func (*SubmitTopologyChangeRequest_SplitShard) isSubmitTopologyChangeRequest_Change() {}
+
+func (*SubmitTopologyChangeRequest_MoveReplica) isSubmitTopologyChangeRequest_Change() {}
+
+type TopologyChange struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    *TopologyChangeId      `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	State TopologyChangeState    `protobuf:"varint,2,opt,name=state,proto3,enum=hitch.cluster.v1.TopologyChangeState" json:"state,omitempty"`
+	// Operator-facing diagnostic for a terminal failure.
+	Detail        string `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TopologyChange) Reset() {
+	*x = TopologyChange{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TopologyChange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TopologyChange) ProtoMessage() {}
+
+func (x *TopologyChange) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TopologyChange.ProtoReflect.Descriptor instead.
+func (*TopologyChange) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *TopologyChange) GetId() *TopologyChangeId {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *TopologyChange) GetState() TopologyChangeState {
+	if x != nil {
+		return x.State
+	}
+	return TopologyChangeState_TOPOLOGY_CHANGE_STATE_UNSPECIFIED
+}
+
+func (x *TopologyChange) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+type SubmitTopologyChangeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Operation     *TopologyChange        `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitTopologyChangeResponse) Reset() {
+	*x = SubmitTopologyChangeResponse{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitTopologyChangeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitTopologyChangeResponse) ProtoMessage() {}
+
+func (x *SubmitTopologyChangeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitTopologyChangeResponse.ProtoReflect.Descriptor instead.
+func (*SubmitTopologyChangeResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *SubmitTopologyChangeResponse) GetOperation() *TopologyChange {
+	if x != nil {
+		return x.Operation
+	}
+	return nil
+}
+
+type GetTopologyChangeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            *TopologyChangeId      `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetTopologyChangeRequest) Reset() {
+	*x = GetTopologyChangeRequest{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTopologyChangeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTopologyChangeRequest) ProtoMessage() {}
+
+func (x *GetTopologyChangeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTopologyChangeRequest.ProtoReflect.Descriptor instead.
+func (*GetTopologyChangeRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *GetTopologyChangeRequest) GetId() *TopologyChangeId {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+type GetTopologyChangeResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Operation     *TopologyChange        `protobuf:"bytes,1,opt,name=operation,proto3" json:"operation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetTopologyChangeResponse) Reset() {
+	*x = GetTopologyChangeResponse{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetTopologyChangeResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetTopologyChangeResponse) ProtoMessage() {}
+
+func (x *GetTopologyChangeResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetTopologyChangeResponse.ProtoReflect.Descriptor instead.
+func (*GetTopologyChangeResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *GetTopologyChangeResponse) GetOperation() *TopologyChange {
+	if x != nil {
+		return x.Operation
+	}
+	return nil
+}
+
+type TopologyStepId struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Change        *TopologyChangeId      `protobuf:"bytes,1,opt,name=change,proto3" json:"change,omitempty"`
+	Kind          TopologyStepKind       `protobuf:"varint,2,opt,name=kind,proto3,enum=hitch.cluster.v1.TopologyStepKind" json:"kind,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TopologyStepId) Reset() {
+	*x = TopologyStepId{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TopologyStepId) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TopologyStepId) ProtoMessage() {}
+
+func (x *TopologyStepId) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TopologyStepId.ProtoReflect.Descriptor instead.
+func (*TopologyStepId) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TopologyStepId) GetChange() *TopologyChangeId {
+	if x != nil {
+		return x.Change
+	}
+	return nil
+}
+
+func (x *TopologyStepId) GetKind() TopologyStepKind {
+	if x != nil {
+		return x.Kind
+	}
+	return TopologyStepKind_TOPOLOGY_STEP_KIND_UNSPECIFIED
+}
+
+type TopologyStep struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    *TopologyStepId        `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// Expected source ownership and membership for this step.
+	Source *ShardRoute `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	// Types that are valid to be assigned to Assignment:
+	//
+	//	*TopologyStep_Child
+	//	*TopologyStep_Replacement
+	Assignment    isTopologyStep_Assignment `protobuf_oneof:"assignment"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TopologyStep) Reset() {
+	*x = TopologyStep{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TopologyStep) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TopologyStep) ProtoMessage() {}
+
+func (x *TopologyStep) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TopologyStep.ProtoReflect.Descriptor instead.
+func (*TopologyStep) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *TopologyStep) GetId() *TopologyStepId {
+	if x != nil {
+		return x.Id
+	}
+	return nil
+}
+
+func (x *TopologyStep) GetSource() *ShardRoute {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *TopologyStep) GetAssignment() isTopologyStep_Assignment {
+	if x != nil {
+		return x.Assignment
+	}
+	return nil
+}
+
+func (x *TopologyStep) GetChild() *ShardRoute {
+	if x != nil {
+		if x, ok := x.Assignment.(*TopologyStep_Child); ok {
+			return x.Child
+		}
+	}
+	return nil
+}
+
+func (x *TopologyStep) GetReplacement() *ReplicaReplacement {
+	if x != nil {
+		if x, ok := x.Assignment.(*TopologyStep_Replacement); ok {
+			return x.Replacement
+		}
+	}
+	return nil
+}
+
+type isTopologyStep_Assignment interface {
+	isTopologyStep_Assignment()
+}
+
+type TopologyStep_Child struct {
+	// Right-hand child range and allocated peer IDs on the parent Stores.
+	Child *ShardRoute `protobuf:"bytes,3,opt,name=child,proto3,oneof"`
+}
+
+type TopologyStep_Replacement struct {
+	// The move's new peer and the ID of the voter it replaces.
+	Replacement *ReplicaReplacement `protobuf:"bytes,4,opt,name=replacement,proto3,oneof"`
+}
+
+func (*TopologyStep_Child) isTopologyStep_Assignment() {}
+
+func (*TopologyStep_Replacement) isTopologyStep_Assignment() {}
+
+type ReplicaReplacement struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Incoming          *ShardReplica          `protobuf:"bytes,1,opt,name=incoming,proto3" json:"incoming,omitempty"`
+	OutgoingReplicaId uint64                 `protobuf:"varint,2,opt,name=outgoing_replica_id,json=outgoingReplicaId,proto3" json:"outgoing_replica_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ReplicaReplacement) Reset() {
+	*x = ReplicaReplacement{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplicaReplacement) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplicaReplacement) ProtoMessage() {}
+
+func (x *ReplicaReplacement) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplicaReplacement.ProtoReflect.Descriptor instead.
+func (*ReplicaReplacement) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *ReplicaReplacement) GetIncoming() *ShardReplica {
+	if x != nil {
+		return x.Incoming
+	}
+	return nil
+}
+
+func (x *ReplicaReplacement) GetOutgoingReplicaId() uint64 {
+	if x != nil {
+		return x.OutgoingReplicaId
+	}
+	return 0
+}
+
+type ReconcileStoreRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Must match the Store identity authenticated by mTLS.
+	StoreId            uint64 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
+	ClusterIncarnation []byte `protobuf:"bytes,2,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	// Optional. Report only when this Store has verified the step's durable
+	// completion criteria. Repeated reports are safe.
+	Completed     *TopologyStepId `protobuf:"bytes,3,opt,name=completed,proto3" json:"completed,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReconcileStoreRequest) Reset() {
+	*x = ReconcileStoreRequest{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconcileStoreRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconcileStoreRequest) ProtoMessage() {}
+
+func (x *ReconcileStoreRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconcileStoreRequest.ProtoReflect.Descriptor instead.
+func (*ReconcileStoreRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ReconcileStoreRequest) GetStoreId() uint64 {
+	if x != nil {
+		return x.StoreId
+	}
+	return 0
+}
+
+func (x *ReconcileStoreRequest) GetClusterIncarnation() []byte {
+	if x != nil {
+		return x.ClusterIncarnation
+	}
+	return nil
+}
+
+func (x *ReconcileStoreRequest) GetCompleted() *TopologyStepId {
+	if x != nil {
+		return x.Completed
+	}
+	return nil
+}
+
+type ReconcileStoreResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Absent when this Store has no assigned work. A step can be redelivered.
+	Step          *TopologyStep `protobuf:"bytes,1,opt,name=step,proto3" json:"step,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReconcileStoreResponse) Reset() {
+	*x = ReconcileStoreResponse{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReconcileStoreResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReconcileStoreResponse) ProtoMessage() {}
+
+func (x *ReconcileStoreResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReconcileStoreResponse.ProtoReflect.Descriptor instead.
+func (*ReconcileStoreResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ReconcileStoreResponse) GetStep() *TopologyStep {
+	if x != nil {
+		return x.Step
+	}
+	return nil
+}
+
 var File_hitch_cluster_v1_placement_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"\n" +
-	" hitch/cluster/v1/placement.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\"3\n" +
-	"\x12LookupShardRequest\x12\x15\n" +
-	"\x03key\x18\x01 \x01(\fH\x00R\x03key\x88\x01\x01B\x06\n" +
-	"\x04_key\"I\n" +
+	" hitch/cluster/v1/placement.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\"7\n" +
+	"\x12LookupShardRequest\x12!\n" +
+	"\fphysical_key\x18\x01 \x01(\fR\vphysicalKey\"I\n" +
 	"\x13LookupShardResponse\x122\n" +
 	"\x05route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\x05route\"\x1a\n" +
 	"\x18AllocateTimestampRequest\"j\n" +
 	"\x19AllocateTimestampResponse\x12\x1c\n" +
 	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12/\n" +
-	"\x13cluster_incarnation\x18\x02 \x01(\fR\x12clusterIncarnation2\xdc\x01\n" +
+	"\x13cluster_incarnation\x18\x02 \x01(\fR\x12clusterIncarnation\"b\n" +
+	"\x10TopologyChangeId\x12/\n" +
+	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\fR\trequestId\"q\n" +
+	"\n" +
+	"SplitShard\x125\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12,\n" +
+	"\x12physical_split_key\x18\x02 \x01(\fR\x10physicalSplitKey\"\xa2\x01\n" +
+	"\vMoveReplica\x125\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12*\n" +
+	"\x11source_replica_id\x18\x02 \x01(\x04R\x0fsourceReplicaId\x120\n" +
+	"\x14destination_store_id\x18\x03 \x01(\x04R\x12destinationStoreId\"\xaa\x02\n" +
+	"\x1bSubmitTopologyChangeRequest\x122\n" +
+	"\x02id\x18\x01 \x01(\v2\".hitch.cluster.v1.TopologyChangeIdR\x02id\x12H\n" +
+	"\x0eregister_store\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.StoreEndpointH\x00R\rregisterStore\x12?\n" +
+	"\vsplit_shard\x18\x03 \x01(\v2\x1c.hitch.cluster.v1.SplitShardH\x00R\n" +
+	"splitShard\x12B\n" +
+	"\fmove_replica\x18\x04 \x01(\v2\x1d.hitch.cluster.v1.MoveReplicaH\x00R\vmoveReplicaB\b\n" +
+	"\x06change\"\x99\x01\n" +
+	"\x0eTopologyChange\x122\n" +
+	"\x02id\x18\x01 \x01(\v2\".hitch.cluster.v1.TopologyChangeIdR\x02id\x12;\n" +
+	"\x05state\x18\x02 \x01(\x0e2%.hitch.cluster.v1.TopologyChangeStateR\x05state\x12\x16\n" +
+	"\x06detail\x18\x03 \x01(\tR\x06detail\"^\n" +
+	"\x1cSubmitTopologyChangeResponse\x12>\n" +
+	"\toperation\x18\x01 \x01(\v2 .hitch.cluster.v1.TopologyChangeR\toperation\"N\n" +
+	"\x18GetTopologyChangeRequest\x122\n" +
+	"\x02id\x18\x01 \x01(\v2\".hitch.cluster.v1.TopologyChangeIdR\x02id\"[\n" +
+	"\x19GetTopologyChangeResponse\x12>\n" +
+	"\toperation\x18\x01 \x01(\v2 .hitch.cluster.v1.TopologyChangeR\toperation\"\x84\x01\n" +
+	"\x0eTopologyStepId\x12:\n" +
+	"\x06change\x18\x01 \x01(\v2\".hitch.cluster.v1.TopologyChangeIdR\x06change\x126\n" +
+	"\x04kind\x18\x02 \x01(\x0e2\".hitch.cluster.v1.TopologyStepKindR\x04kind\"\x84\x02\n" +
+	"\fTopologyStep\x120\n" +
+	"\x02id\x18\x01 \x01(\v2 .hitch.cluster.v1.TopologyStepIdR\x02id\x124\n" +
+	"\x06source\x18\x02 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\x06source\x124\n" +
+	"\x05child\x18\x03 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteH\x00R\x05child\x12H\n" +
+	"\vreplacement\x18\x04 \x01(\v2$.hitch.cluster.v1.ReplicaReplacementH\x00R\vreplacementB\f\n" +
+	"\n" +
+	"assignment\"\x80\x01\n" +
+	"\x12ReplicaReplacement\x12:\n" +
+	"\bincoming\x18\x01 \x01(\v2\x1e.hitch.cluster.v1.ShardReplicaR\bincoming\x12.\n" +
+	"\x13outgoing_replica_id\x18\x02 \x01(\x04R\x11outgoingReplicaId\"\xa3\x01\n" +
+	"\x15ReconcileStoreRequest\x12\x19\n" +
+	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12/\n" +
+	"\x13cluster_incarnation\x18\x02 \x01(\fR\x12clusterIncarnation\x12>\n" +
+	"\tcompleted\x18\x03 \x01(\v2 .hitch.cluster.v1.TopologyStepIdR\tcompleted\"L\n" +
+	"\x16ReconcileStoreResponse\x122\n" +
+	"\x04step\x18\x01 \x01(\v2\x1e.hitch.cluster.v1.TopologyStepR\x04step*\xaa\x01\n" +
+	"\x13TopologyChangeState\x12%\n" +
+	"!TOPOLOGY_CHANGE_STATE_UNSPECIFIED\x10\x00\x12%\n" +
+	"!TOPOLOGY_CHANGE_STATE_IN_PROGRESS\x10\x01\x12#\n" +
+	"\x1fTOPOLOGY_CHANGE_STATE_SUCCEEDED\x10\x02\x12 \n" +
+	"\x1cTOPOLOGY_CHANGE_STATE_FAILED\x10\x03*\xa0\x02\n" +
+	"\x10TopologyStepKind\x12\"\n" +
+	"\x1eTOPOLOGY_STEP_KIND_UNSPECIFIED\x10\x00\x12#\n" +
+	"\x1fTOPOLOGY_STEP_KIND_FENCE_PARENT\x10\x01\x12&\n" +
+	"\"TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD\x10\x02\x12\"\n" +
+	"\x1eTOPOLOGY_STEP_KIND_ADD_LEARNER\x10\x03\x12&\n" +
+	"\"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER\x10\x04\x12*\n" +
+	"&TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP\x10\x05\x12#\n" +
+	"\x1fTOPOLOGY_STEP_KIND_REMOVE_VOTER\x10\x062\xc1\x02\n" +
 	"\x10PlacementService\x12Z\n" +
 	"\vLookupShard\x12$.hitch.cluster.v1.LookupShardRequest\x1a%.hitch.cluster.v1.LookupShardResponse\x12l\n" +
-	"\x11AllocateTimestamp\x12*.hitch.cluster.v1.AllocateTimestampRequest\x1a+.hitch.cluster.v1.AllocateTimestampResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
+	"\x11AllocateTimestamp\x12*.hitch.cluster.v1.AllocateTimestampRequest\x1a+.hitch.cluster.v1.AllocateTimestampResponse\x12c\n" +
+	"\x0eReconcileStore\x12'.hitch.cluster.v1.ReconcileStoreRequest\x1a(.hitch.cluster.v1.ReconcileStoreResponse2\xfb\x01\n" +
+	"\x14TopologyAdminService\x12u\n" +
+	"\x14SubmitTopologyChange\x12-.hitch.cluster.v1.SubmitTopologyChangeRequest\x1a..hitch.cluster.v1.SubmitTopologyChangeResponse\x12l\n" +
+	"\x11GetTopologyChange\x12*.hitch.cluster.v1.GetTopologyChangeRequest\x1a+.hitch.cluster.v1.GetTopologyChangeResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
 
 var (
 	file_hitch_cluster_v1_placement_proto_rawDescOnce sync.Once
@@ -231,25 +1191,70 @@ func file_hitch_cluster_v1_placement_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_placement_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_hitch_cluster_v1_placement_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_hitch_cluster_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
 var file_hitch_cluster_v1_placement_proto_goTypes = []any{
-	(*LookupShardRequest)(nil),        // 0: hitch.cluster.v1.LookupShardRequest
-	(*LookupShardResponse)(nil),       // 1: hitch.cluster.v1.LookupShardResponse
-	(*AllocateTimestampRequest)(nil),  // 2: hitch.cluster.v1.AllocateTimestampRequest
-	(*AllocateTimestampResponse)(nil), // 3: hitch.cluster.v1.AllocateTimestampResponse
-	(*ShardRoute)(nil),                // 4: hitch.cluster.v1.ShardRoute
+	(TopologyChangeState)(0),             // 0: hitch.cluster.v1.TopologyChangeState
+	(TopologyStepKind)(0),                // 1: hitch.cluster.v1.TopologyStepKind
+	(*LookupShardRequest)(nil),           // 2: hitch.cluster.v1.LookupShardRequest
+	(*LookupShardResponse)(nil),          // 3: hitch.cluster.v1.LookupShardResponse
+	(*AllocateTimestampRequest)(nil),     // 4: hitch.cluster.v1.AllocateTimestampRequest
+	(*AllocateTimestampResponse)(nil),    // 5: hitch.cluster.v1.AllocateTimestampResponse
+	(*TopologyChangeId)(nil),             // 6: hitch.cluster.v1.TopologyChangeId
+	(*SplitShard)(nil),                   // 7: hitch.cluster.v1.SplitShard
+	(*MoveReplica)(nil),                  // 8: hitch.cluster.v1.MoveReplica
+	(*SubmitTopologyChangeRequest)(nil),  // 9: hitch.cluster.v1.SubmitTopologyChangeRequest
+	(*TopologyChange)(nil),               // 10: hitch.cluster.v1.TopologyChange
+	(*SubmitTopologyChangeResponse)(nil), // 11: hitch.cluster.v1.SubmitTopologyChangeResponse
+	(*GetTopologyChangeRequest)(nil),     // 12: hitch.cluster.v1.GetTopologyChangeRequest
+	(*GetTopologyChangeResponse)(nil),    // 13: hitch.cluster.v1.GetTopologyChangeResponse
+	(*TopologyStepId)(nil),               // 14: hitch.cluster.v1.TopologyStepId
+	(*TopologyStep)(nil),                 // 15: hitch.cluster.v1.TopologyStep
+	(*ReplicaReplacement)(nil),           // 16: hitch.cluster.v1.ReplicaReplacement
+	(*ReconcileStoreRequest)(nil),        // 17: hitch.cluster.v1.ReconcileStoreRequest
+	(*ReconcileStoreResponse)(nil),       // 18: hitch.cluster.v1.ReconcileStoreResponse
+	(*ShardRoute)(nil),                   // 19: hitch.cluster.v1.ShardRoute
+	(*ShardTarget)(nil),                  // 20: hitch.cluster.v1.ShardTarget
+	(*StoreEndpoint)(nil),                // 21: hitch.cluster.v1.StoreEndpoint
+	(*ShardReplica)(nil),                 // 22: hitch.cluster.v1.ShardReplica
 }
 var file_hitch_cluster_v1_placement_proto_depIdxs = []int32{
-	4, // 0: hitch.cluster.v1.LookupShardResponse.route:type_name -> hitch.cluster.v1.ShardRoute
-	0, // 1: hitch.cluster.v1.PlacementService.LookupShard:input_type -> hitch.cluster.v1.LookupShardRequest
-	2, // 2: hitch.cluster.v1.PlacementService.AllocateTimestamp:input_type -> hitch.cluster.v1.AllocateTimestampRequest
-	1, // 3: hitch.cluster.v1.PlacementService.LookupShard:output_type -> hitch.cluster.v1.LookupShardResponse
-	3, // 4: hitch.cluster.v1.PlacementService.AllocateTimestamp:output_type -> hitch.cluster.v1.AllocateTimestampResponse
-	3, // [3:5] is the sub-list for method output_type
-	1, // [1:3] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	19, // 0: hitch.cluster.v1.LookupShardResponse.route:type_name -> hitch.cluster.v1.ShardRoute
+	20, // 1: hitch.cluster.v1.SplitShard.target:type_name -> hitch.cluster.v1.ShardTarget
+	20, // 2: hitch.cluster.v1.MoveReplica.target:type_name -> hitch.cluster.v1.ShardTarget
+	6,  // 3: hitch.cluster.v1.SubmitTopologyChangeRequest.id:type_name -> hitch.cluster.v1.TopologyChangeId
+	21, // 4: hitch.cluster.v1.SubmitTopologyChangeRequest.register_store:type_name -> hitch.cluster.v1.StoreEndpoint
+	7,  // 5: hitch.cluster.v1.SubmitTopologyChangeRequest.split_shard:type_name -> hitch.cluster.v1.SplitShard
+	8,  // 6: hitch.cluster.v1.SubmitTopologyChangeRequest.move_replica:type_name -> hitch.cluster.v1.MoveReplica
+	6,  // 7: hitch.cluster.v1.TopologyChange.id:type_name -> hitch.cluster.v1.TopologyChangeId
+	0,  // 8: hitch.cluster.v1.TopologyChange.state:type_name -> hitch.cluster.v1.TopologyChangeState
+	10, // 9: hitch.cluster.v1.SubmitTopologyChangeResponse.operation:type_name -> hitch.cluster.v1.TopologyChange
+	6,  // 10: hitch.cluster.v1.GetTopologyChangeRequest.id:type_name -> hitch.cluster.v1.TopologyChangeId
+	10, // 11: hitch.cluster.v1.GetTopologyChangeResponse.operation:type_name -> hitch.cluster.v1.TopologyChange
+	6,  // 12: hitch.cluster.v1.TopologyStepId.change:type_name -> hitch.cluster.v1.TopologyChangeId
+	1,  // 13: hitch.cluster.v1.TopologyStepId.kind:type_name -> hitch.cluster.v1.TopologyStepKind
+	14, // 14: hitch.cluster.v1.TopologyStep.id:type_name -> hitch.cluster.v1.TopologyStepId
+	19, // 15: hitch.cluster.v1.TopologyStep.source:type_name -> hitch.cluster.v1.ShardRoute
+	19, // 16: hitch.cluster.v1.TopologyStep.child:type_name -> hitch.cluster.v1.ShardRoute
+	16, // 17: hitch.cluster.v1.TopologyStep.replacement:type_name -> hitch.cluster.v1.ReplicaReplacement
+	22, // 18: hitch.cluster.v1.ReplicaReplacement.incoming:type_name -> hitch.cluster.v1.ShardReplica
+	14, // 19: hitch.cluster.v1.ReconcileStoreRequest.completed:type_name -> hitch.cluster.v1.TopologyStepId
+	15, // 20: hitch.cluster.v1.ReconcileStoreResponse.step:type_name -> hitch.cluster.v1.TopologyStep
+	2,  // 21: hitch.cluster.v1.PlacementService.LookupShard:input_type -> hitch.cluster.v1.LookupShardRequest
+	4,  // 22: hitch.cluster.v1.PlacementService.AllocateTimestamp:input_type -> hitch.cluster.v1.AllocateTimestampRequest
+	17, // 23: hitch.cluster.v1.PlacementService.ReconcileStore:input_type -> hitch.cluster.v1.ReconcileStoreRequest
+	9,  // 24: hitch.cluster.v1.TopologyAdminService.SubmitTopologyChange:input_type -> hitch.cluster.v1.SubmitTopologyChangeRequest
+	12, // 25: hitch.cluster.v1.TopologyAdminService.GetTopologyChange:input_type -> hitch.cluster.v1.GetTopologyChangeRequest
+	3,  // 26: hitch.cluster.v1.PlacementService.LookupShard:output_type -> hitch.cluster.v1.LookupShardResponse
+	5,  // 27: hitch.cluster.v1.PlacementService.AllocateTimestamp:output_type -> hitch.cluster.v1.AllocateTimestampResponse
+	18, // 28: hitch.cluster.v1.PlacementService.ReconcileStore:output_type -> hitch.cluster.v1.ReconcileStoreResponse
+	11, // 29: hitch.cluster.v1.TopologyAdminService.SubmitTopologyChange:output_type -> hitch.cluster.v1.SubmitTopologyChangeResponse
+	13, // 30: hitch.cluster.v1.TopologyAdminService.GetTopologyChange:output_type -> hitch.cluster.v1.GetTopologyChangeResponse
+	26, // [26:31] is the sub-list for method output_type
+	21, // [21:26] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_placement_proto_init() }
@@ -258,19 +1263,28 @@ func file_hitch_cluster_v1_placement_proto_init() {
 		return
 	}
 	file_hitch_cluster_v1_routing_proto_init()
-	file_hitch_cluster_v1_placement_proto_msgTypes[0].OneofWrappers = []any{}
+	file_hitch_cluster_v1_placement_proto_msgTypes[7].OneofWrappers = []any{
+		(*SubmitTopologyChangeRequest_RegisterStore)(nil),
+		(*SubmitTopologyChangeRequest_SplitShard)(nil),
+		(*SubmitTopologyChangeRequest_MoveReplica)(nil),
+	}
+	file_hitch_cluster_v1_placement_proto_msgTypes[13].OneofWrappers = []any{
+		(*TopologyStep_Child)(nil),
+		(*TopologyStep_Replacement)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_placement_proto_rawDesc), len(file_hitch_cluster_v1_placement_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   4,
+			NumEnums:      2,
+			NumMessages:   17,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_hitch_cluster_v1_placement_proto_goTypes,
 		DependencyIndexes: file_hitch_cluster_v1_placement_proto_depIdxs,
+		EnumInfos:         file_hitch_cluster_v1_placement_proto_enumTypes,
 		MessageInfos:      file_hitch_cluster_v1_placement_proto_msgTypes,
 	}.Build()
 	File_hitch_cluster_v1_placement_proto = out.File

@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package hitch.cluster.v1;
 
-import "hitch/kv/v1/kv.proto";
-
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
 // StoreEndpoint identifies a Store and the HTTPS origin of its internal RPCs.
@@ -20,18 +18,31 @@ message ShardReplica {
 }
 
 // ShardTarget fences routed requests against the Store's applied shard state.
-// All three fields are required and nonzero.
+// All IDs and versions are nonzero. The incarnation is nonempty.
 message ShardTarget {
   uint64 shard_id = 1;
   // Changes when the shard's range changes.
   uint64 range_epoch = 2;
   // Changes when the shard's Raft membership changes.
   uint64 membership_version = 3;
+  // Restoring a cluster starts a new incarnation, even if IDs and versions
+  // in the restored catalog equal those in a former route.
+  bytes cluster_incarnation = 4;
+}
+
+// Half-open range in unsigned byte order across the cluster. A physical
+// position is a four-byte, big-endian, nonzero Keyspace ID followed by up to
+// 16 KiB of logical key bytes. The bare prefix is a legal boundary.
+message PhysicalKeyRange {
+  // Omission starts at the beginning of the physical key domain (prefix 1).
+  optional bytes start = 1;
+  // Omission extends through the last Keyspace (0xffffffff).
+  optional bytes end = 2;
 }
 
 message ShardRoute {
   ShardTarget target = 1;
-  hitch.kv.v1.KeyRange range = 2;
+  PhysicalKeyRange range = 2;
   repeated ShardReplica replicas = 3;
   // A routing hint. Zero means no leader is known.
   uint64 leader_replica_id = 4;
@@ -46,8 +57,8 @@ enum RoutingFailureReason {
 
 // RoutingFailure is a Connect error detail for a definite routing rejection.
 // The Store certifies that this internal request had no effect. Other phases
-// of the public Apply may have progressed. Resolve the relevant logical keys
-// again before retrying a phase with the same transaction identity.
+// of the public Apply may have progressed. Recompute the physical route from
+// the original Keyspace and logical keys before retrying the same transaction.
 message RoutingFailure {
   RoutingFailureReason reason = 1;
   // Optional hint. A subsequent Store still validates the target.

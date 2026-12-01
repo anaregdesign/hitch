@@ -32,6 +32,8 @@ message SendMessagesRequest {
   // One to 128 messages, with an 8 MiB encoded request limit. Snapshot payloads
   // use InstallSnapshot.
   repeated RaftMessage messages = 3;
+  // Check the nonempty local incarnation before delivering any message.
+  bytes cluster_incarnation = 4;
 }
 
 message SendMessagesResponse {}
@@ -42,7 +44,8 @@ message RaftPeer {
 }
 
 message SnapshotHeader {
-  // Shard identity and topology at the snapshot's applied index.
+  // Shard identity and topology at the snapshot's applied index. Verify the
+  // incarnation against local durable state before staging or installing it.
   ShardTarget shard = 1;
   RaftPeer source = 2;
   RaftPeer target = 3;

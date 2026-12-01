@@ -22,15 +22,68 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// TxnRef identifies a transaction independently of shard placement.
+type RollbackMode int32
+
+const (
+	RollbackMode_ROLLBACK_MODE_UNSPECIFIED RollbackMode = 0
+	RollbackMode_ROLLBACK_MODE_COORDINATOR RollbackMode = 1
+	RollbackMode_ROLLBACK_MODE_IF_EXPIRED  RollbackMode = 2
+)
+
+// Enum value maps for RollbackMode.
+var (
+	RollbackMode_name = map[int32]string{
+		0: "ROLLBACK_MODE_UNSPECIFIED",
+		1: "ROLLBACK_MODE_COORDINATOR",
+		2: "ROLLBACK_MODE_IF_EXPIRED",
+	}
+	RollbackMode_value = map[string]int32{
+		"ROLLBACK_MODE_UNSPECIFIED": 0,
+		"ROLLBACK_MODE_COORDINATOR": 1,
+		"ROLLBACK_MODE_IF_EXPIRED":  2,
+	}
+)
+
+func (x RollbackMode) Enum() *RollbackMode {
+	p := new(RollbackMode)
+	*p = x
+	return p
+}
+
+func (x RollbackMode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (RollbackMode) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_transaction_proto_enumTypes[0].Descriptor()
+}
+
+func (RollbackMode) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_transaction_proto_enumTypes[0]
+}
+
+func (x RollbackMode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use RollbackMode.Descriptor instead.
+func (RollbackMode) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{0}
+}
+
+// TxnRef identifies a transaction independently of shard placement. All fields
+// are required. The start timestamp is nonzero and belongs to this incarnation.
 type TxnRef struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	StartTs            uint64                 `protobuf:"varint,1,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
-	PrimaryKey         []byte                 `protobuf:"bytes,2,opt,name=primary_key,json=primaryKey,proto3" json:"primary_key,omitempty"`
-	ClusterIncarnation []byte                 `protobuf:"bytes,3,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// All primary, check, mutation, participant and resolution keys are logical
+	// keys scoped to this nonzero Keyspace ID.
+	KeyspaceId         uint32 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	StartTs            uint64 `protobuf:"varint,2,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
+	PrimaryKey         []byte `protobuf:"bytes,3,opt,name=primary_key,json=primaryKey,proto3" json:"primary_key,omitempty"`
+	ClusterIncarnation []byte `protobuf:"bytes,4,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
 	// Stable Gateway identity. The primary verifies it against mTLS when the
 	// coordinator prepares the primary or requests an explicit decision.
-	CoordinatorId string `protobuf:"bytes,4,opt,name=coordinator_id,json=coordinatorId,proto3" json:"coordinator_id,omitempty"`
+	CoordinatorId string `protobuf:"bytes,5,opt,name=coordinator_id,json=coordinatorId,proto3" json:"coordinator_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -63,6 +116,13 @@ func (x *TxnRef) ProtoReflect() protoreflect.Message {
 // Deprecated: Use TxnRef.ProtoReflect.Descriptor instead.
 func (*TxnRef) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *TxnRef) GetKeyspaceId() uint32 {
+	if x != nil {
+		return x.KeyspaceId
+	}
+	return 0
 }
 
 func (x *TxnRef) GetStartTs() uint64 {
@@ -488,9 +548,9 @@ func (x *CommitPrimary) GetCommitTs() uint64 {
 
 type RollbackPrimary struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Recovery may abort only when the primary owner has checked expiry and
-	// fenced delayed writes with a durable rollback decision.
-	OnlyIfExpired bool `protobuf:"varint,1,opt,name=only_if_expired,json=onlyIfExpired,proto3" json:"only_if_expired,omitempty"`
+	// Required. The primary verifies coordinator identity or lease expiry
+	// according to the requested mode before recording a rollback.
+	Mode          RollbackMode `protobuf:"varint,1,opt,name=mode,proto3,enum=hitch.cluster.v1.RollbackMode" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -525,11 +585,11 @@ func (*RollbackPrimary) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{8}
 }
 
-func (x *RollbackPrimary) GetOnlyIfExpired() bool {
+func (x *RollbackPrimary) GetMode() RollbackMode {
 	if x != nil {
-		return x.OnlyIfExpired
+		return x.Mode
 	}
-	return false
+	return RollbackMode_ROLLBACK_MODE_UNSPECIFIED
 }
 
 type FinishPrimaryRequest struct {
@@ -779,7 +839,8 @@ type PrimaryStatus struct {
 	//	*PrimaryStatus_RolledBack
 	//	*PrimaryStatus_Unknown
 	State isPrimaryStatus_State `protobuf_oneof:"state"`
-	// Present for a completed one-phase Apply that produced a public result.
+	// A completed one-phase Apply stores applied for a commit or
+	// condition_failed for a failed check.
 	OnePhaseResult *v1.ApplyResponse `protobuf:"bytes,5,opt,name=one_phase_result,json=onePhaseResult,proto3" json:"one_phase_result,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -1149,13 +1210,15 @@ var File_hitch_cluster_v1_transaction_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\n" +
-	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\x9c\x01\n" +
-	"\x06TxnRef\x12\x19\n" +
-	"\bstart_ts\x18\x01 \x01(\x04R\astartTs\x12\x1f\n" +
-	"\vprimary_key\x18\x02 \x01(\fR\n" +
+	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\xbd\x01\n" +
+	"\x06TxnRef\x12\x1f\n" +
+	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
+	"keyspaceId\x12\x19\n" +
+	"\bstart_ts\x18\x02 \x01(\x04R\astartTs\x12\x1f\n" +
+	"\vprimary_key\x18\x03 \x01(\fR\n" +
 	"primaryKey\x12/\n" +
-	"\x13cluster_incarnation\x18\x03 \x01(\fR\x12clusterIncarnation\x12%\n" +
-	"\x0ecoordinator_id\x18\x04 \x01(\tR\rcoordinatorId\"]\n" +
+	"\x13cluster_incarnation\x18\x04 \x01(\fR\x12clusterIncarnation\x12%\n" +
+	"\x0ecoordinator_id\x18\x05 \x01(\tR\rcoordinatorId\"]\n" +
 	"\fIndexedCheck\x12#\n" +
 	"\rrequest_index\x18\x01 \x01(\rR\frequestIndex\x12(\n" +
 	"\x05check\x18\x02 \x01(\v2\x12.hitch.kv.v1.CheckR\x05check\"z\n" +
@@ -1176,9 +1239,9 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\bPrepared\x12\"\n" +
 	"\rmin_commit_ts\x18\x01 \x01(\x04R\vminCommitTs\",\n" +
 	"\rCommitPrimary\x12\x1b\n" +
-	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"9\n" +
-	"\x0fRollbackPrimary\x12&\n" +
-	"\x0fonly_if_expired\x18\x01 \x01(\bR\ronlyIfExpired\"\x91\x02\n" +
+	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"E\n" +
+	"\x0fRollbackPrimary\x122\n" +
+	"\x04mode\x18\x01 \x01(\x0e2\x1e.hitch.cluster.v1.RollbackModeR\x04mode\"\x91\x02\n" +
 	"\x14FinishPrimaryRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12:\n" +
 	"\vtransaction\x18\x02 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x129\n" +
@@ -1211,7 +1274,11 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12:\n" +
 	"\vtransaction\x18\x02 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x12\x12\n" +
 	"\x04keys\x18\x03 \x03(\fR\x04keys\"\x16\n" +
-	"\x14ResolveLocksResponse2\x93\x03\n" +
+	"\x14ResolveLocksResponse*j\n" +
+	"\fRollbackMode\x12\x1d\n" +
+	"\x19ROLLBACK_MODE_UNSPECIFIED\x10\x00\x12\x1d\n" +
+	"\x19ROLLBACK_MODE_COORDINATOR\x10\x01\x12\x1c\n" +
+	"\x18ROLLBACK_MODE_IF_EXPIRED\x10\x022\x93\x03\n" +
 	"\x12TransactionService\x12Q\n" +
 	"\bPrewrite\x12!.hitch.cluster.v1.PrewriteRequest\x1a\".hitch.cluster.v1.PrewriteResponse\x12`\n" +
 	"\rFinishPrimary\x12&.hitch.cluster.v1.FinishPrimaryRequest\x1a'.hitch.cluster.v1.FinishPrimaryResponse\x12i\n" +
@@ -1230,72 +1297,75 @@ func file_hitch_cluster_v1_transaction_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_transaction_proto_rawDescData
 }
 
+var file_hitch_cluster_v1_transaction_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
 var file_hitch_cluster_v1_transaction_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_hitch_cluster_v1_transaction_proto_goTypes = []any{
-	(*TxnRef)(nil),                   // 0: hitch.cluster.v1.TxnRef
-	(*IndexedCheck)(nil),             // 1: hitch.cluster.v1.IndexedCheck
-	(*TxnWriteSet)(nil),              // 2: hitch.cluster.v1.TxnWriteSet
-	(*PrimaryPrewrite)(nil),          // 3: hitch.cluster.v1.PrimaryPrewrite
-	(*PrewriteRequest)(nil),          // 4: hitch.cluster.v1.PrewriteRequest
-	(*PrewriteResponse)(nil),         // 5: hitch.cluster.v1.PrewriteResponse
-	(*Prepared)(nil),                 // 6: hitch.cluster.v1.Prepared
-	(*CommitPrimary)(nil),            // 7: hitch.cluster.v1.CommitPrimary
-	(*RollbackPrimary)(nil),          // 8: hitch.cluster.v1.RollbackPrimary
-	(*FinishPrimaryRequest)(nil),     // 9: hitch.cluster.v1.FinishPrimaryRequest
-	(*FinishPrimaryResponse)(nil),    // 10: hitch.cluster.v1.FinishPrimaryResponse
-	(*GetPrimaryStatusRequest)(nil),  // 11: hitch.cluster.v1.GetPrimaryStatusRequest
-	(*GetPrimaryStatusResponse)(nil), // 12: hitch.cluster.v1.GetPrimaryStatusResponse
-	(*PrimaryStatus)(nil),            // 13: hitch.cluster.v1.PrimaryStatus
-	(*Pending)(nil),                  // 14: hitch.cluster.v1.Pending
-	(*Committed)(nil),                // 15: hitch.cluster.v1.Committed
-	(*RolledBack)(nil),               // 16: hitch.cluster.v1.RolledBack
-	(*Unknown)(nil),                  // 17: hitch.cluster.v1.Unknown
-	(*ResolveLocksRequest)(nil),      // 18: hitch.cluster.v1.ResolveLocksRequest
-	(*ResolveLocksResponse)(nil),     // 19: hitch.cluster.v1.ResolveLocksResponse
-	(*v1.Check)(nil),                 // 20: hitch.kv.v1.Check
-	(*v1.Mutation)(nil),              // 21: hitch.kv.v1.Mutation
-	(*ShardTarget)(nil),              // 22: hitch.cluster.v1.ShardTarget
-	(*v1.ConditionFailed)(nil),       // 23: hitch.kv.v1.ConditionFailed
-	(*v1.ApplyResponse)(nil),         // 24: hitch.kv.v1.ApplyResponse
+	(RollbackMode)(0),                // 0: hitch.cluster.v1.RollbackMode
+	(*TxnRef)(nil),                   // 1: hitch.cluster.v1.TxnRef
+	(*IndexedCheck)(nil),             // 2: hitch.cluster.v1.IndexedCheck
+	(*TxnWriteSet)(nil),              // 3: hitch.cluster.v1.TxnWriteSet
+	(*PrimaryPrewrite)(nil),          // 4: hitch.cluster.v1.PrimaryPrewrite
+	(*PrewriteRequest)(nil),          // 5: hitch.cluster.v1.PrewriteRequest
+	(*PrewriteResponse)(nil),         // 6: hitch.cluster.v1.PrewriteResponse
+	(*Prepared)(nil),                 // 7: hitch.cluster.v1.Prepared
+	(*CommitPrimary)(nil),            // 8: hitch.cluster.v1.CommitPrimary
+	(*RollbackPrimary)(nil),          // 9: hitch.cluster.v1.RollbackPrimary
+	(*FinishPrimaryRequest)(nil),     // 10: hitch.cluster.v1.FinishPrimaryRequest
+	(*FinishPrimaryResponse)(nil),    // 11: hitch.cluster.v1.FinishPrimaryResponse
+	(*GetPrimaryStatusRequest)(nil),  // 12: hitch.cluster.v1.GetPrimaryStatusRequest
+	(*GetPrimaryStatusResponse)(nil), // 13: hitch.cluster.v1.GetPrimaryStatusResponse
+	(*PrimaryStatus)(nil),            // 14: hitch.cluster.v1.PrimaryStatus
+	(*Pending)(nil),                  // 15: hitch.cluster.v1.Pending
+	(*Committed)(nil),                // 16: hitch.cluster.v1.Committed
+	(*RolledBack)(nil),               // 17: hitch.cluster.v1.RolledBack
+	(*Unknown)(nil),                  // 18: hitch.cluster.v1.Unknown
+	(*ResolveLocksRequest)(nil),      // 19: hitch.cluster.v1.ResolveLocksRequest
+	(*ResolveLocksResponse)(nil),     // 20: hitch.cluster.v1.ResolveLocksResponse
+	(*v1.Check)(nil),                 // 21: hitch.kv.v1.Check
+	(*v1.Mutation)(nil),              // 22: hitch.kv.v1.Mutation
+	(*ShardTarget)(nil),              // 23: hitch.cluster.v1.ShardTarget
+	(*v1.ConditionFailed)(nil),       // 24: hitch.kv.v1.ConditionFailed
+	(*v1.ApplyResponse)(nil),         // 25: hitch.kv.v1.ApplyResponse
 }
 var file_hitch_cluster_v1_transaction_proto_depIdxs = []int32{
-	20, // 0: hitch.cluster.v1.IndexedCheck.check:type_name -> hitch.kv.v1.Check
-	1,  // 1: hitch.cluster.v1.TxnWriteSet.checks:type_name -> hitch.cluster.v1.IndexedCheck
-	21, // 2: hitch.cluster.v1.TxnWriteSet.mutations:type_name -> hitch.kv.v1.Mutation
-	22, // 3: hitch.cluster.v1.PrewriteRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 4: hitch.cluster.v1.PrewriteRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	2,  // 5: hitch.cluster.v1.PrewriteRequest.write_set:type_name -> hitch.cluster.v1.TxnWriteSet
-	3,  // 6: hitch.cluster.v1.PrewriteRequest.primary:type_name -> hitch.cluster.v1.PrimaryPrewrite
-	6,  // 7: hitch.cluster.v1.PrewriteResponse.prepared:type_name -> hitch.cluster.v1.Prepared
-	23, // 8: hitch.cluster.v1.PrewriteResponse.condition_failed:type_name -> hitch.kv.v1.ConditionFailed
-	22, // 9: hitch.cluster.v1.FinishPrimaryRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 10: hitch.cluster.v1.FinishPrimaryRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	7,  // 11: hitch.cluster.v1.FinishPrimaryRequest.commit:type_name -> hitch.cluster.v1.CommitPrimary
-	8,  // 12: hitch.cluster.v1.FinishPrimaryRequest.rollback:type_name -> hitch.cluster.v1.RollbackPrimary
-	13, // 13: hitch.cluster.v1.FinishPrimaryResponse.status:type_name -> hitch.cluster.v1.PrimaryStatus
-	22, // 14: hitch.cluster.v1.GetPrimaryStatusRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 15: hitch.cluster.v1.GetPrimaryStatusRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	13, // 16: hitch.cluster.v1.GetPrimaryStatusResponse.status:type_name -> hitch.cluster.v1.PrimaryStatus
-	14, // 17: hitch.cluster.v1.PrimaryStatus.pending:type_name -> hitch.cluster.v1.Pending
-	15, // 18: hitch.cluster.v1.PrimaryStatus.committed:type_name -> hitch.cluster.v1.Committed
-	16, // 19: hitch.cluster.v1.PrimaryStatus.rolled_back:type_name -> hitch.cluster.v1.RolledBack
-	17, // 20: hitch.cluster.v1.PrimaryStatus.unknown:type_name -> hitch.cluster.v1.Unknown
-	24, // 21: hitch.cluster.v1.PrimaryStatus.one_phase_result:type_name -> hitch.kv.v1.ApplyResponse
-	22, // 22: hitch.cluster.v1.ResolveLocksRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 23: hitch.cluster.v1.ResolveLocksRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	4,  // 24: hitch.cluster.v1.TransactionService.Prewrite:input_type -> hitch.cluster.v1.PrewriteRequest
-	9,  // 25: hitch.cluster.v1.TransactionService.FinishPrimary:input_type -> hitch.cluster.v1.FinishPrimaryRequest
-	11, // 26: hitch.cluster.v1.TransactionService.GetPrimaryStatus:input_type -> hitch.cluster.v1.GetPrimaryStatusRequest
-	18, // 27: hitch.cluster.v1.TransactionService.ResolveLocks:input_type -> hitch.cluster.v1.ResolveLocksRequest
-	5,  // 28: hitch.cluster.v1.TransactionService.Prewrite:output_type -> hitch.cluster.v1.PrewriteResponse
-	10, // 29: hitch.cluster.v1.TransactionService.FinishPrimary:output_type -> hitch.cluster.v1.FinishPrimaryResponse
-	12, // 30: hitch.cluster.v1.TransactionService.GetPrimaryStatus:output_type -> hitch.cluster.v1.GetPrimaryStatusResponse
-	19, // 31: hitch.cluster.v1.TransactionService.ResolveLocks:output_type -> hitch.cluster.v1.ResolveLocksResponse
-	28, // [28:32] is the sub-list for method output_type
-	24, // [24:28] is the sub-list for method input_type
-	24, // [24:24] is the sub-list for extension type_name
-	24, // [24:24] is the sub-list for extension extendee
-	0,  // [0:24] is the sub-list for field type_name
+	21, // 0: hitch.cluster.v1.IndexedCheck.check:type_name -> hitch.kv.v1.Check
+	2,  // 1: hitch.cluster.v1.TxnWriteSet.checks:type_name -> hitch.cluster.v1.IndexedCheck
+	22, // 2: hitch.cluster.v1.TxnWriteSet.mutations:type_name -> hitch.kv.v1.Mutation
+	23, // 3: hitch.cluster.v1.PrewriteRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	1,  // 4: hitch.cluster.v1.PrewriteRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	3,  // 5: hitch.cluster.v1.PrewriteRequest.write_set:type_name -> hitch.cluster.v1.TxnWriteSet
+	4,  // 6: hitch.cluster.v1.PrewriteRequest.primary:type_name -> hitch.cluster.v1.PrimaryPrewrite
+	7,  // 7: hitch.cluster.v1.PrewriteResponse.prepared:type_name -> hitch.cluster.v1.Prepared
+	24, // 8: hitch.cluster.v1.PrewriteResponse.condition_failed:type_name -> hitch.kv.v1.ConditionFailed
+	0,  // 9: hitch.cluster.v1.RollbackPrimary.mode:type_name -> hitch.cluster.v1.RollbackMode
+	23, // 10: hitch.cluster.v1.FinishPrimaryRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	1,  // 11: hitch.cluster.v1.FinishPrimaryRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	8,  // 12: hitch.cluster.v1.FinishPrimaryRequest.commit:type_name -> hitch.cluster.v1.CommitPrimary
+	9,  // 13: hitch.cluster.v1.FinishPrimaryRequest.rollback:type_name -> hitch.cluster.v1.RollbackPrimary
+	14, // 14: hitch.cluster.v1.FinishPrimaryResponse.status:type_name -> hitch.cluster.v1.PrimaryStatus
+	23, // 15: hitch.cluster.v1.GetPrimaryStatusRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	1,  // 16: hitch.cluster.v1.GetPrimaryStatusRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	14, // 17: hitch.cluster.v1.GetPrimaryStatusResponse.status:type_name -> hitch.cluster.v1.PrimaryStatus
+	15, // 18: hitch.cluster.v1.PrimaryStatus.pending:type_name -> hitch.cluster.v1.Pending
+	16, // 19: hitch.cluster.v1.PrimaryStatus.committed:type_name -> hitch.cluster.v1.Committed
+	17, // 20: hitch.cluster.v1.PrimaryStatus.rolled_back:type_name -> hitch.cluster.v1.RolledBack
+	18, // 21: hitch.cluster.v1.PrimaryStatus.unknown:type_name -> hitch.cluster.v1.Unknown
+	25, // 22: hitch.cluster.v1.PrimaryStatus.one_phase_result:type_name -> hitch.kv.v1.ApplyResponse
+	23, // 23: hitch.cluster.v1.ResolveLocksRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	1,  // 24: hitch.cluster.v1.ResolveLocksRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	5,  // 25: hitch.cluster.v1.TransactionService.Prewrite:input_type -> hitch.cluster.v1.PrewriteRequest
+	10, // 26: hitch.cluster.v1.TransactionService.FinishPrimary:input_type -> hitch.cluster.v1.FinishPrimaryRequest
+	12, // 27: hitch.cluster.v1.TransactionService.GetPrimaryStatus:input_type -> hitch.cluster.v1.GetPrimaryStatusRequest
+	19, // 28: hitch.cluster.v1.TransactionService.ResolveLocks:input_type -> hitch.cluster.v1.ResolveLocksRequest
+	6,  // 29: hitch.cluster.v1.TransactionService.Prewrite:output_type -> hitch.cluster.v1.PrewriteResponse
+	11, // 30: hitch.cluster.v1.TransactionService.FinishPrimary:output_type -> hitch.cluster.v1.FinishPrimaryResponse
+	13, // 31: hitch.cluster.v1.TransactionService.GetPrimaryStatus:output_type -> hitch.cluster.v1.GetPrimaryStatusResponse
+	20, // 32: hitch.cluster.v1.TransactionService.ResolveLocks:output_type -> hitch.cluster.v1.ResolveLocksResponse
+	29, // [29:33] is the sub-list for method output_type
+	25, // [25:29] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_transaction_proto_init() }
@@ -1323,13 +1393,14 @@ func file_hitch_cluster_v1_transaction_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_transaction_proto_rawDesc), len(file_hitch_cluster_v1_transaction_proto_rawDesc)),
-			NumEnums:      0,
+			NumEnums:      1,
 			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_hitch_cluster_v1_transaction_proto_goTypes,
 		DependencyIndexes: file_hitch_cluster_v1_transaction_proto_depIdxs,
+		EnumInfos:         file_hitch_cluster_v1_transaction_proto_enumTypes,
 		MessageInfos:      file_hitch_cluster_v1_transaction_proto_msgTypes,
 	}.Build()
 	File_hitch_cluster_v1_transaction_proto = out.File
