@@ -12,10 +12,10 @@ reject command-line arguments. The Go configuration applies the defaults below.
 | `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list on every Store. |
 | `HITCH_STORE_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. |
 | `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` for one of the initial three catalog voters. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
-| `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte cluster incarnation encoded as 32 hexadecimal digits. Use the same value across the initial voters. |
+| `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte incarnation input encoded as 32 hexadecimal digits. Use the same input across initial voters. Placement advertises the effective incarnation derived from this input and the shared layout. |
 | `HITCH_STORE_SPLITS` | `0000000180` at bootstrap | Comma-separated hexadecimal physical key boundaries in increasing order. A boundary begins with the four-byte Keyspace ID. |
 | `HITCH_STORE_BACKUP_CUT_ID` | Unset | Shared maintenance cut identifier. Use 1 to 128 ASCII letters, digits, dots, dashes or underscores. Fences Gateway work and new topology requests. |
-| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
+| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
 | `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
@@ -23,6 +23,11 @@ reject command-line arguments. The Go configuration applies the defaults below.
 Provision a Store certificate for both server and client TLS authentication.
 Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
 the form `hitch://store/1`, with its own Store ID.
+
+Keep the seed IDs, origins, incarnation input, split boundaries, and local Store
+ID consistent with the original bootstrap when restarting a seed Store. Seed
+entry order can vary. Use placement to obtain the effective incarnation for
+operator requests and peer diagnostics.
 
 An additional Store uses an ID outside the initial seed list and starts with
 an empty data directory. Omit `HITCH_CLUSTER_INCARNATION` and

@@ -29,6 +29,19 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" down
 
 The final command removes the selected project's containers and network and preserves its data volumes.
 
+## Bootstrap layout
+
+Create a fresh fixture and build both images. The test starts one Store with a
+different initial split and verifies that it cannot participate in the matching
+quorum. It then changes the rejected Store's startup inputs and verifies that
+the Store refuses to open its existing directory.
+
+```sh
+HITCH_COMPOSE_BOOTSTRAP_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
+  go -C store test -count=1 -v -run TestBootstrapLayoutMismatch ./integration
+sh deploy/compose/hitch-compose.sh "$fixture_env" down
+```
+
 ## Gateway and SDK
 
 Start one Gateway for the basic SDK suite. Select both Gateways to exercise client failover.

@@ -1,0 +1,194 @@
+package node
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/anaregdesign/hitch/store/internal/config"
+)
+
+func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
+	base := testBootstrapConfig(t, nil)
+	reordered := testBootstrapConfig(t, map[string]string{
+		"HITCH_STORE_ID": "2", "HITCH_STORE_SEEDS": "3=https://c:8443/,2=https://B:443/,1=https://A",
+	})
+	expected := bootstrapDigest(base.Incarnation, base.Seeds, base.InitialSplits, nil)
+	if got := bootstrapDigest(reordered.Incarnation, reordered.Seeds, reordered.InitialSplits, nil); got != expected {
+		t.Fatalf("equivalent seed plans or another local ID changed the bootstrap digest: %x vs %x", got, expected)
+	}
+	for _, change := range []map[string]string{
+		{"HITCH_CLUSTER_INCARNATION": "112233445566778899aabbccddeeff00"},
+		{"HITCH_STORE_SEEDS": "1=https://a,2=https://b,4=https://c:8443"},
+		{"HITCH_STORE_SEEDS": "1=https://a,2=https://b,3=https://c:8444"},
+		{"HITCH_STORE_SPLITS": "0000000140"},
+	} {
+		other := testBootstrapConfig(t, change)
+		if got := bootstrapDigest(other.Incarnation, other.Seeds, other.InitialSplits, nil); got == expected {
+			t.Fatalf("changed input %v produced the same bootstrap digest", change)
+		}
+	}
+	firstCut := sha256.Sum256([]byte("first verified backup"))
+	secondCut := sha256.Sum256([]byte("second verified backup"))
+	first := bootstrapDigest(base.Incarnation, base.Seeds, base.InitialSplits, firstCut[:])
+	second := bootstrapDigest(base.Incarnation, base.Seeds, base.InitialSplits, secondCut[:])
+	if first == expected || second == expected || first == second {
+		t.Fatal("ordinary bootstrap and different backups share a digest")
+	}
+}
+
+func TestBootstrapLayoutPrecedesMutableStoreStartup(t *testing.T) {
+	cfg := testBootstrapConfig(t, nil)
+	first := cfg
+	if _, err := prepareBootstrap(&first); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(cfg.DataDir, bootstrapLayoutName)
+	marker := mustReadBootstrapFile(t, markerPath)
+	sealPath := filepath.Join(cfg.DataDir, "BACKUP-CUT.json")
+	const seal = "unmodified backup seal"
+	if err := os.WriteFile(sealPath, []byte(seal), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mismatch := cfg
+	mismatch.InitialSplits = [][]byte{{0, 0, 0, 1, 0x40}}
+	otherStore := cfg
+	otherStore.StoreID = 2
+	joining := cfg
+	joining.Bootstrap = false
+	for _, changed := range []config.Config{mismatch, otherStore, joining} {
+		if _, err := OpenContext(t.Context(), changed, nil); !errors.Is(err, errBootstrapLayout) {
+			t.Fatalf("wanted a bootstrap layout rejection before opening storage, got %v", err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "assignments")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("bootstrap mismatch touched Tarp assignments: %v", err)
+	}
+	if got := mustReadBootstrapFile(t, sealPath); string(got) != seal {
+		t.Fatalf("bootstrap mismatch changed the prior backup seal: %q", got)
+	}
+	if _, err := prepareBootstrap(&cfg); err != nil || !bytes.Equal(cfg.Incarnation, first.Incarnation) {
+		t.Fatalf("same-plan partial startup did not resume: %x, %v", cfg.Incarnation, err)
+	}
+	if got := mustReadBootstrapFile(t, markerPath); !bytes.Equal(got, marker) {
+		t.Fatal("reopening replaced the existing bootstrap marker")
+	}
+}
+
+func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
+	cfg := testBootstrapConfig(t, nil)
+	for _, name := range []string{initializedName, "BACKUP-CUT.json"} {
+		if err := os.WriteFile(filepath.Join(cfg.DataDir, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := OpenContext(t.Context(), cfg, nil); err == nil || !strings.Contains(err.Error(), "requires a v0.1 backup and restore") {
+		t.Fatalf("existing bootstrap data was not explicitly rejected: %v", err)
+	}
+	for _, name := range []string{bootstrapLayoutName, "assignments"} {
+		if _, err := os.Stat(filepath.Join(cfg.DataDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy directory received new %s state: %v", name, err)
+		}
+	}
+	if got := mustReadBootstrapFile(t, filepath.Join(cfg.DataDir, "BACKUP-CUT.json")); string(got) != "BACKUP-CUT.json" {
+		t.Fatal("legacy backup seal changed")
+	}
+}
+
+func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
+	first := testBootstrapConfig(t, nil)
+	second := first
+	second.InitialSplits = [][]byte{{0, 0, 0, 1, 0x40}}
+	type result struct {
+		incarnation []byte
+		err         error
+	}
+	begin := make(chan struct{})
+	results := make(chan result, 2)
+	for _, cfg := range []config.Config{first, second} {
+		go func() {
+			<-begin
+			_, err := prepareBootstrap(&cfg)
+			results <- result{incarnation: cfg.Incarnation, err: err}
+		}()
+	}
+	close(begin)
+	winner, loser := <-results, <-results
+	if winner.err != nil {
+		winner, loser = loser, winner
+	}
+	if winner.err != nil || !errors.Is(loser.err, errBootstrapLayout) {
+		t.Fatalf("fenced bootstrap publishers returned %v and %v", winner.err, loser.err)
+	}
+	saved, err := readBootstrapLayout(filepath.Join(first.DataDir, bootstrapLayoutName))
+	if err != nil || saved == nil || !bytes.Equal(saved.Digest[:16], winner.incarnation) {
+		t.Fatalf("bootstrap marker does not match the winning publisher: %+v, %v", saved, err)
+	}
+}
+
+func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) {
+	cfg := testBootstrapConfig(t, nil)
+	restored := &restoreLayout{
+		Digest: sha256.Sum256([]byte("verified v0.1 backup")),
+		Splits: [][]byte{{0, 0, 0, 1, 0x51}, {0, 0, 0, 2}},
+	}
+	digest := bootstrapDigest(cfg.Incarnation, cfg.Seeds, restored.Splits, restored.Digest[:])
+	if _, err := pinBootstrapLayout(filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
+		Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareBootstrap(&cfg); err == nil || !strings.Contains(err.Error(), "unfinished restore") {
+		t.Fatalf("incomplete restore reopened without its backup: %v", err)
+	}
+	if err := markInitialized(filepath.Join(cfg.DataDir, initializedName)); err != nil {
+		t.Fatal(err)
+	}
+	explicit := cfg
+	explicit.InitialSplitsExplicit = true
+	if _, err := prepareBootstrap(&explicit); !errors.Is(err, errBootstrapLayout) {
+		t.Fatalf("explicit startup splits could override a restored layout: %v", err)
+	}
+	if verified, err := prepareBootstrap(&cfg); err != nil || verified != nil || !bytes.Equal(cfg.Incarnation, digest[:16]) ||
+		len(cfg.InitialSplits) != 2 || !bytes.Equal(cfg.InitialSplits[0], restored.Splits[0]) {
+		t.Fatalf("reopen did not recover the pinned restored plan: %+v, %v", cfg, err)
+	}
+}
+
+func testBootstrapConfig(t *testing.T, overrides map[string]string) config.Config {
+	t.Helper()
+	values := map[string]string{
+		"HITCH_STORE_BOOTSTRAP":     "true",
+		"HITCH_STORE_ID":            "1",
+		"HITCH_STORE_DATA_DIR":      t.TempDir(),
+		"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
+		"HITCH_STORE_SEEDS":         "1=https://a,2=https://b,3=https://c:8443",
+		"HITCH_TLS_CERT_FILE":       "/cert.pem",
+		"HITCH_TLS_KEY_FILE":        "/key.pem",
+		"HITCH_TLS_CA_FILE":         "/ca.pem",
+	}
+	for key, value := range overrides {
+		values[key] = value
+	}
+	cfg, err := config.Parse(nil, func(name string) (string, bool) {
+		value, ok := values[name]
+		return value, ok
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func mustReadBootstrapFile(t *testing.T, path string) []byte {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}

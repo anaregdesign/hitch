@@ -126,9 +126,10 @@ attempt for comparison with foreground latency and apply lag.
    restored Gateways and discard old revisions, read views and cursors.
 
 The restored cluster derives the incarnation advertised in placement and used
-by peers from the configured incarnation input and the verified manifest. This
-fences a seed that starts with a different cut or with ordinary empty bootstrap
-settings. Keep the configured input unchanged when restarting these Stores.
+by peers from the configured incarnation input, the verified manifest, and the
+shared bootstrap layout. This fences a seed that starts with a different cut,
+seed origin, or ordinary bootstrap settings. Preserve the configured input and
+seed origins when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
 identifies the timestamp and per-group positions covered by the backup. Its
@@ -141,3 +142,12 @@ cluster. For a restored cluster, the restore variable can be removed after the
 initialization of all new Stores is complete.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
+
+### Move a v0.1.0 cluster to layout-bound bootstrap
+
+Use the original v0.1.0 Store binary to capture and verify a quiesced cut. Restore
+it with the new binaries into fresh directories and choose a fresh incarnation
+input. Keep the original directories available until the restored cluster has
+passed read and write verification. The new Store refuses to open an initialized
+bootstrap directory without its layout marker. Keep all seed binaries on the
+same startup format through bootstrap and restore.

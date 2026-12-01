@@ -121,7 +121,7 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
-	restore, err := prepareRestore(&cfg)
+	restore, err := prepareBootstrap(&cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +210,7 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 			return err
 		}
 		for _, item := range items {
-			if name := item.Name(); name == "INITIALIZED" || name == "catalog" ||
+			if name := item.Name(); name == initializedName || name == "catalog" ||
 				strings.HasPrefix(name, "state-") || strings.HasPrefix(name, "raft-") {
 				return errors.New("an initialized Store cannot discover a new cluster identity")
 			}
@@ -250,7 +250,7 @@ func (n *Node) discoverIncarnation(ctx context.Context) ([]byte, error) {
 }
 
 func (n *Node) bootstrap() error {
-	markerPath := filepath.Join(n.cfg.DataDir, "INITIALIZED")
+	markerPath := filepath.Join(n.cfg.DataDir, initializedName)
 	_, markerErr := os.Stat(markerPath)
 	marked := markerErr == nil
 	if !marked && !errors.Is(markerErr, os.ErrNotExist) {
@@ -739,7 +739,11 @@ func decodeAssignment(data []byte) (*replicaAssignment, error) {
 }
 
 func stageFile(path string, payload []byte) error {
-	file, err := os.CreateTemp(filepath.Dir(path), "seed-stage-*")
+	return publishFile(path, payload, os.Rename)
+}
+
+func publishFile(path string, payload []byte, publish func(string, string) error) error {
+	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".pending-*")
 	if err != nil {
 		return err
 	}
@@ -750,7 +754,7 @@ func stageFile(path string, payload []byte) error {
 	if err := errors.Join(file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(file.Name(), path); err != nil {
+	if err := publish(file.Name(), path); err != nil {
 		return err
 	}
 	return syncDir(filepath.Dir(path))

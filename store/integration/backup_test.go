@@ -31,7 +31,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	output, err := composeBackup(ctx, sourceEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
+	output, err := composeCommand(ctx, sourceEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
 	if err != nil {
 		t.Fatalf("start backup source: %v\n%s", err, output)
 	}
@@ -72,7 +72,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	cutOptions := []string{"HITCH_COMPOSE_BACKUP_CUT_ID=integration-cut"}
 	cut := func(args ...string) string {
 		t.Helper()
-		output, err := composeBackup(ctx, sourceEnv, cutOptions, append([]string{"-f", "../../deploy/compose/backup.yaml"}, args...)...)
+		output, err := composeCommand(ctx, sourceEnv, cutOptions, append([]string{"-f", "../../deploy/compose/backup.yaml"}, args...)...)
 		if err != nil {
 			t.Fatalf("backup Compose %v: %v\n%s", args, err, output)
 		}
@@ -106,7 +106,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	cutoffAge := time.Since(lastAck)
 	limited := append([]string{}, cutOptions...)
 	limited = append(limited, "HITCH_COMPOSE_BACKUP_SOURCES=/sources/1")
-	output, err = composeBackup(ctx, sourceEnv, limited, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
+	output, err = composeCommand(ctx, sourceEnv, limited, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	if err == nil || !strings.Contains(output, "at least two stopped Store directories are required") {
 		t.Fatalf("capture with one Store = %v\n%s", err, output)
 	}
@@ -116,7 +116,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	if !found {
 		t.Fatal("backup did not report its logical digest")
 	}
-	output, err = composeBackup(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
+	output, err = composeCommand(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	if err == nil || !strings.Contains(output, "create fresh backup destination") {
 		t.Fatalf("recapture attempted to replace the completed backup: %v\n%s", err, output)
 	}
@@ -128,7 +128,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	restoreOpts := []string{"HITCH_COMPOSE_RESTORE_VOLUME=" + project + "_backup-data"}
 	verifyRejectedBackup(t, ctx, restoreEnv, project+"_backup-data")
 	started := time.Now()
-	output, err = composeBackup(ctx, restoreEnv, restoreOpts, "-f", "../../deploy/compose/restore.yaml", "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
+	output, err = composeCommand(ctx, restoreEnv, restoreOpts, "-f", "../../deploy/compose/restore.yaml", "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
 	if err != nil {
 		t.Fatalf("start restore: %v\n%s", err, output)
 	}
@@ -166,7 +166,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	}
 	t.Logf("last acknowledged write age at shutdown=%s; restore first read=%s; verified conditional write and peer fence=%s",
 		cutoffAge.Round(time.Millisecond), readReady.Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
-	if output, err := composeBackup(ctx, restoreEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3"); err != nil {
+	if output, err := composeCommand(ctx, restoreEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3"); err != nil {
 		t.Fatalf("restart restored Stores without the artifact mount: %v\n%s", err, output)
 	}
 	if record := awaitGateway(t, ctx, restored, key).GetRecord(); string(record.GetValue()) != "written after restore" {
@@ -190,24 +190,24 @@ func verifyRejectedBackup(t *testing.T, ctx context.Context, restoreEnv, origina
 		}
 		opts := []string{"HITCH_COMPOSE_RESTORE_VOLUME=" + invalid}
 		overlay := []string{"-f", "../../deploy/compose/restore.yaml"}
-		if output, err := composeBackup(ctx, restoreEnv, opts, append(overlay, "up", "-d", "--no-build", "store-1")...); err != nil {
+		if output, err := composeCommand(ctx, restoreEnv, opts, append(overlay, "up", "-d", "--no-build", "store-1")...); err != nil {
 			t.Fatalf("start Store against damaged cut: %v\n%s", err, output)
 		}
-		if _, err := composeBackup(ctx, restoreEnv, opts, append(overlay, "wait", "store-1")...); err == nil {
+		if _, err := composeCommand(ctx, restoreEnv, opts, append(overlay, "wait", "store-1")...); err == nil {
 			t.Fatal("Store exited successfully with a damaged cut")
 		}
-		logs, err := composeBackup(ctx, restoreEnv, opts, append(overlay, "logs", "store-1")...)
+		logs, err := composeCommand(ctx, restoreEnv, opts, append(overlay, "logs", "store-1")...)
 		if err != nil || !strings.Contains(logs, variant.detail) {
 			t.Fatalf("expected restore failure %q, got %v\n%s", variant.detail, err, logs)
 		}
-		if output, err := composeBackup(ctx, restoreEnv, opts, append(overlay, "down")...); err != nil {
+		if output, err := composeCommand(ctx, restoreEnv, opts, append(overlay, "down")...); err != nil {
 			t.Fatalf("remove rejected restore container: %v\n%s", err, output)
 		}
 		t.Logf("rejected damaged backup copy: %s", variant.detail)
 	}
 }
 
-func composeBackup(ctx context.Context, env string, options []string, args ...string) (string, error) {
+func composeCommand(ctx context.Context, env string, options []string, args ...string) (string, error) {
 	argv := append([]string{"../../deploy/compose/hitch-compose.sh", env}, args...)
 	command := exec.CommandContext(ctx, "sh", argv...)
 	command.Env = append(os.Environ(), options...)
