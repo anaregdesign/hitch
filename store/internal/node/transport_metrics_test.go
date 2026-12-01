@@ -31,31 +31,39 @@ func TestRaftPeerTransportMetrics(t *testing.T) {
 	_, handler := clusterv1connect.NewRaftTransportServiceHandler(transportMetricsService{})
 	server := httptest.NewServer(handler)
 	defer server.Close()
-	p := &peer{id: peerID, outbound: make(chan delivery, 1),
+	p := &peer{id: peerID, outbound: newRaftPeerQueue(maxInternal - 64),
 		raft: clusterv1connect.NewRaftTransportServiceClient(server.Client(), server.URL)}
 	instance := &Node{ctx: t.Context(), peers: map[uint64]*peer{peerID: p}, groups: map[uint64]*shard{
 		catalogID: {replicaID: 1, stores: map[uint64]uint64{peerID: peerID}},
 		dataID:    {replicaID: 1, stores: map[uint64]uint64{peerID: peerID}},
 	}}
 	message := []*raftpb.Message{{From: new(uint64(1)), To: new(uint64(peerID)), Type: raftpb.MsgHeartbeat.Enum()}}
-	drain := func() {
-		entry := <-p.outbound
-		instance.dequeue(p, entry)
-		instance.sendBatch(p, entry)
+	drain := func(role raftGroupRole) {
+		batch := make([]delivery, maxRaftBatch)
+		batch = batch[:p.outbound.take(t.Context(), role, batch)]
+		instance.raftTransport.observeQueue(role, batch)
+		instance.sendBatch(p, batch)
+		p.outbound.complete(batch)
 	}
 	instance.enqueue(catalogID, message)
-	instance.enqueue(dataID, message) // Only one message fits in this test channel.
-	drain()
-	p.queued = peerQueueBytes
-	instance.enqueue(catalogID, message)
-	p.queued = 0
 	instance.enqueue(dataID, message)
-	drain()
+	drain(raftCatalog)
+	drain(raftData)
+	oversized := []*raftpb.Message{{From: new(uint64(1)), To: new(uint64(peerID)), Type: raftpb.MsgApp.Enum(),
+		Entries: []*raftpb.Entry{{Data: make([]byte, maxInternal)}},
+	}}
+	instance.enqueue(catalogID, oversized)
+	for range peerDataGroupMessages {
+		if result := p.outbound.offer(delivery{group: dataID, size: 1}); result != peerOfferAccepted {
+			t.Fatalf("data setup offer result = %v", result)
+		}
+	}
+	instance.enqueue(dataID, message)
 
 	// The fixture has no real local group to report unreachable. The source
 	// IDs in this batch therefore differ from the assigned local replica.
 	instance.deliverBatch(p, &cluster.SendMessagesRequest{Messages: []*cluster.RaftMessage{
-		{ShardId: catalogID, SourceReplicaId: 3}, {ShardId: dataID, SourceReplicaId: 3},
+		{ShardId: dataID, SourceReplicaId: 3}, {ShardId: dataID, SourceReplicaId: 3},
 	}})
 	var metrics bytes.Buffer
 	instance.raftTransport.write(&metrics)
@@ -66,7 +74,9 @@ func TestRaftPeerTransportMetrics(t *testing.T) {
 		`hitch_store_raft_peer_queue_rejections_total{group="data",reason="message_limit"} 1`,
 		`hitch_store_raft_peer_send_duration_seconds_count{group="catalog",outcome="ok"} 1`,
 		`hitch_store_raft_peer_send_duration_seconds_count{group="data",outcome="ok"} 1`,
-		`hitch_store_raft_peer_send_duration_seconds_count{group="mixed",outcome="unavailable"} 1`,
+		`hitch_store_raft_peer_send_duration_seconds_count{group="data",outcome="unavailable"} 1`,
+		`hitch_store_raft_peer_messages_attempted_total{group="catalog"} 1`,
+		`hitch_store_raft_peer_messages_attempted_total{group="data"} 3`,
 	} {
 		if !strings.Contains(metrics.String(), expected+"\n") {
 			t.Errorf("missing metric %q", expected)
