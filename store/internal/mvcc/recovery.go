@@ -1,0 +1,139 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/tarp"
+)
+
+const (
+	workFamily     = byte('w')
+	resolvedFamily = byte('r')
+	maxRecovery    = 128
+)
+
+type RecoveryItem struct {
+	Transaction *cluster.TxnRef
+	Status      *cluster.PrimaryStatus
+	// Keys contains the logical secondary keys from the durable manifest.
+	Keys [][]byte
+}
+
+func workKey(txn *cluster.TxnRef) []byte {
+	return keyedTimestamp(workFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+}
+
+func resolutionKey(txn *cluster.TxnRef) []byte {
+	return keyedTimestamp(resolvedFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+}
+
+func workBound(address []byte, unbounded byte) []byte {
+	if address == nil {
+		return []byte{unbounded}
+	}
+	raw := orderedKey(workFamily, binary.BigEndian.Uint32(address), address[4:])
+	return raw[:len(raw)-2]
+}
+
+// RecoveryWork scans at most limit outstanding primary records inside the
+// currently applied range. A nonempty cursor continues strictly after the last
+// visited record. Callers resume from the beginning after the last page.
+func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]RecoveryItem, []byte, error) {
+	if limit < 1 || limit > maxRecovery || (after != nil && (len(after) > 2*MaxKeyBytes+15 || len(after) < 16 || after[0] != workFamily)) {
+		return nil, nil, ErrInvalid
+	}
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return nil, nil, tarp.ErrClosed
+	}
+	lower := workBound(m.bounds.GetStart(), workFamily)
+	upper := workBound(m.bounds.GetEnd(), workFamily+1)
+	snapshot, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer snapshot.Close()
+	if after != nil && bytes.Compare(after, lower) >= 0 {
+		lower = append(bytes.Clone(after), 0)
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return nil, nil, nil
+	}
+	var cursor []byte
+	items := make([]RecoveryItem, 0, limit)
+	for key, err := range snapshot.KeysRange(ctx, lower, upper) {
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(items) == limit {
+			return items, cursor, nil
+		}
+		primary := bytes.Clone(key)
+		primary[0] = primaryFamily
+		raw, err := snapshot.GetContext(ctx, primary)
+		if err != nil {
+			return nil, nil, err
+		}
+		record, err := decodePrimary(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		if record.mode != twoPhaseMode || !bytes.Equal(workKey(record.txn), key) || len(record.manifest.GetParticipantKeys()) == 0 {
+			return nil, nil, errCorrupt
+		}
+		item := RecoveryItem{Transaction: record.txn, Status: record.status}
+		for _, participant := range record.manifest.ParticipantKeys {
+			if !bytes.Equal(participant, record.txn.PrimaryKey) {
+				item.Keys = append(item.Keys, participant)
+			}
+		}
+		items = append(items, item)
+		cursor = bytes.Clone(key)
+	}
+	return items, nil, nil
+}
+
+func RecoveryCompleteCommand(target *cluster.ShardTarget, txn *cluster.TxnRef) ([]byte, error) {
+	if err := validateTxn(target, txn); err != nil {
+		return nil, err
+	}
+	return command(recoveryComplete, nil, &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn})
+}
+
+func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
+	request := new(cluster.GetPrimaryStatusRequest)
+	if err := unmarshalCommand(raw, request); err != nil {
+		return err
+	}
+	txn := request.Transaction
+	if err := validateTxn(request.Target, txn); err != nil {
+		return err
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		return err
+	}
+	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+		return err
+	}
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	record, err := loadPrimary(context.Background(), snapshot, txn)
+	if err != nil {
+		return err
+	}
+	if record == nil || record.mode != twoPhaseMode ||
+		(record.status.GetCommitted() == nil && record.status.GetRolledBack() == nil) {
+		return ErrTxnConflict
+	}
+	batch.Put(resolutionKey(txn), []byte{1})
+	batch.Delete(workKey(txn))
+	return nil
+}

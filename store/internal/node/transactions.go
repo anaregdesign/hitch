@@ -1,0 +1,281 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
+)
+
+const transactionRPCBudget = 3 * time.Second
+
+func (n *Node) storeCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, peerKey{}, identity.Store(n.cfg.StoreID))
+}
+
+func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+	if err := n.checkRecoveryRef(txn); err != nil {
+		return nil, err
+	}
+	return callTxnOwner(ctx, n, txn.KeyspaceId, txn.PrimaryKey,
+		func(ctx context.Context, target *cluster.ShardTarget, remote *peer) (*cluster.PrimaryStatus, error) {
+			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn})
+			var response *connect.Response[cluster.GetPrimaryStatusResponse]
+			var err error
+			if remote == nil {
+				response, err = n.GetPrimaryStatus(n.storeCaller(ctx), request)
+			} else {
+				response, err = remote.txn.GetPrimaryStatus(ctx, request)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if status := response.Msg.GetStatus(); status.GetState() != nil {
+				return status, nil
+			}
+			return nil, rpcError(connect.CodeDataLoss, "primary owner returned no transaction status")
+		})
+}
+
+func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
+	if _, err := permit(ctx, "store"); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
+	defer cancel()
+	current, err := n.routeTarget(req.Msg.GetTarget())
+	if err != nil {
+		return nil, err
+	}
+	txn := req.Msg.GetTransaction()
+	if err := n.checkRecoveryRef(txn); err != nil {
+		return nil, err
+	}
+	keys := req.Msg.GetKeys()
+	if len(keys) == 0 || len(keys) > mvcc.MaxOperations {
+		return nil, rpcError(connect.CodeInvalidArgument, "invalid resolution key count")
+	}
+	status, err := n.lookupPrimary(ctx, txn)
+	if err != nil {
+		return nil, err
+	}
+	if status.GetCommitted() == nil && status.GetRolledBack() == nil {
+		return nil, rpcError(connect.CodeUnavailable, "primary has no durable terminal decision")
+	}
+	command, err := mvcc.ResolveCommand(req.Msg, status)
+	if err != nil {
+		return nil, stateError(err, current)
+	}
+	result, err := current.group.Propose(ctx, command)
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	response, err := mvcc.DecodeResolve(result)
+	if err != nil {
+		return nil, stateError(err, current)
+	}
+	return connect.NewResponse(response), nil
+}
+
+func (n *Node) resolveSecondary(ctx context.Context, txn *cluster.TxnRef, key []byte) error {
+	_, err := callTxnOwner(ctx, n, txn.KeyspaceId, key,
+		func(ctx context.Context, target *cluster.ShardTarget, remote *peer) (struct{}, error) {
+			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: [][]byte{key}})
+			var err error
+			if remote == nil {
+				_, err = n.ResolveLocks(n.storeCaller(ctx), request)
+			} else {
+				_, err = remote.txn.ResolveLocks(ctx, request)
+			}
+			return struct{}{}, err
+		})
+	return err
+}
+
+func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
+	if txn.GetStartTs() == 0 || txn.GetKeyspaceId() == 0 || len(txn.GetPrimaryKey()) == 0 ||
+		len(txn.GetPrimaryKey()) > maxKey || len(txn.GetCoordinatorId()) == 0 || len(txn.GetCoordinatorId()) > 256 {
+		return rpcError(connect.CodeInvalidArgument, "invalid transaction reference")
+	}
+	if !bytes.Equal(txn.ClusterIncarnation, n.cfg.Incarnation) {
+		return rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
+	}
+	return nil
+}
+
+func callTxnOwner[T any](ctx context.Context, n *Node, keyspace uint32, key []byte,
+	invoke func(context.Context, *cluster.ShardTarget, *peer) (T, error),
+) (T, error) {
+	var result T
+	var failure error
+	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
+	defer cancel()
+	address := mvcc.Address(keyspace, key)
+	if keyspace == 0 || len(key) == 0 || !validAddress(address) {
+		return result, rpcError(connect.CodeInvalidArgument, "invalid transaction key")
+	}
+	const routeTries = 3
+	for attempt := 0; attempt < routeTries && ctx.Err() == nil; attempt++ {
+		route, err := n.lookupTxnRoute(ctx, address)
+		if err != nil {
+			failure = err
+			continue
+		}
+		for _, replica := range n.txnReplicas(route) {
+			if ctx.Err() != nil {
+				break
+			}
+			var remote *peer
+			if replica.Store.StoreId != n.cfg.StoreID {
+				remote = n.Peer(replica.Store.StoreId)
+				if remote == nil {
+					continue
+				}
+			}
+			hop, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+			result, err = invoke(hop, route.Target, remote)
+			cancel()
+			if err == nil {
+				return result, nil
+			}
+			switch connect.CodeOf(err) {
+			case connect.CodePermissionDenied, connect.CodeInvalidArgument, connect.CodeResourceExhausted,
+				connect.CodeDataLoss, connect.CodeAborted:
+				return result, err
+			}
+			failure = err
+		}
+		if attempt+1 < routeTries {
+			delay := time.NewTimer(15 * time.Millisecond)
+			select {
+			case <-delay.C:
+			case <-ctx.Done():
+				delay.Stop()
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return result, proposalError(ctx.Err())
+	}
+	if failure != nil {
+		return result, failure
+	}
+	return result, rpcError(connect.CodeUnavailable, "transaction shard leader is unavailable")
+}
+
+func (n *Node) lookupTxnRoute(ctx context.Context, address []byte) (*cluster.ShardRoute, error) {
+	request := &cluster.LookupShardRequest{PhysicalKey: address}
+	if current := n.Group(catalogID); current != nil && current.group.IsLeader() {
+		query, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		response, err := n.LookupShard(n.storeCaller(query), connect.NewRequest(request))
+		cancel()
+		if err == nil {
+			return n.acceptTxnRoute(address, response.Msg.GetRoute())
+		}
+	}
+	for _, current := range n.CatalogPeers() {
+		if ctx.Err() != nil {
+			break
+		}
+		query, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		response, err := current.catalog.LookupShard(query, connect.NewRequest(request))
+		cancel()
+		if err == nil {
+			return n.acceptTxnRoute(address, response.Msg.GetRoute())
+		}
+	}
+	return nil, rpcError(connect.CodeUnavailable, "catalog is unavailable for transaction recovery")
+}
+
+func (n *Node) acceptTxnRoute(address []byte, route *cluster.ShardRoute) (*cluster.ShardRoute, error) {
+	bounds := route.GetRange()
+	if route.GetTarget().GetShardId() <= catalogID || bounds == nil ||
+		(bounds.Start != nil && bytes.Compare(address, bounds.Start) < 0) ||
+		(bounds.End != nil && bytes.Compare(address, bounds.End) >= 0) {
+		return nil, rpcError(connect.CodeDataLoss, "catalog returned an invalid transaction route")
+	}
+	if err := n.UpdatePeers(route); err != nil {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	return route, nil
+}
+
+func (n *Node) txnReplicas(route *cluster.ShardRoute) []*cluster.ShardReplica {
+	preferred := route.LeaderReplicaId
+	if local := n.Group(route.GetTarget().GetShardId()); local != nil && local.group.Leader() != 0 {
+		preferred = local.group.Leader()
+	}
+	replicas := make([]*cluster.ShardReplica, 0, len(route.Replicas))
+	for _, replica := range route.Replicas {
+		if replica.ReplicaId == preferred && !replica.Learner {
+			replicas = append(replicas, replica)
+			break
+		}
+	}
+	for _, replica := range route.Replicas {
+		if replica.ReplicaId != preferred && !replica.Learner {
+			replicas = append(replicas, replica)
+		}
+	}
+	return replicas
+}
+
+func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.FinishPrimaryRequest) (*connect.Response[cluster.FinishPrimaryResponse], error) {
+	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
+	defer cancel()
+	current, err := n.routeTarget(request.GetTarget())
+	if err != nil {
+		return nil, err
+	}
+	state, err := current.group.Status(ctx)
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	if state.Lead != current.replicaID {
+		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
+	}
+	snapshot, err := n.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
+		Target: request.Target, Transaction: request.Transaction,
+	}))
+	if err != nil {
+		return nil, err
+	}
+	status := snapshot.Msg.GetStatus()
+	if status.GetPending() == nil {
+		return connect.NewResponse(&cluster.FinishPrimaryResponse{Status: status}), nil
+	}
+	response, err := n.expirePending(ctx, current, request, state.GetTerm())
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(response), nil
+}
+
+func (n *Node) expirePending(ctx context.Context, current *shard, request *cluster.FinishPrimaryRequest, term uint64) (*cluster.FinishPrimaryResponse, error) {
+	if !n.txnRecovery.expired(current, request.Target, request.Transaction, term) {
+		return &cluster.FinishPrimaryResponse{Status: &cluster.PrimaryStatus{
+			State: &cluster.PrimaryStatus_Pending{Pending: new(cluster.Pending)},
+		}}, nil
+	}
+	command, err := mvcc.FinishPrimaryCommand(request, true)
+	if err != nil {
+		return nil, stateError(err, current)
+	}
+	result, err := current.group.ProposeIfTerm(ctx, term, command)
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	response, err := mvcc.DecodeFinishPrimary(result)
+	if err != nil {
+		return nil, stateError(err, current)
+	}
+	if response.GetStatus().GetPending() == nil {
+		n.txnRecovery.forget(current, request.Transaction)
+		n.txnRecovery.expiryResolved.Add(1)
+	}
+	return response, nil
+}

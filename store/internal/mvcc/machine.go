@@ -296,6 +296,9 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 	case resolve:
 		err := m.applyResolve(batch, next, payload)
 		return &cluster.ResolveLocksResponse{}, 0, err
+	case recoveryComplete:
+		err := m.completeRecovery(batch, payload)
+		return nil, 0, err
 	default:
 		return nil, 0, errCorrupt
 	}

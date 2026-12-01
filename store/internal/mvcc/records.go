@@ -64,6 +64,13 @@ func storePrimary(batch *tarp.WriteBatch, record primaryRecord) error {
 		raw = appendField(raw, encoded)
 	}
 	batch.Put(primaryKey(record.txn), raw)
+	if record.mode == twoPhaseMode {
+		if record.status.GetPending() != nil || len(record.manifest.GetParticipantKeys()) > 1 {
+			batch.Put(workKey(record.txn), []byte{1})
+		} else {
+			batch.Delete(workKey(record.txn))
+		}
+	}
 	return nil
 }
 
@@ -72,6 +79,17 @@ func loadPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnR
 	if err != nil || raw == nil {
 		return nil, err
 	}
+	record, err := decodePrimary(raw)
+	if err != nil {
+		return nil, err
+	}
+	if !proto.Equal(record.txn, txn) {
+		return nil, ErrTxnConflict
+	}
+	return record, nil
+}
+
+func decodePrimary(raw []byte) (*primaryRecord, error) {
 	if len(raw) < 42 || raw[0] != 1 || raw[1] > twoPhaseMode {
 		return nil, errCorrupt
 	}
@@ -90,9 +108,6 @@ func loadPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnR
 	}
 	if len(remainder) != 0 || record.status.State == nil {
 		return nil, errCorrupt
-	}
-	if !proto.Equal(record.txn, txn) {
-		return nil, ErrTxnConflict
 	}
 	return record, nil
 }

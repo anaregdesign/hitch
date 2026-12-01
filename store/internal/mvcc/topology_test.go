@@ -39,6 +39,11 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	fenceCommand, err := FenceSplitCommand(fence)
 	requireNoError(t, err)
 	applyTopologyTest(t, parent, 4, fenceCommand)
+	work, _, err := parent.RecoveryWork(t.Context(), nil, 1)
+	requireNoError(t, err)
+	if len(work) != 0 {
+		t.Fatal("parent recovery still served work from the frozen upper range")
+	}
 	if route := parent.Route(); route.Target.RangeEpoch != 2 || !bytes.Equal(route.Range.End, child.Range.Start) {
 		t.Fatalf("parent did not publish the lower range: %v", route)
 	}
@@ -81,6 +86,11 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, machine.Close()) })
 	requireNoError(t, machine.Restore(0, recoveredSeed))
+	work, _, err = machine.RecoveryWork(t.Context(), nil, 1)
+	requireNoError(t, err)
+	if len(work) != 1 || !proto.Equal(work[0].Transaction, txn) || work[0].Status.GetPending() == nil {
+		t.Fatal("the moved primary is unavailable to recovery on the child")
+	}
 	boundaryGet := getRequest(machine, 1, boundary)
 	pin = pinTestRead(t, machine, 1, 9, boundaryGet)
 	value, err := pin.Get(t.Context(), boundaryGet)

@@ -73,6 +73,7 @@ type Node struct {
 	cfg         config.Config
 	clock       *catalog.Clock
 	credentials *identity.Credentials
+	txnRecovery recoveryState
 	ctx         context.Context
 	cancel      context.CancelFunc
 	worker      sync.WaitGroup
@@ -163,6 +164,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 		}
 	}
 	node.startTopology()
+	node.startRecovery()
 	return node, nil
 }
 

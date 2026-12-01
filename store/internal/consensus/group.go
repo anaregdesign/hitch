@@ -228,11 +228,24 @@ func (g *Group) Close() error {
 }
 
 func (g *Group) Propose(ctx context.Context, value []byte) ([]byte, error) {
+	return g.proposeCommand(ctx, 0, value)
+}
+
+// ProposeIfTerm submits a command only under the leadership term that
+// authorized it. The term is checked on the RawNode thread.
+func (g *Group) ProposeIfTerm(ctx context.Context, term uint64, value []byte) ([]byte, error) {
+	if term == 0 {
+		return nil, ErrNotLeader
+	}
+	return g.proposeCommand(ctx, term, value)
+}
+
+func (g *Group) proposeCommand(ctx context.Context, term uint64, value []byte) ([]byte, error) {
 	if len(value) > MaxCommandBytes {
 		return nil, ErrCommandSize
 	}
 	id, data := encodeProposal(value)
-	return g.propose(ctx, id, func() error { return g.raw.Propose(data) })
+	return g.propose(ctx, id, term, func() error { return g.raw.Propose(data) })
 }
 
 // ReadBarrier waits for Raft's quorum-confirmed read index to be applied
@@ -296,18 +309,19 @@ func (g *Group) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
 	owned := proto.CloneOf(change)
 	id, data := encodeProposal(owned.GetContext())
 	owned.Context = data
-	_, err := g.propose(ctx, id, func() error { return g.raw.ProposeConfChange(owned) })
+	_, err := g.propose(ctx, id, 0, func() error { return g.raw.ProposeConfChange(owned) })
 	return err
 }
 
-func (g *Group) propose(ctx context.Context, id proposalID, submit func() error) ([]byte, error) {
+func (g *Group) propose(ctx context.Context, id proposalID, term uint64, submit func() error) ([]byte, error) {
 	reply := make(chan proposalResult, 1)
 	err := g.enqueue(ctx, func() {
 		if err := ctx.Err(); err != nil {
 			reply <- proposalResult{err: err}
 			return
 		}
-		if !g.IsLeader() {
+		status := g.raw.BasicStatus()
+		if status.RaftState != raft.StateLeader || (term != 0 && status.GetTerm() != term) {
 			reply <- proposalResult{err: ErrNotLeader}
 			return
 		}

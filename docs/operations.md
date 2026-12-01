@@ -38,3 +38,12 @@ data directories while restarting members during a change. The Store binds
 each data directory to its original incarnation and refuses mismatched data.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
+
+## Transaction recovery
+
+The primary Store leader waits five seconds from its first observation of a
+pending primary before proposing expiry. Election or ownership change starts a
+new wait for that leader. Once the primary reaches a terminal state, the Store
+worker resolves the manifest through the current shard map. Use an
+absence-guarded receipt in a public Apply when the caller needs to reconcile a
+lost response. [Receipt example](../sdk/README.md)
