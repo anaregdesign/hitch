@@ -23,6 +23,10 @@ The serving Store obtains a quorum-confirmed Raft read index for current point r
 
 When the shard snapshot would contain unresolved intents, use a fresh read timestamp `r` and order a read fence through Raft. The applied command checks target and ownership and raises the shard's durable fence to at least `r`. The Store opens the snapshot at that applied point and releases the state-machine lock before remote lookups. A later 1PC with commit timestamp at or below `r` must fail. The resulting read returns the newest committed version at or below `r`.
 
+The Store can select the fenced path immediately when it has already applied
+unresolved intents. It still checks the exact pinned snapshot when taking
+the quorum-barrier path.
+
 An intent with start timestamp at or above `r` can only commit after `r`. For an older intent that can affect the result, the Store checks authoritative primary status. Rollback leaves the previous version visible. A commit at or below `r` supplies the intent's value or delete even before local finalization. A commit above `r` leaves the previous version visible at `r`. For a pending, missing or unreachable primary, wait or fail within the deadline. A pending primary may already have received a commit timestamp at or below `r`. An empty scan must account for intents on absent keys before advancing its cursor.
 
 ## Range scans and read views
@@ -118,6 +122,10 @@ share a bounded set of senders and rotate after each batch. Pending and
 in-flight batches share the destination's capacity budget. Snapshot transfer
 has its own lane.
 
+The receiver queues work for a group in bounded turns and applies Raft Ready
+state before checking membership for the next message. A membership removal
+therefore takes effect during a batch.
+
 An incoming snapshot stream starts with one header followed by nonempty chunks of at most 1 MiB. The header includes the Raft snapshot message (including the sender term and membership state) without the bulk snapshot data. Stage the transfer and verify its declared byte length and digest before installation. Before staging chunks, match the header identities and snapshot index and term to the inner message and verify authorization against the Raft state and local replica lifecycle. Revalidate lifecycle and membership at acceptance. Install the result atomically once Raft accepts it and report success after durable installation of that snapshot. A failed or interrupted stream leaves the current state available for recovery.
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. Apply per-frame limits to the encoded message, including the Protobuf wrapper around the 1 MiB data chunk. [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
@@ -130,7 +138,9 @@ target in the applied state. Pending, unknown and Gateway status requests
 use the fenced read. A durable primary decision can enqueue bounded recovery
 work immediately. The periodic scan recovers work following leadership
 changes and restarts. Recovery groups secondary keys by their current owner
-and retries incomplete groups through fresh routes.
+and retries incomplete groups through fresh routes. Each worker handles one
+participant range per turn and returns unfinished work to the queue with its
+confirmed progress.
 
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
 

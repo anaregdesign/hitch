@@ -79,6 +79,10 @@ func stateError(err error, current *shard) error {
 }
 
 func (n *Node) readPoint(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+	if current.data.AppliedIntents() != 0 {
+		n.operations.recordPointReadFallback(operation, "applied_intents")
+		return n.read(ctx, current, req, operation)
+	}
 	start := time.Now()
 	pin, err := n.pinCurrentPointRead(ctx, current, target, req)
 	if o := n.operations; o != nil {
@@ -91,6 +95,7 @@ func (n *Node) readPoint(ctx context.Context, current *shard, target *cluster.Sh
 	if pin != nil || err != nil {
 		return pin, err
 	}
+	n.operations.recordPointReadFallback(operation, "snapshot_intents")
 	return n.read(ctx, current, req, operation)
 }
 

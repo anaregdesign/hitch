@@ -97,15 +97,25 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	if answer, err := instance.Get(auth, connect.NewRequest(get)); answer != nil || connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("Get returned local state with an unresolved intent and no timestamp oracle: %v, %v", answer, err)
 	}
+	if answer, err := instance.BatchGet(auth, connect.NewRequest(batch)); answer != nil || connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("BatchGet returned local state with an unresolved intent and no timestamp oracle: %v, %v", answer, err)
+	}
 	metrics := string(instance.operations.renderMetrics())
 	for _, series := range []string{
 		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="ok"} 1`,
 		`hitch_store_read_barrier_duration_seconds_count{operation="batch_get",outcome="ok"} 1`,
-		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="intents"} 1`,
+		`hitch_store_point_read_fallbacks_total{operation="get",reason="applied_intents"} 1`,
+		`hitch_store_point_read_fallbacks_total{operation="batch_get",reason="applied_intents"} 1`,
 		`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="unavailable"} 1`,
+		`hitch_store_read_timestamp_duration_seconds_count{operation="batch_get",outcome="unavailable"} 1`,
 	} {
 		if !strings.Contains(metrics, series+"\n") {
 			t.Errorf("missing path metric %q", series)
+		}
+	}
+	for _, operation := range []string{"get", "batch_get"} {
+		if strings.Contains(metrics, `hitch_store_read_barrier_duration_seconds_count{operation="`+operation+`",outcome="intents"}`) {
+			t.Errorf("%s with a positive intent hint attempted a read barrier", operation)
 		}
 	}
 	delete(instance.groups, target.ShardId)

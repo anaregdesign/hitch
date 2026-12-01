@@ -110,6 +110,9 @@ func TestCurrentPointReadFallsBackForAcknowledgedSecondary(t *testing.T) {
 		t.Fatalf("primary did not durably commit: %v", status)
 	}
 	request := getRequest(secondary, 1, key)
+	// A read may start just before an applied intent is published to the hint.
+	// Its exact snapshot check still sees the durable secondary intent.
+	secondary.appliedIntents.Store(0)
 	if pin, err := secondary.PinCurrentPointRead(request); pin != nil || err != nil {
 		t.Fatalf("unresolved secondary was eligible for a current point read: %v, %v", pin, err)
 	}
@@ -123,5 +126,41 @@ func TestCurrentPointReadFallsBackForAcknowledgedSecondary(t *testing.T) {
 	requireNoError(t, err)
 	if string(read.GetResponse().GetRecord().GetValue()) != "committed secondary" || len(read.GetResponse().GetReadView()) != 0 {
 		t.Fatalf("timestamped fallback read the wrong committed state: %v", read)
+	}
+}
+
+func TestAppliedIntentHintFollowsDurableState(t *testing.T) {
+	dir := t.TempDir()
+	machine := openTestMachine(t, dir)
+	key := []byte("secondary")
+	txn := transaction(machine, 1, []byte("primary"), 3)
+	prepareTest(t, machine, 1, txn, nil, &cluster.TxnWriteSet{
+		Mutations: []*kv.Mutation{put(key, []byte("pending"))},
+	})
+	if count := machine.AppliedIntents(); count != 1 {
+		t.Fatalf("prewrite published %d intents", count)
+	}
+	snapshot, err := machine.Snapshot(1)
+	requireNoError(t, err)
+	requireNoError(t, machine.Close())
+	machine = openTestMachine(t, dir)
+	if count := machine.AppliedIntents(); count != 1 {
+		t.Fatalf("reopen reported %d durable intents", count)
+	}
+	restored := openTestMachine(t, t.TempDir())
+	if err := restored.Restore(1, snapshot[:len(snapshot)-1]); err == nil || restored.AppliedIntents() != 0 {
+		t.Fatalf("failed restore published an intent count: %d, %v", restored.AppliedIntents(), err)
+	}
+	requireNoError(t, restored.Restore(1, snapshot))
+	if count := restored.AppliedIntents(); count != 1 {
+		t.Fatalf("restore reported %d durable intents", count)
+	}
+	resolution, err := ResolveCommand(&cluster.ResolveLocksRequest{
+		Target: restored.Target(), Transaction: txn, Keys: [][]byte{key},
+	}, abortedStatus())
+	requireNoError(t, err)
+	applyTopologyTest(t, restored, 2, resolution)
+	if count := restored.AppliedIntents(); count != 0 {
+		t.Fatalf("rollback published %d intents", count)
 	}
 }

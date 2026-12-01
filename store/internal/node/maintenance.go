@@ -48,22 +48,23 @@ type Operations struct {
 	cancelMu sync.Mutex
 	cancel   context.CancelFunc
 
-	collectMu     sync.Mutex
-	mu            sync.Mutex
-	rpc           map[rpcMetricKey]*durationMetric
-	timestamp     map[rpcMetricKey]*durationMetric
-	readBarrier   map[rpcMetricKey]*durationMetric
-	readTimestamp map[rpcMetricKey]*durationMetric
-	readFence     map[rpcMetricKey]*durationMetric
-	readSnapshot  map[rpcMetricKey]*durationMetric
-	sort          map[string]*durationMetric
-	deferrals     map[string]uint64
-	topology      map[string]uint64
-	unlinked      uint64
-	retained      uint64
-	raftElections uint64
-	raftLosses    uint64
-	raftObserved  map[*shard]raftObservation
+	collectMu          sync.Mutex
+	mu                 sync.Mutex
+	rpc                map[rpcMetricKey]*durationMetric
+	timestamp          map[rpcMetricKey]*durationMetric
+	readBarrier        map[rpcMetricKey]*durationMetric
+	pointReadFallbacks map[rpcMetricKey]uint64
+	readTimestamp      map[rpcMetricKey]*durationMetric
+	readFence          map[rpcMetricKey]*durationMetric
+	readSnapshot       map[rpcMetricKey]*durationMetric
+	sort               map[string]*durationMetric
+	deferrals          map[string]uint64
+	topology           map[string]uint64
+	unlinked           uint64
+	retained           uint64
+	raftElections      uint64
+	raftLosses         uint64
+	raftObserved       map[*shard]raftObservation
 }
 
 func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
@@ -75,10 +76,11 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 	}
 	ops := &Operations{
 		node: n, options: options, started: time.Now(), rpc: make(map[rpcMetricKey]*durationMetric),
-		timestamp:     make(map[rpcMetricKey]*durationMetric),
-		readBarrier:   make(map[rpcMetricKey]*durationMetric),
-		readTimestamp: make(map[rpcMetricKey]*durationMetric),
-		readFence:     make(map[rpcMetricKey]*durationMetric), readSnapshot: make(map[rpcMetricKey]*durationMetric),
+		timestamp:          make(map[rpcMetricKey]*durationMetric),
+		readBarrier:        make(map[rpcMetricKey]*durationMetric),
+		pointReadFallbacks: make(map[rpcMetricKey]uint64),
+		readTimestamp:      make(map[rpcMetricKey]*durationMetric),
+		readFence:          make(map[rpcMetricKey]*durationMetric), readSnapshot: make(map[rpcMetricKey]*durationMetric),
 		sort: make(map[string]*durationMetric), deferrals: make(map[string]uint64),
 		topology: make(map[string]uint64), raftObserved: make(map[*shard]raftObservation),
 	}

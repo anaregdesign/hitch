@@ -351,6 +351,69 @@ func TestVerifiedBatchRechecksAppliedMembershipBetweenSteps(t *testing.T) {
 	}
 }
 
+func TestCheckpointTimingObservesOnlyAttemptedPhases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	type sample struct {
+		phase CheckpointPhase
+		ok    bool
+	}
+	samples := make(chan sample, 5)
+	var failCapture atomic.Bool
+	captureError := errors.New("snapshot capture failed")
+	group, err := Open(Config{
+		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"), SnapshotEvery: 1000,
+		Apply: app.apply, Restore: app.restore, RecoverApplied: app.applied,
+		Snapshot: func(index uint64) ([]byte, error) {
+			if failCapture.Load() {
+				return nil, captureError
+			}
+			return app.snapshot(index)
+		},
+		CheckpointTiming: func(phase CheckpointPhase, _ time.Duration, ok bool) {
+			samples <- sample{phase, ok}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "leader for checkpoint", group.IsLeader)
+	if _, err := group.Propose(ctx, []byte("initial checkpoint value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.ForceSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.ForceSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := group.Propose(ctx, []byte("next checkpoint value")); err != nil {
+		t.Fatal(err)
+	}
+	failCapture.Store(true)
+	if err := group.ForceSnapshot(ctx); !errors.Is(err, captureError) {
+		t.Fatalf("failed checkpoint error = %v", err)
+	}
+	var seen []sample
+	for len(samples) != 0 {
+		seen = append(seen, <-samples)
+	}
+	want := []sample{{CheckpointCapture, true}, {CheckpointPersist, true}, {CheckpointCapture, false}}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("checkpoint observations = %v, want %v", seen, want)
+	}
+}
+
 func TestPristineLearnerStartsFromSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

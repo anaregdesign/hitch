@@ -227,6 +227,15 @@ func (o *Operations) recordDuration(series map[rpcMetricKey]*durationMetric, ope
 	metric.add(duration)
 }
 
+func (o *Operations) recordPointReadFallback(operation, reason string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.pointReadFallbacks[rpcMetricKey{operation, reason}]++
+	o.mu.Unlock()
+}
+
 func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 	var label string
 	switch kind {
@@ -330,6 +339,11 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
 	writeRequestMetrics(&output, o.readBarrier, "", "hitch_store_read_barrier_duration_seconds", "operation")
+	const pointReadFallbacks = "hitch_store_point_read_fallbacks_total"
+	writeType(&output, pointReadFallbacks, "counter")
+	for _, key := range requestMetricKeys(o.pointReadFallbacks) {
+		fmt.Fprintf(&output, "%s{operation=%q,reason=%q} %d\n", pointReadFallbacks, key.operation, key.outcome, o.pointReadFallbacks[key])
+	}
 	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
@@ -368,6 +382,7 @@ func (o *Operations) renderMetrics() []byte {
 		fmt.Fprintf(&output, "%s %g\n", name, time.Duration(usage.Utime.Nano()+usage.Stime.Nano()).Seconds())
 	}
 	o.node.raftMetrics.write(&output)
+	o.node.raftCheckpoint.write(&output)
 	o.node.raftTransport.write(&output)
 	writeTarpCommitMetrics(&output, o.node.tarpMetrics.Snapshot())
 	recovery := o.node.RecoveryStats()
@@ -385,13 +400,17 @@ func (o *Operations) renderMetrics() []byte {
 	return output.Bytes()
 }
 
-func writeRequestMetrics(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric, count, duration, label string) {
-	keys := slices.SortedFunc(maps.Keys(data), func(a, b rpcMetricKey) int {
+func requestMetricKeys[V any](data map[rpcMetricKey]V) []rpcMetricKey {
+	return slices.SortedFunc(maps.Keys(data), func(a, b rpcMetricKey) int {
 		if a.operation != b.operation {
 			return strings.Compare(a.operation, b.operation)
 		}
 		return strings.Compare(a.outcome, b.outcome)
 	})
+}
+
+func writeRequestMetrics(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric, count, duration, label string) {
+	keys := requestMetricKeys(data)
 	if count != "" {
 		writeType(output, count, "counter")
 		for _, key := range keys {

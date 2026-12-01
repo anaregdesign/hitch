@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
@@ -60,16 +61,17 @@ func decodeState(raw []byte) (state, error) {
 }
 
 type Machine struct {
-	mu          sync.Mutex
-	dir         string
-	generation  string
-	db          *tarp.DB
-	dbMetrics   telemetry.TarpDatabase
-	target      *cluster.ShardTarget
-	bounds      *cluster.PhysicalKeyRange
-	state       state
-	readPins    map[uint64]*ReadPin
-	currentPins map[*ReadPin]struct{}
+	mu             sync.Mutex
+	dir            string
+	generation     string
+	db             *tarp.DB
+	dbMetrics      telemetry.TarpDatabase
+	target         *cluster.ShardTarget
+	bounds         *cluster.PhysicalKeyRange
+	state          state
+	readPins       map[uint64]*ReadPin
+	currentPins    map[*ReadPin]struct{}
+	appliedIntents atomic.Uint64
 }
 
 func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
@@ -153,10 +155,28 @@ func (m *Machine) openState(fresh bool) error {
 	if !sameGroup(route.Target, m.target) {
 		return fmt.Errorf("%w: durable shard identity does not match", errCorrupt)
 	}
+	next, err := decodeState(raw)
+	if err != nil {
+		return err
+	}
 	m.target, m.bounds = route.Target, route.Range
-	m.state, err = decodeState(raw)
-	return err
+	m.publishState(next)
+	return nil
 }
+
+// publishState mirrors the intent count after the chosen state is durable.
+// Callers either own the machine lock or are opening the machine.
+func (m *Machine) publishState(next state) {
+	changed := m.state.intents != next.intents
+	m.state = next
+	if changed {
+		m.appliedIntents.Store(next.intents)
+	}
+}
+
+// AppliedIntents is the last published local count. Read admission must
+// validate eligibility against the state pinned to the actual snapshot.
+func (m *Machine) AppliedIntents() uint64 { return m.appliedIntents.Load() }
 
 func loadDatabaseRoute(db *tarp.DB) (*cluster.ShardRoute, error) {
 	route := &cluster.ShardRoute{Target: new(cluster.ShardTarget), Range: new(cluster.PhysicalKeyRange)}
@@ -208,6 +228,7 @@ func (m *Machine) Close() error {
 	clear(m.currentPins)
 	err = errors.Join(err, m.dbMetrics.Close(m.db))
 	m.db = nil
+	m.appliedIntents.Store(0)
 	return err
 }
 
@@ -260,7 +281,7 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	if err := m.db.Apply(&batch); err != nil {
 		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
 	}
-	m.state = next
+	m.publishState(next)
 	if topology != nil {
 		m.target, m.bounds = topology.Target, topology.Range
 	}

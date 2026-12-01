@@ -42,6 +42,13 @@ var (
 	ErrReadBusy       = errors.New("too many pending Raft read barriers")
 )
 
+type CheckpointPhase uint8
+
+const (
+	CheckpointCapture CheckpointPhase = iota
+	CheckpointPersist
+)
+
 // Config binds a Raft replica to its durable application state. Apply receives
 // every committed entry index, including nil commands for no-ops and membership
 // changes. Commands are immutable. Apply must durably commit effects and their
@@ -66,6 +73,8 @@ type Config struct {
 	// ProposalTiming receives queue, durable commit, and application durations
 	// for a successfully applied command submitted by this replica.
 	ProposalTiming func(queue, commit, apply time.Duration)
+	// CheckpointTiming observes each attempted phase of a local checkpoint.
+	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
 }
 
 // Group exposes durable Raft operations. Exactly one goroutine owns RawNode.
@@ -927,15 +936,27 @@ func (g *Group) apply(entry *raftpb.Entry, durable time.Time) error {
 	return nil
 }
 
-func (g *Group) checkpoint(force bool) error {
+func (g *Group) checkpoint(force bool) (err error) {
 	index := g.Applied()
 	if g.cfg.Snapshot == nil || index <= g.snapshotAt ||
 		(!force && index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
 		return nil
 	}
+	observe := g.cfg.CheckpointTiming
+	var started time.Time
+	if observe != nil {
+		started = time.Now()
+	}
 	data, err := g.cfg.Snapshot(index)
+	if observe != nil {
+		observe(CheckpointCapture, time.Since(started), err == nil)
+	}
 	if err != nil {
 		return fmt.Errorf("create application checkpoint at Raft index %d: %w", index, err)
+	}
+	if observe != nil {
+		started = time.Now()
+		defer func() { observe(CheckpointPersist, time.Since(started), err == nil) }()
 	}
 	snapshot, err := g.storage.CreateSnapshot(index, g.storage.conf, data)
 	if err != nil {
