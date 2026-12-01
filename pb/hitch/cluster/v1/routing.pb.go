@@ -322,10 +322,9 @@ func (x *ShardRoute) GetLeaderReplicaId() uint64 {
 }
 
 // RoutingFailure is a Connect error detail for a definite routing rejection.
-// The Store rejects the request before evaluating user preconditions.
-// For a write, the Store certifies that the attempt made no mutation, either
-// because it was rejected before proposal or because ordered application
-// deterministically rejected its target. Refresh or replace the cached route.
+// The Store certifies that this internal request had no effect. Other phases
+// of the public Apply may have progressed. Resolve the relevant logical keys
+// again before retrying a phase with the same transaction identity.
 type RoutingFailure struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Reason RoutingFailureReason   `protobuf:"varint,1,opt,name=reason,proto3,enum=hitch.cluster.v1.RoutingFailureReason" json:"reason,omitempty"`

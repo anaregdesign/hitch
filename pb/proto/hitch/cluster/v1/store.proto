@@ -3,6 +3,7 @@ syntax = "proto3";
 package hitch.cluster.v1;
 
 import "hitch/cluster/v1/routing.proto";
+import "hitch/cluster/v1/transaction.proto";
 import "hitch/kv/v1/kv.proto";
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
@@ -13,6 +14,8 @@ service StoreKVService {
   rpc Get(GetRequest) returns (GetResponse);
   rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
+  // Apply attempts one-phase commit only. The Store must prove that all keys
+  // still belong to the target at ordered application time.
   rpc Apply(ApplyRequest) returns (ApplyResponse);
 }
 
@@ -55,6 +58,10 @@ message ScanResponse {
 message ApplyRequest {
   ShardTarget target = 1;
   hitch.kv.v1.ApplyRequest request = 2;
+  TxnRef transaction = 3;
+  // The proposed commit timestamp from the same incarnation as the start
+  // timestamp. Ordered application fences it against read and write ordering.
+  uint64 proposed_commit_ts = 4;
 }
 
 message ApplyResponse {

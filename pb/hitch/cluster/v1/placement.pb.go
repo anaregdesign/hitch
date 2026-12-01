@@ -111,6 +111,96 @@ func (x *LookupShardResponse) GetRoute() *ShardRoute {
 	return nil
 }
 
+type AllocateTimestampRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AllocateTimestampRequest) Reset() {
+	*x = AllocateTimestampRequest{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AllocateTimestampRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AllocateTimestampRequest) ProtoMessage() {}
+
+func (x *AllocateTimestampRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AllocateTimestampRequest.ProtoReflect.Descriptor instead.
+func (*AllocateTimestampRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{2}
+}
+
+type AllocateTimestampResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A nonzero allocation from the cluster-wide monotonic transaction clock.
+	Timestamp uint64 `protobuf:"varint,1,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// Opaque identity of the clock and transaction state for this incarnation.
+	ClusterIncarnation []byte `protobuf:"bytes,2,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *AllocateTimestampResponse) Reset() {
+	*x = AllocateTimestampResponse{}
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AllocateTimestampResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AllocateTimestampResponse) ProtoMessage() {}
+
+func (x *AllocateTimestampResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_placement_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AllocateTimestampResponse.ProtoReflect.Descriptor instead.
+func (*AllocateTimestampResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_placement_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *AllocateTimestampResponse) GetTimestamp() uint64 {
+	if x != nil {
+		return x.Timestamp
+	}
+	return 0
+}
+
+func (x *AllocateTimestampResponse) GetClusterIncarnation() []byte {
+	if x != nil {
+		return x.ClusterIncarnation
+	}
+	return nil
+}
+
 var File_hitch_cluster_v1_placement_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
@@ -120,9 +210,14 @@ const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\fH\x00R\x03key\x88\x01\x01B\x06\n" +
 	"\x04_key\"I\n" +
 	"\x13LookupShardResponse\x122\n" +
-	"\x05route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\x05route2n\n" +
+	"\x05route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\x05route\"\x1a\n" +
+	"\x18AllocateTimestampRequest\"j\n" +
+	"\x19AllocateTimestampResponse\x12\x1c\n" +
+	"\ttimestamp\x18\x01 \x01(\x04R\ttimestamp\x12/\n" +
+	"\x13cluster_incarnation\x18\x02 \x01(\fR\x12clusterIncarnation2\xdc\x01\n" +
 	"\x10PlacementService\x12Z\n" +
-	"\vLookupShard\x12$.hitch.cluster.v1.LookupShardRequest\x1a%.hitch.cluster.v1.LookupShardResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
+	"\vLookupShard\x12$.hitch.cluster.v1.LookupShardRequest\x1a%.hitch.cluster.v1.LookupShardResponse\x12l\n" +
+	"\x11AllocateTimestamp\x12*.hitch.cluster.v1.AllocateTimestampRequest\x1a+.hitch.cluster.v1.AllocateTimestampResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
 
 var (
 	file_hitch_cluster_v1_placement_proto_rawDescOnce sync.Once
@@ -136,18 +231,22 @@ func file_hitch_cluster_v1_placement_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_placement_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_hitch_cluster_v1_placement_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_hitch_cluster_v1_placement_proto_goTypes = []any{
-	(*LookupShardRequest)(nil),  // 0: hitch.cluster.v1.LookupShardRequest
-	(*LookupShardResponse)(nil), // 1: hitch.cluster.v1.LookupShardResponse
-	(*ShardRoute)(nil),          // 2: hitch.cluster.v1.ShardRoute
+	(*LookupShardRequest)(nil),        // 0: hitch.cluster.v1.LookupShardRequest
+	(*LookupShardResponse)(nil),       // 1: hitch.cluster.v1.LookupShardResponse
+	(*AllocateTimestampRequest)(nil),  // 2: hitch.cluster.v1.AllocateTimestampRequest
+	(*AllocateTimestampResponse)(nil), // 3: hitch.cluster.v1.AllocateTimestampResponse
+	(*ShardRoute)(nil),                // 4: hitch.cluster.v1.ShardRoute
 }
 var file_hitch_cluster_v1_placement_proto_depIdxs = []int32{
-	2, // 0: hitch.cluster.v1.LookupShardResponse.route:type_name -> hitch.cluster.v1.ShardRoute
+	4, // 0: hitch.cluster.v1.LookupShardResponse.route:type_name -> hitch.cluster.v1.ShardRoute
 	0, // 1: hitch.cluster.v1.PlacementService.LookupShard:input_type -> hitch.cluster.v1.LookupShardRequest
-	1, // 2: hitch.cluster.v1.PlacementService.LookupShard:output_type -> hitch.cluster.v1.LookupShardResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
+	2, // 2: hitch.cluster.v1.PlacementService.AllocateTimestamp:input_type -> hitch.cluster.v1.AllocateTimestampRequest
+	1, // 3: hitch.cluster.v1.PlacementService.LookupShard:output_type -> hitch.cluster.v1.LookupShardResponse
+	3, // 4: hitch.cluster.v1.PlacementService.AllocateTimestamp:output_type -> hitch.cluster.v1.AllocateTimestampResponse
+	3, // [3:5] is the sub-list for method output_type
+	1, // [1:3] is the sub-list for method input_type
 	1, // [1:1] is the sub-list for extension type_name
 	1, // [1:1] is the sub-list for extension extendee
 	0, // [0:1] is the sub-list for field type_name
@@ -166,7 +265,7 @@ func file_hitch_cluster_v1_placement_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_placement_proto_rawDesc), len(file_hitch_cluster_v1_placement_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

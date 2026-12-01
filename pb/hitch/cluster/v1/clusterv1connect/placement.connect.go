@@ -36,11 +36,15 @@ const (
 	// PlacementServiceLookupShardProcedure is the fully-qualified name of the PlacementService's
 	// LookupShard RPC.
 	PlacementServiceLookupShardProcedure = "/hitch.cluster.v1.PlacementService/LookupShard"
+	// PlacementServiceAllocateTimestampProcedure is the fully-qualified name of the PlacementService's
+	// AllocateTimestamp RPC.
+	PlacementServiceAllocateTimestampProcedure = "/hitch.cluster.v1.PlacementService/AllocateTimestamp"
 )
 
 // PlacementServiceClient is a client for the hitch.cluster.v1.PlacementService service.
 type PlacementServiceClient interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
+	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
 }
 
 // NewPlacementServiceClient constructs a client for the hitch.cluster.v1.PlacementService service.
@@ -60,12 +64,19 @@ func NewPlacementServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(placementServiceMethods.ByName("LookupShard")),
 			connect.WithClientOptions(opts...),
 		),
+		allocateTimestamp: connect.NewClient[v1.AllocateTimestampRequest, v1.AllocateTimestampResponse](
+			httpClient,
+			baseURL+PlacementServiceAllocateTimestampProcedure,
+			connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // placementServiceClient implements PlacementServiceClient.
 type placementServiceClient struct {
-	lookupShard *connect.Client[v1.LookupShardRequest, v1.LookupShardResponse]
+	lookupShard       *connect.Client[v1.LookupShardRequest, v1.LookupShardResponse]
+	allocateTimestamp *connect.Client[v1.AllocateTimestampRequest, v1.AllocateTimestampResponse]
 }
 
 // LookupShard calls hitch.cluster.v1.PlacementService.LookupShard.
@@ -73,9 +84,15 @@ func (c *placementServiceClient) LookupShard(ctx context.Context, req *connect.R
 	return c.lookupShard.CallUnary(ctx, req)
 }
 
+// AllocateTimestamp calls hitch.cluster.v1.PlacementService.AllocateTimestamp.
+func (c *placementServiceClient) AllocateTimestamp(ctx context.Context, req *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error) {
+	return c.allocateTimestamp.CallUnary(ctx, req)
+}
+
 // PlacementServiceHandler is an implementation of the hitch.cluster.v1.PlacementService service.
 type PlacementServiceHandler interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
+	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
 }
 
 // NewPlacementServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -91,10 +108,18 @@ func NewPlacementServiceHandler(svc PlacementServiceHandler, opts ...connect.Han
 		connect.WithSchema(placementServiceMethods.ByName("LookupShard")),
 		connect.WithHandlerOptions(opts...),
 	)
+	placementServiceAllocateTimestampHandler := connect.NewUnaryHandler(
+		PlacementServiceAllocateTimestampProcedure,
+		svc.AllocateTimestamp,
+		connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/hitch.cluster.v1.PlacementService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case PlacementServiceLookupShardProcedure:
 			placementServiceLookupShardHandler.ServeHTTP(w, r)
+		case PlacementServiceAllocateTimestampProcedure:
+			placementServiceAllocateTimestampHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -106,4 +131,8 @@ type UnimplementedPlacementServiceHandler struct{}
 
 func (UnimplementedPlacementServiceHandler) LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.LookupShard is not implemented"))
+}
+
+func (UnimplementedPlacementServiceHandler) AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.AllocateTimestamp is not implemented"))
 }

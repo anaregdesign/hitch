@@ -355,11 +355,15 @@ func (x *ScanResponse) GetReadView() []byte {
 }
 
 type ApplyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	Request       *v1.ApplyRequest       `protobuf:"bytes,2,opt,name=request,proto3" json:"request,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Target      *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Request     *v1.ApplyRequest       `protobuf:"bytes,2,opt,name=request,proto3" json:"request,omitempty"`
+	Transaction *TxnRef                `protobuf:"bytes,3,opt,name=transaction,proto3" json:"transaction,omitempty"`
+	// The proposed commit timestamp from the same incarnation as the start
+	// timestamp. Ordered application fences it against read and write ordering.
+	ProposedCommitTs uint64 `protobuf:"varint,4,opt,name=proposed_commit_ts,json=proposedCommitTs,proto3" json:"proposed_commit_ts,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ApplyRequest) Reset() {
@@ -404,6 +408,20 @@ func (x *ApplyRequest) GetRequest() *v1.ApplyRequest {
 		return x.Request
 	}
 	return nil
+}
+
+func (x *ApplyRequest) GetTransaction() *TxnRef {
+	if x != nil {
+		return x.Transaction
+	}
+	return nil
+}
+
+func (x *ApplyRequest) GetProposedCommitTs() uint64 {
+	if x != nil {
+		return x.ProposedCommitTs
+	}
+	return 0
 }
 
 type ApplyResponse struct {
@@ -454,7 +472,7 @@ var File_hitch_cluster_v1_store_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\n" +
-	"\x1chitch/cluster/v1/store.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"v\n" +
+	"\x1chitch/cluster/v1/store.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\"hitch/cluster/v1/transaction.proto\x1a\x14hitch/kv/v1/kv.proto\"v\n" +
 	"\n" +
 	"GetRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x121\n" +
@@ -477,10 +495,12 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"z\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"\xe4\x01\n" +
 	"\fApplyRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x123\n" +
-	"\arequest\x18\x02 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\"G\n" +
+	"\arequest\x18\x02 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\x12:\n" +
+	"\vtransaction\x18\x03 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x12,\n" +
+	"\x12proposed_commit_ts\x18\x04 \x01(\x04R\x10proposedCommitTs\"G\n" +
 	"\rApplyResponse\x126\n" +
 	"\bresponse\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseR\bresponse2\xb8\x02\n" +
 	"\x0eStoreKVService\x12B\n" +
@@ -519,7 +539,8 @@ var file_hitch_cluster_v1_store_proto_goTypes = []any{
 	(*v1.KeyRange)(nil),         // 13: hitch.kv.v1.KeyRange
 	(*v1.Record)(nil),           // 14: hitch.kv.v1.Record
 	(*v1.ApplyRequest)(nil),     // 15: hitch.kv.v1.ApplyRequest
-	(*v1.ApplyResponse)(nil),    // 16: hitch.kv.v1.ApplyResponse
+	(*TxnRef)(nil),              // 16: hitch.cluster.v1.TxnRef
+	(*v1.ApplyResponse)(nil),    // 17: hitch.kv.v1.ApplyResponse
 }
 var file_hitch_cluster_v1_store_proto_depIdxs = []int32{
 	8,  // 0: hitch.cluster.v1.GetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
@@ -533,20 +554,21 @@ var file_hitch_cluster_v1_store_proto_depIdxs = []int32{
 	14, // 8: hitch.cluster.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
 	8,  // 9: hitch.cluster.v1.ApplyRequest.target:type_name -> hitch.cluster.v1.ShardTarget
 	15, // 10: hitch.cluster.v1.ApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
-	16, // 11: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
-	0,  // 12: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
-	2,  // 13: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
-	4,  // 14: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
-	6,  // 15: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
-	1,  // 16: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
-	3,  // 17: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
-	5,  // 18: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
-	7,  // 19: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
-	16, // [16:20] is the sub-list for method output_type
-	12, // [12:16] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	16, // 11: hitch.cluster.v1.ApplyRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	17, // 12: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
+	0,  // 13: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
+	2,  // 14: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
+	4,  // 15: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
+	6,  // 16: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
+	1,  // 17: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
+	3,  // 18: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
+	5,  // 19: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
+	7,  // 20: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
+	17, // [17:21] is the sub-list for method output_type
+	13, // [13:17] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_store_proto_init() }
@@ -555,6 +577,7 @@ func file_hitch_cluster_v1_store_proto_init() {
 		return
 	}
 	file_hitch_cluster_v1_routing_proto_init()
+	file_hitch_cluster_v1_transaction_proto_init()
 	file_hitch_cluster_v1_store_proto_msgTypes[4].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

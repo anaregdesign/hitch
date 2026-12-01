@@ -73,11 +73,12 @@ func (Existence) EnumDescriptor() ([]byte, []int) {
 type ErrorReason int32
 
 const (
-	ErrorReason_ERROR_REASON_UNSPECIFIED       ErrorReason = 0
-	ErrorReason_ERROR_REASON_UNKNOWN_COMMIT    ErrorReason = 1
-	ErrorReason_ERROR_REASON_READ_VIEW_CHANGED ErrorReason = 2
-	ErrorReason_ERROR_REASON_CROSS_SHARD       ErrorReason = 3
-	ErrorReason_ERROR_REASON_INVALID_CURSOR    ErrorReason = 4
+	ErrorReason_ERROR_REASON_UNSPECIFIED          ErrorReason = 0
+	ErrorReason_ERROR_REASON_UNKNOWN_COMMIT       ErrorReason = 1
+	ErrorReason_ERROR_REASON_READ_VIEW_CHANGED    ErrorReason = 2
+	ErrorReason_ERROR_REASON_CROSS_SHARD          ErrorReason = 3
+	ErrorReason_ERROR_REASON_INVALID_CURSOR       ErrorReason = 4
+	ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT ErrorReason = 5
 )
 
 // Enum value maps for ErrorReason.
@@ -88,13 +89,15 @@ var (
 		2: "ERROR_REASON_READ_VIEW_CHANGED",
 		3: "ERROR_REASON_CROSS_SHARD",
 		4: "ERROR_REASON_INVALID_CURSOR",
+		5: "ERROR_REASON_TRANSACTION_CONFLICT",
 	}
 	ErrorReason_value = map[string]int32{
-		"ERROR_REASON_UNSPECIFIED":       0,
-		"ERROR_REASON_UNKNOWN_COMMIT":    1,
-		"ERROR_REASON_READ_VIEW_CHANGED": 2,
-		"ERROR_REASON_CROSS_SHARD":       3,
-		"ERROR_REASON_INVALID_CURSOR":    4,
+		"ERROR_REASON_UNSPECIFIED":          0,
+		"ERROR_REASON_UNKNOWN_COMMIT":       1,
+		"ERROR_REASON_READ_VIEW_CHANGED":    2,
+		"ERROR_REASON_CROSS_SHARD":          3,
+		"ERROR_REASON_INVALID_CURSOR":       4,
+		"ERROR_REASON_TRANSACTION_CONFLICT": 5,
 	}
 )
 
@@ -299,7 +302,8 @@ type GetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Absent when the requested key does not exist.
 	Record *Record `protobuf:"bytes,1,opt,name=record,proto3" json:"record,omitempty"`
-	// An opaque token identifying the observed shard state.
+	// An opaque token identifying the observed shard state. Omitted when the
+	// Store cannot certify that state for a later read.
 	ReadView      []byte `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -405,8 +409,9 @@ func (x *BatchGetRequest) GetReadView() []byte {
 type BatchGetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Results follow the request key order, including duplicates and misses.
-	Results       []*BatchGetResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
-	ReadView      []byte            `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	Results []*BatchGetResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	// Omitted when the Store cannot certify the observed state for a later read.
+	ReadView      []byte `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -576,6 +581,7 @@ type ScanResponse struct {
 	Records []*Record `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
 	// A nonempty token means scanning can continue, even after an empty page.
 	NextPageToken []byte `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
+	// Omitted when the Store cannot certify the observed state for a later read.
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -634,7 +640,8 @@ func (x *ScanResponse) GetReadView() []byte {
 
 type ApplyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Checks and mutations must occupy one shard, with at most 128 total.
+	// Supply at most 128 checks and mutations combined. Hitch resolves each
+	// key's shard and applies mutations atomically across all participating shards.
 	Checks        []*Check    `protobuf:"bytes,1,rep,name=checks,proto3" json:"checks,omitempty"`
 	Mutations     []*Mutation `protobuf:"bytes,2,rep,name=mutations,proto3" json:"mutations,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -1031,7 +1038,7 @@ func (x *Applied) GetRevision() []byte {
 
 type ConditionFailed struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The zero-based index of the first failed check. No mutations took effect.
+	// The zero-based request index of a failed check. No mutations took effect.
 	CheckIndex    uint32 `protobuf:"varint,1,opt,name=check_index,json=checkIndex,proto3" json:"check_index,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1186,13 +1193,14 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\tExistence\x12\x19\n" +
 	"\x15EXISTENCE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10EXISTENCE_ABSENT\x10\x01\x12\x15\n" +
-	"\x11EXISTENCE_PRESENT\x10\x02*\xaf\x01\n" +
+	"\x11EXISTENCE_PRESENT\x10\x02*\xd6\x01\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bERROR_REASON_UNKNOWN_COMMIT\x10\x01\x12\"\n" +
 	"\x1eERROR_REASON_READ_VIEW_CHANGED\x10\x02\x12\x1c\n" +
 	"\x18ERROR_REASON_CROSS_SHARD\x10\x03\x12\x1f\n" +
-	"\x1bERROR_REASON_INVALID_CURSOR\x10\x042\x8b\x02\n" +
+	"\x1bERROR_REASON_INVALID_CURSOR\x10\x04\x12%\n" +
+	"!ERROR_REASON_TRANSACTION_CONFLICT\x10\x052\x8b\x02\n" +
 	"\tKVService\x128\n" +
 	"\x03Get\x12\x17.hitch.kv.v1.GetRequest\x1a\x18.hitch.kv.v1.GetResponse\x12G\n" +
 	"\bBatchGet\x12\x1c.hitch.kv.v1.BatchGetRequest\x1a\x1d.hitch.kv.v1.BatchGetResponse\x12;\n" +

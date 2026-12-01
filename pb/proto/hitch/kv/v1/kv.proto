@@ -38,7 +38,8 @@ message GetRequest {
 message GetResponse {
   // Absent when the requested key does not exist.
   Record record = 1;
-  // An opaque token identifying the observed shard state.
+  // An opaque token identifying the observed shard state. Omitted when the
+  // Store cannot certify that state for a later read.
   bytes read_view = 2;
 }
 
@@ -51,6 +52,7 @@ message BatchGetRequest {
 message BatchGetResponse {
   // Results follow the request key order, including duplicates and misses.
   repeated BatchGetResult results = 1;
+  // Omitted when the Store cannot certify the observed state for a later read.
   bytes read_view = 2;
 }
 
@@ -73,11 +75,13 @@ message ScanResponse {
   repeated Record records = 1;
   // A nonempty token means scanning can continue, even after an empty page.
   bytes next_page_token = 2;
+  // Omitted when the Store cannot certify the observed state for a later read.
   bytes read_view = 3;
 }
 
 message ApplyRequest {
-  // Checks and mutations must occupy one shard, with at most 128 total.
+  // Supply at most 128 checks and mutations combined. Hitch resolves each
+  // key's shard and applies mutations atomically across all participating shards.
   repeated Check checks = 1;
   repeated Mutation mutations = 2;
 }
@@ -120,7 +124,7 @@ message Applied {
 }
 
 message ConditionFailed {
-  // The zero-based index of the first failed check. No mutations took effect.
+  // The zero-based request index of a failed check. No mutations took effect.
   uint32 check_index = 1;
 }
 
@@ -135,4 +139,5 @@ enum ErrorReason {
   ERROR_REASON_READ_VIEW_CHANGED = 2;
   ERROR_REASON_CROSS_SHARD = 3;
   ERROR_REASON_INVALID_CURSOR = 4;
+  ERROR_REASON_TRANSACTION_CONFLICT = 5;
 }
