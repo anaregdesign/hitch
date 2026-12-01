@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -20,7 +21,6 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -28,6 +28,7 @@ const (
 	snapshotFormat = 1
 	snapshotChunk  = 1024 * 1024
 	maxSnapshot    = 1024 * 1024 * 1024
+	peerQueueBytes = 32 * 1024 * 1024
 	maxRaftBatch   = 128
 )
 
@@ -46,8 +47,10 @@ type peer struct {
 	raft      clusterv1connect.RaftTransportServiceClient
 	catalog   clusterv1connect.PlacementServiceClient
 	txn       clusterv1connect.TransactionServiceClient
-	outbound  *raftPeerQueue
+	outbound  chan delivery
 	snapshots chan delivery
+	mu        sync.Mutex
+	queued    int
 }
 
 func newPeer(credentials *identity.Credentials, id uint64, origin string) *peer {
@@ -59,16 +62,16 @@ func newPeer(credentials *identity.Credentials, id uint64, origin string) *peer 
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
 	return &peer{
 		id: id, origin: origin, transport: transport,
-		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
-		catalog:   clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
-		txn:       clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
-		snapshots: make(chan delivery, 4),
+		raft:     clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
+		catalog:  clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
+		txn:      clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
+		outbound: make(chan delivery, 256), snapshots: make(chan delivery, 4),
 	}
 }
 
 func (n *Node) enqueue(group uint64, messages []*raftpb.Message) {
 	local := n.Group(group)
-	if n.ctx.Err() != nil || local == nil {
+	if local == nil {
 		return
 	}
 	for _, msg := range messages {
@@ -89,31 +92,60 @@ func (n *Node) enqueue(group uint64, messages []*raftpb.Message) {
 			}
 			continue
 		}
-		entry.size = raftEnvelopeSize(entry)
-		if result := peer.outbound.offer(entry); result == peerOfferByteLimit || result == peerOfferMessageLimit {
+		entry.size = proto.Size(msg)
+		if result := peer.offer(entry); result != peerOfferAccepted {
 			n.raftTransport.reject(raftRole(group), result)
 		}
 	}
 }
 
-func raftEnvelopeSize(entry delivery) int {
-	// SendMessagesRequest.messages contains one length-delimited RaftMessage.
-	// The first three RaftMessage fields are nonzero IDs. Field four is the payload.
-	size := protowire.SizeTag(1) + protowire.SizeVarint(entry.group) +
-		protowire.SizeTag(2) + protowire.SizeVarint(entry.msg.GetFrom()) +
-		protowire.SizeTag(3) + protowire.SizeVarint(entry.msg.GetTo()) +
-		protowire.SizeTag(4) + protowire.SizeBytes(proto.Size(entry.msg))
-	return protowire.SizeTag(3) + protowire.SizeBytes(size)
+type peerOfferResult int
+
+const (
+	peerOfferAccepted peerOfferResult = iota
+	peerOfferByteLimit
+	peerOfferMessageLimit
+	peerOfferResults
+)
+
+func (p *peer) offer(item delivery) peerOfferResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if item.size > peerQueueBytes-p.queued {
+		return peerOfferByteLimit
+	}
+	item.queuedAt = time.Now()
+	select {
+	case p.outbound <- item:
+		p.queued += item.size
+		return peerOfferAccepted
+	default:
+		return peerOfferMessageLimit
+	}
+}
+
+func (n *Node) dequeue(p *peer, item delivery) {
+	elapsed := time.Since(item.queuedAt)
+	p.mu.Lock()
+	p.queued -= item.size
+	p.mu.Unlock()
+	n.raftTransport.observeQueue(raftRole(item.group), elapsed)
 }
 
 func (n *Node) startPeer(p *peer) {
-	p.outbound = newRaftPeerQueue(maxInternal - proto.Size(n.newRaftBatch(p)))
-	n.worker.Go(func() { n.dispatchPeer(p, raftCatalog) })
-	for range peerDataDispatchers {
-		n.worker.Go(func() { n.dispatchPeer(p, raftData) })
-	}
 	n.worker.Go(func() {
 		defer p.transport.CloseIdleConnections()
+		for {
+			select {
+			case <-n.ctx.Done():
+				return
+			case entry := <-p.outbound:
+				n.dequeue(p, entry)
+				n.sendBatch(p, entry)
+			}
+		}
+	})
+	n.worker.Go(func() {
 		for {
 			select {
 			case <-n.ctx.Done():
@@ -126,43 +158,38 @@ func (n *Node) startPeer(p *peer) {
 	})
 }
 
-func (n *Node) dispatchPeer(p *peer, role raftGroupRole) {
-	defer p.transport.CloseIdleConnections()
-	defer p.outbound.close()
-	var storage [maxRaftBatch]delivery
-	for {
-		count := p.outbound.take(n.ctx, role, storage[:])
-		if count == 0 {
-			return
-		}
-		entries := storage[:count]
-		n.raftTransport.observeQueue(role, entries)
-		n.sendBatch(p, entries)
-		p.outbound.complete(entries)
-		clear(entries)
-	}
-}
-
-func (n *Node) newRaftBatch(p *peer) *cluster.SendMessagesRequest {
-	return &cluster.SendMessagesRequest{
+func (n *Node) sendBatch(p *peer, first delivery) {
+	batch := &cluster.SendMessagesRequest{
 		SourceStoreId: n.cfg.StoreID, TargetStoreId: p.id, ClusterIncarnation: n.cfg.Incarnation,
 	}
-}
-
-func (n *Node) sendBatch(p *peer, entries []delivery) {
-	batch := n.newRaftBatch(p)
-	batch.Messages = make([]*cluster.RaftMessage, 0, len(entries))
-	for _, item := range entries {
-		if n.Group(item.group) != item.local {
-			continue
-		}
+	item := first
+	for {
 		wire, err := proto.Marshal(item.msg)
-		if err != nil {
-			continue
+		if err == nil && n.Group(item.group) == item.local {
+			message := &cluster.RaftMessage{
+				ShardId: item.group, SourceReplicaId: item.msg.GetFrom(), TargetReplicaId: item.msg.GetTo(), Payload: wire,
+			}
+			batch.Messages = append(batch.Messages, message)
+			if proto.Size(batch) > maxInternal {
+				batch.Messages = batch.Messages[:len(batch.Messages)-1]
+				n.deliverBatch(p, batch)
+				batch.Messages = []*cluster.RaftMessage{message}
+				if proto.Size(batch) > maxInternal {
+					item.local.group.ReportUnreachable(item.msg.GetTo())
+					batch.Messages = nil
+				}
+			}
 		}
-		batch.Messages = append(batch.Messages, &cluster.RaftMessage{
-			ShardId: item.group, SourceReplicaId: item.msg.GetFrom(), TargetReplicaId: item.msg.GetTo(), Payload: wire,
-		})
+		if len(batch.Messages) == maxRaftBatch {
+			break
+		}
+		select {
+		case item = <-p.outbound:
+			n.dequeue(p, item)
+			continue
+		default:
+		}
+		break
 	}
 	n.deliverBatch(p, batch)
 }
@@ -176,7 +203,7 @@ func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
 	start := time.Now()
 	_, err := p.raft.SendMessages(ctx, connect.NewRequest(batch))
 	elapsed := time.Since(start)
-	n.raftTransport.observeSend(raftRole(batch.Messages[0].ShardId), rpcOutcome(nil, err), elapsed, len(batch.Messages))
+	n.raftTransport.observeSend(batch.Messages, rpcOutcome(nil, err), elapsed)
 	if err != nil {
 		for _, entry := range batch.Messages {
 			if local := n.Group(entry.ShardId); local != nil && local.replicaID == entry.SourceReplicaId {

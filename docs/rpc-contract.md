@@ -116,11 +116,9 @@ To continue after a delivered record, pass its full physical address in `physica
 
 Raft transport authenticates the Store identities against the sender and recipient replicas. Check the persisted cluster incarnation on every shard target, Raft batch, and snapshot header, including after restore when numeric IDs can match their former values. Within an incarnation, allocate fresh replica IDs for replacement peers and persist their retirement so a delayed message cannot resurrect one. The payload uses the Raft implementation selected for all Stores in the deployment. A Raft message batch has at most 128 messages. Store KV messages and Raft message batches have separate 8 MiB encoded limits to leave space for routing metadata and Raft framing. RPC transport success reports delivery to the local Raft input path. Raft messages and persistent state establish votes, append acknowledgements, and commits. Catch-up and membership changes use the actual Raft replica state so an out-of-date routing cache does not fence a legitimate learner.
 
-For each destination Store, regular outbound batches contain one Raft group
-and keep that group's order. The catalog has a dedicated sender. Data groups
-share a bounded set of senders and rotate after each batch. Pending and
-in-flight batches share the destination's capacity budget. Snapshot transfer
-has its own lane.
+For each destination Store, regular outbound batches share a bounded queue
+and retain message order within each Raft group. Snapshot transfer has its own
+lane.
 
 The receiver queues work for a group in bounded turns and applies Raft Ready
 state before checking membership for the next message. A membership removal

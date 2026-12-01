@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 )
 
 func raftRole(group uint64) raftGroupRole {
@@ -23,13 +25,10 @@ type raftTransportMetrics struct {
 	admitted map[rpcMetricKey]durationMetric
 }
 
-func (m *raftTransportMetrics) observeQueue(role raftGroupRole, entries []delivery) {
-	dequeued := time.Now()
+func (m *raftTransportMetrics) observeQueue(role raftGroupRole, elapsed time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, entry := range entries {
-		m.queued[role].add(dequeued.Sub(entry.queuedAt))
-	}
+	m.queued[role].add(elapsed)
 }
 
 func (m *raftTransportMetrics) reject(role raftGroupRole, reason peerOfferResult) {
@@ -38,14 +37,26 @@ func (m *raftTransportMetrics) reject(role raftGroupRole, reason peerOfferResult
 	m.rejected[role][reason]++
 }
 
-func (m *raftTransportMetrics) observeSend(role raftGroupRole, outcome string, elapsed time.Duration, messages int) {
+func (m *raftTransportMetrics) observeSend(batch []*cluster.RaftMessage, outcome string, elapsed time.Duration) {
+	var messages [raftGroupRoles]uint64
+	for _, message := range batch {
+		messages[raftRole(message.ShardId)]++
+	}
+	group := "mixed"
+	if messages[raftCatalog] == 0 {
+		group = raftGroups[raftData]
+	} else if messages[raftData] == 0 {
+		group = raftGroups[raftCatalog]
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sent == nil {
 		m.sent = make(map[rpcMetricKey]durationMetric)
 	}
-	m.messages[role] += uint64(messages)
-	key := rpcMetricKey{raftGroups[role], outcome}
+	for role, count := range messages {
+		m.messages[role] += count
+	}
+	key := rpcMetricKey{group, outcome}
 	metric := m.sent[key]
 	metric.add(elapsed)
 	m.sent[key] = metric
