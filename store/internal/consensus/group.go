@@ -1,0 +1,640 @@
+// Package consensus drives one Raft replica with a Tarp-backed journal.
+package consensus
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.etcd.io/raft/v3"
+	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	// MaxCommandBytes leaves room for framing in the 8 MiB peer RPC.
+	MaxCommandBytes = 7 << 20
+	proposalVersion = 1
+	maxLogBytes     = 64 << 20
+)
+
+var (
+	ErrClosed         = errors.New("Raft group is closed")
+	ErrNotLeader      = errors.New("local Raft replica is not the leader")
+	ErrOutcomeUnknown = errors.New("Raft proposal outcome is unknown")
+	ErrSnapshotStale  = errors.New("Raft snapshot was superseded or rejected")
+	ErrCommandSize    = errors.New("Raft command exceeds the maximum size")
+)
+
+// Config binds a Raft replica to its durable application state. Apply receives
+// every committed entry index, including nil commands for no-ops and membership
+// changes. Commands are immutable. Apply must durably commit effects and their
+// index together.
+// Restore must atomically publish state and its included index. Without
+// RecoverApplied, both callbacks must accept replay at the same index.
+type Config struct {
+	ID              uint64
+	Peers           []uint64 // Initial voters. Omit for a fresh joining replica.
+	Dir             string
+	RequireExisting bool // Reject an initialized replica that lost its journal.
+	Tick            time.Duration
+	ElectionTicks   int
+	HeartbeatTicks  int
+	SnapshotEvery   uint64
+	Send            func([]*raftpb.Message) // Enqueue without blocking.
+	Apply           func(index uint64, command []byte) ([]byte, error)
+	Snapshot        func(index uint64) ([]byte, error)
+	Restore         func(index uint64, data []byte) error
+	RecoverApplied  func() (uint64, error)
+}
+
+// Group exposes durable Raft operations. Exactly one goroutine owns RawNode.
+type Group struct {
+	cfg       Config
+	journal   *journal
+	storage   *logStorage
+	raw       *raft.RawNode
+	requests  chan func()
+	notify    chan struct{}
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+
+	reportMu sync.Mutex
+	reports  map[uint64]transportReport
+
+	leader  atomic.Uint64
+	applied atomic.Uint64
+	failure atomic.Pointer[groupFailure]
+
+	// Accessed only by the group loop after Open.
+	pending    map[proposalID]pendingProposal
+	recovered  uint64
+	snapshotAt uint64
+	logBytes   uint64
+}
+
+type groupFailure struct{ err error }
+type proposalID [16]byte
+
+type pendingProposal struct {
+	context context.Context
+	reply   chan<- proposalResult
+}
+
+type proposalResult struct {
+	value []byte
+	err   error
+}
+
+type transportReport struct {
+	unreachable bool
+	snapshot    *bool
+}
+
+// Open recovers a replica or initializes its explicitly supplied membership.
+func Open(cfg Config) (_ *Group, err error) {
+	if cfg.ID == 0 || cfg.Dir == "" || cfg.Apply == nil {
+		return nil, errors.New("Raft replica ID, directory, and apply callback are required")
+	}
+	if (cfg.Snapshot == nil) != (cfg.Restore == nil) {
+		return nil, errors.New("Raft snapshot and restore callbacks must be supplied together")
+	}
+	cfg.Peers = slices.Clone(cfg.Peers)
+	slices.Sort(cfg.Peers)
+	if len(cfg.Peers) != 0 && (cfg.Peers[0] == 0 || !slices.Contains(cfg.Peers, cfg.ID)) {
+		return nil, errors.New("initial Raft membership must contain the local nonzero replica ID")
+	}
+	for i := 1; i < len(cfg.Peers); i++ {
+		if cfg.Peers[i] == cfg.Peers[i-1] {
+			return nil, errors.New("initial Raft membership has duplicated replica IDs")
+		}
+	}
+	if cfg.Tick == 0 {
+		cfg.Tick = 50 * time.Millisecond
+	}
+	if cfg.HeartbeatTicks == 0 {
+		cfg.HeartbeatTicks = 2
+	}
+	if cfg.ElectionTicks == 0 {
+		cfg.ElectionTicks = 10
+	}
+	if cfg.SnapshotEvery == 0 {
+		cfg.SnapshotEvery = 256
+	}
+	if cfg.Tick < 0 || cfg.HeartbeatTicks < 1 || cfg.ElectionTicks <= cfg.HeartbeatTicks {
+		return nil, errors.New("invalid Raft heartbeat or election interval")
+	}
+
+	j, storage, snapshot, err := openJournal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, j.db.Close())
+		}
+	}()
+	g := &Group{
+		cfg: cfg, journal: j, storage: storage,
+		requests: make(chan func(), 128),
+		notify:   make(chan struct{}, 1),
+		stop:     make(chan struct{}), done: make(chan struct{}),
+		reports:    make(map[uint64]transportReport),
+		pending:    make(map[proposalID]pendingProposal),
+		snapshotAt: snapshot.GetMetadata().GetIndex(),
+	}
+	if cfg.RecoverApplied != nil {
+		g.recovered, err = cfg.RecoverApplied()
+		if err != nil {
+			return nil, fmt.Errorf("recover application applied index: %w", err)
+		}
+		hard, _, err := storage.InitialState()
+		if err != nil {
+			return nil, err
+		}
+		if g.recovered < j.state.Applied || g.recovered > hard.GetCommit() {
+			return nil, errors.New("application applied index disagrees with durable Raft state")
+		}
+	}
+	if g.snapshotAt > j.state.Applied {
+		if err := g.restore(snapshot); err != nil {
+			return nil, err
+		}
+	}
+	if g.snapshotAt < j.state.Applied {
+		entries, err := storage.Entries(g.snapshotAt+1, j.state.Applied+1, math.MaxUint64)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			g.logBytes += uint64(len(entry.GetData()))
+		}
+	}
+	g.applied.Store(j.state.Applied)
+	g.raw, err = raft.NewRawNode(&raft.Config{
+		ID: cfg.ID, Storage: storage, Applied: j.state.Applied,
+		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
+		MaxSizePerMsg: MaxCommandBytes + 4096, MaxCommittedSizePerReady: 32 << 20,
+		MaxUncommittedEntriesSize: 32 << 20, MaxInflightMsgs: 16, MaxInflightBytes: 32 << 20,
+		CheckQuorum: true, PreVote: true, DisableProposalForwarding: true,
+		Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	go g.run()
+	return g, nil
+}
+
+func (g *Group) Leader() uint64 { return g.leader.Load() }
+
+func (g *Group) Applied() uint64 { return g.applied.Load() }
+
+func (g *Group) IsLeader() bool { return g.Leader() == g.cfg.ID }
+
+func (g *Group) Err() error {
+	if failure := g.failure.Load(); failure != nil {
+		return failure.err
+	}
+	return nil
+}
+
+func (g *Group) Close() error {
+	g.closeOnce.Do(func() { close(g.stop) })
+	<-g.done
+	return g.Err()
+}
+
+func (g *Group) Propose(ctx context.Context, value []byte) ([]byte, error) {
+	if len(value) > MaxCommandBytes {
+		return nil, ErrCommandSize
+	}
+	id, data := encodeProposal(value)
+	return g.propose(ctx, id, func() error { return g.raw.Propose(data) })
+}
+
+// Change proposes a learner, promotion or removal through Raft's configuration
+// protocol. The caller serializes topology operations for this group.
+func (g *Group) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
+	if change == nil {
+		return errors.New("Raft configuration change is required")
+	}
+	if proto.Size(change) > MaxCommandBytes {
+		return ErrCommandSize
+	}
+	owned := proto.CloneOf(change)
+	id, data := encodeProposal(owned.GetContext())
+	owned.Context = data
+	_, err := g.propose(ctx, id, func() error { return g.raw.ProposeConfChange(owned) })
+	return err
+}
+
+func (g *Group) propose(ctx context.Context, id proposalID, submit func() error) ([]byte, error) {
+	reply := make(chan proposalResult, 1)
+	err := g.enqueue(ctx, func() {
+		if err := ctx.Err(); err != nil {
+			reply <- proposalResult{err: err}
+			return
+		}
+		if !g.IsLeader() {
+			reply <- proposalResult{err: ErrNotLeader}
+			return
+		}
+		if err := submit(); err != nil {
+			reply <- proposalResult{err: fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)}
+			return
+		}
+		g.pending[id] = pendingProposal{context: ctx, reply: reply}
+	})
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case result := <-reply:
+		return result.value, result.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-g.done:
+		return nil, errors.Join(ErrOutcomeUnknown, g.Err())
+	}
+}
+
+func encodeProposal(value []byte) (proposalID, []byte) {
+	var id proposalID
+	rand.Read(id[:])
+	data := make([]byte, 1+len(id)+len(value))
+	data[0] = proposalVersion
+	copy(data[1:], id[:])
+	copy(data[1+len(id):], value)
+	return id, data
+}
+
+func decodeProposal(data []byte) (proposalID, []byte, error) {
+	var id proposalID
+	if len(data) == 0 {
+		return id, nil, nil
+	}
+	if len(data) < 1+len(id) || data[0] != proposalVersion {
+		return id, nil, errors.New("unsupported Raft command framing")
+	}
+	copy(id[:], data[1:])
+	return id, data[1+len(id):], nil
+}
+
+func (g *Group) Step(ctx context.Context, message *raftpb.Message) error {
+	if message == nil || message.GetTo() != g.cfg.ID || message.GetFrom() == 0 {
+		return errors.New("invalid Raft peer message identity")
+	}
+	if message.GetType() == raftpb.MsgSnap {
+		return errors.New("Raft snapshots require Install")
+	}
+	owned := proto.CloneOf(message)
+	return g.call(ctx, func() error { return g.raw.Step(owned) })
+}
+
+func (g *Group) Install(ctx context.Context, message *raftpb.Message) error {
+	if message == nil || message.GetType() != raftpb.MsgSnap || message.GetTo() != g.cfg.ID ||
+		message.GetFrom() == 0 || raft.IsEmptySnap(message.GetSnapshot()) {
+		return errors.New("invalid Raft snapshot message")
+	}
+	owned := proto.CloneOf(message)
+	return g.call(ctx, func() error {
+		snapshot := owned.GetSnapshot()
+		index := snapshot.GetMetadata().GetIndex()
+		if index <= g.Applied() {
+			sum := sha256.Sum256(snapshot.GetData())
+			meta, err := proto.MarshalOptions{Deterministic: true}.Marshal(snapshot.GetMetadata())
+			if err != nil {
+				return err
+			}
+			if index == g.snapshotAt && bytes.Equal(meta, g.journal.state.Snapshot) &&
+				bytes.Equal(sum[:], g.journal.state.SnapshotSum) {
+				return nil
+			}
+			return ErrSnapshotStale
+		}
+		if err := g.raw.Step(owned); err != nil {
+			return err
+		}
+		if err := g.processReady(); err != nil {
+			g.fail(err)
+			return err
+		}
+		if g.snapshotAt != index || g.Applied() < index {
+			return ErrSnapshotStale
+		}
+		return nil
+	})
+}
+
+func (g *Group) Campaign(ctx context.Context) error {
+	return g.call(ctx, g.raw.Campaign)
+}
+
+func (g *Group) TransferLeader(ctx context.Context, replica uint64) error {
+	return g.call(ctx, func() error {
+		if !g.IsLeader() {
+			return ErrNotLeader
+		}
+		if replica == 0 || replica == g.cfg.ID {
+			return errors.New("invalid Raft leadership transferee")
+		}
+		g.raw.TransferLeader(replica)
+		return nil
+	})
+}
+
+func (g *Group) Status(ctx context.Context) (raft.Status, error) {
+	var status raft.Status
+	reply := make(chan raft.Status, 1)
+	err := g.enqueue(ctx, func() { reply <- g.raw.Status() })
+	if err != nil {
+		return status, err
+	}
+	select {
+	case status = <-reply:
+		return status, nil
+	case <-ctx.Done():
+		return status, ctx.Err()
+	case <-g.done:
+		return status, errors.Join(ErrClosed, g.Err())
+	}
+}
+
+func (g *Group) ReportUnreachable(replica uint64) {
+	g.report(replica, func(r *transportReport) { r.unreachable = true })
+}
+
+func (g *Group) ReportSnapshot(replica uint64, success bool) {
+	g.report(replica, func(r *transportReport) { r.snapshot = &success })
+}
+
+func (g *Group) report(replica uint64, update func(*transportReport)) {
+	g.reportMu.Lock()
+	report := g.reports[replica]
+	update(&report)
+	g.reports[replica] = report
+	g.reportMu.Unlock()
+	select {
+	case g.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (g *Group) processReports() {
+	g.reportMu.Lock()
+	reports := g.reports
+	g.reports = make(map[uint64]transportReport)
+	g.reportMu.Unlock()
+	for id, report := range reports {
+		if report.unreachable {
+			g.raw.ReportUnreachable(id)
+		}
+		if report.snapshot != nil {
+			status := raft.SnapshotFailure
+			if *report.snapshot {
+				status = raft.SnapshotFinish
+			}
+			g.raw.ReportSnapshot(id, status)
+		}
+	}
+}
+
+func (g *Group) enqueue(ctx context.Context, work func()) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return errors.Join(ErrClosed, g.Err())
+	case g.requests <- work:
+		return nil
+	}
+}
+
+func (g *Group) call(ctx context.Context, work func() error) error {
+	reply := make(chan error, 1)
+	if err := g.enqueue(ctx, func() {
+		if err := ctx.Err(); err != nil {
+			reply <- err
+			return
+		}
+		reply <- work()
+	}); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return errors.Join(ErrClosed, g.Err())
+	case err := <-reply:
+		return err
+	}
+}
+
+func (g *Group) run() {
+	ticker := time.NewTicker(g.cfg.Tick)
+	defer ticker.Stop()
+	defer close(g.done)
+	defer func() {
+		g.leader.Store(0)
+		if err := g.journal.db.Close(); err != nil {
+			g.fail(err)
+		}
+	}()
+	for {
+		if g.Err() != nil {
+			return
+		}
+		if err := g.processReady(); err != nil {
+			g.fail(err)
+			return
+		}
+		select {
+		case <-g.stop:
+			return
+		case <-ticker.C:
+			g.raw.Tick()
+			g.clearPending()
+		case <-g.notify:
+			g.processReports()
+		case f := <-g.requests:
+			f()
+		}
+	}
+}
+
+func (g *Group) fail(err error) {
+	g.failure.CompareAndSwap(nil, &groupFailure{err: err})
+}
+
+func (g *Group) clearPending() {
+	for id, proposal := range g.pending {
+		if !g.IsLeader() {
+			proposal.reply <- proposalResult{err: ErrOutcomeUnknown}
+			delete(g.pending, id)
+		} else if proposal.context.Err() != nil {
+			delete(g.pending, id)
+		}
+	}
+}
+
+func (g *Group) processReady() error {
+	for g.raw.HasReady() {
+		ready := g.raw.Ready()
+		var snapshot *raftpb.Snapshot
+		if err := g.journal.saveReady(ready); err != nil {
+			return err
+		}
+		if !raft.IsEmptySnap(ready.Snapshot) {
+			snapshot = ready.Snapshot
+			if err := g.storage.ApplySnapshot(snapshot); err != nil {
+				return err
+			}
+			if err := g.restore(snapshot); err != nil {
+				return err
+			}
+			g.snapshotAt = snapshot.GetMetadata().GetIndex()
+			g.logBytes = 0
+			g.journal.pruneSnapshots()
+		}
+		if !raft.IsEmptyHardState(ready.HardState) {
+			if err := g.storage.SetHardState(ready.HardState); err != nil {
+				return err
+			}
+		}
+		if err := g.storage.Append(ready.Entries); err != nil {
+			return err
+		}
+		if ready.SoftState != nil {
+			g.leader.Store(ready.Lead)
+		}
+		if len(ready.Messages) > 0 && g.cfg.Send != nil {
+			messages := make([]*raftpb.Message, len(ready.Messages))
+			for i, message := range ready.Messages {
+				messages[i] = proto.CloneOf(message)
+			}
+			g.cfg.Send(messages)
+		}
+		for _, entry := range ready.CommittedEntries {
+			if err := g.apply(entry); err != nil {
+				return err
+			}
+		}
+		g.raw.Advance(ready)
+		g.clearPending()
+		if err := g.checkpoint(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g *Group) restore(snapshot *raftpb.Snapshot) error {
+	metadata := snapshot.GetMetadata()
+	index := metadata.GetIndex()
+	if g.cfg.Restore == nil {
+		return errors.New("Raft snapshot restore callback is unavailable")
+	}
+	if index > g.recovered {
+		if err := g.cfg.Restore(index, snapshot.GetData()); err != nil {
+			return fmt.Errorf("restore application at Raft index %d: %w", index, err)
+		}
+	}
+	if err := g.journal.saveApplied(index, metadata.GetConfState()); err != nil {
+		return err
+	}
+	g.storage.conf = metadata.GetConfState()
+	g.applied.Store(index)
+	return nil
+}
+
+func (g *Group) apply(entry *raftpb.Entry) error {
+	index := entry.GetIndex()
+	if index != g.Applied()+1 {
+		return fmt.Errorf("noncontiguous Raft applied index %d after %d", index, g.Applied())
+	}
+	var (
+		conf    *raftpb.ConfState
+		id      proposalID
+		command []byte
+		err     error
+	)
+	switch entry.GetType() {
+	case raftpb.EntryNormal:
+		id, command, err = decodeProposal(entry.GetData())
+	case raftpb.EntryConfChange:
+		var change raftpb.ConfChange
+		if err = proto.Unmarshal(entry.GetData(), &change); err == nil {
+			conf = g.raw.ApplyConfChange(&change)
+		}
+	case raftpb.EntryConfChangeV2:
+		var change raftpb.ConfChangeV2
+		if err = proto.Unmarshal(entry.GetData(), &change); err == nil {
+			id, _, err = decodeProposal(change.GetContext())
+			if err == nil {
+				conf = g.raw.ApplyConfChange(&change)
+			}
+		}
+	default:
+		err = fmt.Errorf("unknown Raft entry type %s", entry.GetType())
+	}
+	if err != nil {
+		return err
+	}
+	var value []byte
+	if index > g.recovered {
+		value, err = g.cfg.Apply(index, command)
+		if err != nil {
+			return fmt.Errorf("apply Raft index %d: %w", index, err)
+		}
+	}
+	if err := g.journal.saveApplied(index, conf); err != nil {
+		return err
+	}
+	if conf != nil {
+		g.storage.conf = conf
+	}
+	g.applied.Store(index)
+	g.logBytes += uint64(len(entry.GetData()))
+	if p, ok := g.pending[id]; ok {
+		delete(g.pending, id)
+		p.reply <- proposalResult{value: bytes.Clone(value)}
+	}
+	return nil
+}
+
+func (g *Group) checkpoint() error {
+	index := g.Applied()
+	if g.cfg.Snapshot == nil || (index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
+		return nil
+	}
+	data, err := g.cfg.Snapshot(index)
+	if err != nil {
+		return fmt.Errorf("create application checkpoint at Raft index %d: %w", index, err)
+	}
+	snapshot, err := g.storage.CreateSnapshot(index, g.storage.conf, data)
+	if err != nil {
+		return err
+	}
+	if err := g.journal.compact(snapshot); err != nil {
+		return err
+	}
+	if err := g.storage.Compact(index); err != nil {
+		return err
+	}
+	g.snapshotAt = index
+	g.logBytes = 0
+	return nil
+}

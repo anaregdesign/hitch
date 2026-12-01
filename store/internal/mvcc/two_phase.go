@@ -1,0 +1,382 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"maps"
+	"math"
+	"slices"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+type keyOperation struct {
+	check    *cluster.IndexedCheck
+	mutation *kv.Mutation
+}
+
+func prewriteOperations(request *cluster.PrewriteRequest) map[string]keyOperation {
+	set := request.GetWriteSet()
+	result := make(map[string]keyOperation, len(set.GetChecks())+len(set.GetMutations()))
+	for _, check := range set.GetChecks() {
+		result[string(check.GetCheck().GetKey())] = keyOperation{check: check}
+	}
+	for _, mutation := range set.GetMutations() {
+		key := string(mutation.GetKey())
+		op := result[key]
+		op.mutation = mutation
+		result[key] = op
+	}
+	return result
+}
+
+func validatePrewrite(request *cluster.PrewriteRequest) error {
+	if err := validateTxn(request.GetTarget(), request.GetTransaction()); err != nil {
+		return err
+	}
+	set := request.GetWriteSet()
+	count := len(set.GetChecks()) + len(set.GetMutations())
+	if count == 0 {
+		return ErrInvalid
+	}
+	if count > MaxOperations {
+		return ErrTooLarge
+	}
+	checks := make(map[string]bool)
+	indexes := make(map[uint32]bool)
+	for _, item := range set.Checks {
+		index := item.GetRequestIndex()
+		key := string(item.GetCheck().GetKey())
+		if index >= MaxOperations || indexes[index] || checks[key] || !validCheck(item.GetCheck()) {
+			return ErrInvalid
+		}
+		checks[key], indexes[index] = true, true
+	}
+	mutations := make(map[string]bool)
+	for _, mutation := range set.Mutations {
+		key := string(mutation.GetKey())
+		if mutations[key] || !validMutation(mutation) {
+			return ErrInvalid
+		}
+		mutations[key] = true
+	}
+	primaryKey := string(request.Transaction.PrimaryKey)
+	if (request.Primary != nil) != (checks[primaryKey] || mutations[primaryKey]) {
+		return ErrInvalid
+	}
+	if request.Primary == nil {
+		return nil
+	}
+	manifest := make(map[string]bool)
+	if len(request.Primary.ParticipantKeys) > MaxOperations {
+		return ErrTooLarge
+	}
+	for _, key := range request.Primary.ParticipantKeys {
+		if !validLogicalKey(key) || manifest[string(key)] {
+			return ErrInvalid
+		}
+		manifest[string(key)] = true
+	}
+	for key := range checks {
+		if !manifest[key] {
+			return ErrInvalid
+		}
+	}
+	for key := range mutations {
+		if !manifest[key] {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+	if err := validatePrewrite(request); err != nil {
+		return nil, err
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		return nil, err
+	}
+	txn := request.Transaction
+	ops := prewriteOperations(request)
+	keys := slices.Sorted(maps.Keys(ops))
+	for _, key := range keys {
+		if err := m.owns(txn.KeyspaceId, []byte(key)); err != nil {
+			return nil, err
+		}
+	}
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	ctx := context.Background()
+	var existing *primaryRecord
+	var manifest *cluster.PrimaryPrewrite
+	if request.Primary != nil {
+		manifest = proto.CloneOf(request.Primary)
+		slices.SortFunc(manifest.ParticipantKeys, bytes.Compare)
+		existing, err = loadPrimary(ctx, snapshot, txn)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil && (existing.mode != twoPhaseMode || existing.status.GetRolledBack() != nil ||
+			!proto.Equal(existing.manifest, manifest)) {
+			return nil, ErrTxnConflict
+		}
+	}
+	minimum := max(next.fence, txn.StartTs)
+	if minimum == math.MaxUint64 {
+		return nil, ErrTxnConflict
+	}
+	minimum++
+	var responseMinimum uint64
+	for _, key := range keys {
+		op := ops[key]
+		hash, err := hashFields(txn, op.check, op.mutation)
+		if err != nil {
+			return nil, err
+		}
+		hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, []byte(key))
+		if err != nil {
+			return nil, err
+		}
+		if hold != nil {
+			if !proto.Equal(hold.txn, txn) || hold.hash != hash {
+				return nil, ErrTxnConflict
+			}
+			responseMinimum = max(responseMinimum, hold.minimum)
+			continue
+		}
+		decidedMinimum, err := decidedIntent(snapshot, txn, []byte(key), hash)
+		if err != nil {
+			return nil, err
+		}
+		if decidedMinimum != 0 {
+			responseMinimum = max(responseMinimum, decidedMinimum)
+			continue
+		}
+		if existing != nil && existing.status.GetCommitted() != nil {
+			return nil, ErrTxnConflict
+		}
+		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
+		if err != nil {
+			return nil, err
+		}
+		if op.check != nil && !matchesCheck(op.check.Check, current, txn.ClusterIncarnation) {
+			// A prepared response is all-or-nothing within a participant.
+			batch.Reset()
+			next.intents = m.state.intents
+			return &cluster.PrewriteResponse{
+				Result: &cluster.PrewriteResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: op.check.RequestIndex}},
+			}, nil
+		}
+		err = storeIntent(batch, []byte(key), intentRecord{txn: txn, hash: hash, minimum: minimum, mutation: op.mutation})
+		if err != nil {
+			return nil, err
+		}
+		next.intents++
+		responseMinimum = max(responseMinimum, minimum)
+	}
+	if manifest != nil && existing == nil {
+		record := primaryRecord{mode: twoPhaseMode, txn: txn, minimum: responseMinimum, manifest: manifest, status: pendingStatus()}
+		if err := storePrimary(batch, record); err != nil {
+			return nil, err
+		}
+	}
+	return &cluster.PrewriteResponse{
+		Result: &cluster.PrewriteResponse_Prepared{Prepared: &cluster.Prepared{MinCommitTs: responseMinimum}},
+	}, nil
+}
+
+func validateFinish(request *cluster.FinishPrimaryRequest) error {
+	if err := validateTxn(request.GetTarget(), request.GetTransaction()); err != nil {
+		return err
+	}
+	switch decision := request.GetDecision().(type) {
+	case *cluster.FinishPrimaryRequest_Commit:
+		if decision.Commit.GetCommitTs() > request.Transaction.StartTs {
+			return nil
+		}
+	case *cluster.FinishPrimaryRequest_Rollback:
+		if mode := decision.Rollback.GetMode(); mode == cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR ||
+			mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED {
+			return nil
+		}
+	}
+	return ErrInvalid
+}
+
+func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
+	if err := validateFinish(req); err != nil {
+		return nil, err
+	}
+	if err := checkTarget(req.Target, m.target); err != nil {
+		return nil, err
+	}
+	txn := req.Transaction
+	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+		return nil, err
+	}
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	record, err := loadPrimary(context.Background(), snapshot, txn)
+	if err != nil {
+		return nil, err
+	}
+	if record != nil && record.status.GetPending() == nil {
+		return &cluster.FinishPrimaryResponse{Status: record.status}, nil
+	}
+	mode := req.GetRollback().GetMode()
+	if record == nil {
+		if mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+			return &cluster.FinishPrimaryResponse{Status: unknownStatus()}, nil
+		}
+		record = &primaryRecord{txn: txn, status: abortedStatus()}
+		return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
+	}
+	if mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && !expired {
+		return &cluster.FinishPrimaryResponse{Status: record.status}, nil
+	}
+	commit := req.GetCommit().GetCommitTs()
+	if commit != 0 {
+		if commit < record.minimum {
+			return nil, ErrTxnConflict
+		}
+		record.status = committedStatus(commit)
+	} else {
+		record.status = abortedStatus()
+	}
+	if err := resolveKey(batch, next, snapshot, txn, txn.PrimaryKey, commit); err != nil {
+		return nil, err
+	}
+	return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
+}
+
+func validateResolve(request *cluster.ResolveLocksRequest) error {
+	if err := validateTxn(request.GetTarget(), request.GetTransaction()); err != nil {
+		return err
+	}
+	if len(request.Keys) == 0 {
+		return ErrInvalid
+	}
+	if len(request.Keys) > MaxOperations {
+		return ErrTooLarge
+	}
+	keys := make(map[string]bool)
+	for _, key := range request.Keys {
+		if !validLogicalKey(key) || keys[string(key)] || bytes.Equal(key, request.Transaction.PrimaryKey) {
+			return ErrInvalid
+		}
+		keys[string(key)] = true
+	}
+	return nil
+}
+
+func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []byte) error {
+	if len(payload) < 1 {
+		return errCorrupt
+	}
+	var timestamp uint64
+	switch payload[0] {
+	case 1:
+		payload = payload[1:]
+	case 2:
+		if len(payload) < 9 {
+			return errCorrupt
+		}
+		timestamp, payload = binary.BigEndian.Uint64(payload[1:]), payload[9:]
+		if timestamp == 0 {
+			return errCorrupt
+		}
+	default:
+		return errCorrupt
+	}
+	request := new(cluster.ResolveLocksRequest)
+	if err := unmarshalCommand(payload, request); err != nil {
+		return err
+	}
+	if err := validateResolve(request); err != nil {
+		return err
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		return err
+	}
+	if timestamp != 0 && timestamp <= request.Transaction.StartTs {
+		return ErrInvalid
+	}
+	for _, key := range request.Keys {
+		if err := m.owns(request.Transaction.KeyspaceId, key); err != nil {
+			return err
+		}
+	}
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	for _, key := range request.Keys {
+		if err := resolveKey(batch, next, snapshot, request.Transaction, key, timestamp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
+	ctx := context.Background()
+	decided := decidedKey(txn, key)
+	raw, err := lookup(ctx, snapshot, decided)
+	if err != nil {
+		return err
+	}
+	if raw != nil {
+		if len(raw) != 49 || raw[0] != 1 {
+			return errCorrupt
+		}
+		if binary.BigEndian.Uint64(raw[1:]) != timestamp {
+			return ErrTxnConflict
+		}
+		return nil
+	}
+	hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, key)
+	if err != nil {
+		return err
+	}
+	exact := hold != nil && proto.Equal(hold.txn, txn)
+	if timestamp != 0 {
+		if !exact || timestamp < hold.minimum {
+			return ErrTxnConflict
+		}
+		if hold.mutation != nil {
+			current, err := checkCurrent(ctx, snapshot, txn, key)
+			if err != nil {
+				return err
+			}
+			applyVersion(batch, next, txn.KeyspaceId, hold.mutation, current, timestamp)
+		}
+	}
+	if exact {
+		if next.intents == 0 {
+			return errCorrupt
+		}
+		next.intents--
+		batch.Delete(addressKey(lockFamily, txn.KeyspaceId, key))
+	}
+	var minimum uint64
+	var hash [32]byte
+	if exact {
+		minimum, hash = hold.minimum, hold.hash
+	}
+	outcome := binary.BigEndian.AppendUint64([]byte{1}, timestamp)
+	outcome = binary.BigEndian.AppendUint64(outcome, minimum)
+	batch.Put(decided, append(outcome, hash[:]...))
+	return nil
+}

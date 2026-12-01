@@ -1,0 +1,125 @@
+package mvcc
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"maps"
+	"slices"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/tarp"
+)
+
+// durableFailure preserves a staged terminal rollback while returning a
+// no-effect application error to the caller.
+type durableFailure struct{ cause error }
+
+func (f durableFailure) Error() string { return f.cause.Error() }
+func (f durableFailure) Unwrap() error { return f.cause }
+
+func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+	if err := validateApply(req); err != nil {
+		return nil, err
+	}
+	if err := checkTarget(req.Target, m.target); err != nil {
+		return nil, err
+	}
+	txn := req.Transaction
+	keys := make(map[string]version, len(req.Request.Checks)+len(req.Request.Mutations))
+	for _, check := range req.Request.Checks {
+		if err := m.owns(txn.KeyspaceId, check.Key); err != nil {
+			return nil, err
+		}
+		keys[string(check.Key)] = version{}
+	}
+	for _, mutation := range req.Request.Mutations {
+		if err := m.owns(txn.KeyspaceId, mutation.Key); err != nil {
+			return nil, err
+		}
+		keys[string(mutation.Key)] = version{}
+	}
+	input, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint64(nil, req.ProposedCommitTs), req.Request)
+	if err != nil {
+		return nil, err
+	}
+	hash := sha256.Sum256(input)
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	ctx := context.Background()
+	terminal, err := loadPrimary(ctx, snapshot, txn)
+	if err != nil {
+		return nil, err
+	}
+	if terminal != nil {
+		if terminal.mode == unpreparedMode && terminal.status.GetRolledBack() != nil {
+			return retryResult(), nil
+		}
+		if terminal.mode != onePhaseMode || terminal.requestHash != hash {
+			return nil, ErrTxnConflict
+		}
+		if terminal.status.OnePhaseResult != nil {
+			return publicResult(terminal.status.OnePhaseResult), nil
+		}
+		return retryResult(), nil
+	}
+	record := primaryRecord{mode: onePhaseMode, txn: txn, requestHash: hash, status: abortedStatus()}
+	if req.ProposedCommitTs <= next.fence {
+		return retryResult(), storePrimary(batch, record)
+	}
+	for _, key := range slices.Sorted(maps.Keys(keys)) {
+		intent, err := loadIntent(ctx, snapshot, txn.KeyspaceId, []byte(key))
+		if err != nil {
+			return nil, err
+		}
+		if intent != nil {
+			return nil, onePhaseConflict(batch, record)
+		}
+		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
+		if errors.Is(err, ErrTxnConflict) {
+			return nil, onePhaseConflict(batch, record)
+		}
+		if err != nil {
+			return nil, err
+		}
+		keys[key] = current
+	}
+	for index, check := range req.Request.Checks {
+		if !matchesCheck(check, keys[string(check.Key)], txn.ClusterIncarnation) {
+			record.status.OnePhaseResult = &kv.ApplyResponse{
+				Result: &kv.ApplyResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: uint32(index)}},
+			}
+			return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
+		}
+	}
+	applied := &kv.Applied{}
+	for _, mutation := range req.Request.Mutations {
+		applyVersion(batch, next, txn.KeyspaceId, mutation, keys[string(mutation.Key)], req.ProposedCommitTs)
+		if _, put := mutation.Operation.(*kv.Mutation_PutValue); put {
+			applied.Revision = Revision(txn.ClusterIncarnation, req.ProposedCommitTs)
+		}
+	}
+	record.status = committedStatus(req.ProposedCommitTs)
+	record.status.OnePhaseResult = &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: applied}}
+	return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
+}
+
+func onePhaseConflict(batch *tarp.WriteBatch, record primaryRecord) error {
+	if err := storePrimary(batch, record); err != nil {
+		return err
+	}
+	return durableFailure{cause: ErrTxnConflict}
+}
+
+func retryResult() *cluster.ApplyResponse {
+	return &cluster.ApplyResponse{Result: &cluster.ApplyResponse_Retry{Retry: &cluster.OnePhaseRetry{}}}
+}
+
+func publicResult(result *kv.ApplyResponse) *cluster.ApplyResponse {
+	return &cluster.ApplyResponse{Result: &cluster.ApplyResponse_Response{Response: result}}
+}
