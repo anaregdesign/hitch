@@ -50,3 +50,15 @@ the SDK outcomes and throughput alongside the latency figures. The SDK counts
 logical value bytes. Prometheus stage histograms can describe nested work, and
 background Raft or recovery work can appear inside a workload window. The
 data-rules and scope for each signal are in the [operations guide](../docs/operations.md#metrics-and-physical-ordering).
+
+Use this PromQL expression to compare mean Raft phase latency on a running
+cluster. The result is in seconds per completed local proposal.
+
+```promql
+sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
+/
+sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
+```
+
+The [benchmark report](../docs/workload-benchmark.md) records the first
+measurements and follow-up Issues.
