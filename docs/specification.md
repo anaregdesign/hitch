@@ -28,6 +28,14 @@ The initial API direction is point and batch reads, ordered range reads, and a c
 
 Scale-out must let operators add a Store to a running cluster and move replicas and leadership to it. A fixed shard map is suitable for bootstrap and early testing. The usable scale-out deployment requires online range splitting and replica movement. Metadata must let Gateways discover the current range ownership. Stores validate each request against their applied shard range and epoch. At most one shard may serve a key at any point in a split. The parent stops serving the transferred range before that range becomes active on the child.
 
+### Storage engine boundary
+
+Hitch uses Tarp through its public Go API. Tarp owns the local database files and their recovery, ordered byte-key reads, durable atomic write batches, point-in-time read snapshots, physical compaction, and local backup and restore primitives. [Tarp storage contract](https://github.com/anaregdesign/tarp#readme)
+
+Hitch owns its KV semantics and record encoding, Raft log and state-machine semantics, shard ownership and routing, and replication across Stores. Hitch coordinates shard snapshot transfer and installation, cluster backup cutoffs and restore, and the resource budget and scheduling for background key ordering. It translates local storage outcomes into Hitch recovery behavior and RPC results.
+
+File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/tarp/issues) for defects, performance bottlenecks, and missing capabilities attributable to the storage engine. Link the upstream Issue from the relevant Hitch Issue. Include the affected Tarp version and the required behavior or performance target. Add a minimal reproducer or benchmark evidence, with relevant settings, when available.
+
 ## Minimum deployments and availability
 
 | Deployment | Store instances | Gateway instances | Behavior after one instance fails |
