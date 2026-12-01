@@ -11,6 +11,9 @@ option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1
 service PlacementService {
   rpc LookupShard(LookupShardRequest) returns (LookupShardResponse);
   rpc AllocateTimestamp(AllocateTimestampRequest) returns (AllocateTimestampResponse);
+  // An authenticated Gateway reserves two adjacent timestamps in one durable
+  // catalog operation for one single-shard transaction attempt.
+  rpc AllocateOnePhaseTimestamps(AllocateOnePhaseTimestampsRequest) returns (AllocateOnePhaseTimestampsResponse);
   // A registered Store polls for work and may acknowledge its previous step.
   rpc ReconcileStore(ReconcileStoreRequest) returns (ReconcileStoreResponse);
 }
@@ -33,6 +36,17 @@ message AllocateTimestampResponse {
   uint64 timestamp = 1;
   // Opaque identity of the clock and transaction state for this incarnation.
   bytes cluster_incarnation = 2;
+}
+
+message AllocateOnePhaseTimestampsRequest {}
+
+message AllocateOnePhaseTimestampsResponse {
+  // The nonzero start timestamp for the transaction attempt.
+  uint64 start_timestamp = 1;
+  // The immediately following catalog timestamp, reserved in the same operation.
+  uint64 commit_timestamp = 2;
+  // Opaque identity of the clock and transaction state for this incarnation.
+  bytes cluster_incarnation = 3;
 }
 
 // TopologyAdminService accepts operator identities on catalog Store endpoints.
