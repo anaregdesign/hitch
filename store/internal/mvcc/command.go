@@ -1,0 +1,199 @@
+package mvcc
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+)
+
+const (
+	commandVersion byte = 1
+	fenceGet       byte = iota + 1
+	fenceBatch
+	fenceScan
+	fencePrimary
+	onePhase
+	prewrite
+	finish
+	resolve
+)
+
+const MaxCommandBytes = 7 << 20
+
+var (
+	ErrInvalid     = errors.New("invalid request")
+	ErrTooLarge    = errors.New("request or response exceeds its limit")
+	ErrWrongShard  = errors.New("address is outside the shard range")
+	ErrStaleTarget = errors.New("shard target is stale")
+	ErrIncarnation = errors.New("cluster incarnation does not match")
+	ErrTxnConflict = errors.New("transaction conflict")
+	ErrReadView    = errors.New("read view changed")
+	ErrPending     = errors.New("pending intent affects the read")
+)
+
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending}
+
+// CheckOutcome checks the replicated outcome. Machine.Apply errors report
+// storage or command corruption, which must stop the replica's state machine.
+func CheckOutcome(outcome []byte) error {
+	if len(outcome) == 0 || int(outcome[0]) >= len(outcomes) {
+		return errors.New("invalid replicated outcome")
+	}
+	return outcomes[outcome[0]]
+}
+
+func marshalOutcome(message proto.Message, failure error) ([]byte, error) {
+	if failure != nil {
+		for code, known := range outcomes[1:] {
+			if errors.Is(failure, known) {
+				return []byte{byte(code + 1)}, nil
+			}
+		}
+		return nil, failure
+	}
+	if message == nil {
+		return []byte{0}, nil
+	}
+	return proto.MarshalOptions{Deterministic: true}.MarshalAppend([]byte{0}, message)
+}
+
+func command(kind byte, extra []byte, message proto.Message) ([]byte, error) {
+	header := append([]byte{commandVersion, kind}, extra...)
+	canonical := proto.Clone(message)
+	clearUnknown(canonical.ProtoReflect())
+	raw, err := proto.MarshalOptions{Deterministic: true}.MarshalAppend(header, canonical)
+	if err == nil && len(raw) > MaxCommandBytes {
+		err = ErrTooLarge
+	}
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func clearUnknown(message protoreflect.Message) {
+	if !message.IsValid() {
+		return
+	}
+	message.SetUnknown(nil)
+	message.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
+		if field.Message() == nil {
+			return true
+		}
+		switch {
+		case field.IsMap():
+			if field.MapValue().Message() != nil {
+				value.Map().Range(func(_ protoreflect.MapKey, item protoreflect.Value) bool {
+					clearUnknown(item.Message())
+					return true
+				})
+			}
+		case field.IsList():
+			list := value.List()
+			for index := 0; index < list.Len(); index++ {
+				clearUnknown(list.Get(index).Message())
+			}
+		default:
+			clearUnknown(value.Message())
+		}
+		return true
+	})
+}
+
+func FenceCommand(ts uint64, request proto.Message) ([]byte, error) {
+	if ts == 0 {
+		return nil, ErrInvalid
+	}
+	var kind byte
+	switch request.(type) {
+	case *cluster.GetRequest:
+		kind = fenceGet
+	case *cluster.BatchGetRequest:
+		kind = fenceBatch
+	case *cluster.ScanRequest:
+		kind = fenceScan
+	case *cluster.GetPrimaryStatusRequest:
+		kind = fencePrimary
+	default:
+		return nil, ErrInvalid
+	}
+	return command(kind, binary.BigEndian.AppendUint64(nil, ts), request)
+}
+
+func ApplyCommand(request *cluster.ApplyRequest) ([]byte, error) {
+	if err := validateApply(request); err != nil {
+		return nil, err
+	}
+	return command(onePhase, nil, request)
+}
+
+func DecodeApply(outcome []byte) (*cluster.ApplyResponse, error) {
+	return decodeOutcome(outcome, new(cluster.ApplyResponse))
+}
+
+func PrewriteCommand(request *cluster.PrewriteRequest) ([]byte, error) {
+	if err := validatePrewrite(request); err != nil {
+		return nil, err
+	}
+	return command(prewrite, nil, request)
+}
+
+func DecodePrewrite(outcome []byte) (*cluster.PrewriteResponse, error) {
+	return decodeOutcome(outcome, new(cluster.PrewriteResponse))
+}
+
+// FinishPrimaryCommand carries the proposing leader's eligibility decision
+// for lease expiry. Other replicas only evaluate deterministic state.
+func FinishPrimaryCommand(request *cluster.FinishPrimaryRequest, expiryAuthorized bool) ([]byte, error) {
+	if err := validateFinish(request); err != nil {
+		return nil, err
+	}
+	flag := byte(0)
+	if expiryAuthorized {
+		flag = 1
+	}
+	return command(finish, []byte{flag}, request)
+}
+
+func DecodeFinishPrimary(outcome []byte) (*cluster.FinishPrimaryResponse, error) {
+	return decodeOutcome(outcome, new(cluster.FinishPrimaryResponse))
+}
+
+func ResolveCommand(request *cluster.ResolveLocksRequest, status *cluster.PrimaryStatus) ([]byte, error) {
+	if err := validateResolve(request); err != nil {
+		return nil, err
+	}
+	var outcome []byte
+	switch {
+	case status.GetRolledBack() != nil:
+		outcome = []byte{1}
+	case status.GetCommitted().GetCommitTs() > request.GetTransaction().GetStartTs():
+		outcome = binary.BigEndian.AppendUint64([]byte{2}, status.GetCommitted().GetCommitTs())
+	default:
+		return nil, ErrPending
+	}
+	return command(resolve, outcome, request)
+}
+
+func DecodeResolve(outcome []byte) (*cluster.ResolveLocksResponse, error) {
+	return decodeOutcome(outcome, new(cluster.ResolveLocksResponse))
+}
+
+func decodeOutcome[T proto.Message](outcome []byte, result T) (T, error) {
+	if err := CheckOutcome(outcome); err != nil {
+		var zero T
+		return zero, err
+	}
+	return result, proto.Unmarshal(outcome[1:], result)
+}
+
+func unmarshalCommand(raw []byte, message proto.Message) error {
+	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, message); err != nil {
+		return fmt.Errorf("decode replicated command: %w", err)
+	}
+	return nil
+}

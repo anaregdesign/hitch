@@ -1,0 +1,276 @@
+package mvcc
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"path/filepath"
+	"testing"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "machine")
+	machine := openTestMachine(t, dir)
+	request := singlePut(machine, 1, []byte{0, 'a'}, nil, 1, 2)
+	command, err := ApplyCommand(request)
+	requireNoError(t, err)
+	result, err := machine.Apply(3, command)
+	requireNoError(t, err)
+	response, err := DecodeApply(result)
+	requireNoError(t, err)
+	wantRevision := Revision(machine.target.ClusterIncarnation, 2)
+	if !bytes.Equal(response.GetResponse().GetApplied().GetRevision(), wantRevision) {
+		t.Fatal("put did not return the committed revision")
+	}
+	query := getRequest(machine, 1, []byte{0, 'a'})
+	pin := pinTestRead(t, machine, 4, 5, query)
+	get, err := pin.Get(t.Context(), query)
+	requireNoError(t, err)
+	requireNoError(t, pin.Close())
+	if record := get.GetResponse().GetRecord(); record == nil || len(record.Value) != 0 {
+		t.Fatal("selected empty put did not create a record")
+	}
+	delayed := singlePut(machine, 1, []byte("late"), []byte("too old"), 3, 4)
+	delayedCommand, err := ApplyCommand(delayed)
+	requireNoError(t, err)
+	rejected, err := machine.Apply(5, delayedCommand)
+	requireNoError(t, err)
+	retry, err := DecodeApply(rejected)
+	requireNoError(t, err)
+	if retry.GetRetry() == nil {
+		t.Fatal("delayed attempt bypassed the durable read fence")
+	}
+	requireNoError(t, machine.Close())
+	machine = openTestMachine(t, dir)
+	replay, err := machine.Apply(6, command)
+	requireNoError(t, err)
+	if !bytes.Equal(replay, result) {
+		t.Fatal("durable result changed after replay")
+	}
+	replay, err = machine.Apply(7, delayedCommand)
+	requireNoError(t, err)
+	if !bytes.Equal(replay, rejected) {
+		t.Fatal("delayed attempt changed outcome after reopen")
+	}
+	status := &cluster.GetPrimaryStatusRequest{Target: machine.target, Transaction: delayed.Transaction}
+	pin = pinTestRead(t, machine, 8, 9, status)
+	terminal, err := pin.PrimaryStatus(t.Context(), status)
+	requireNoError(t, err)
+	if terminal.GetStatus().GetRolledBack() == nil {
+		t.Fatal("rolled-back identity lost its terminal status")
+	}
+}
+
+func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
+	machine := openTestMachine(t, filepath.Join(t.TempDir(), "machine"))
+	for i, key := range [][]byte{{'a'}, {'a', 0}, {'a', 0xff}} {
+		applyTestPut(t, machine, uint64(i+1), uint32(math.MaxUint32), key, []byte{byte(i)}, uint64(i*2+1))
+	}
+	applyTestPut(t, machine, 4, 1, []byte{'a', 0}, []byte("other namespace"), 7)
+	query := &cluster.ScanRequest{
+		Target: machine.target, KeyspaceId: math.MaxUint32,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(math.MaxUint32, nil)},
+		Limit:         1,
+	}
+	pin := pinTestRead(t, machine, 5, 10, query)
+	page, err := pin.Scan(t.Context(), query)
+	requireNoError(t, err)
+	if len(page.Records) != 1 || !bytes.Equal(page.Records[0].Key, []byte{'a'}) || !page.HasMore || len(page.ReadView) == 0 {
+		t.Fatalf("unexpected first page: %v", page)
+	}
+	resume := proto.CloneOf(query)
+	resume.PhysicalAfterKey = Address(math.MaxUint32, page.Records[0].Key)
+	resume.ReadView = page.ReadView
+	resume.Limit = 2
+	pin = pinTestRead(t, machine, 6, 11, resume)
+	next, err := pin.Scan(t.Context(), resume)
+	requireNoError(t, err)
+	if len(next.Records) != 2 || !bytes.Equal(next.Records[0].Key, []byte{'a', 0}) ||
+		!bytes.Equal(next.Records[1].Key, []byte{'a', 0xff}) || next.HasMore {
+		t.Fatalf("page skipped or repeated a binary key: %v", next)
+	}
+	applyTestPut(t, machine, 7, 1, []byte{'a', 0}, []byte("changed"), 12)
+	pin = pinTestRead(t, machine, 8, 14, resume)
+	if _, err := pin.Scan(t.Context(), resume); !errors.Is(err, ErrReadView) {
+		t.Fatalf("guarded scan after intervening commit: %v", err)
+	}
+}
+
+func TestReadViewExcludesMutationNewerThanReadTimestamp(t *testing.T) {
+	machine := openTestMachine(t, filepath.Join(t.TempDir(), "machine"))
+	key := []byte("key")
+	applyTestPut(t, machine, 1, 1, key, []byte("previous"), 1)
+	// The later transaction is applied before the earlier read's fence.
+	applyTestPut(t, machine, 2, 1, key, []byte("current"), 4)
+	query := getRequest(machine, 1, key)
+	pin := pinTestRead(t, machine, 3, 3, query)
+	earlier, err := pin.Get(t.Context(), query)
+	requireNoError(t, err)
+	if string(earlier.GetResponse().GetRecord().GetValue()) != "previous" || len(earlier.GetResponse().GetReadView()) != 0 {
+		t.Fatalf("read certified a view of a newer mutation: %v", earlier)
+	}
+	pin = pinTestRead(t, machine, 4, 6, query)
+	later, err := pin.Get(t.Context(), query)
+	requireNoError(t, err)
+	if string(later.GetResponse().GetRecord().GetValue()) != "current" || len(later.GetResponse().GetReadView()) == 0 {
+		t.Fatalf("latest read could not certify a quiet shard: %v", later)
+	}
+}
+
+func TestConsensusNoOpAdvancesIndexWithoutChangingReadView(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "machine")
+	machine := openTestMachine(t, dir)
+	query := getRequest(machine, 1, []byte("missing"))
+	firstPin := pinTestRead(t, machine, 1, 1, query)
+	first, err := firstPin.Get(t.Context(), query)
+	requireNoError(t, err)
+	outcome, err := machine.Apply(2, nil)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(outcome))
+	requireNoError(t, machine.Close())
+	machine = openTestMachine(t, dir)
+	if machine.Applied() != 2 {
+		t.Fatalf("restored applied index %d, want 2", machine.Applied())
+	}
+	query.Request.ReadView = first.GetResponse().GetReadView()
+	secondPin := pinTestRead(t, machine, 3, 2, query)
+	second, err := secondPin.Get(t.Context(), query)
+	requireNoError(t, err)
+	if !bytes.Equal(first.GetResponse().GetReadView(), second.GetResponse().GetReadView()) {
+		t.Fatal("no-op invalidated the quiet read view")
+	}
+}
+
+func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
+	machine := openTestMachine(t, filepath.Join(t.TempDir(), "source"))
+	txn := transaction(machine, 1, []byte("p"), 1)
+	prepare := &cluster.PrewriteRequest{
+		Target: machine.target, Transaction: txn,
+		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("p"), []byte("s")}},
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{
+			put([]byte("p"), []byte("primary")), put([]byte("s"), []byte("secondary")),
+		}},
+	}
+	prepareCommand, err := PrewriteCommand(prepare)
+	requireNoError(t, err)
+	outcome, err := machine.Apply(1, prepareCommand)
+	requireNoError(t, err)
+	prepared, err := DecodePrewrite(outcome)
+	requireNoError(t, err)
+	if prepared.GetPrepared().GetMinCommitTs() != 2 {
+		t.Fatalf("unexpected prepared lower bound: %v", prepared)
+	}
+	snapshot, err := machine.Snapshot(2)
+	requireNoError(t, err)
+	restoreDir := filepath.Join(t.TempDir(), "restore")
+	restored := openTestMachine(t, restoreDir)
+	if err := restored.Restore(2, snapshot[:len(snapshot)-1]); err == nil || restored.Applied() != 0 {
+		t.Fatalf("truncated snapshot replaced active state: %v", err)
+	}
+	requireNoError(t, restored.Restore(2, snapshot))
+	requireNoError(t, restored.Close())
+	restored = openTestMachine(t, restoreDir)
+	query := getRequest(restored, 1, []byte("s"))
+	pin := pinTestRead(t, restored, 3, 4, query)
+	var blocked *PendingIntentError
+	if _, err := pin.Get(t.Context(), query); !errors.As(err, &blocked) || !proto.Equal(blocked.Transaction, txn) {
+		t.Fatalf("restored intent did not block read: %v", err)
+	}
+	commit := &cluster.FinishPrimaryRequest{
+		Target: restored.target, Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 3}},
+	}
+	commitCommand, err := FinishPrimaryCommand(commit, false)
+	requireNoError(t, err)
+	outcome, err = restored.Apply(4, commitCommand)
+	requireNoError(t, err)
+	terminal, err := DecodeFinishPrimary(outcome)
+	requireNoError(t, err)
+	if terminal.GetStatus().GetCommitted().GetCommitTs() != 3 {
+		t.Fatal("prepared primary did not survive restore")
+	}
+	resolve, err := ResolveCommand(&cluster.ResolveLocksRequest{
+		Target: restored.target, Transaction: txn, Keys: [][]byte{[]byte("s")},
+	}, terminal.Status)
+	requireNoError(t, err)
+	outcome, err = restored.Apply(5, resolve)
+	requireNoError(t, err)
+	_, err = DecodeResolve(outcome)
+	requireNoError(t, err)
+	pin = pinTestRead(t, restored, 6, 5, query)
+	resolved, err := pin.Get(t.Context(), query)
+	requireNoError(t, err)
+	if record := resolved.GetResponse().GetRecord(); string(record.GetValue()) != "secondary" ||
+		!bytes.Equal(record.GetRevision(), Revision(txn.ClusterIncarnation, 3)) {
+		t.Fatalf("resolved record: %v", record)
+	}
+}
+
+func openTestMachine(t *testing.T, dir string) *Machine {
+	t.Helper()
+	machine, err := Open(dir, &cluster.ShardTarget{
+		ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test-cluster"),
+	}, &cluster.PhysicalKeyRange{})
+	requireNoError(t, err)
+	t.Cleanup(func() { requireNoError(t, machine.Close()) })
+	return machine
+}
+
+func singlePut(machine *Machine, keyspace uint32, key, value []byte, start, commit uint64) *cluster.ApplyRequest {
+	return &cluster.ApplyRequest{
+		Target: machine.target, Transaction: transaction(machine, keyspace, key, start), ProposedCommitTs: commit,
+		Request: &kv.ApplyRequest{KeyspaceId: keyspace, Mutations: []*kv.Mutation{put(key, value)}},
+	}
+}
+
+func put(key, value []byte) *kv.Mutation {
+	return &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}
+}
+
+func transaction(machine *Machine, keyspace uint32, key []byte, start uint64) *cluster.TxnRef {
+	return &cluster.TxnRef{
+		KeyspaceId: keyspace, StartTs: start, PrimaryKey: key,
+		ClusterIncarnation: machine.target.ClusterIncarnation, CoordinatorId: "gateway-a",
+	}
+}
+
+func getRequest(machine *Machine, keyspace uint32, key []byte) *cluster.GetRequest {
+	return &cluster.GetRequest{Target: machine.target, Request: &kv.GetRequest{KeyspaceId: keyspace, Key: key}}
+}
+
+func applyTestPut(t *testing.T, machine *Machine, index uint64, keyspace uint32, key, value []byte, start uint64) {
+	t.Helper()
+	command, err := ApplyCommand(singlePut(machine, keyspace, key, value, start, start+1))
+	requireNoError(t, err)
+	out, err := machine.Apply(index, command)
+	requireNoError(t, err)
+	response, err := DecodeApply(out)
+	requireNoError(t, err)
+	if response.GetResponse().GetApplied() == nil {
+		t.Fatalf("put did not apply: %v", response)
+	}
+}
+
+func pinTestRead(t *testing.T, machine *Machine, index, timestamp uint64, request proto.Message) *ReadPin {
+	t.Helper()
+	pin, err := machine.PinRead(timestamp)
+	requireNoError(t, err)
+	t.Cleanup(func() { requireNoError(t, pin.Close()) })
+	command, err := FenceCommand(timestamp, request)
+	requireNoError(t, err)
+	out, err := machine.Apply(index, command)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(out))
+	return pin
+}
+
+func requireNoError(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

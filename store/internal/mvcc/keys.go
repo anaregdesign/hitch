@@ -1,0 +1,231 @@
+package mvcc
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"math"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	MaxKeyBytes      = 16 << 10
+	MaxValueBytes    = 512 << 10
+	MaxPublicBytes   = 4 << 20
+	MaxOperations    = 128
+	MaxReadViewBytes = 128
+)
+
+const (
+	versionFamily = byte('v')
+	indexFamily   = byte('i')
+	lockFamily    = byte('l')
+	primaryFamily = byte('p')
+	decidedFamily = byte('d')
+)
+
+func validLogicalKey(key []byte) bool { return len(key) > 0 && len(key) <= MaxKeyBytes }
+
+func ValidPosition(key []byte) bool {
+	return len(key) >= 4 && len(key) <= 4+MaxKeyBytes && binary.BigEndian.Uint32(key) != 0
+}
+
+func Address(keyspace uint32, key []byte) []byte {
+	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(key)), keyspace), key...)
+}
+
+func prefixEnd(prefix []byte) []byte {
+	next := bytes.Clone(prefix)
+	for i := len(next) - 1; i >= 0; i-- {
+		if next[i] != 0xff {
+			next[i]++
+			return next[:i+1]
+		}
+	}
+	return nil
+}
+
+func orderedKey(family byte, keyspace uint32, key []byte) []byte {
+	result := binary.BigEndian.AppendUint32(append(make([]byte, 0, 7+len(key)+8), family), keyspace)
+	for _, b := range key {
+		if b == 0 {
+			result = append(result, 0, 0xff)
+		} else {
+			result = append(result, b)
+		}
+	}
+	return append(result, 0, 0)
+}
+
+func keyedTimestamp(family byte, keyspace uint32, key []byte, timestamp uint64) []byte {
+	return binary.BigEndian.AppendUint64(orderedKey(family, keyspace, key), timestamp)
+}
+
+func addressKey(family byte, keyspace uint32, key []byte) []byte {
+	return append([]byte{family}, Address(keyspace, key)...)
+}
+
+func Revision(incarnation []byte, commit uint64) []byte {
+	return binary.BigEndian.AppendUint64(bytes.Clone(incarnation), commit)
+}
+
+func validateTarget(target *cluster.ShardTarget) error {
+	if target.GetShardId() == 0 || target.GetRangeEpoch() == 0 || target.GetMembershipVersion() == 0 ||
+		len(target.GetClusterIncarnation()) == 0 || len(target.GetClusterIncarnation()) > 64 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func validateRange(bounds *cluster.PhysicalKeyRange) error {
+	if bounds == nil || (bounds.Start != nil && !ValidPosition(bounds.Start)) ||
+		(bounds.End != nil && !ValidPosition(bounds.End)) ||
+		(bounds.Start != nil && bounds.End != nil && bytes.Compare(bounds.Start, bounds.End) >= 0) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func Contains(bounds *cluster.PhysicalKeyRange, address []byte) bool {
+	return bytes.Compare(address, bounds.GetStart()) >= 0 &&
+		(bounds.GetEnd() == nil || bytes.Compare(address, bounds.GetEnd()) < 0)
+}
+
+func checkTarget(target, actual *cluster.ShardTarget) error {
+	if err := validateTarget(target); err != nil {
+		return err
+	}
+	if !bytes.Equal(target.ClusterIncarnation, actual.ClusterIncarnation) {
+		return ErrIncarnation
+	}
+	if target.ShardId != actual.ShardId || target.RangeEpoch != actual.RangeEpoch ||
+		target.MembershipVersion != actual.MembershipVersion {
+		return ErrStaleTarget
+	}
+	return nil
+}
+
+func (m *Machine) owns(keyspace uint32, key []byte) error {
+	if keyspace == 0 || !validLogicalKey(key) {
+		return ErrInvalid
+	}
+	if !Contains(m.bounds, Address(keyspace, key)) {
+		return ErrWrongShard
+	}
+	return nil
+}
+
+func (m *Machine) scanRange(request *cluster.ScanRequest) error {
+	bounds := request.GetPhysicalRange()
+	if err := validateRange(bounds); err != nil {
+		return err
+	}
+	keyspace := request.GetKeyspaceId()
+	if len(request.GetReadView()) > MaxReadViewBytes {
+		return ErrReadView
+	}
+	if keyspace == 0 || bounds.Start == nil || binary.BigEndian.Uint32(bounds.Start) != keyspace ||
+		request.GetLimit() > MaxOperations {
+		return ErrInvalid
+	}
+	if keyspace < math.MaxUint32 {
+		if bounds.End == nil || bytes.Compare(bounds.End, Address(keyspace+1, nil)) > 0 {
+			return ErrInvalid
+		}
+	}
+	if request.PhysicalAfterKey != nil && (!ValidPosition(request.PhysicalAfterKey) ||
+		len(request.PhysicalAfterKey) < 5 || !Contains(bounds, request.PhysicalAfterKey)) {
+		return ErrInvalid
+	}
+	if !Contains(m.bounds, bounds.Start) ||
+		(m.bounds.End != nil && (bounds.End == nil || bytes.Compare(bounds.End, m.bounds.End) > 0)) {
+		return ErrWrongShard
+	}
+	return nil
+}
+
+func validateTxn(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
+	if err := validateTarget(target); err != nil {
+		return err
+	}
+	if transaction.GetKeyspaceId() == 0 || transaction.GetStartTs() == 0 ||
+		!validLogicalKey(transaction.GetPrimaryKey()) || len(transaction.GetCoordinatorId()) == 0 ||
+		len(transaction.GetCoordinatorId()) > 256 {
+		return ErrInvalid
+	}
+	if !bytes.Equal(target.GetClusterIncarnation(), transaction.GetClusterIncarnation()) {
+		return ErrIncarnation
+	}
+	return nil
+}
+
+func validCheck(check *kv.Check) bool {
+	if !validLogicalKey(check.GetKey()) {
+		return false
+	}
+	switch condition := check.Condition.(type) {
+	case *kv.Check_Existence:
+		return condition.Existence == kv.Existence_EXISTENCE_ABSENT || condition.Existence == kv.Existence_EXISTENCE_PRESENT
+	case *kv.Check_Revision:
+		return len(condition.Revision) > 0
+	default:
+		return false
+	}
+}
+
+func validMutation(mutation *kv.Mutation) bool {
+	if !validLogicalKey(mutation.GetKey()) {
+		return false
+	}
+	switch operation := mutation.Operation.(type) {
+	case *kv.Mutation_PutValue:
+		return len(operation.PutValue) <= MaxValueBytes
+	case *kv.Mutation_Delete:
+		return operation.Delete != nil
+	default:
+		return false
+	}
+}
+
+func validateApply(request *cluster.ApplyRequest) error {
+	transaction, apply := request.GetTransaction(), request.GetRequest()
+	if err := validateTxn(request.GetTarget(), transaction); err != nil {
+		return err
+	}
+	if apply.GetKeyspaceId() != transaction.KeyspaceId || request.GetProposedCommitTs() <= transaction.StartTs {
+		return ErrInvalid
+	}
+	operationCount := len(apply.Checks) + len(apply.Mutations)
+	if operationCount == 0 {
+		return ErrInvalid
+	}
+	if operationCount > MaxOperations || proto.Size(apply) > MaxPublicBytes {
+		return ErrTooLarge
+	}
+	checks := make(map[string]bool, len(apply.Checks))
+	for _, check := range apply.Checks {
+		key := string(check.GetKey())
+		if !validCheck(check) || checks[key] {
+			return ErrInvalid
+		}
+		checks[key] = true
+	}
+	mutations := make(map[string]bool, len(apply.Mutations))
+	for _, mutation := range apply.Mutations {
+		key := string(mutation.GetKey())
+		if !validMutation(mutation) || mutations[key] {
+			return ErrInvalid
+		}
+		mutations[key] = true
+	}
+	key := string(transaction.PrimaryKey)
+	if !checks[key] && !mutations[key] {
+		return ErrInvalid
+	}
+	return nil
+}
+
+var errCorrupt = errors.New("invalid shard state")

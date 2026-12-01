@@ -1,0 +1,92 @@
+package config
+
+import (
+	"bytes"
+	"maps"
+	"strings"
+	"testing"
+)
+
+func TestParseBootstrapAndJoin(t *testing.T) {
+	env := commonEnv()
+	cfg, err := Parse(nil, lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Bootstrap || len(cfg.Incarnation) != 0 || len(cfg.InitialSplits) != 0 {
+		t.Fatalf("join unexpectedly has bootstrap state: %+v", cfg)
+	}
+
+	env["HITCH_STORE_ID"] = "1"
+	env["HITCH_STORE_BOOTSTRAP"] = "true"
+	env["HITCH_CLUSTER_INCARNATION"] = "00112233445566778899aabbccddeeff"
+	cfg, err = Parse(nil, lookup(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Bootstrap || cfg.StoreID != 1 || cfg.ListenAddr != ":8443" || len(cfg.Incarnation) != 16 {
+		t.Fatalf("invalid bootstrap config: %+v", cfg)
+	}
+	wantOrigins := map[uint64]string{1: "https://store-1:8443", 2: "https://store-2", 3: "https://[::1]:8443"}
+	if !maps.Equal(cfg.Seeds, wantOrigins) {
+		t.Fatalf("seeds = %v, want %v", cfg.Seeds, wantOrigins)
+	}
+	if len(cfg.InitialSplits) != 1 || !bytes.Equal(cfg.InitialSplits[0], []byte{0, 0, 0, 1, 128}) {
+		t.Fatalf("unexpected default split: %x", cfg.InitialSplits)
+	}
+}
+
+func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		args  []string
+		env   map[string]string
+		match string
+	}{
+		{name: "command line", args: []string{"--help"}, match: "command-line arguments"},
+		{name: "explicitly empty listen address", env: map[string]string{"HITCH_STORE_LISTEN_ADDR": ""}, match: "HITCH_STORE_LISTEN_ADDR"},
+		{name: "noncanonical ID", env: map[string]string{"HITCH_STORE_ID": "01"}, match: "HITCH_STORE_ID"},
+		{name: "not an origin", env: map[string]string{"HITCH_STORE_SEEDS": "1=https://a/admin,2=https://b,3=https://c"}, match: "HTTPS origin"},
+		{name: "duplicate origin", env: map[string]string{"HITCH_STORE_SEEDS": "1=https://A:443/,2=https://a,3=https://c"}, match: "duplicate seed origin"},
+		{name: "bootstrap without local seed", env: map[string]string{"HITCH_STORE_BOOTSTRAP": "true"}, match: "include the local Store"},
+		{name: "bootstrap without incarnation", env: map[string]string{"HITCH_STORE_ID": "1", "HITCH_STORE_BOOTSTRAP": "true"}, match: "HITCH_CLUSTER_INCARNATION"},
+		{
+			name: "split at domain start",
+			env: map[string]string{
+				"HITCH_STORE_ID":            "1",
+				"HITCH_STORE_BOOTSTRAP":     "true",
+				"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
+				"HITCH_STORE_SPLITS":        "00000001",
+			},
+			match: "increase strictly",
+		},
+		{name: "explicit bootstrap settings on join", env: map[string]string{"HITCH_STORE_SPLITS": "00000002"}, match: "HITCH_STORE_BOOTSTRAP=true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := commonEnv()
+			maps.Copy(env, tc.env)
+			_, err := Parse(tc.args, lookup(env))
+			if err == nil || !strings.Contains(err.Error(), tc.match) {
+				t.Fatalf("got error %v, want %q", err, tc.match)
+			}
+		})
+	}
+}
+
+func commonEnv() map[string]string {
+	return map[string]string{
+		"HITCH_STORE_ID":       "4",
+		"HITCH_STORE_DATA_DIR": "/test/data",
+		"HITCH_STORE_SEEDS":    "1=https://STORE-1:8443,2=https://store-2:443/,3=https://[::1]:8443",
+		"HITCH_TLS_CERT_FILE":  "/test/cert.pem",
+		"HITCH_TLS_KEY_FILE":   "/test/key.pem",
+		"HITCH_TLS_CA_FILE":    "/test/ca.pem",
+	}
+}
+
+func lookup(env map[string]string) func(string) (string, bool) {
+	return func(key string) (string, bool) {
+		value, ok := env[key]
+		return value, ok
+	}
+}

@@ -1,0 +1,222 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+const (
+	unpreparedMode = 0
+	onePhaseMode   = 1
+	twoPhaseMode   = 2
+)
+
+var deterministic = proto.MarshalOptions{Deterministic: true}
+
+type primaryRecord struct {
+	mode        byte
+	txn         *cluster.TxnRef
+	requestHash [32]byte
+	minimum     uint64
+	manifest    *cluster.PrimaryPrewrite
+	status      *cluster.PrimaryStatus
+}
+
+type intentRecord struct {
+	txn      *cluster.TxnRef
+	hash     [32]byte
+	minimum  uint64
+	mutation *kv.Mutation
+}
+
+func primaryKey(txn *cluster.TxnRef) []byte {
+	return keyedTimestamp(primaryFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+}
+
+func decidedKey(txn *cluster.TxnRef, key []byte) []byte {
+	return keyedTimestamp(decidedFamily, txn.KeyspaceId, key, txn.StartTs)
+}
+
+func lookup(ctx context.Context, snapshot *tarp.Snapshot, key []byte) ([]byte, error) {
+	raw, err := snapshot.GetContext(ctx, key)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+func storePrimary(batch *tarp.WriteBatch, record primaryRecord) error {
+	raw := binary.BigEndian.AppendUint64([]byte{1, record.mode}, record.minimum)
+	raw = append(raw, record.requestHash[:]...)
+	for _, field := range []proto.Message{record.txn, record.manifest, record.status} {
+		encoded, err := deterministic.Marshal(field)
+		if err != nil {
+			return err
+		}
+		raw = appendField(raw, encoded)
+	}
+	batch.Put(primaryKey(record.txn), raw)
+	return nil
+}
+
+func loadPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*primaryRecord, error) {
+	raw, err := lookup(ctx, snapshot, primaryKey(txn))
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	if len(raw) < 42 || raw[0] != 1 || raw[1] > twoPhaseMode {
+		return nil, errCorrupt
+	}
+	record := &primaryRecord{
+		mode: raw[1], minimum: binary.BigEndian.Uint64(raw[2:]),
+		txn: new(cluster.TxnRef), manifest: new(cluster.PrimaryPrewrite), status: new(cluster.PrimaryStatus),
+	}
+	copy(record.requestHash[:], raw[10:42])
+	remainder := raw[42:]
+	for _, field := range []proto.Message{record.txn, record.manifest, record.status} {
+		encoded, tail, ok := readField(remainder)
+		if !ok || proto.Unmarshal(encoded, field) != nil {
+			return nil, errCorrupt
+		}
+		remainder = tail
+	}
+	if len(remainder) != 0 || record.status.State == nil {
+		return nil, errCorrupt
+	}
+	if !proto.Equal(record.txn, txn) {
+		return nil, ErrTxnConflict
+	}
+	return record, nil
+}
+
+func storeIntent(batch *tarp.WriteBatch, key []byte, intent intentRecord) error {
+	encoded, err := deterministic.Marshal(intent.txn)
+	if err != nil {
+		return err
+	}
+	mutation, err := deterministic.Marshal(intent.mutation)
+	if err != nil {
+		return err
+	}
+	raw := binary.BigEndian.AppendUint64([]byte{1}, intent.minimum)
+	raw = append(raw, intent.hash[:]...)
+	raw = appendField(appendField(raw, encoded), mutation)
+	address := addressKey(indexFamily, intent.txn.KeyspaceId, key)
+	batch.Put(address, []byte{1})
+	batch.Put(addressKey(lockFamily, intent.txn.KeyspaceId, key), raw)
+	return nil
+}
+
+func loadIntent(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint32, key []byte) (*intentRecord, error) {
+	raw, err := lookup(ctx, snapshot, addressKey(lockFamily, keyspace, key))
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	if len(raw) < 41 || raw[0] != 1 {
+		return nil, errCorrupt
+	}
+	encoded, tail, ok := readField(raw[41:])
+	if !ok {
+		return nil, errCorrupt
+	}
+	mutation, remaining, ok := readField(tail)
+	if !ok || len(remaining) != 0 {
+		return nil, errCorrupt
+	}
+	result := &intentRecord{txn: new(cluster.TxnRef), minimum: binary.BigEndian.Uint64(raw[1:])}
+	copy(result.hash[:], raw[9:41])
+	if err := proto.Unmarshal(encoded, result.txn); err != nil {
+		return nil, errCorrupt
+	}
+	if len(mutation) != 0 {
+		result.mutation = new(kv.Mutation)
+		if err := proto.Unmarshal(mutation, result.mutation); err != nil || !validMutation(result.mutation) ||
+			!bytes.Equal(result.mutation.Key, key) {
+			return nil, errCorrupt
+		}
+	}
+	if result.txn.KeyspaceId != keyspace || result.minimum <= result.txn.StartTs {
+		return nil, errCorrupt
+	}
+	return result, nil
+}
+
+func decidedIntent(snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, hash [32]byte) (uint64, error) {
+	raw, err := lookup(context.Background(), snapshot, decidedKey(txn, key))
+	if err != nil || raw == nil {
+		return 0, err
+	}
+	if len(raw) != 49 || raw[0] != 1 {
+		return 0, errCorrupt
+	}
+	ts := binary.BigEndian.Uint64(raw[1:])
+	if ts == 0 || !bytes.Equal(hash[:], raw[17:]) {
+		return 0, ErrTxnConflict
+	}
+	return binary.BigEndian.Uint64(raw[9:]), nil
+}
+
+func committedStatus(timestamp uint64) *cluster.PrimaryStatus {
+	return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Committed{Committed: &cluster.Committed{CommitTs: timestamp}}}
+}
+
+func abortedStatus() *cluster.PrimaryStatus {
+	return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_RolledBack{RolledBack: &cluster.RolledBack{}}}
+}
+
+func unknownStatus() *cluster.PrimaryStatus {
+	return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Unknown{Unknown: &cluster.Unknown{}}}
+}
+
+func pendingStatus() *cluster.PrimaryStatus {
+	return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Pending{Pending: &cluster.Pending{}}}
+}
+
+func matchesCheck(check *kv.Check, current version, incarnation []byte) bool {
+	exists := current.timestamp != 0 && !current.deleted
+	switch condition := check.Condition.(type) {
+	case *kv.Check_Existence:
+		return exists == (condition.Existence == kv.Existence_EXISTENCE_PRESENT)
+	case *kv.Check_Revision:
+		return exists && bytes.Equal(condition.Revision, Revision(incarnation, current.timestamp))
+	default:
+		return false
+	}
+}
+
+func applyVersion(batch *tarp.WriteBatch, next *state, keyspace uint32, mutation *kv.Mutation, current version, ts uint64) {
+	var value []byte
+	switch operation := mutation.Operation.(type) {
+	case *kv.Mutation_PutValue:
+		value = append([]byte{0}, operation.PutValue...)
+	case *kv.Mutation_Delete:
+		if current.timestamp == 0 || current.deleted {
+			return
+		}
+		value = []byte{1}
+	}
+	batch.Put(addressKey(indexFamily, keyspace, mutation.Key), []byte{1})
+	batch.Put(keyedTimestamp(versionFamily, keyspace, mutation.Key, ts), value)
+	next.mutations++
+	next.lastCommit = max(ts, next.lastCommit)
+}
+
+func hashFields(fields ...proto.Message) ([32]byte, error) {
+	var raw []byte
+	for _, field := range fields {
+		payload, err := deterministic.Marshal(field)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		raw = appendField(raw, payload)
+	}
+	return sha256.Sum256(raw), nil
+}

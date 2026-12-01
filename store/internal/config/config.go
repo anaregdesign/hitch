@@ -1,0 +1,222 @@
+// Package config loads Store startup settings from the environment.
+package config
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/anaregdesign/hitch/store/internal/identity"
+)
+
+const (
+	defaultListenAddr = ":8443"
+	defaultSplit      = "0000000180"
+	seedCount         = 3
+	incarnationSize   = 16
+	maxSplits         = 32
+	maxPhysicalKey    = 4 + 16*1024
+)
+
+type Config struct {
+	StoreID       uint64
+	ListenAddr    string
+	DataDir       string
+	Bootstrap     bool
+	Incarnation   []byte
+	Seeds         map[uint64]string
+	InitialSplits [][]byte
+	TLS           identity.Files
+}
+
+func Load() (Config, error) {
+	return Parse(os.Args[1:], os.LookupEnv)
+}
+
+func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
+	if len(args) != 0 {
+		return Config{}, errors.New("Store configuration uses environment variables and rejects command-line arguments")
+	}
+
+	var cfg Config
+	required := []struct {
+		name  string
+		value *string
+	}{
+		{"HITCH_STORE_DATA_DIR", &cfg.DataDir},
+		{"HITCH_TLS_CERT_FILE", &cfg.TLS.CertFile},
+		{"HITCH_TLS_KEY_FILE", &cfg.TLS.KeyFile},
+		{"HITCH_TLS_CA_FILE", &cfg.TLS.CAFile},
+	}
+	for _, item := range required {
+		value, ok := lookup(item.name)
+		if !ok || strings.TrimSpace(value) == "" || strings.ContainsRune(value, 0) {
+			return Config{}, fmt.Errorf("%s must contain a path", item.name)
+		}
+		*item.value = value
+	}
+
+	id, _ := lookup("HITCH_STORE_ID")
+	var err error
+	if cfg.StoreID, err = parseID(id); err != nil {
+		return Config{}, fmt.Errorf("HITCH_STORE_ID: %w", err)
+	}
+	cfg.ListenAddr, _ = valueOrDefault(lookup, "HITCH_STORE_LISTEN_ADDR", defaultListenAddr)
+	if err := validateListenAddress(cfg.ListenAddr); err != nil {
+		return Config{}, fmt.Errorf("HITCH_STORE_LISTEN_ADDR: %w", err)
+	}
+	seedList, _ := lookup("HITCH_STORE_SEEDS")
+	if cfg.Seeds, err = parseSeeds(seedList); err != nil {
+		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
+	}
+
+	bootstrap, _ := valueOrDefault(lookup, "HITCH_STORE_BOOTSTRAP", "false")
+	switch bootstrap {
+	case "false":
+	case "true":
+		cfg.Bootstrap = true
+	default:
+		return Config{}, errors.New("HITCH_STORE_BOOTSTRAP must be true or false")
+	}
+	incarnationText, hasIncarnation := lookup("HITCH_CLUSTER_INCARNATION")
+	splitsText, hasSplits := valueOrDefault(lookup, "HITCH_STORE_SPLITS", defaultSplit)
+	if !cfg.Bootstrap {
+		if hasIncarnation || hasSplits {
+			return Config{}, errors.New("HITCH_CLUSTER_INCARNATION and HITCH_STORE_SPLITS require HITCH_STORE_BOOTSTRAP=true")
+		}
+		return cfg, nil
+	}
+	if _, ok := cfg.Seeds[cfg.StoreID]; !ok {
+		return Config{}, errors.New("HITCH_STORE_SEEDS must include the local Store when bootstrapping")
+	}
+	cfg.Incarnation, err = hex.DecodeString(incarnationText)
+	if err != nil || len(cfg.Incarnation) != incarnationSize {
+		return Config{}, errors.New("HITCH_CLUSTER_INCARNATION must be a 16-byte value in hexadecimal")
+	}
+	if cfg.InitialSplits, err = parseSplits(splitsText); err != nil {
+		return Config{}, fmt.Errorf("HITCH_STORE_SPLITS: %w", err)
+	}
+	return cfg, nil
+}
+
+func valueOrDefault(lookup func(string) (string, bool), key, fallback string) (string, bool) {
+	if value, ok := lookup(key); ok {
+		return value, true
+	}
+	return fallback, false
+}
+
+func parseID(value string) (uint64, error) {
+	id, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || id == 0 || strconv.FormatUint(id, 10) != value {
+		return 0, errors.New("expected a canonical nonzero unsigned decimal Store ID")
+	}
+	return id, nil
+}
+
+func validateListenAddress(value string) error {
+	host, port, err := net.SplitHostPort(value)
+	if err != nil || strings.ContainsAny(host, " \t\r\n/") {
+		return errors.New("expected a host:port address")
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return errors.New("expected a numeric port in 0..65535")
+	}
+	return nil
+}
+
+func parseSeeds(value string) (map[uint64]string, error) {
+	items := strings.Split(value, ",")
+	if len(items) != seedCount {
+		return nil, errors.New("expected three comma-separated Store ID=HTTPS origin entries")
+	}
+	seeds := make(map[uint64]string, len(items))
+	origins := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		decimalID, address, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, errors.New("each seed must contain a Store ID and an HTTPS origin")
+		}
+		id, err := parseID(decimalID)
+		if err != nil {
+			return nil, err
+		}
+		origin, err := parseOrigin(address)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := seeds[id]; exists {
+			return nil, fmt.Errorf("duplicate seed Store ID %d", id)
+		}
+		if _, exists := origins[origin]; exists {
+			return nil, fmt.Errorf("duplicate seed origin %s", origin)
+		}
+		seeds[id] = origin
+		origins[origin] = struct{}{}
+	}
+	return seeds, nil
+}
+
+func parseOrigin(address string) (string, error) {
+	origin, err := url.Parse(address)
+	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
+		origin.RawPath != "" || (origin.Path != "" && origin.Path != "/") || origin.ForceQuery ||
+		origin.RawQuery != "" || strings.Contains(address, "#") || strings.HasSuffix(origin.Host, ":") {
+		return "", errors.New("expected an HTTPS origin with an optional numeric port")
+	}
+	hostname := strings.ToLower(origin.Hostname())
+	isIPv6 := strings.Contains(hostname, ":")
+	if isIPv6 {
+		ip, err := netip.ParseAddr(hostname)
+		if err != nil || !ip.Is6() || ip.Zone() != "" || origin.Host[0] != '[' {
+			return "", errors.New("expected a bracketed IPv6 address without a zone")
+		}
+		hostname = ip.String()
+	}
+	port := origin.Port()
+	if port != "" {
+		number, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || number == 0 {
+			return "", errors.New("expected a numeric seed port in 1..65535")
+		}
+		if number != 443 {
+			return "https://" + net.JoinHostPort(hostname, strconv.FormatUint(number, 10)), nil
+		}
+	}
+	if isIPv6 {
+		return "https://[" + hostname + "]", nil
+	}
+	return "https://" + hostname, nil
+}
+
+func parseSplits(value string) ([][]byte, error) {
+	items := strings.Split(value, ",")
+	if len(items) > maxSplits {
+		return nil, fmt.Errorf("expected at most %d initial split boundaries", maxSplits)
+	}
+	splits := make([][]byte, 0, len(items))
+	previous := []byte{0, 0, 0, 1}
+	for _, item := range items {
+		if len(item) < 8 || len(item) > 2*maxPhysicalKey {
+			return nil, errors.New("invalid hexadecimal split boundary length")
+		}
+		physical, err := hex.DecodeString(item)
+		if err != nil || binary.BigEndian.Uint32(physical[:4]) == 0 {
+			return nil, errors.New("expected a hexadecimal boundary with a nonzero Keyspace prefix")
+		}
+		if bytes.Compare(physical, previous) <= 0 {
+			return nil, errors.New("split boundaries must increase strictly above the start of Keyspace 1")
+		}
+		splits = append(splits, physical)
+		previous = physical
+	}
+	return splits, nil
+}

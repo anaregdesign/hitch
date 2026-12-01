@@ -1,0 +1,288 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+var (
+	targetKey = []byte{0, 1}
+	rangeKey  = []byte{0, 2}
+	stateKey  = []byte{0, 3}
+)
+
+const (
+	stateVersion  = 1
+	maxRecordSize = 8 << 20
+)
+
+type state struct {
+	applied     uint64
+	fence       uint64
+	mutations   uint64
+	lastCommit  uint64
+	intents     uint64
+	lastOutcome []byte
+}
+
+func (s state) encode() []byte {
+	result := binary.BigEndian.AppendUint64([]byte{stateVersion}, s.applied)
+	result = binary.BigEndian.AppendUint64(result, s.fence)
+	result = binary.BigEndian.AppendUint64(result, s.mutations)
+	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
+	result = binary.BigEndian.AppendUint64(result, s.intents)
+	return append(result, s.lastOutcome...)
+}
+
+func decodeState(raw []byte) (state, error) {
+	if len(raw) < 41 || raw[0] != stateVersion {
+		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
+	}
+	return state{
+		applied:     binary.BigEndian.Uint64(raw[1:]),
+		fence:       binary.BigEndian.Uint64(raw[9:]),
+		mutations:   binary.BigEndian.Uint64(raw[17:]),
+		lastCommit:  binary.BigEndian.Uint64(raw[25:]),
+		intents:     binary.BigEndian.Uint64(raw[33:]),
+		lastOutcome: bytes.Clone(raw[41:]),
+	}, nil
+}
+
+type Machine struct {
+	mu         sync.Mutex
+	dir        string
+	generation string
+	db         *tarp.DB
+	target     *cluster.ShardTarget
+	bounds     *cluster.PhysicalKeyRange
+	state      state
+	readPins   map[uint64]*ReadPin
+}
+
+func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) (*Machine, error) {
+	if err := validateTarget(target); err != nil {
+		return nil, err
+	}
+	if err := validateRange(bounds); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	name, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
+	fresh := errors.Is(err, os.ErrNotExist)
+	if fresh {
+		name = []byte("state-initial")
+	} else if err != nil {
+		return nil, err
+	}
+	if !validGeneration(string(name)) {
+		return nil, fmt.Errorf("%w: invalid CURRENT generation", errCorrupt)
+	}
+	path := filepath.Join(dir, string(name))
+	if !fresh {
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: CURRENT generation is unavailable", errCorrupt)
+		}
+	}
+	var db *tarp.DB
+	if fresh {
+		db, err = openTarp(path)
+	} else {
+		db, err = tarp.OpenExisting(context.Background(), path, storageOptions())
+	}
+	if err != nil {
+		return nil, err
+	}
+	m := &Machine{
+		dir: dir, generation: string(name), db: db, target: proto.CloneOf(target),
+		bounds: proto.CloneOf(bounds), readPins: make(map[uint64]*ReadPin),
+	}
+	if err := m.openState(fresh); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	if fresh {
+		if err := publishGeneration(dir, string(name)); err != nil {
+			return nil, errors.Join(err, db.Close())
+		}
+	}
+	return m, nil
+}
+
+func openTarp(path string) (*tarp.DB, error) {
+	return tarp.Open(path, storageOptions())
+}
+
+func storageOptions() tarp.Options { return tarp.Options{MaxRecordBytes: maxRecordSize} }
+
+func (m *Machine) openState(fresh bool) error {
+	raw, err := m.db.Get(stateKey)
+	if errors.Is(err, tarp.ErrNotFound) && fresh {
+		var batch tarp.WriteBatch
+		target, err := proto.Marshal(m.target)
+		if err != nil {
+			return err
+		}
+		bounds, err := proto.Marshal(m.bounds)
+		if err != nil {
+			return err
+		}
+		batch.Put(targetKey, target)
+		batch.Put(rangeKey, bounds)
+		batch.Put(stateKey, m.state.encode())
+		return m.db.Apply(&batch)
+	}
+	if err != nil {
+		return err
+	}
+	if err := checkDatabaseConfig(m.db, m.target, m.bounds); err != nil {
+		return err
+	}
+	m.state, err = decodeState(raw)
+	return err
+}
+
+func checkDatabaseConfig(db *tarp.DB, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) error {
+	for _, item := range []struct {
+		key  []byte
+		want proto.Message
+	}{
+		{targetKey, target},
+		{rangeKey, bounds},
+	} {
+		raw, err := db.Get(item.key)
+		if err != nil {
+			return err
+		}
+		got := item.want.ProtoReflect().New().Interface()
+		if err := proto.Unmarshal(raw, got); err != nil {
+			return err
+		}
+		if !proto.Equal(got, item.want) {
+			return fmt.Errorf("%w: durable shard target or range does not match", errCorrupt)
+		}
+	}
+	return nil
+}
+
+func (m *Machine) Applied() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.applied
+}
+
+func (m *Machine) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil
+	}
+	var err error
+	for _, pin := range m.readPins {
+		if pin.snapshot != nil {
+			err = errors.Join(err, pin.snapshot.Close())
+			pin.snapshot = nil
+		}
+	}
+	clear(m.readPins)
+	err = errors.Join(err, m.db.Close())
+	m.db = nil
+	return err
+}
+
+// Apply is called in Raft order. Each command's logical effects, outcome, and
+// applied index publish in one Tarp batch. Invalid client inputs become a
+// replicated no-effect outcome. A failure to publish is fatal to this replica.
+func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil, tarp.ErrClosed
+	}
+	if index <= m.state.applied {
+		if index == m.state.applied {
+			return bytes.Clone(m.state.lastOutcome), nil
+		}
+		return nil, nil
+	}
+	if len(raw) != 0 && (len(raw) < 2 || len(raw) > MaxCommandBytes || raw[0] != commandVersion) {
+		return nil, fmt.Errorf("unsupported state machine command")
+	}
+	next := m.state
+	next.applied = index
+	var batch tarp.WriteBatch
+	var message proto.Message
+	var timestamp uint64
+	var failure error
+	// Consensus entries with no user command still advance the applied index.
+	if len(raw) != 0 {
+		message, timestamp, failure = m.evaluate(&batch, &next, raw[1], raw[2:])
+	}
+	outcome, err := marshalOutcome(message, failure)
+	if err != nil {
+		return nil, err
+	}
+	var durable durableFailure
+	if failure != nil && !errors.As(failure, &durable) {
+		batch.Reset()
+		next = m.state
+		next.applied = index
+	}
+	next.lastOutcome = outcome
+	batch.Put(stateKey, next.encode())
+	if err := m.db.Apply(&batch); err != nil {
+		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
+	}
+	m.state = next
+	if timestamp != 0 && failure == nil {
+		m.captureRead(timestamp, raw)
+	}
+	return bytes.Clone(outcome), nil
+}
+
+func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) (proto.Message, uint64, error) {
+	switch kind {
+	case fenceGet, fenceBatch, fenceScan, fencePrimary:
+		timestamp, err := m.applyFence(next, kind, payload)
+		return nil, timestamp, err
+	case onePhase:
+		request := new(cluster.ApplyRequest)
+		if err := unmarshalCommand(payload, request); err != nil {
+			return nil, 0, err
+		}
+		result, err := m.applyOnePhase(batch, next, request)
+		return result, 0, err
+	case prewrite:
+		request := new(cluster.PrewriteRequest)
+		if err := unmarshalCommand(payload, request); err != nil {
+			return nil, 0, err
+		}
+		result, err := m.applyPrewrite(batch, next, request)
+		return result, 0, err
+	case finish:
+		if len(payload) < 1 || payload[0] > 1 {
+			return nil, 0, errCorrupt
+		}
+		request := new(cluster.FinishPrimaryRequest)
+		if err := unmarshalCommand(payload[1:], request); err != nil {
+			return nil, 0, err
+		}
+		result, err := m.applyFinish(batch, next, request, payload[0] == 1)
+		return result, 0, err
+	case resolve:
+		err := m.applyResolve(batch, next, payload)
+		return &cluster.ResolveLocksResponse{}, 0, err
+	default:
+		return nil, 0, errCorrupt
+	}
+}
