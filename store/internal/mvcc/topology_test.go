@@ -140,10 +140,12 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 	seed, err := parent.captureSplitSeed(t.Context(), child)
 	requireNoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	entered, resume := make(chan struct{}), make(chan struct{})
 	release := sync.OnceFunc(func() { close(resume) })
-	defer release()
+	defer func() {
+		cancel()
+		release()
+	}()
 	paused := &seedScanPause{Context: ctx, entered: entered, resume: resume}
 	type result struct {
 		data []byte
