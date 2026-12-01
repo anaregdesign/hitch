@@ -145,34 +145,39 @@ func (m *Machine) openState(fresh bool) error {
 	if err != nil {
 		return err
 	}
-	if err := checkDatabaseConfig(m.db, m.target, m.bounds); err != nil {
+	route, err := loadDatabaseRoute(m.db)
+	if err != nil {
 		return err
 	}
+	if !sameGroup(route.Target, m.target) {
+		return fmt.Errorf("%w: durable shard identity does not match", errCorrupt)
+	}
+	m.target, m.bounds = route.Target, route.Range
 	m.state, err = decodeState(raw)
 	return err
 }
 
-func checkDatabaseConfig(db *tarp.DB, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) error {
+func loadDatabaseRoute(db *tarp.DB) (*cluster.ShardRoute, error) {
+	route := &cluster.ShardRoute{Target: new(cluster.ShardTarget), Range: new(cluster.PhysicalKeyRange)}
 	for _, item := range []struct {
-		key  []byte
-		want proto.Message
+		key []byte
+		dst proto.Message
 	}{
-		{targetKey, target},
-		{rangeKey, bounds},
+		{targetKey, route.Target},
+		{rangeKey, route.Range},
 	} {
 		raw, err := db.Get(item.key)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		got := item.want.ProtoReflect().New().Interface()
-		if err := proto.Unmarshal(raw, got); err != nil {
-			return err
-		}
-		if !proto.Equal(got, item.want) {
-			return fmt.Errorf("%w: durable shard target or range does not match", errCorrupt)
+		if err := proto.Unmarshal(raw, item.dst); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	if validateTarget(route.Target) != nil || validateRange(route.Range) != nil {
+		return nil, fmt.Errorf("%w: invalid durable shard route", errCorrupt)
+	}
+	return route, nil
 }
 
 func (m *Machine) Applied() uint64 {
@@ -224,9 +229,15 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	var message proto.Message
 	var timestamp uint64
 	var failure error
+	var topology *cluster.ShardRoute
 	// Consensus entries with no user command still advance the applied index.
 	if len(raw) != 0 {
-		message, timestamp, failure = m.evaluate(&batch, &next, raw[1], raw[2:])
+		switch raw[1] {
+		case fenceSplit, setTarget:
+			topology, failure = m.applyTopology(&batch, &next, raw[1], raw[2:])
+		default:
+			message, timestamp, failure = m.evaluate(&batch, &next, raw[1], raw[2:])
+		}
 	}
 	outcome, err := marshalOutcome(message, failure)
 	if err != nil {
@@ -244,6 +255,9 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
 	}
 	m.state = next
+	if topology != nil {
+		m.target, m.bounds = topology.Target, topology.Range
+	}
 	if timestamp != 0 && failure == nil {
 		m.captureRead(timestamp, raw)
 	}

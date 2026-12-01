@@ -3,6 +3,7 @@ package mvcc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 const snapshotMagic = "hitch-shard\x01"
@@ -48,12 +51,36 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 	if m.db == nil {
 		return tarp.ErrClosed
 	}
-	if index <= m.state.applied {
+	if index != 0 && index <= m.state.applied {
 		return nil // Already installed, including replay after durable publication.
 	}
 	if len(raw) < len(snapshotMagic)+8 || !bytes.HasPrefix(raw, []byte(snapshotMagic)) ||
 		binary.BigEndian.Uint64(raw[len(snapshotMagic):]) != index {
 		return fmt.Errorf("%w: invalid snapshot header", errCorrupt)
+	}
+	route, err := SnapshotRoute(raw)
+	if err != nil {
+		return err
+	}
+	if !sameGroup(route.Target, m.target) || (m.state.applied > 0 &&
+		(route.Target.RangeEpoch < m.target.RangeEpoch || route.Target.MembershipVersion < m.target.MembershipVersion) && index != 0) {
+		return fmt.Errorf("%w: snapshot route is stale or belongs to another shard", errCorrupt)
+	}
+	var digest [32]byte
+	if index == 0 {
+		digest = sha256.Sum256(raw)
+		previous, err := m.db.Get(seedKey)
+		switch {
+		case err == nil && bytes.Equal(previous, digest[:]):
+			return nil
+		case err == nil:
+			return fmt.Errorf("%w: child was initialized from another split state", errCorrupt)
+		case !errors.Is(err, tarp.ErrNotFound):
+			return err
+		}
+		if m.state.applied != 0 || !proto.Equal(route.Target, m.target) || !proto.Equal(route.Range, m.bounds) {
+			return fmt.Errorf("%w: child initialization requires fresh assigned state", errCorrupt)
+		}
 	}
 	dir, err := os.MkdirTemp(m.dir, "state-")
 	if err != nil {
@@ -65,8 +92,8 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
 	next, err := loadSnapshot(staged, index, raw[len(snapshotMagic)+8:])
-	if err == nil {
-		err = checkDatabaseConfig(staged, m.target, m.bounds)
+	if err == nil && index == 0 {
+		err = staged.Put(seedKey, digest[:])
 	}
 	if err = errors.Join(err, staged.Close()); err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
@@ -81,10 +108,36 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 	}
 	old, oldName := m.db, m.generation
 	m.db, m.generation, m.state = staged, newName, next
+	m.target, m.bounds = route.Target, route.Range
 	if err := old.Close(); err != nil {
 		return err
 	}
 	return os.RemoveAll(filepath.Join(m.dir, oldName))
+}
+
+// SnapshotRoute reads the durable descriptor from the leading snapshot
+// records. Its caller still checks transfer integrity and Raft membership.
+func SnapshotRoute(raw []byte) (*cluster.ShardRoute, error) {
+	if len(raw) < len(snapshotMagic)+8 || !bytes.HasPrefix(raw, []byte(snapshotMagic)) {
+		return nil, fmt.Errorf("%w: invalid snapshot header", errCorrupt)
+	}
+	route := &cluster.ShardRoute{Target: new(cluster.ShardTarget), Range: new(cluster.PhysicalKeyRange)}
+	payload := raw[len(snapshotMagic)+8:]
+	for _, metadata := range []struct {
+		key []byte
+		msg proto.Message
+	}{{targetKey, route.Target}, {rangeKey, route.Range}} {
+		key, tail, valid := readField(payload)
+		value, rest, validValue := readField(tail)
+		if !valid || !validValue || !bytes.Equal(key, metadata.key) || proto.Unmarshal(value, metadata.msg) != nil {
+			return nil, fmt.Errorf("%w: invalid snapshot route", errCorrupt)
+		}
+		payload = rest
+	}
+	if validateTarget(route.Target) != nil || validateRange(route.Range) != nil {
+		return nil, fmt.Errorf("%w: invalid snapshot target or range", errCorrupt)
+	}
+	return route, nil
 }
 
 func loadSnapshot(db *tarp.DB, index uint64, raw []byte) (state, error) {

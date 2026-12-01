@@ -1,0 +1,260 @@
+package catalog
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+var testIncarnation = []byte("topology-test-incarnation")
+
+type testCatalog struct {
+	t     *testing.T
+	clock *Clock
+	index uint64
+}
+
+func openTestCatalog(t *testing.T) *testCatalog {
+	t.Helper()
+	directory := filepath.Join(t.TempDir(), "catalog")
+	clock, err := Open(directory, []byte("three provisioned seed Stores"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := clock.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	stores := make([]*cluster.StoreEndpoint, 0, 3)
+	replicas := make([]*cluster.ShardReplica, 0, 3)
+	for id := uint64(1); id <= 3; id++ {
+		store := &cluster.StoreEndpoint{StoreId: id, Origin: fmt.Sprintf("https://store-%d:2000", id)}
+		stores = append(stores, store)
+		replicas = append(replicas, &cluster.ShardReplica{ReplicaId: id, Store: store})
+	}
+	route := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{
+			ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: testIncarnation,
+		},
+		Range: &cluster.PhysicalKeyRange{}, Replicas: replicas,
+	}
+	if err := clock.BootstrapTopology(testIncarnation, []*cluster.ShardRoute{route}, stores); err != nil {
+		t.Fatal(err)
+	}
+	return &testCatalog{clock: clock, t: t}
+}
+
+func (f *testCatalog) apply(command []byte) []byte {
+	f.t.Helper()
+	f.index++
+	outcome, err := f.clock.Apply(f.index, command)
+	if err != nil {
+		f.t.Fatalf("apply catalog command at %d: %v", f.index, err)
+	}
+	return outcome
+}
+
+func (f *testCatalog) submit(req *cluster.SubmitTopologyChangeRequest) (*cluster.TopologyChange, error) {
+	f.t.Helper()
+	command, err := SubmitCommand(req)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := DecodeSubmit(f.apply(command))
+	return resp.GetOperation(), err
+}
+
+func (f *testCatalog) report(store uint64, id *cluster.TopologyStepId) (*cluster.TopologyStep, error) {
+	f.t.Helper()
+	command, err := ReconcileCommand(&cluster.ReconcileStoreRequest{StoreId: store, ClusterIncarnation: testIncarnation, Completed: id})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := DecodeReconcile(f.apply(command))
+	return resp.GetStep(), err
+}
+
+func topologyID(id byte) *cluster.TopologyChangeId {
+	raw := make([]byte, 16)
+	raw[15] = id
+	return &cluster.TopologyChangeId{ClusterIncarnation: testIncarnation, RequestId: raw}
+}
+
+func requestSplit(id byte, target *cluster.ShardTarget, key []byte) *cluster.SubmitTopologyChangeRequest {
+	return &cluster.SubmitTopologyChangeRequest{
+		Id: topologyID(id),
+		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
+			Target: target, PhysicalSplitKey: key,
+		}},
+	}
+}
+
+func (f *testCatalog) snapshotTo(other *testCatalog) {
+	f.t.Helper()
+	payload, err := f.clock.Snapshot(f.index)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := other.clock.Restore(f.index, payload); err != nil {
+		f.t.Fatal(err)
+	}
+	recreated, err := other.clock.Snapshot(f.index)
+	if err != nil || !bytes.Equal(payload, recreated) {
+		f.t.Fatalf("restored catalog image differs: %v", err)
+	}
+	other.index = f.index
+}
+
+func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.T) {
+	f := openTestCatalog(t)
+	address := []byte{0, 0, 0, 2}
+	split := requestSplit(1, f.clock.Route(2).Target, address)
+	change, err := f.submit(split)
+	if err != nil || change.GetState() != inProgress {
+		t.Fatalf("submit split: %v (%v)", change, err)
+	}
+	stage, err := f.clock.Assigned(1)
+	if err != nil || stage.GetId().GetKind() != fenceParent {
+		t.Fatalf("assign parent fence: %v (%v)", stage, err)
+	}
+	child := stage.GetChild()
+	if child.GetTarget().GetShardId() <= 2 || len(child.Replicas) != 3 || child.Replicas[0].ReplicaId <= 3 {
+		t.Fatalf("split did not allocate new identities: %v", child)
+	}
+	if staged, err := f.report(1, stage.Id); err != nil || staged.GetId().GetKind() != bootstrapChild {
+		t.Fatalf("acknowledge parent fence: %v (%v)", staged, err)
+	}
+	boot := &cluster.TopologyStepId{Change: split.Id, Kind: bootstrapChild}
+	if _, err := f.report(1, boot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.report(1, boot); err != nil {
+		t.Fatal(err)
+	}
+	if route := f.clock.Lookup(address); route.GetTarget().GetShardId() != 2 {
+		t.Fatalf("published without a majority: %v", route)
+	}
+	if _, err := f.report(2, boot); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.clock.Lookup(address); !proto.Equal(got, child) {
+		t.Fatalf("incorrect child boundary route: %v", got)
+	}
+	if route := f.clock.Lookup([]byte{0, 0, 0, 1, 'z'}); route.GetTarget().GetRangeEpoch() != 2 ||
+		!bytes.Equal(route.GetRange().GetEnd(), address) {
+		t.Fatalf("incorrect post-split parent: %v", route)
+	}
+	if ts, err := Timestamp(f.apply([]byte{AllocateCommand})); err != nil || ts != 1 {
+		t.Fatalf("allocation at split cut: %d (%v)", ts, err)
+	}
+	restored := openTestCatalog(t)
+	f.snapshotTo(restored)
+	if ts, err := Timestamp(restored.apply([]byte{AllocateCommand})); err != nil || ts != 2 {
+		t.Fatalf("restored allocation: %d (%v)", ts, err)
+	}
+	if got, err := restored.submit(split); err != nil || got.GetState() != succeeded {
+		t.Fatalf("same ID and intent did not survive split: %v (%v)", got, err)
+	}
+	conflictingIntent := proto.CloneOf(split)
+	conflictingIntent.GetSplitShard().PhysicalSplitKey = []byte{0, 0, 0, 3}
+	if _, err := restored.submit(conflictingIntent); !errors.Is(err, ErrAlreadyExists) {
+		t.Fatalf("same ID different intent: %v", err)
+	}
+	if pending, err := restored.clock.Assigned(3); err != nil || !proto.Equal(pending.GetId(), boot) {
+		t.Fatalf("missed voter assignment was lost after publication: %v (%v)", pending, err)
+	}
+	if retained, err := restored.clock.SeedRetained(split.Id); err != nil || !retained {
+		t.Fatalf("split seed released early: %v (%v)", retained, err)
+	}
+	if _, err := restored.submit(requestSplit(2, restored.clock.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); !errors.Is(err, ErrBusy) {
+		t.Fatalf("parent topology changed while seed was required: %v", err)
+	}
+	if _, err := restored.report(3, boot); err != nil {
+		t.Fatal(err)
+	}
+	if retained, err := restored.clock.SeedRetained(split.Id); err != nil || retained {
+		t.Fatalf("finished split left an outstanding seed: %v (%v)", retained, err)
+	}
+	if next, err := restored.submit(requestSplit(2, restored.clock.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); err != nil ||
+		next.GetState() != inProgress {
+		t.Fatalf("parent no longer in use cannot be split: %v (%v)", next, err)
+	}
+}
+
+func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
+	f := openTestCatalog(t)
+	register := &cluster.SubmitTopologyChangeRequest{
+		Id: topologyID(1),
+		Change: &cluster.SubmitTopologyChangeRequest_RegisterStore{RegisterStore: &cluster.StoreEndpoint{
+			StoreId: 4, Origin: "https://store-4:2000",
+		}},
+	}
+	if got, err := f.submit(register); err != nil || got.GetState() != succeeded {
+		t.Fatalf("register fourth Store: %v (%v)", got, err)
+	}
+	move := &cluster.SubmitTopologyChangeRequest{
+		Id: topologyID(2),
+		Change: &cluster.SubmitTopologyChangeRequest_MoveReplica{MoveReplica: &cluster.MoveReplica{
+			Target: f.clock.Route(2).Target, SourceReplicaId: 3, DestinationStoreId: 4,
+		}},
+	}
+	if got, err := f.submit(move); err != nil || got.GetState() != inProgress {
+		t.Fatalf("submit move: %v (%v)", got, err)
+	}
+	learnerAssignment, err := f.clock.Assigned(4)
+	if err != nil || learnerAssignment.GetId().GetKind() != addLearner ||
+		!learnerAssignment.GetReplacement().GetIncoming().GetLearner() ||
+		learnerAssignment.GetReplacement().GetIncoming().GetReplicaId() <= 3 {
+		t.Fatalf("learner assignment: %v (%v)", learnerAssignment, err)
+	}
+	learner := learnerAssignment.GetReplacement().Incoming.ReplicaId
+	if _, err := f.report(4, learnerAssignment.Id); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unpromoted learner reported add complete: %v", err)
+	}
+	if _, err := f.report(1, learnerAssignment.Id); err != nil {
+		t.Fatal(err)
+	}
+	if route := f.clock.Route(2); route.Target.MembershipVersion != 2 || !replicaByID(route, learner).GetLearner() {
+		t.Fatalf("add did not publish learner: %v", route)
+	}
+	restored := openTestCatalog(t)
+	f.snapshotTo(restored)
+	promotion := &cluster.TopologyStepId{Change: move.Id, Kind: promoteLearner}
+	if _, err := restored.report(4, promotion); err != nil {
+		t.Fatalf("new leader could not report already-committed promotion after restart: %v", err)
+	}
+	if route := restored.clock.Route(2); route.Target.MembershipVersion != 3 ||
+		replicaByID(route, learner).GetLearner() || len(route.Replicas) != 4 {
+		t.Fatalf("promoted voter route: %v", route)
+	}
+	transfer := &cluster.TopologyStepId{Change: move.Id, Kind: transferLeader}
+	if _, err := restored.report(1, transfer); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("transfer accepted from an unexpected Store: %v", err)
+	}
+	if _, err := restored.report(4, transfer); err != nil {
+		t.Fatal(err)
+	}
+	removal := &cluster.TopologyStepId{Change: move.Id, Kind: removeVoter}
+	if _, err := restored.report(3, removal); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("outgoing voter reported its own removal: %v", err)
+	}
+	if _, err := restored.report(2, removal); err != nil {
+		t.Fatalf("new leader could not report already-applied removal: %v", err)
+	}
+	if _, err := restored.report(4, transfer); err != nil {
+		t.Fatalf("delayed transfer report after removal: %v", err)
+	}
+	if route := restored.clock.Route(2); route.Target.MembershipVersion != 4 ||
+		replicaByID(route, 3) != nil || len(route.Replicas) != 3 {
+		t.Fatalf("wrong final voter route: %v", route)
+	}
+	if done, err := restored.clock.Operation(move.Id); err != nil || done.GetState() != succeeded {
+		t.Fatalf("final move status: %v (%v)", done, err)
+	}
+}

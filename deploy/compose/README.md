@@ -39,3 +39,21 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gat
 ```
 
 Configure the SDK with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
+
+## Online scale-out
+
+Once the three seed Stores are serving, add the fourth Store to the same project.
+
+```sh
+sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build store-4
+```
+
+The fourth Store discovers the cluster from the seeds and exposes its port at `https://localhost:18444`. Present `operator/cert.pem` and `operator/key.pem` to the catalog topology RPCs. Register Store ID 4 with its in-cluster origin `https://store-4:8443` before requesting a replica move.
+
+Run the online topology suite with a fresh fixture and both Gateways running.
+The suite starts Store 4 as needed. It exercises split recovery after a missed
+bootstrap and replica relocation while sending public read traffic.
+
+```sh
+HITCH_COMPOSE_TOPOLOGY_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestOnlineTopology ./integration
+```

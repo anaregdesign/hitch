@@ -35,6 +35,7 @@ type endpoint struct {
 	kv        clusterv1connect.StoreKVServiceClient
 	txn       clusterv1connect.TransactionServiceClient
 	raft      clusterv1connect.RaftTransportServiceClient
+	admin     clusterv1connect.TopologyAdminServiceClient
 }
 
 func TestFixedRangeStore(t *testing.T) {
@@ -67,7 +68,7 @@ func TestFixedRangeStore(t *testing.T) {
 	f.checkValue(b, math.MaxUint32, key, "second")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	nilScan, err := f.setup[b.LeaderReplicaId].kv.Scan(ctx, connect.NewRequest(&cluster.ScanRequest{
+	nilScan, err := f.setup[leaderStore(b)].kv.Scan(ctx, connect.NewRequest(&cluster.ScanRequest{
 		Target: b.Target, KeyspaceId: math.MaxUint32, PhysicalRange: &cluster.PhysicalKeyRange{Start: []byte{255, 255, 255, 255}},
 	}))
 	cancel()
@@ -84,7 +85,7 @@ func TestFixedRangeStore(t *testing.T) {
 		t.Fatalf("delayed 1PC did not return its durable rejection: %v, %v", answer, err)
 	}
 
-	victim := b.LeaderReplicaId
+	victim := leaderStore(b)
 	f.compose("kill", fmt.Sprintf("store-%d", victim))
 	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", victim)) })
 	next := f.lookup([]byte{0, 0, 0, 1, 0x80}, victim)
@@ -133,6 +134,7 @@ func (f *fixture) client(server uint64, certFolder string, localIdentity identit
 		kv:        clusterv1connect.NewStoreKVServiceClient(client, origin),
 		txn:       clusterv1connect.NewTransactionServiceClient(client, origin),
 		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin),
+		admin:     clusterv1connect.NewTopologyAdminServiceClient(client, origin),
 	}
 }
 
@@ -146,7 +148,7 @@ func (f *fixture) lookup(physical []byte, skip uint64) *cluster.ShardRoute {
 			ctx, cancel := context.WithTimeout(deadline, time.Second)
 			answer, err := store.placement.LookupShard(ctx, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
 			cancel()
-			if err == nil && answer.Msg.Route.LeaderReplicaId != 0 && answer.Msg.Route.LeaderReplicaId != skip {
+			if err == nil && leaderStore(answer.Msg.Route) != 0 && leaderStore(answer.Msg.Route) != skip {
 				return answer.Msg.Route
 			}
 			if err != nil {
@@ -196,7 +198,7 @@ func (f *fixture) onePhase(route *cluster.ShardRoute, namespace uint32, key, val
 func (f *fixture) storeApply(route *cluster.ShardRoute, request *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
 	ctx, cancel := context.WithTimeout(f.t.Context(), 5*time.Second)
 	defer cancel()
-	answer, err := f.setup[route.LeaderReplicaId].kv.Apply(ctx, connect.NewRequest(request))
+	answer, err := f.setup[leaderStore(route)].kv.Apply(ctx, connect.NewRequest(request))
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +242,7 @@ func (f *fixture) checkValue(route *cluster.ShardRoute, namespace uint32, key []
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), 5*time.Second)
 	defer cancel()
-	answer, err := f.setup[route.LeaderReplicaId].kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
+	answer, err := f.setup[leaderStore(route)].kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
 		Target: route.Target, Request: &kv.GetRequest{KeyspaceId: namespace, Key: key},
 	}))
 	if err != nil {
@@ -313,7 +315,7 @@ func (f *fixture) status(route *cluster.ShardRoute, txn *cluster.TxnRef) *cluste
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), 5*time.Second)
 	defer cancel()
-	answer, err := f.setup[route.LeaderReplicaId].txn.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
+	answer, err := f.setup[leaderStore(route)].txn.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
 		Target: route.Target, Transaction: txn,
 	}))
 	if err != nil {

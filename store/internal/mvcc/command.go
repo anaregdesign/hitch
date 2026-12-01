@@ -20,6 +20,8 @@ const (
 	prewrite
 	finish
 	resolve
+	fenceSplit
+	setTarget
 )
 
 const MaxCommandBytes = 7 << 20
