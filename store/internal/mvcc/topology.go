@@ -107,7 +107,24 @@ func verifySplit(id *cluster.TopologyStepId, source, child *cluster.ShardRoute) 
 
 // SplitSeed reproduces the same exact genesis image even after the parent has
 // advanced. The fence made records in this range immutable on the parent.
-func (m *Machine) SplitSeed(child *cluster.ShardRoute) ([]byte, error) {
+func (m *Machine) SplitSeed(ctx context.Context, child *cluster.ShardRoute) ([]byte, error) {
+	seed, err := m.captureSplitSeed(ctx, child)
+	if err != nil {
+		return nil, err
+	}
+	return seed.export(ctx)
+}
+
+type splitSeed struct {
+	route    *cluster.ShardRoute
+	state    []byte
+	snapshot *tarp.Snapshot
+}
+
+func (m *Machine) captureSplitSeed(ctx context.Context, child *cluster.ShardRoute) (*splitSeed, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.db == nil {
@@ -116,7 +133,7 @@ func (m *Machine) SplitSeed(child *cluster.ShardRoute) ([]byte, error) {
 	if validateTarget(child.GetTarget()) != nil || validateRange(child.GetRange()) != nil {
 		return nil, ErrInvalid
 	}
-	record, err := m.db.Get(checkpointKey(child.GetTarget().GetShardId()))
+	record, err := m.db.GetContext(ctx, checkpointKey(child.GetTarget().GetShardId()))
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil, ErrStaleTarget // The local parent has not applied the fence.
 	}
@@ -135,36 +152,62 @@ func (m *Machine) SplitSeed(child *cluster.ShardRoute) ([]byte, error) {
 	if !proto.Equal(frozen.Target, child.Target) || !proto.Equal(frozen.Range, child.Range) {
 		return nil, ErrStaleTarget
 	}
-	targetBytes, err := deterministic.Marshal(frozen.Target)
+	snapshot, err := m.db.Snapshot()
 	if err != nil {
 		return nil, err
 	}
-	rangeBytes, err := deterministic.Marshal(frozen.Range)
+	return &splitSeed{route: frozen, state: state, snapshot: snapshot}, nil
+}
+
+func (s *splitSeed) export(ctx context.Context) ([]byte, error) {
+	defer s.snapshot.Close()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	targetBytes, err := deterministic.Marshal(s.route.Target)
+	if err != nil {
+		return nil, err
+	}
+	rangeBytes, err := deterministic.Marshal(s.route.Range)
 	if err != nil {
 		return nil, err
 	}
 	result := binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)
 	result = appendField(appendField(result, targetKey), targetBytes)
 	result = appendField(appendField(result, rangeKey), rangeBytes)
-	result = appendField(appendField(result, stateKey), state)
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return nil, err
-	}
-	defer snapshot.Close()
-	for entry, err := range snapshot.ScanRange(context.Background(), []byte{1}, nil) {
-		if err != nil {
-			return nil, err
-		}
-		key, err := physicalRecordKey(entry.Key)
-		if err != nil {
-			return nil, err
-		}
-		if Contains(child.Range, key) {
+	result = appendField(appendField(result, stateKey), s.state)
+	// Visit families in encoded-key order to preserve the genesis image bytes.
+	for _, family := range [...]byte{decidedFamily, indexFamily, lockFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
+		lower := splitSeedBound(family, family, s.route.Range.Start)
+		upper := splitSeedBound(family, family+1, s.route.Range.End)
+		for entry, err := range s.snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				return nil, err
+			}
+			key, err := physicalRecordKey(entry.Key)
+			if err != nil || !Contains(s.route.Range, key) {
+				return nil, errCorrupt
+			}
 			result = appendField(appendField(result, entry.Key), entry.Value)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+func splitSeedBound(family, unbounded byte, address []byte) []byte {
+	if address == nil {
+		return []byte{unbounded}
+	}
+	if family == indexFamily || family == lockFamily {
+		return append([]byte{family}, address...)
+	}
+	// Omit the delimiter and timestamp so the bound precedes every version
+	// of the address, including when the address is a bare Keyspace prefix.
+	encoded := orderedKey(family, binary.BigEndian.Uint32(address), address[4:])
+	return encoded[:len(encoded)-2]
 }
 
 func physicalRecordKey(record []byte) ([]byte, error) {

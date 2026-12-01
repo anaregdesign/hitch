@@ -2,12 +2,19 @@ package mvcc
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
+	"math"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -47,7 +54,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	if route := parent.Route(); route.Target.RangeEpoch != 2 || !bytes.Equal(route.Range.End, child.Range.Start) {
 		t.Fatalf("parent did not publish the lower range: %v", route)
 	}
-	seed, err := parent.SplitSeed(child)
+	seed, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
 	applyTestPut(t, parent, 5, 1, lower, []byte("later parent"), 6)
 	parentQuery := getRequest(parent, 1, lower)
@@ -76,7 +83,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	requireNoError(t, err)
 	follower := openTestMachine(t, filepath.Join(t.TempDir(), "lagging-parent"))
 	requireNoError(t, follower.Restore(8, image))
-	recoveredSeed, err := follower.SplitSeed(child)
+	recoveredSeed, err := follower.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
 	if !bytes.Equal(recoveredSeed, seed) {
 		t.Fatal("parent progress or snapshot changed the frozen child seed")
@@ -108,6 +115,160 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	requireNoError(t, machine.Restore(0, recoveredSeed))
 	if machine.Applied() != 2 {
 		t.Fatal("replaying the seed rolled back applied state")
+	}
+}
+
+func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
+	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
+	upper := []byte{'m', 0}
+	applyTestPut(t, parent, 1, 1, upper, []byte("frozen"), 1)
+	source := parent.Route()
+	child := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
+		Range:  &cluster.PhysicalKeyRange{Start: Address(1, upper)},
+	}
+	fence, err := FenceSplitCommand(&cluster.TopologyStep{
+		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
+		Source: source, Assignment: &cluster.TopologyStep_Child{Child: child},
+	})
+	requireNoError(t, err)
+	applyTopologyTest(t, parent, 2, fence)
+	want, err := parent.SplitSeed(t.Context(), child)
+	requireNoError(t, err)
+	lowerWrite, err := ApplyCommand(singlePut(parent, 1, []byte{'a'}, []byte("unrelated"), 3, 4))
+	requireNoError(t, err)
+	seed, err := parent.captureSplitSeed(t.Context(), child)
+	requireNoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer func() {
+		cancel()
+		release()
+	}()
+	paused := &seedScanPause{Context: ctx, entered: entered, resume: resume}
+	type result struct {
+		data []byte
+		err  error
+	}
+	exported := make(chan result, 1)
+	go func() {
+		data, err := seed.export(paused)
+		exported <- result{data, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("export did not enter its pinned scan")
+	}
+	written := make(chan result, 1)
+	go func() {
+		data, err := parent.Apply(3, lowerWrite)
+		written <- result{data, err}
+	}()
+	select {
+	case write := <-written:
+		requireNoError(t, write.err)
+		response, err := DecodeApply(write.data)
+		requireNoError(t, err)
+		if response.GetResponse().GetApplied() == nil {
+			t.Fatalf("lower-range mutation did not apply: %v", response)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the paused split export blocked a lower-range mutation")
+	}
+	cancel()
+	release()
+	select {
+	case got := <-exported:
+		if got.data != nil || !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("canceled export returned %d bytes and %v", len(got.data), got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the export did not stop after cancellation")
+	}
+	if _, err := seed.snapshot.Get(targetKey); !errors.Is(err, tarp.ErrClosed) {
+		t.Fatalf("canceled export kept its snapshot open: %v", err)
+	}
+	retry, err := parent.SplitSeed(t.Context(), child)
+	requireNoError(t, err)
+	if !bytes.Equal(want, retry) {
+		t.Fatal("the lower-range mutation or canceled export changed the seed bytes")
+	}
+}
+
+type seedScanPause struct {
+	context.Context
+	entered chan<- struct{}
+	resume  <-chan struct{}
+	checks  atomic.Int32
+}
+
+func (c *seedScanPause) Err() error {
+	// The export checks the context before encoding. Its first Tarp scan
+	// checks it again when the iterator claims the pinned snapshot.
+	if c.checks.Add(1) == 2 {
+		close(c.entered)
+		<-c.resume
+	}
+	return c.Context.Err()
+}
+
+func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
+	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
+	var batch tarp.WriteBatch
+	addresses := make(map[string][]byte)
+	for _, keyspace := range []uint32{1, 2, math.MaxUint32} {
+		for _, logical := range [][]byte{{0}, {0, 0xff}, {'m'}, {'m', 0}, {'m', 0, 0}, {'m', 0xfe}, {'m', 0xff}, {'m', 0xff, 0}, {0xff}} {
+			address := Address(keyspace, logical)
+			for _, family := range []byte{indexFamily, lockFamily} {
+				key := addressKey(family, keyspace, logical)
+				batch.Put(key, key)
+				addresses[string(key)] = address
+			}
+			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily} {
+				for _, ts := range []uint64{1, math.MaxUint64} {
+					key := keyedTimestamp(family, keyspace, logical, ts)
+					batch.Put(key, key)
+					addresses[string(key)] = address
+				}
+			}
+		}
+	}
+	requireNoError(t, parent.db.Apply(&batch))
+	target := parent.Target()
+	target.ShardId++
+	targetBytes, err := deterministic.Marshal(target)
+	requireNoError(t, err)
+	for name, bounds := range map[string]*cluster.PhysicalKeyRange{
+		"binary endpoints":  {Start: Address(1, []byte{'m', 0}), End: Address(1, []byte{'m', 0xff})},
+		"Keyspace prefixes": {Start: Address(2, nil), End: Address(math.MaxUint32, nil)},
+		"unbounded upper":   {Start: Address(math.MaxUint32, []byte{0})},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rangeBytes, err := deterministic.Marshal(bounds)
+			requireNoError(t, err)
+			state := parent.state.encode()
+			snapshot, err := parent.db.Snapshot()
+			requireNoError(t, err)
+			defer snapshot.Close()
+			want := binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)
+			want = appendField(appendField(want, targetKey), targetBytes)
+			want = appendField(appendField(want, rangeKey), rangeBytes)
+			want = appendField(appendField(want, stateKey), state)
+			for entry, err := range snapshot.ScanRange(t.Context(), []byte{1}, nil) {
+				requireNoError(t, err)
+				if Contains(bounds, addresses[string(entry.Key)]) {
+					want = appendField(appendField(want, entry.Key), entry.Value)
+				}
+			}
+			seed := &splitSeed{route: &cluster.ShardRoute{Target: target, Range: bounds}, state: state, snapshot: snapshot}
+			got, err := seed.export(t.Context())
+			requireNoError(t, err)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("bounded export encoded %d bytes, whole-scan reference encoded %d bytes", len(got), len(want))
+			}
+		})
 	}
 }
 

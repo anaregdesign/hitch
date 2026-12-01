@@ -78,6 +78,14 @@ Hitch uses Tarp through its public Go API. Tarp owns the local database files an
 
 Hitch owns its KV semantics and record encoding, Raft log and state-machine semantics, shard ownership and routing, and replication across Stores. Hitch coordinates shard snapshot transfer and installation, cluster backup cutoffs and restore, and the resource budget and scheduling for background key ordering. It translates local storage outcomes into Hitch recovery behavior and RPC results.
 
+For split seed export, Hitch pins the local Tarp snapshot under the same lock
+that protects the frozen checkpoint. It releases the lock before scanning the
+frozen interval and encoding the child state. Tarp pins the snapshot's index
+and data segments across foreground writes and compaction. Hitch closes the
+snapshot on completion or cancellation and keeps authorization and assignment
+lifetime in the Raft topology state. If the local database closes during an
+export, a subsequent reconciliation attempt can fetch the seed again.
+
 Include the namespace in every Store record identified by a user key, including locks, versions, tombstones, and primary decisions. Keep Raft and catalog records in separate record families. For versioned user data, use a record-family byte, the four-byte Keyspace prefix, the logical key with each zero byte escaped as `00 ff`, a `00 00` terminator, and an eight-byte big-endian timestamp. This keeps versions of one key contiguous and preserves the order of keys such as `61`, `61 00` and `61 ff`. A 16 KiB key consisting entirely of zero bytes expands to 32,783 bytes in this layout.
 
 Persist the Raft log, hard state and snapshot metadata before sending dependent peer acknowledgements. Apply each committed command in index order. Publish its user records, transaction metadata and applied index in one durable Tarp batch. If Tarp reports an uncertain write, stop serving that replica, reopen storage and use the recovered applied index to decide whether to replay. A committed log entry must remain applicable on every replica. Verify that snapshot installation survives interruption with either the prior state or the fully installed new state.
