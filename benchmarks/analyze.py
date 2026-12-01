@@ -265,7 +265,7 @@ def collect(base, results):
     summarize(results, windows, data, rtt, offset)
 
 
-def summarize(results, windows, data, rtt, offset):
+def summarize(results, windows, data, rtt, offset, allow_partial=False):
     if rtt >= 0.05:
         raise ValueError(f'Prometheus clock alignment query took {rtt:.3f} seconds')
     indexed = [index(series) for series in data['result'] if series['values']]
@@ -275,22 +275,31 @@ def summarize(results, windows, data, rtt, offset):
                  if labels['__name__'] == 'scrape_duration_seconds'}
     if not EXPECTED_TARGETS <= health.keys() & durations.keys():
         raise ValueError('Prometheus did not record scrape health and duration for all five targets')
-    measured = [summarize_window(window, windows[i + 1] if i + 1 < len(windows) else None,
-                                 offset, indexed, health, durations) for i, window in enumerate(windows)]
+    measured, invalid = {}, []
+    for i, window in enumerate(windows):
+        following = windows[i + 1] if i + 1 < len(windows) else None
+        try:
+            measured[i] = summarize_window(window, following, offset, indexed, health, durations)
+        except ValueError as error:
+            invalid.append({'window': i + 1, 'profile': window['profile'],
+                            'repetition': window['repetition'], 'error': str(error)})
     intents = {target_of(labels): (stamps, values) for labels, stamps, values in indexed
                if labels['__name__'] == 'hitch_store_unresolved_intents'}
     if not all(target in intents for target in STORE_TARGETS):
         raise ValueError('Prometheus did not record the unresolved intent gauge on every Store')
     next_write = math.inf
-    for result in reversed(measured):
-        window = result['workload']
+    for i, window in reversed(list(enumerate(windows))):
         if offers_writes(window):
-            if any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
+            if i in measured and any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
                 end = window['ended_unix_ms'] / 1000 + offset
-                result['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations)
+                measured[i]['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations)
             next_write = window['started_unix_ms'] / 1000 + offset
-    write_json(results / 'windows.json', measured)
-    print(f'Verified {len(measured)} workload windows with five live Prometheus targets.')
+    write_json(results / 'windows.json', list(measured.values()))
+    write_json(results / 'invalid-windows.json', invalid)
+    print(f'Verified {len(measured)} of {len(windows)} workload windows with five live Prometheus targets.')
+    if invalid and (not allow_partial or not measured):
+        profiles = ', '.join(f'{window["profile"]}#{window["repetition"]}' for window in invalid)
+        raise ValueError(f'Invalid Prometheus windows: {profiles}. See invalid-windows.json.')
 
 
 def main():
@@ -300,6 +309,8 @@ def main():
         command = commands.add_parser(action)
         if action != 'summarize':
             command.add_argument('prometheus')
+        else:
+            command.add_argument('--allow-partial', action='store_true')
         command.add_argument('results', type=Path)
     args = parser.parse_args()
     if args.action == 'ready':
@@ -310,7 +321,7 @@ def main():
         with gzip.open(args.results / 'prometheus-samples.json.gz', 'rt') as file:
             captured = json.load(file)
         summarize(args.results, read_windows(args.results / 'workloads.log'), captured['data'],
-                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'])
+                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'], args.allow_partial)
 
 
 if __name__ == '__main__':

@@ -53,6 +53,10 @@ contains per-operation outcomes, throughput and exact SDK latency quantiles.
 
 To verify and rebuild the summaries from an existing capture, run
 `python3 benchmarks/analyze.py summarize /tmp/hitch-workloads`.
+An unhealthy scrape or failed accounting check fails the run and lists the
+affected windows in `invalid-windows.json`. Use `summarize --allow-partial`
+to inspect the validated windows separately before rerunning the affected
+profiles.
 
 Use matching profiles and deployment settings when comparing revisions. Keep
 the SDK outcomes and throughput alongside the latency figures. The SDK counts
