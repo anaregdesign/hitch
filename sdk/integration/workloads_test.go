@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
 )
@@ -32,13 +33,13 @@ const (
 )
 
 type workloadProfile struct {
-	name     string
-	workers  int
-	batch    int
-	readKind byte
-	skew     bool
-	fanout   bool
-	mix      []workloadShare
+	name            string
+	workers         int
+	batch           int
+	readKind        byte
+	skew            bool
+	crossShardBatch bool
+	mix             []workloadShare
 }
 
 type workloadShare struct {
@@ -64,7 +65,7 @@ func workloadProfiles() []workloadProfile {
 		{name: "batch-8", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32", workers: 8, batch: 32, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32-projection", workers: 8, batch: 32, readKind: 's', mix: []workloadShare{{workloadBatch, 100}}},
-		{name: "batch-32-fanout", workers: 8, batch: 32, readKind: 'd', fanout: true, mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "batch-32-cross-shard", workers: 8, batch: 32, readKind: 'd', crossShardBatch: true, mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "index-list", workers: 8, mix: []workloadShare{{workloadList, 100}}},
 		{name: "index-hydrate", workers: 8, mix: []workloadShare{{workloadHydrate, 100}}},
 		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
@@ -236,6 +237,8 @@ func (w *workloadWorker) noteRPC(operation string, started time.Time, err error)
 	outcome := baselineOutcome(err)
 	if errors.Is(err, sdk.ErrReadViewChanged) {
 		outcome = "read_view_changed"
+	} else if errors.Is(err, sdk.ErrCrossShard) {
+		outcome = "cross_shard"
 	}
 	w.rpcs = append(w.rpcs, workloadCall{operation: operation, latency: time.Since(started), outcome: outcome})
 	return outcome
@@ -266,12 +269,12 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 			}
 		}
 	case workloadBatch:
-		// Fanout alternates tenants on opposite sides of the fixture split.
+		// The cross-shard control alternates across the fixture split.
 		start := document % (workloadTenantDocs - profile.batch + 1)
 		keys := make([][]byte, profile.batch)
 		for i := range keys {
 			keyTenant := tenant
-			if profile.fanout {
+			if profile.crossShardBatch {
 				keyTenant ^= i % 2
 			}
 			keys[i] = workloadDocumentKey(keyTenant, profile.readKind, start+i)
@@ -280,7 +283,11 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 		if profile.readKind == 's' {
 			width = workloadSummaryLen
 		}
-		sample = w.batchGet(ctx, keys, width, nil)
+		if profile.crossShardBatch {
+			sample = w.rejectCrossShardBatch(ctx, keys)
+		} else {
+			sample = w.batchGet(ctx, keys, width, nil)
+		}
 	case workloadList, workloadHydrate:
 		sample = w.index(ctx, tenant, operation == workloadHydrate)
 	case workloadReserve, workloadReserve2PC:
@@ -303,6 +310,20 @@ func workloadSelect(draw int, mix []workloadShare) string {
 		draw -= share.Percent
 	}
 	panic("workload operation mix does not sum to 100 percent")
+}
+
+func (w *workloadWorker) rejectCrossShardBatch(ctx context.Context, keys [][]byte) workloadCall {
+	started := time.Now()
+	_, err := w.space.BatchGet(ctx, &kv.BatchGetRequest{Keys: keys})
+	outcome := w.noteRPC("BatchGet", started, err)
+	switch {
+	case errors.Is(err, sdk.ErrCrossShard):
+		return workloadCall{outcome: "ok"}
+	case err == nil, connect.CodeOf(err) == connect.CodeFailedPrecondition:
+		return workloadCall{outcome: workloadBadFixture}
+	default:
+		return workloadCall{outcome: outcome}
+	}
 }
 
 func (w *workloadWorker) batchGet(ctx context.Context, keys [][]byte, valueLen int, readView []byte) workloadCall {
@@ -428,7 +449,7 @@ type workloadTiming struct {
 	Workers            int             `json:"workers"`
 	BatchSize          int             `json:"batch_size,omitempty"`
 	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
-	BatchFanout        bool            `json:"batch_fanout,omitempty"`
+	CrossShardBatch    bool            `json:"cross_shard_batch,omitempty"`
 	Skewed             bool            `json:"skewed"`
 	Mix                []workloadShare `json:"mix_percent"`
 	DurationMS         int64           `json:"requested_duration_ms"`
@@ -516,7 +537,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 	started := time.Now()
 	offeredUntil := started.Add(duration)
 	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
-		BatchFanout: profile.fanout, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		CrossShardBatch: profile.crossShardBatch, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
 		StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
