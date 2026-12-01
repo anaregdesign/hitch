@@ -285,9 +285,13 @@ func (f *fixture) checkRaftIdentity(route *cluster.ShardRoute) {
 
 func (f *fixture) checkIncompleteSnapshot(ctx context.Context, test endpoint, route *cluster.ShardRoute) {
 	f.t.Helper()
+	conf := &raftpb.ConfState{}
+	for _, replica := range route.Replicas {
+		conf.Voters = append(conf.Voters, replica.ReplicaId)
+	}
 	msg := &raftpb.Message{
 		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(2), To: proto.Uint64(1), Term: proto.Uint64(1),
-		Snapshot: &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1)}},
+		Snapshot: &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(1), Term: proto.Uint64(1), ConfState: conf}},
 	}
 	wire, err := proto.Marshal(msg)
 	if err != nil {

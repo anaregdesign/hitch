@@ -1,0 +1,19 @@
+x-store: &store
+  image: ${HITCH_RELEASE_STORE_IMAGE:?set the published Store image digest}
+
+x-gateway: &gateway
+  image: ${HITCH_RELEASE_GATEWAY_IMAGE:?set the published Gateway image digest}
+
+services:
+  store-1:
+    <<: *store
+  store-2:
+    <<: *store
+  store-3:
+    <<: *store
+  store-4:
+    <<: *store
+  gateway-1:
+    <<: *gateway
+  gateway-2:
+    <<: *gateway
