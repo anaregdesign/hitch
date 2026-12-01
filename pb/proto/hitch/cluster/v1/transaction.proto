@@ -1,0 +1,135 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/routing.proto";
+import "hitch/kv/v1/kv.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// TransactionService exposes the Store phases of Percolator two-phase commit
+// to authenticated Gateways and Store peers.
+service TransactionService {
+  // Persist the participant's locks and provisional writes through Raft.
+  rpc Prewrite(PrewriteRequest) returns (PrewriteResponse);
+  // Finalize the transaction at the current owner of its primary key.
+  rpc FinishPrimary(FinishPrimaryRequest) returns (FinishPrimaryResponse);
+  // Read authoritative status from the current owner of the primary key.
+  rpc GetPrimaryStatus(GetPrimaryStatusRequest) returns (GetPrimaryStatusResponse);
+  // Resolve secondary locks after consulting the authoritative primary state.
+  rpc ResolveLocks(ResolveLocksRequest) returns (ResolveLocksResponse);
+}
+
+// TxnRef identifies a transaction independently of shard placement.
+message TxnRef {
+  uint64 start_ts = 1;
+  bytes primary_key = 2;
+  bytes cluster_incarnation = 3;
+  // Stable Gateway identity. The primary verifies it against mTLS when the
+  // coordinator prepares the primary or requests an explicit decision.
+  string coordinator_id = 4;
+}
+
+message IndexedCheck {
+  // Zero-based index in the public Apply request.
+  uint32 request_index = 1;
+  hitch.kv.v1.Check check = 2;
+}
+
+message TxnWriteSet {
+  // Check-only keys and absent-key checks participate in locking.
+  repeated IndexedCheck checks = 1;
+  repeated hitch.kv.v1.Mutation mutations = 2;
+}
+
+message PrimaryPrewrite {
+  // All distinct logical check and mutation keys in the transaction, including
+  // the primary. The primary persists the list and authenticated coordinator
+  // identity before any secondary is prepared.
+  repeated bytes participant_keys = 1;
+}
+
+message PrewriteRequest {
+  ShardTarget target = 1;
+  TxnRef transaction = 2;
+  TxnWriteSet write_set = 3;
+  // Present only at the primary owner. Prepare it before secondary requests.
+  PrimaryPrewrite primary = 4;
+}
+
+message PrewriteResponse {
+  oneof result {
+    Prepared prepared = 1;
+    hitch.kv.v1.ConditionFailed condition_failed = 2;
+  }
+}
+
+message Prepared {
+  // A lower bound on the commit timestamp established by the participant.
+  uint64 min_commit_ts = 1;
+}
+
+message CommitPrimary {
+  uint64 commit_ts = 1;
+}
+
+message RollbackPrimary {
+  // Recovery may abort only when the primary owner has checked expiry and
+  // fenced delayed writes with a durable rollback decision.
+  bool only_if_expired = 1;
+}
+
+message FinishPrimaryRequest {
+  ShardTarget target = 1;
+  TxnRef transaction = 2;
+  oneof decision {
+    CommitPrimary commit = 3;
+    RollbackPrimary rollback = 4;
+  }
+}
+
+message FinishPrimaryResponse {
+  PrimaryStatus status = 1;
+}
+
+message GetPrimaryStatusRequest {
+  ShardTarget target = 1;
+  TxnRef transaction = 2;
+}
+
+message GetPrimaryStatusResponse {
+  PrimaryStatus status = 1;
+}
+
+message PrimaryStatus {
+  oneof state {
+    Pending pending = 1;
+    Committed committed = 2;
+    RolledBack rolled_back = 3;
+    // An unknown or missing result does not certify rollback.
+    Unknown unknown = 4;
+  }
+  // Present for a completed one-phase Apply that produced a public result.
+  hitch.kv.v1.ApplyResponse one_phase_result = 5;
+}
+
+message Pending {}
+
+message Committed {
+  uint64 commit_ts = 1;
+}
+
+message RolledBack {}
+
+message Unknown {}
+
+message ResolveLocksRequest {
+  ShardTarget target = 1;
+  TxnRef transaction = 2;
+  // Logical secondary keys still owned by the target. The Store resolves each
+  // using the primary key's current owner and the primary's durable decision.
+  // Rollback also fences later prewrites for listed keys with no current lock.
+  repeated bytes keys = 3;
+}
+
+message ResolveLocksResponse {}

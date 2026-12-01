@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/routing.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// PlacementService exposes the shard catalog to authenticated Gateways and Stores.
+service PlacementService {
+  rpc LookupShard(LookupShardRequest) returns (LookupShardResponse);
+  rpc AllocateTimestamp(AllocateTimestampRequest) returns (AllocateTimestampResponse);
+}
+
+message LookupShardRequest {
+  // An absent key selects the first shard for an unbounded scan.
+  optional bytes key = 1;
+}
+
+message LookupShardResponse {
+  // The catalog's active route. The Store still enforces applied ownership.
+  ShardRoute route = 1;
+}
+
+message AllocateTimestampRequest {}
+
+message AllocateTimestampResponse {
+  // A nonzero allocation from the cluster-wide monotonic transaction clock.
+  uint64 timestamp = 1;
+  // Opaque identity of the clock and transaction state for this incarnation.
+  bytes cluster_incarnation = 2;
+}

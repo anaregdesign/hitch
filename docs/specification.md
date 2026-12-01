@@ -16,14 +16,14 @@ Flashlight owns documents, secondary indexes, and query execution. Hitch owns or
 
 Define the domain model and RPC contracts in Protobuf before implementing the service behavior. Specify the public KV API used by the SDK and the internal RPCs used by Gateway and Store. The contract must define key and range semantics, revisions and preconditions, read consistency and snapshot scope, write atomicity, errors, and retry behavior.
 
-The initial API direction is point and batch reads, ordered range reads, and a conditional `Apply` that supports puts and deletes. Linearizable reads and single-shard conditional `Apply` are starting proposals. A timeout can leave the commit result unknown. The API must distinguish an unknown outcome from a definite rejection. This lets callers reconcile an uncertain write before retrying it. Decide the exact RPC methods and request shapes in the API design Issue.
+The v0.1 API provides linearizable point and batch reads, ordered range scans with shard-local pages, optimistic read views, and conditional `Apply` across shards. Callers supply logical keys and Hitch resolves ownership. Hitch uses 1PC when one shard can atomically validate and apply the request, and Percolator-style 2PC for distributed writes. The durable decision at the logical primary key governs recovery. A timeout can leave the commit result unknown. The API distinguishes that outcome from a definite rejection so callers can reconcile an uncertain write before retrying it. See the [RPC contract](rpc-contract.md) for the wire types, limits, and behavior.
 
 ## Storage and routing
 
 - Order byte keys lexicographically. A shard owns a contiguous half-open range `[start, end)`. Support splitting those ranges on a running cluster as data volume or load changes.
 - Give each shard an independent Raft group and an elected leader. Stores have equal roles. A single Store can lead some shards and host follower replicas for others. Distribute replicas and leaders across Stores. [TiKV Multi-Raft](https://tikv.org/deep-dive/scalability/multi-raft/)
 - Keep Gateway stateless. It may cache shard routes and leader hints in memory and can recover routing information after a restart. The SDK calls the Gateway API. Gateway resolves the target range and routes requests to the shard leader, refreshing stale routes after a leader election or range change.
-- Persist Raft state and the KV state machine using Tarp. A successful write must be committed by the shard's Raft quorum and durably applied before acknowledgement. A single Store failure must preserve acknowledged writes.
+- Persist Raft state and the KV state machine using Tarp. A 1PC write is acknowledged after quorum commit and durable local apply. For 2PC, all participants must durably prewrite and the primary decision must durably commit before acknowledgement. A single Store failure must preserve acknowledged writes.
 - Use spare CPU and disk I/O for background physical key ordering in Tarp. Prioritize foreground reads and writes and Raft replication when resources are contested. Shard boundaries follow logical byte-key order so that routing and split decisions work independently of physical sort progress.
 
 Scale-out must let operators add a Store to a running cluster and move replicas and leadership to it. A fixed shard map is suitable for bootstrap and early testing. The usable scale-out deployment requires online range splitting and replica movement. Metadata must let Gateways discover the current range ownership. Stores validate each request against their applied shard range and epoch. At most one shard may serve a key at any point in a split. The parent stops serving the transferred range before that range becomes active on the child.
@@ -100,7 +100,6 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 
 ## Decisions to resolve during API and implementation design
 
-- Determine whether the first usable Flashlight integration must distribute writes within one Flint issuer. Map the key sets used by actual Flint conditional updates before choosing a co-location rule, legal split boundaries, or cross-shard transaction support.
-- Determine the read view needed for Flashlight queries. Its current engine reads index entries and documents from the same snapshot. Decide the scope of that guarantee on Hitch and how the KV API exposes it. [Flashlight database design](https://github.com/anaregdesign/flashlight/blob/main/docs/database-design.md)
+- Validate initial Flashlight key layouts with representative single-issuer workloads. Measure the tradeoff between 1PC locality, cross-shard coordination, and query read scope.
 - Choose how to bootstrap, replicate, and publish shard placement metadata. A dedicated metadata Raft group on the existing Stores is one option. Define split activation, stale route handling, and the initial degree of automation for splits and replica movement.
 - Set measurable failover and scale-out targets. Define cluster backup and restore, including metadata, and set recovery time and data loss objectives for a cluster-wide outage.

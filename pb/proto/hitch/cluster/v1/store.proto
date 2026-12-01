@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/routing.proto";
+import "hitch/cluster/v1/transaction.proto";
+import "hitch/kv/v1/kv.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// StoreKVService serves authenticated Gateways. Each call targets one shard.
+// Envelopes have an 8 MiB encoded message limit. Public KV limits still apply.
+service StoreKVService {
+  rpc Get(GetRequest) returns (GetResponse);
+  rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
+  rpc Scan(ScanRequest) returns (ScanResponse);
+  // Apply attempts one-phase commit only. The Store must prove that all keys
+  // still belong to the target at ordered application time.
+  rpc Apply(ApplyRequest) returns (ApplyResponse);
+}
+
+message GetRequest {
+  ShardTarget target = 1;
+  hitch.kv.v1.GetRequest request = 2;
+}
+
+message GetResponse {
+  hitch.kv.v1.GetResponse response = 1;
+}
+
+message BatchGetRequest {
+  ShardTarget target = 1;
+  hitch.kv.v1.BatchGetRequest request = 2;
+}
+
+message BatchGetResponse {
+  hitch.kv.v1.BatchGetResponse response = 1;
+}
+
+message ScanRequest {
+  ShardTarget target = 1;
+  // The requested range clipped to the target shard's range.
+  hitch.kv.v1.KeyRange range = 2;
+  uint32 limit = 3;
+  // When present, begin strictly after this key within the clipped range.
+  optional bytes after_key = 4;
+  // Optional optimistic read-view check for this shard.
+  bytes read_view = 5;
+}
+
+message ScanResponse {
+  repeated hitch.kv.v1.Record records = 1;
+  // True when more records remain within the clipped range in this read.
+  bool has_more = 2;
+  bytes read_view = 3;
+}
+
+message ApplyRequest {
+  ShardTarget target = 1;
+  hitch.kv.v1.ApplyRequest request = 2;
+  TxnRef transaction = 3;
+  // The proposed commit timestamp from the same incarnation as the start
+  // timestamp. Ordered application fences it against read and write ordering.
+  uint64 proposed_commit_ts = 4;
+}
+
+message ApplyResponse {
+  hitch.kv.v1.ApplyResponse response = 1;
+}

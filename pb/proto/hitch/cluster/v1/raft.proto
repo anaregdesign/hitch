@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/routing.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// RaftTransportService accepts authenticated Store peers. Validate the source
+// Store against the TLS identity and authorize both replicas for the shard.
+service RaftTransportService {
+  // Success means the receiver admitted the batch. Raft messages carry the
+  // protocol's own acknowledgements for votes, persistence, and replication.
+  rpc SendMessages(SendMessagesRequest) returns (SendMessagesResponse);
+  // Stream one header followed by data chunks. Stage the payload, verify it,
+  // and apply it only through the destination's Raft snapshot protocol.
+  rpc InstallSnapshot(stream InstallSnapshotRequest) returns (InstallSnapshotResponse);
+}
+
+message RaftMessage {
+  uint64 shard_id = 1;
+  uint64 source_replica_id = 2;
+  uint64 target_replica_id = 3;
+  // Serialized Raft message in the selected implementation's transport
+  // format. Its peer IDs must match the envelope.
+  bytes payload = 4;
+}
+
+message SendMessagesRequest {
+  uint64 source_store_id = 1;
+  uint64 target_store_id = 2;
+  // One to 128 messages, with an 8 MiB encoded request limit. Snapshot payloads
+  // use InstallSnapshot.
+  repeated RaftMessage messages = 3;
+}
+
+message SendMessagesResponse {}
+
+message RaftPeer {
+  uint64 store_id = 1;
+  uint64 replica_id = 2;
+}
+
+message SnapshotHeader {
+  // Shard identity and topology at the snapshot's applied index.
+  ShardTarget shard = 1;
+  RaftPeer source = 2;
+  RaftPeer target = 3;
+  uint64 last_included_index = 4;
+  // The term of the entry at last_included_index.
+  uint64 last_included_term = 5;
+  // Serialized Raft snapshot message with metadata and configuration, with the
+  // bulk data carried separately in this stream. Its sender term governs Raft
+  // processing. Verify its peer IDs, included index, and included term against
+  // the header, and supply it with the verified payload to the Raft group.
+  bytes raft_message = 6;
+  // Size and SHA-256 of the concatenated data chunks.
+  uint64 size_bytes = 7;
+  bytes payload_sha256 = 8;
+  uint32 format_version = 9;
+}
+
+message InstallSnapshotRequest {
+  oneof frame {
+    SnapshotHeader header = 1;
+    // Nonempty chunk of at most 1 MiB.
+    bytes data = 2;
+  }
+}
+
+message InstallSnapshotResponse {
+  // Index of the verified snapshot after durable installation.
+  uint64 last_included_index = 1;
+}
