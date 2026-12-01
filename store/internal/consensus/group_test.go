@@ -194,6 +194,59 @@ func waitForTest(t *testing.T, session context.Context, description string, cond
 	}
 }
 
+func TestTermFencedProposalCannotApplyInLaterLeadership(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	group, err := Open(Config{
+		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"),
+		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "initial leader term", group.IsLeader)
+	first, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject the intervening leadership term, then let this replica become
+	// leader again. A queued expiry must retain the term that observed it.
+	if err := group.Step(ctx, &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
+		Term: proto.Uint64(first.GetTerm() + 1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "replacement leader term", group.IsLeader)
+	second, err := group.Status(ctx)
+	if err != nil || second.GetTerm() <= first.GetTerm() {
+		t.Fatalf("expected newer leader term, got %v, %v", second.GetTerm(), err)
+	}
+	if _, err := group.ProposeIfTerm(ctx, first.GetTerm(), []byte("expired under the old leader")); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("stale term proposal error = %v", err)
+	}
+	const current = "qualified under the new leader"
+	if _, err := group.ProposeIfTerm(ctx, second.GetTerm(), []byte(current)); err != nil {
+		t.Fatal(err)
+	}
+	if got := app.value(); got != current {
+		t.Fatalf("applied value = %q", got)
+	}
+}
+
 func TestAuthenticatedPeerCannotStepAfterRemoval(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

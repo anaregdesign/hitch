@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"sync"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -20,10 +21,55 @@ const maxReadPins = 1024
 type PendingIntentError struct {
 	Transaction *cluster.TxnRef
 	Key         []byte
+	Cause       error
 }
 
 func (e *PendingIntentError) Error() string { return ErrPending.Error() }
 func (e *PendingIntentError) Unwrap() error { return ErrPending }
+
+type primaryResolverKey struct{}
+
+type primaryResolver struct {
+	get func(context.Context, *cluster.TxnRef) (*cluster.PrimaryStatus, error)
+	mu  sync.Mutex
+	// Only immutable terminal decisions are cached within a request.
+	states map[[32]byte]*cluster.PrimaryStatus
+}
+
+// WithPrimaryResolver lets a pinned read interpret a secondary using an
+// authoritative primary decision while retaining the original read timestamp.
+func WithPrimaryResolver(ctx context.Context, resolve func(context.Context, *cluster.TxnRef) (*cluster.PrimaryStatus, error)) context.Context {
+	if resolve == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, primaryResolverKey{}, &primaryResolver{
+		get: resolve, states: make(map[[32]byte]*cluster.PrimaryStatus),
+	})
+}
+
+func readPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+	resolver, _ := ctx.Value(primaryResolverKey{}).(*primaryResolver)
+	if resolver == nil {
+		return nil, nil
+	}
+	hash, err := hashFields(txn)
+	if err != nil {
+		return nil, err
+	}
+	resolver.mu.Lock()
+	saved := resolver.states[hash]
+	resolver.mu.Unlock()
+	if saved != nil {
+		return saved, nil
+	}
+	result, err := resolver.get(ctx, txn)
+	if err == nil && (result.GetCommitted() != nil || result.GetRolledBack() != nil) {
+		resolver.mu.Lock()
+		resolver.states[hash] = proto.CloneOf(result)
+		resolver.mu.Unlock()
+	}
+	return result, err
+}
 
 // ReadPin reserves an immutable local snapshot when its corresponding
 // read fence applies. Close releases the reservation and the snapshot.
@@ -339,14 +385,42 @@ func (pin *ReadPin) readRecord(ctx context.Context, snapshot *tarp.Snapshot, tar
 	if err != nil {
 		return nil, err
 	}
-	if intent != nil && intent.mutation != nil && intent.txn.StartTs < pin.timestamp {
-		return nil, &PendingIntentError{Transaction: intent.txn, Key: bytes.Clone(key)}
-	}
 	record, err := visibleVersion(ctx, snapshot, keyspace, key, pin.timestamp)
+	if err != nil {
+		return nil, err
+	}
+	if intent != nil && intent.mutation != nil && intent.txn.StartTs < pin.timestamp {
+		record, err = pin.readIntent(ctx, intent, key, record)
+	}
 	if err != nil || record.timestamp == 0 || record.deleted {
 		return nil, err
 	}
 	return &kv.Record{Key: key, Value: record.value, Revision: Revision(target.ClusterIncarnation, record.timestamp)}, nil
+}
+
+func (pin *ReadPin) readIntent(ctx context.Context, intent *intentRecord, key []byte, current version) (version, error) {
+	primary, err := readPrimary(ctx, intent.txn)
+	if err != nil || (primary.GetCommitted() == nil && primary.GetRolledBack() == nil) {
+		return version{}, &PendingIntentError{Transaction: intent.txn, Key: bytes.Clone(key), Cause: err}
+	}
+	if primary.GetRolledBack() != nil {
+		return current, nil
+	}
+	commit := primary.GetCommitted().GetCommitTs()
+	if commit < intent.minimum {
+		return version{}, errCorrupt
+	}
+	if commit > pin.timestamp || commit <= current.timestamp {
+		return current, nil
+	}
+	switch mutation := intent.mutation.Operation.(type) {
+	case *kv.Mutation_PutValue:
+		return version{timestamp: commit, value: mutation.PutValue}, nil
+	case *kv.Mutation_Delete:
+		return version{timestamp: commit, deleted: true}, nil
+	default:
+		return version{}, errCorrupt
+	}
 }
 
 func checkCurrent(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte) (version, error) {

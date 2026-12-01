@@ -176,7 +176,7 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		if ValidPosition(record[1:]) {
 			return record[1:], nil
 		}
-	case versionFamily, primaryFamily, decidedFamily:
+	case versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily:
 		if len(record) < 16 || record[len(record)-10] != 0 || record[len(record)-9] != 0 {
 			break
 		}

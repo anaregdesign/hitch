@@ -47,7 +47,9 @@ type Handler struct {
 }
 
 func New(router *routing.Router, coordinator string) *Handler {
-	return &Handler{routes: router, coordinator: coordinator}
+	handler := &Handler{routes: router, coordinator: coordinator}
+	handler.distributed = handler.distributedApply
+	return handler
 }
 
 func status(code connect.Code, message string) error {

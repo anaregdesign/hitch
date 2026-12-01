@@ -22,6 +22,7 @@ const (
 	resolve
 	fenceSplit
 	setTarget
+	recoveryComplete
 )
 
 const MaxCommandBytes = 7 << 20

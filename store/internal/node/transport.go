@@ -45,6 +45,7 @@ type peer struct {
 	transport *http.Transport
 	raft      clusterv1connect.RaftTransportServiceClient
 	catalog   clusterv1connect.PlacementServiceClient
+	txn       clusterv1connect.TransactionServiceClient
 	outbound  chan delivery
 	snapshots chan delivery
 	mu        sync.Mutex
@@ -64,6 +65,7 @@ func newPeer(credentials *identity.Credentials, id uint64, origin string) *peer 
 		id: id, origin: origin, transport: transport,
 		raft:     clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
 		catalog:  clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
+		txn:      clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
 		outbound: make(chan delivery, 256), snapshots: make(chan delivery, 4),
 	}
 }

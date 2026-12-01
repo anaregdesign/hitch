@@ -57,3 +57,11 @@ bootstrap and replica relocation while sending public read traffic.
 ```sh
 HITCH_COMPOSE_TOPOLOGY_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestOnlineTopology ./integration
 ```
+
+Use a fresh fixture with both Gateways for distributed transactions. This suite
+prepares a transaction, splits its primary range, and completes the transaction
+through the child. It also waits for recovery of an abandoned primary.
+
+```sh
+HITCH_COMPOSE_TXN_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestPercolatorCompose ./integration
+```

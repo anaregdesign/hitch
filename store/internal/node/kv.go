@@ -118,7 +118,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 		return nil, err
 	}
 	defer pin.Close()
-	resp, err := pin.Get(ctx, req.Msg)
+	resp, err := pin.Get(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
@@ -141,7 +141,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 		return nil, err
 	}
 	defer pin.Close()
-	resp, err := pin.BatchGet(ctx, req.Msg)
+	resp, err := pin.BatchGet(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
@@ -161,7 +161,7 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 		return nil, err
 	}
 	defer pin.Close()
-	resp, err := pin.Scan(ctx, req.Msg)
+	resp, err := pin.Scan(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
@@ -230,6 +230,7 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 		if _, err := permit(ctx, "store"); err != nil {
 			return nil, err
 		}
+		return n.finishExpiredPrimary(ctx, req.Msg)
 	} else {
 		id, err := permit(ctx, "gateway")
 		if err != nil {
@@ -254,6 +255,9 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 	resp, err := mvcc.DecodeFinishPrimary(result)
 	if err != nil {
 		return nil, stateError(err, current)
+	}
+	if resp.GetStatus().GetPending() == nil {
+		n.txnRecovery.forget(current, req.Msg.Transaction)
 	}
 	return connect.NewResponse(resp), nil
 }

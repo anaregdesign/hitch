@@ -53,6 +53,23 @@ The operator can submit and inspect a split or replica move through the catalog.
 - To split `[a,z)` at `m`, commit a fence on the parent, keep `[a,m)` there, and initialize the child with `[m,z)` from that cut, including intents, primary records and read fences. Publish both ranges together after the child has a serving quorum. Keep the seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover its seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
 - To move a replica, register the destination Store, catch up a learner, promote it through Raft and transfer leadership when moving the leader. Retire the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
 
+### Timestamp ordering
+
+The replicated oracle provides one scalar order across all groups. This allows
+a reader to compare its read timestamp with an intent's commit timestamp and
+lets the coordinator choose a commit timestamp above every prewrite bound.
+Transaction expiry uses a separate monotonic interval measured by the current
+primary leader.
+
+Vector clocks describe causal order and can leave concurrent events
+incomparable. A hybrid logical clock combines causality with a physical time
+component. A distributed HLC design for Hitch would also need a rule for clock
+uncertainty and for preserving the real-time ordering required by reads after
+an acknowledged write. Measure oracle request latency and saturation during
+release qualification before evaluating a change to the allocation scheme.
+[HLC paper](https://cse.buffalo.edu/tech-reports/2014-04.pdf) ·
+[CockroachDB clock uncertainty](https://www.cockroachlabs.com/blog/consistency-model/)
+
 ### Storage engine boundary
 
 Hitch uses Tarp through its public Go API. Tarp owns the local database files and their recovery, ordered byte-key reads, durable atomic write batches, point-in-time read snapshots, physical compaction, and local backup and restore primitives. [Tarp storage contract](https://github.com/anaregdesign/tarp#readme)
