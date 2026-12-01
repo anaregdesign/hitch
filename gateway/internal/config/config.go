@@ -28,6 +28,7 @@ type Seed struct {
 type Config struct {
 	GatewayID      string
 	ListenAddr     string
+	ReadinessAddr  string
 	RequestTimeout time.Duration
 	Seeds          []Seed
 	TLS            identity.Files
@@ -69,12 +70,14 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
 	}
 	if address, ok := lookup("HITCH_GATEWAY_LISTEN_ADDR"); ok {
-		host, port, err := net.SplitHostPort(address)
-		_, portErr := strconv.ParseUint(port, 10, 16)
-		if err != nil || portErr != nil || strings.ContainsAny(host, " \t\r\n/") {
+		if !validListenAddr(address) {
 			return Config{}, errors.New("HITCH_GATEWAY_LISTEN_ADDR must contain a host:port address")
 		}
 		cfg.ListenAddr = address
+	}
+	cfg.ReadinessAddr, _ = lookup("HITCH_GATEWAY_READINESS_ADDR")
+	if cfg.ReadinessAddr != "" && !validListenAddr(cfg.ReadinessAddr) {
+		return Config{}, errors.New("HITCH_GATEWAY_READINESS_ADDR must be empty or contain a host:port address")
 	}
 	if duration, ok := lookup("HITCH_GATEWAY_REQUEST_TIMEOUT"); ok {
 		timeout, err := time.ParseDuration(duration)
@@ -84,6 +87,12 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		cfg.RequestTimeout = timeout
 	}
 	return cfg, nil
+}
+
+func validListenAddr(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	_, portErr := strconv.ParseUint(port, 10, 16)
+	return err == nil && portErr == nil && !strings.ContainsAny(host, " \t\r\n/")
 }
 
 func parseSeeds(value string) ([]Seed, error) {

@@ -3,8 +3,8 @@ set -euo pipefail
 
 namespace="${HITCH_KUBE_NAMESPACE:-hitch}"
 domain="${HITCH_KUBE_CLUSTER_DOMAIN:-cluster.local}"
-store_image="${HITCH_KUBE_STORE_IMAGE:-ghcr.io/anaregdesign/hitch-store:v0.1.0}"
-gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:-ghcr.io/anaregdesign/hitch-gateway:v0.1.0}"
+store_image="${HITCH_KUBE_STORE_IMAGE:-ghcr.io/anaregdesign/hitch-store:v0.2.0}"
+gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:-ghcr.io/anaregdesign/hitch-gateway:v0.2.0}"
 size="${HITCH_KUBE_STORE_SIZE:-1Gi}"
 incarnation="${HITCH_CLUSTER_INCARNATION:?set a nonzero 16-byte cluster incarnation in hexadecimal}"
 
@@ -190,15 +190,18 @@ spec:
               drop: ["ALL"]
           ports:
             - {name: rpc, containerPort: 8443}
+            - {name: readiness, containerPort: 8080}
           env:
             - {name: HITCH_GATEWAY_ID, value: "gateway-$id"}
+            - {name: HITCH_GATEWAY_READINESS_ADDR, value: ":8080"}
             - {name: HITCH_STORE_SEEDS, value: "$seeds"}
             - {name: HITCH_TLS_CERT_FILE, value: "/etc/hitch/pki/cert.pem"}
             - {name: HITCH_TLS_KEY_FILE, value: "/etc/hitch/pki/key.pem"}
             - {name: HITCH_TLS_CA_FILE, value: "/etc/hitch/pki/ca.pem"}
           readinessProbe:
-            tcpSocket: {port: rpc}
+            httpGet: {path: /readyz, port: readiness}
             periodSeconds: 2
+            failureThreshold: 1
           volumeMounts:
             - {name: credentials, mountPath: /etc/hitch/pki, readOnly: true}
       volumes:

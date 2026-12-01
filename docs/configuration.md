@@ -53,6 +53,7 @@ following environment variables and no arguments.
 | --- | --- | --- |
 | `HITCH_GATEWAY_ID` | Required | Gateway instance name. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens, beginning with a letter or digit. It must match the Gateway certificate identity. |
 | `HITCH_GATEWAY_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. The Gateway binds the listener after catalog discovery. |
+| `HITCH_GATEWAY_READINESS_ADDR` | Unset | Optional `host:port` address for the dedicated HTTP `GET /readyz` listener. The Kubernetes reference uses `:8080` and keeps the port outside the client Service. |
 | `HITCH_GATEWAY_REQUEST_TIMEOUT` | `10s` | Positive Go duration. It bounds each accepted public operation, including routing and retries. |
 | `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list as the Stores. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |

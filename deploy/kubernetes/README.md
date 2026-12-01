@@ -8,6 +8,13 @@ a distinct TLS Secret and provide ready endpoints behind one TCP Service.
 Their certificates share the public Service DNS name and each carries a
 different Hitch Gateway URI SAN.
 
+The Deployments set `HITCH_GATEWAY_READINESS_ADDR=:8080` and kubelet polls
+`GET /readyz` every two seconds. The probe reports whether the Gateway made
+authenticated contact with the Store catalog. A failed check removes that
+Gateway from the ready endpoints, and a successful check restores it while
+the Gateway process and its RPC listener keep running. The Service exposes
+only the mTLS RPC port, `8443`. See [Gateway readiness](../../docs/operations.md#gateway-readiness).
+
 ## Render the manifests
 
 Set `HITCH_CLUSTER_INCARNATION` to the 32 hexadecimal digits of a new
@@ -51,19 +58,23 @@ with durable volumes. The manifests prefer separate hosts when available.
 
 ## Run the isolated kind smoke test
 
-The script requires Docker, kind, kubectl, Go and OpenSSL. It builds the two
-images from the checkout unless both image variables above are set. Supply
-image references that the kind nodes can pull when overriding them. The script
-creates its own kind cluster, kubeconfig, temporary credentials and Kubernetes
-namespace, then removes that cluster on exit.
+The script requires Docker, kind, kubectl, Go, OpenSSL and curl. It builds the two
+service images from the checkout unless both image variables above are set.
+Supply image references that the kind nodes can pull when overriding them. The
+script creates a Docker-backed kind cluster, kubeconfig, temporary credentials
+and Kubernetes namespace, then removes that cluster on exit.
 
 ```sh
 ./deploy/kubernetes/kind-smoke.sh
 ```
 
-The smoke uses the Go SDK over mTLS. It confirms that the Gateway Service has
-two ready endpoints, commits a conditional Apply spanning two shards, writes
-the same byte key independently in another Keyspace and compares all records.
-It takes a Gateway Deployment offline and reads through the surviving
-endpoint. It recreates the Gateway, restarts one Store Pod on its original
-claim, waits for readiness and reads every acknowledged value again.
+The smoke uses the Go SDK over mTLS from a Kubernetes Job that connects to the
+Gateway Service. It confirms two ready endpoints, commits a conditional Apply
+spanning two shards, and writes the same byte key independently in another
+Keyspace. It then blocks HTTPS traffic to the Stores inside one running Gateway
+Pod's network namespace. It verifies that the affected Gateway still accepts
+mTLS, that its sibling is the sole ready endpoint, and that the Service returns
+the acknowledged values. After removing the firewall rules, it checks both
+endpoints become ready with the same Gateway Pod and container restart count.
+It also restarts one Store Pod on its original claim and reads every acknowledged
+value again.
