@@ -45,6 +45,7 @@ type recoveryState struct {
 	latency        [recoverySources][recoveryStages]durationMetric
 	statusTerminal atomic.Uint64
 	statusFenced   atomic.Uint64
+	routes         [txnRouteOperations][txnRouteOutcomes]atomic.Uint64
 	expiryResolved atomic.Uint64
 	completed      atomic.Uint64
 	retries        atomic.Uint64

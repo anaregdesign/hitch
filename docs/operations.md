@@ -86,7 +86,7 @@ be correlated with a change in its series.
 | Raft peer transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
-| Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
+| Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
 
 Track condition failures (`condition_failed`) as definite rejections. A transaction
@@ -132,7 +132,9 @@ terminal reply. A `scan` sample starts when the Store discovers work through
 the periodic scan, including work rediscovered after failover or restart.
 Compare these durations with the intent gauge to measure the overall drain.
 Primary status metrics count Store lookups on the immutable `terminal` path
-and on the `fenced` path.
+and on the `fenced` path. Recovery route metrics count validated successes
+using local placement hints, failed hint attempts and authoritative catalog
+fallbacks. Each successful hint avoids a catalog route lookup.
 
 Each Store checks for physical key-order work every 30 seconds and visits one
 eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk

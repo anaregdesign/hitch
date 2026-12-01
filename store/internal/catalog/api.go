@@ -64,6 +64,20 @@ func (c *Clock) BootstrapTopology(incarnation []byte, routes []*cluster.ShardRou
 func (c *Clock) Lookup(physical []byte) *cluster.ShardRoute {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.lookup(physical)
+}
+
+// TryLookup reads a local applied route without waiting for catalog apply.
+// The result is a routing hint and can lag the current catalog.
+func (c *Clock) TryLookup(physical []byte) *cluster.ShardRoute {
+	if !c.mu.TryLock() {
+		return nil
+	}
+	defer c.mu.Unlock()
+	return c.lookup(physical)
+}
+
+func (c *Clock) lookup(physical []byte) *cluster.ShardRoute {
 	if c.topology == nil || !validPhysicalKey(physical) {
 		return nil
 	}

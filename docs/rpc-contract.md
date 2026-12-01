@@ -140,6 +140,11 @@ and retries incomplete groups through fresh routes. Each worker handles one
 participant range per turn and returns unfinished work to the queue with its
 confirmed progress.
 
+Store recovery may first try a known replica using a locally applied catalog
+route with a short deadline. The receiving Store verifies the exact current
+target and ownership before using it. If the hint fails, look up the current
+route on the catalog and group the remaining keys under that route.
+
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
 
 ### Placement and topology
