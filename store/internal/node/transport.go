@@ -33,10 +33,11 @@ const (
 )
 
 type delivery struct {
-	group uint64
-	local *shard
-	msg   *raftpb.Message
-	size  int
+	group    uint64
+	local    *shard
+	msg      *raftpb.Message
+	size     int
+	queuedAt time.Time
 }
 
 type peer struct {
@@ -92,27 +93,43 @@ func (n *Node) enqueue(group uint64, messages []*raftpb.Message) {
 			continue
 		}
 		entry.size = proto.Size(msg)
-		peer.offer(entry)
+		if result := peer.offer(entry); result != peerOfferAccepted {
+			n.raftTransport.reject(raftRole(group), result)
+		}
 	}
 }
 
-func (p *peer) offer(item delivery) {
+type peerOfferResult int
+
+const (
+	peerOfferAccepted peerOfferResult = iota
+	peerOfferByteLimit
+	peerOfferMessageLimit
+	peerOfferResults
+)
+
+func (p *peer) offer(item delivery) peerOfferResult {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if item.size > peerQueueBytes-p.queued {
-		return
+		return peerOfferByteLimit
 	}
+	item.queuedAt = time.Now()
 	select {
 	case p.outbound <- item:
 		p.queued += item.size
+		return peerOfferAccepted
 	default:
+		return peerOfferMessageLimit
 	}
 }
 
-func (p *peer) dequeue(item delivery) {
+func (n *Node) dequeue(p *peer, item delivery) {
+	elapsed := time.Since(item.queuedAt)
 	p.mu.Lock()
 	p.queued -= item.size
 	p.mu.Unlock()
+	n.raftTransport.observeQueue(raftRole(item.group), elapsed)
 }
 
 func (n *Node) startPeer(p *peer) {
@@ -123,7 +140,7 @@ func (n *Node) startPeer(p *peer) {
 			case <-n.ctx.Done():
 				return
 			case entry := <-p.outbound:
-				p.dequeue(entry)
+				n.dequeue(p, entry)
 				n.sendBatch(p, entry)
 			}
 		}
@@ -168,7 +185,7 @@ func (n *Node) sendBatch(p *peer, first delivery) {
 		}
 		select {
 		case item = <-p.outbound:
-			p.dequeue(item)
+			n.dequeue(p, item)
 			continue
 		default:
 		}
@@ -183,7 +200,11 @@ func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, 2*time.Second)
 	defer cancel()
-	if _, err := p.raft.SendMessages(ctx, connect.NewRequest(batch)); err != nil {
+	start := time.Now()
+	_, err := p.raft.SendMessages(ctx, connect.NewRequest(batch))
+	elapsed := time.Since(start)
+	n.raftTransport.observeSend(batchGroup(batch.Messages), rpcOutcome(nil, err), elapsed)
+	if err != nil {
 		for _, entry := range batch.Messages {
 			if local := n.Group(entry.ShardId); local != nil && local.replicaID == entry.SourceReplicaId {
 				local.group.ReportUnreachable(entry.TargetReplicaId)

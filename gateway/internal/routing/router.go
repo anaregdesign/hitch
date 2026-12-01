@@ -54,8 +54,10 @@ type cachedRoute struct {
 }
 
 type Router struct {
-	seeds   []endpointKey
-	factory func(uint64, string) (*http.Client, error)
+	seeds          []endpointKey
+	factory        func(uint64, string) (*http.Client, error)
+	interceptor    connect.Interceptor
+	observeCatalog func(string, time.Duration, string)
 
 	clientsMu sync.Mutex
 	clients   map[endpointKey]clients
@@ -67,6 +69,8 @@ type Router struct {
 	lastAcceptedRead uint64
 	lookupSequence   atomic.Uint64
 	preferredSeed    atomic.Uint32
+	cacheHits        atomic.Uint64
+	cacheMisses      atomic.Uint64
 }
 
 func New(seeds []*cluster.StoreEndpoint, factory func(uint64, string) (*http.Client, error)) (*Router, error) {
@@ -88,6 +92,12 @@ func New(seeds []*cluster.StoreEndpoint, factory func(uint64, string) (*http.Cli
 		router.seeds = append(router.seeds, key)
 	}
 	return router, nil
+}
+
+// SetObservers configures metrics before the router serves any requests.
+func (r *Router) SetObservers(interceptor connect.Interceptor, catalog func(string, time.Duration, string)) {
+	r.interceptor = interceptor
+	r.observeCatalog = catalog
 }
 
 func parseEndpoint(endpoint *cluster.StoreEndpoint) (endpointKey, error) {
@@ -119,6 +129,9 @@ func (r *Router) getClients(key endpointKey) (clients, error) {
 	direct := *client
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxMessageBytes), connect.WithSendMaxBytes(maxMessageBytes)}
+	if r.interceptor != nil {
+		opts = append(opts, connect.WithInterceptors(r.interceptor))
+	}
 	result := clients{
 		http:         &direct,
 		placement:    clusterv1connect.NewPlacementServiceClient(&direct, key.origin, opts...),
@@ -183,10 +196,12 @@ func (r *Router) Lookup(ctx context.Context, physical []byte) (*cluster.ShardRou
 		if time.Now().Before(entry.expires) && contains(entry.route.Range, physical) {
 			route := proto.CloneOf(entry.route)
 			r.routesMu.RUnlock()
+			r.cacheHits.Add(1)
 			return route, nil
 		}
 	}
 	r.routesMu.RUnlock()
+	r.cacheMisses.Add(1)
 	return r.Refresh(ctx, physical)
 }
 
@@ -196,7 +211,7 @@ func (r *Router) Refresh(ctx context.Context, physical []byte) (*cluster.ShardRo
 	}
 	sequence := r.lookupSequence.Add(1)
 	var route *cluster.ShardRoute
-	err := r.callCatalog(ctx, func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
+	err := r.callCatalog(ctx, "lookup_shard", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
 		reply, err := client.LookupShard(attempt, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
 		if err != nil {
 			return err
@@ -221,9 +236,13 @@ func (r *Router) RouteRefreshes() uint64 {
 	return r.lookupSequence.Load()
 }
 
+func (r *Router) RouteCacheLookups() (hits, misses uint64) {
+	return r.cacheHits.Load(), r.cacheMisses.Load()
+}
+
 func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []byte) (uint64, error) {
 	var value uint64
-	err := r.callCatalog(ctx, func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
+	err := r.callCatalog(ctx, "allocate_timestamp", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
 		reply, err := client.AllocateTimestamp(attempt, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
 		if err != nil {
 			return err
@@ -240,7 +259,27 @@ func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []by
 	return value, err
 }
 
-func (r *Router) callCatalog(ctx context.Context, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) error {
+func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) (err error) {
+	if r.observeCatalog != nil {
+		start := time.Now()
+		defer func() {
+			result := "ok"
+			switch {
+			case err == nil:
+			case errors.Is(err, ErrUnavailable):
+				result = "unavailable"
+			case errors.Is(err, ErrIncarnation):
+				result = "incarnation_changed"
+			case errors.Is(err, context.Canceled):
+				result = "canceled"
+			case errors.Is(err, context.DeadlineExceeded):
+				result = "deadline_exceeded"
+			default:
+				result = "unknown"
+			}
+			r.observeCatalog(operation, time.Since(start), result)
+		}()
+	}
 	var attempted []error
 	count := len(r.seeds)
 	start := int(r.preferredSeed.Load()) % count

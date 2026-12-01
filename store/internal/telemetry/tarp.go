@@ -1,0 +1,113 @@
+package telemetry
+
+import (
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/anaregdesign/tarp"
+)
+
+// Tarp aggregates active handles and retains their counter history after retirement.
+// It has no per-shard series and retains no references to closed handles.
+type Tarp struct {
+	mu      sync.Mutex
+	active  map[*tarp.DB]tarpRole
+	retired TarpStats
+}
+
+type tarpRole struct{ group, database string }
+
+type TarpStats struct {
+	Bounds []time.Duration
+	Series map[TarpLabels]tarp.CommitPhaseStats
+}
+
+type TarpLabels struct {
+	Group, Database, Phase, Path, Outcome string
+}
+
+// TarpDatabase identifies a database's bounded role. Its zero value disables collection.
+type TarpDatabase struct {
+	metrics *Tarp
+	role    tarpRole
+}
+
+func (t *Tarp) Database(group, database string) TarpDatabase {
+	return TarpDatabase{metrics: t, role: tarpRole{group: group, database: database}}
+}
+
+func (d TarpDatabase) Options(options tarp.Options) tarp.Options {
+	options.CommitTelemetry = options.CommitTelemetry || d.metrics != nil
+	return options
+}
+
+func (d TarpDatabase) Track(db *tarp.DB) {
+	if d.metrics == nil {
+		return
+	}
+	d.metrics.mu.Lock()
+	defer d.metrics.mu.Unlock()
+	if d.metrics.active == nil {
+		d.metrics.active = make(map[*tarp.DB]tarpRole)
+	}
+	d.metrics.active[db] = d.role
+}
+
+func (d TarpDatabase) Close(db *tarp.DB) error {
+	err := db.Close()
+	if d.metrics == nil {
+		return err
+	}
+	d.metrics.mu.Lock()
+	defer d.metrics.mu.Unlock()
+	if role, ok := d.metrics.active[db]; ok {
+		d.metrics.retired.add(role, db.CommitStats())
+		delete(d.metrics.active, db)
+	}
+	return err
+}
+
+func (t *Tarp) Snapshot() TarpStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	stats := TarpStats{
+		Bounds: slices.Clone(t.retired.Bounds),
+		Series: make(map[TarpLabels]tarp.CommitPhaseStats, len(t.retired.Series)),
+	}
+	for labels, series := range t.retired.Series {
+		series.Buckets = slices.Clone(series.Buckets)
+		stats.Series[labels] = series
+	}
+	for db, role := range t.active {
+		stats.add(role, db.CommitStats())
+	}
+	return stats
+}
+
+func (t *TarpStats) add(role tarpRole, snapshot tarp.CommitStats) {
+	if len(snapshot.Series) == 0 {
+		return
+	}
+	// Tarp uses the same histogram bounds across all handles in this process.
+	if t.Bounds == nil {
+		t.Bounds = snapshot.Bounds
+	}
+	if t.Series == nil {
+		t.Series = make(map[TarpLabels]tarp.CommitPhaseStats)
+	}
+	for _, series := range snapshot.Series {
+		labels := TarpLabels{role.group, role.database, series.Phase, series.Path, series.Outcome}
+		total, ok := t.Series[labels]
+		if !ok {
+			t.Series[labels] = series
+			continue
+		}
+		total.Count += series.Count
+		total.TotalNanoseconds += series.TotalNanoseconds
+		for i, count := range series.Buckets {
+			total.Buckets[i] += count
+		}
+		t.Series[labels] = total
+	}
+}

@@ -55,7 +55,7 @@ func (s *logStorage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error
 func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb.Snapshot, err error) {
 	snapshotDir := filepath.Join(cfg.Dir, "snapshots")
 	logDir := filepath.Join(cfg.Dir, "log")
-	options := tarp.Options{MaxRecordBytes: 8 << 20}
+	options := cfg.JournalMetrics.Options(tarp.Options{MaxRecordBytes: 8 << 20})
 	var db *tarp.DB
 	if cfg.RequireExisting {
 		if info, err := os.Stat(snapshotDir); err != nil {
@@ -76,9 +76,10 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	cfg.JournalMetrics.Track(db)
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, db.Close())
+			err = errors.Join(err, cfg.JournalMetrics.Close(db))
 		}
 	}()
 	j := &journal{db: db, snapshotDir: snapshotDir}

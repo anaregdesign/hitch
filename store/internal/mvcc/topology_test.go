@@ -14,6 +14,7 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -89,7 +90,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 		t.Fatal("parent progress or snapshot changed the frozen child seed")
 	}
 	childDir := filepath.Join(t.TempDir(), "child")
-	machine, err := Open(childDir, child.Target, child.Range)
+	machine, err := Open(childDir, child.Target, child.Range, telemetry.TarpDatabase{})
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, machine.Close()) })
 	requireNoError(t, machine.Restore(0, recoveredSeed))

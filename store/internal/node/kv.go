@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -77,10 +78,18 @@ func stateError(err error, current *shard) error {
 	}
 }
 
-func (n *Node) read(ctx context.Context, current *shard, req proto.Message) (*mvcc.ReadPin, error) {
+func (n *Node) read(ctx context.Context, current *shard, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
+	start := time.Now()
 	ts, err := n.allocate(ctx)
+	if o := n.operations; o != nil {
+		o.recordDuration(o.readTimestamp, operation, rpcOutcome(nil, err), time.Since(start))
+	}
 	if err != nil {
 		return nil, err
+	}
+	if o := n.operations; o != nil {
+		start := time.Now()
+		defer func() { o.recordDuration(o.readFence, operation, rpcOutcome(nil, err), time.Since(start)) }()
 	}
 	command, err := mvcc.FenceCommand(ts, req)
 	if err != nil {
@@ -113,14 +122,18 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 	if proto.Size(req.Msg.Request) > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
-	pin, err := n.read(ctx, current, req.Msg)
+	const operation = "get"
+	pin, err := n.read(ctx, current, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
+	start := time.Now()
 	resp, err := pin.Get(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	err = stateError(err, current)
+	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
-		return nil, stateError(err, current)
+		return nil, err
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -136,14 +149,18 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 	if proto.Size(req.Msg.Request) > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
-	pin, err := n.read(ctx, current, req.Msg)
+	const operation = "batch_get"
+	pin, err := n.read(ctx, current, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
+	start := time.Now()
 	resp, err := pin.BatchGet(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	err = stateError(err, current)
+	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
-		return nil, stateError(err, current)
+		return nil, err
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -156,14 +173,18 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 	if err != nil {
 		return nil, err
 	}
-	pin, err := n.read(ctx, current, req.Msg)
+	const operation = "scan"
+	pin, err := n.read(ctx, current, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
+	start := time.Now()
 	resp, err := pin.Scan(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	err = stateError(err, current)
+	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
-		return nil, stateError(err, current)
+		return nil, err
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -270,16 +291,26 @@ func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluste
 	if err != nil {
 		return nil, err
 	}
-	pin, err := n.read(ctx, current, req.Msg)
+	const operation = "get_primary_status"
+	pin, err := n.read(ctx, current, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
+	start := time.Now()
 	resp, err := pin.PrimaryStatus(ctx, req.Msg)
+	err = stateError(err, current)
+	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
-		return nil, stateError(err, current)
+		return nil, err
 	}
 	return connect.NewResponse(resp), nil
+}
+
+func (n *Node) recordReadSnapshot(operation string, start time.Time, err error) {
+	if o := n.operations; o != nil {
+		o.recordDuration(o.readSnapshot, operation, rpcOutcome(nil, err), time.Since(start))
+	}
 }
 
 func requireCoordinator(txn *cluster.TxnRef, authenticatedID string) error {

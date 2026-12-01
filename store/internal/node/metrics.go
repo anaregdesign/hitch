@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
@@ -328,6 +329,9 @@ func (o *Operations) renderMetrics() []byte {
 	o.raftObserved = seen
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
+	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
+	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
+	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
 	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
@@ -356,6 +360,15 @@ func (o *Operations) renderMetrics() []byte {
 		writeScalar(&output, "hitch_store_disk_read_bytes_total", "counter", read)
 		writeScalar(&output, "hitch_store_disk_written_bytes_total", "counter", written)
 	}
+	var usage syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) == nil {
+		const name = "process_cpu_seconds_total"
+		writeType(&output, name, "counter")
+		fmt.Fprintf(&output, "%s %g\n", name, time.Duration(usage.Utime.Nano()+usage.Stime.Nano()).Seconds())
+	}
+	o.node.raftMetrics.write(&output)
+	o.node.raftTransport.write(&output)
+	writeTarpCommitMetrics(&output, o.node.tarpMetrics.Snapshot())
 	recovery := o.node.RecoveryStats()
 	writeScalar(&output, "hitch_store_recovery_expiry_decisions_total", "counter", recovery.ExpiryDecisions)
 	writeScalar(&output, "hitch_store_recovery_completed_total", "counter", recovery.Completed)
@@ -377,9 +390,11 @@ func writeRequestMetrics(output *bytes.Buffer, data map[rpcMetricKey]*durationMe
 		}
 		return strings.Compare(a.outcome, b.outcome)
 	})
-	writeType(output, count, "counter")
-	for _, key := range keys {
-		fmt.Fprintf(output, "%s{%s} %d\n", count, requestLabels(label, key), data[key].count)
+	if count != "" {
+		writeType(output, count, "counter")
+		for _, key := range keys {
+			fmt.Fprintf(output, "%s{%s} %d\n", count, requestLabels(label, key), data[key].count)
+		}
 	}
 	writeType(output, duration, "histogram")
 	for _, key := range keys {

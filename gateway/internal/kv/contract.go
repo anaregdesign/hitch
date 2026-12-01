@@ -45,10 +45,16 @@ type Handler struct {
 	coordinator  string
 	distributed  DistributedApply
 	observeApply func(string, time.Duration, *pb.ApplyResponse, error)
+	observePhase func(string, time.Duration, string, error)
 }
 
 func (h *Handler) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {
 	h.observeApply = observe
+}
+
+// SetPhaseObserver configures transaction timing before the handler serves requests.
+func (h *Handler) SetPhaseObserver(observe func(phase string, duration time.Duration, outcome string, err error)) {
+	h.observePhase = observe
 }
 
 func New(router *routing.Router, coordinator string) *Handler {

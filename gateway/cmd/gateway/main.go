@@ -53,8 +53,10 @@ func run(ctx context.Context) error {
 	defer router.Close()
 
 	handler := kv.New(router, cfg.GatewayID)
-	observability := metrics.New(router.RouteRefreshes)
+	observability := metrics.New(router.RouteRefreshes, router.RouteCacheLookups)
+	router.SetObservers(observability.StoreInterceptor(), observability.ObserveCatalog)
 	handler.SetApplyObserver(observability.ObserveApply)
+	handler.SetPhaseObserver(observability.ObservePhase)
 	path, service := kvv1connect.NewKVServiceHandler(handler,
 		connect.WithReadMaxBytes(maxPublicMessageBytes),
 		connect.WithSendMaxBytes(maxPublicMessageBytes),

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/gateway/internal/routing"
@@ -84,7 +85,15 @@ func transactionKeys(request *pb.ApplyRequest, keys [][]byte) []transactionKey {
 	return transaction
 }
 
-func (h *Handler) beginDistributed(ctx context.Context, keyspace uint32, primary []byte) (*cluster.TxnRef, error) {
+func (h *Handler) recordPhase(phase string, start time.Time, outcome string, err error) {
+	if h.observePhase != nil {
+		h.observePhase(phase, time.Since(start), outcome, err)
+	}
+}
+
+func (h *Handler) beginDistributed(ctx context.Context, keyspace uint32, primary []byte) (_ *cluster.TxnRef, err error) {
+	start := time.Now()
+	defer func() { h.recordPhase("begin", start, "", err) }()
 	address := physical(keyspace, primary)
 	lookup := h.routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
@@ -107,7 +116,19 @@ func (h *Handler) beginDistributed(ctx context.Context, keyspace uint32, primary
 	return nil, unavailable(ctx)
 }
 
-func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []transactionKey, manifest *cluster.PrimaryPrewrite) (preparation, error) {
+func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []transactionKey, manifest *cluster.PrimaryPrewrite) (result preparation, err error) {
+	start := time.Now()
+	defer func() {
+		phase := "prewrite_secondary"
+		if manifest != nil {
+			phase = "prewrite_primary"
+		}
+		outcome := ""
+		if result.condition != nil {
+			outcome = "condition_failed"
+		}
+		h.recordPhase(phase, start, outcome, err)
+	}()
 	address := physical(ref.KeyspaceId, pending[0].logical)
 	lookup := h.routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
@@ -187,7 +208,9 @@ func reportedCheck(set *cluster.TxnWriteSet, index uint32) bool {
 	return false
 }
 
-func (h *Handler) commitTimestamp(ctx context.Context, ref *cluster.TxnRef, minimum uint64) (uint64, error) {
+func (h *Handler) commitTimestamp(ctx context.Context, ref *cluster.TxnRef, minimum uint64) (_ uint64, err error) {
+	start := time.Now()
+	defer func() { h.recordPhase("allocate_commit_ts", start, "", err) }()
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		ts, err := h.routes.AllocateTimestamp(ctx, ref.ClusterIncarnation)
 		if err == nil && ts > ref.StartTs && ts >= minimum {
@@ -240,7 +263,15 @@ func distributedResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *clus
 	return nil, detail(connect.CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
-func (h *Handler) finishDistributed(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) *cluster.PrimaryStatus {
+func (h *Handler) finishDistributed(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
+	start := time.Now()
+	defer func() {
+		phase := "commit_primary"
+		if commitTimestamp == 0 {
+			phase = "rollback_primary"
+		}
+		h.recordPhase(phase, start, phasePrimaryOutcome(result), nil)
+	}()
 	return h.contactPrimary(ctx, ref, func(ctx context.Context, client clusterv1connect.TransactionServiceClient, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		request := &cluster.FinishPrimaryRequest{Target: target, Transaction: ref}
 		if commitTimestamp == 0 {
@@ -258,7 +289,9 @@ func (h *Handler) finishDistributed(ctx context.Context, ref *cluster.TxnRef, co
 	})
 }
 
-func (h *Handler) primaryStatus(ctx context.Context, ref *cluster.TxnRef) *cluster.PrimaryStatus {
+func (h *Handler) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (result *cluster.PrimaryStatus) {
+	start := time.Now()
+	defer func() { h.recordPhase("primary_status", start, phasePrimaryOutcome(result), nil) }()
 	return h.contactPrimary(ctx, ref, func(ctx context.Context, client clusterv1connect.TransactionServiceClient, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		response, err := client.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: target, Transaction: ref}))
 		if err != nil {
@@ -266,6 +299,19 @@ func (h *Handler) primaryStatus(ctx context.Context, ref *cluster.TxnRef) *clust
 		}
 		return response.Msg.GetStatus(), nil
 	})
+}
+
+func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
+	switch {
+	case result.GetCommitted() != nil:
+		return "committed"
+	case result.GetRolledBack() != nil:
+		return "rolled_back"
+	case result.GetPending() != nil:
+		return "pending"
+	default:
+		return "unknown"
+	}
 }
 
 func (h *Handler) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(

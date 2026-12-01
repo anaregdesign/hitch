@@ -9,6 +9,7 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -60,7 +61,7 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	next.Target.ClusterIncarnation = []byte("fresh-incarnation")
 	next.Target.ShardId++
 	targetDir := filepath.Join(t.TempDir(), "target")
-	restored, err := Open(targetDir, next.Target, next.Range)
+	restored, err := Open(targetDir, next.Target, next.Range, telemetry.TarpDatabase{})
 	requireNoError(t, err)
 	seed, err := BackupSeed(cut.Image, next, 6)
 	requireNoError(t, err)
