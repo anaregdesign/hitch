@@ -53,9 +53,7 @@ type peer struct {
 }
 
 func newPeer(credentials *identity.Credentials, id uint64, origin string) *peer {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.TLSClientConfig = credentials.ClientTLS(identity.Store(id))
+	transport := credentials.ClientTransport(identity.Store(id))
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

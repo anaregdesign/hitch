@@ -41,9 +41,14 @@ type routes interface {
 type DistributedApply func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
 
 type Handler struct {
-	routes      routes
-	coordinator string
-	distributed DistributedApply
+	routes       routes
+	coordinator  string
+	distributed  DistributedApply
+	observeApply func(string, time.Duration, *pb.ApplyResponse, error)
+}
+
+func (h *Handler) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {
+	h.observeApply = observe
 }
 
 func New(router *routing.Router, coordinator string) *Handler {

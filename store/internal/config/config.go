@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 )
 
@@ -27,14 +28,16 @@ const (
 )
 
 type Config struct {
-	StoreID       uint64
-	ListenAddr    string
-	DataDir       string
-	Bootstrap     bool
-	Incarnation   []byte
-	Seeds         map[uint64]string
-	InitialSplits [][]byte
-	TLS           identity.Files
+	StoreID          uint64
+	ListenAddr       string
+	DataDir          string
+	Bootstrap        bool
+	Incarnation      []byte
+	Seeds            map[uint64]string
+	InitialSplits    [][]byte
+	TLS              identity.Files
+	BackupCutID      string
+	RestoreBackupDir string
 }
 
 func Load() (Config, error) {
@@ -47,6 +50,20 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	var cfg Config
+	var err error
+	if cfg.BackupCutID, _ = lookup("HITCH_STORE_BACKUP_CUT_ID"); cfg.BackupCutID != "" {
+		if err := backup.ValidateCutID(cfg.BackupCutID); err != nil {
+			return Config{}, fmt.Errorf("HITCH_STORE_BACKUP_CUT_ID: %w", err)
+		}
+	}
+	if cfg.RestoreBackupDir, _ = lookup("HITCH_STORE_RESTORE_BACKUP_DIR"); cfg.RestoreBackupDir != "" {
+		if strings.TrimSpace(cfg.RestoreBackupDir) == "" || strings.ContainsRune(cfg.RestoreBackupDir, 0) {
+			return Config{}, errors.New("HITCH_STORE_RESTORE_BACKUP_DIR must contain a path")
+		}
+		if cfg.BackupCutID != "" {
+			return Config{}, errors.New("a Store cannot restore and seal a backup cut at the same startup")
+		}
+	}
 	required := []struct {
 		name  string
 		value *string
@@ -65,7 +82,6 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	id, _ := lookup("HITCH_STORE_ID")
-	var err error
 	if cfg.StoreID, err = parseID(id); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_ID: %w", err)
 	}
@@ -89,6 +105,9 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	incarnationText, hasIncarnation := lookup("HITCH_CLUSTER_INCARNATION")
 	splitsText, hasSplits := valueOrDefault(lookup, "HITCH_STORE_SPLITS", defaultSplit)
 	if !cfg.Bootstrap {
+		if cfg.RestoreBackupDir != "" {
+			return Config{}, errors.New("HITCH_STORE_RESTORE_BACKUP_DIR requires HITCH_STORE_BOOTSTRAP=true")
+		}
 		if hasIncarnation || hasSplits {
 			return Config{}, errors.New("HITCH_CLUSTER_INCARNATION and HITCH_STORE_SPLITS require HITCH_STORE_BOOTSTRAP=true")
 		}
@@ -96,6 +115,9 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, errors.New("a catalog voter must use HITCH_STORE_BOOTSTRAP=true")
 		}
 		return cfg, nil
+	}
+	if cfg.RestoreBackupDir != "" && hasSplits {
+		return Config{}, errors.New("a restore derives shard boundaries from the backup manifest")
 	}
 	if _, ok := cfg.Seeds[cfg.StoreID]; !ok {
 		return Config{}, errors.New("HITCH_STORE_SEEDS must include the local Store when bootstrapping")

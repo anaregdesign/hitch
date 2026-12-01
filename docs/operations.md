@@ -47,3 +47,95 @@ new wait for that leader. Once the primary reaches a terminal state, the Store
 worker resolves the manifest through the current shard map. Use an
 absence-guarded receipt in a public Apply when the caller needs to reconcile a
 lost response. [Receipt example](../sdk/README.md)
+
+## Metrics and physical ordering
+
+Scrape `GET /metrics` on the regular HTTPS port of each Gateway and Store. Use
+an operator client certificate and the CA that signs the instances' server
+certificates. Configure targets per instance so a restart or replica move can
+be correlated with a change in its series.
+
+| Signal | Series |
+| --- | --- |
+| Public RPC outcomes, request latency and route refreshes | `hitch_gateway_rpc_requests_total`, `hitch_gateway_rpc_duration_seconds`, `hitch_gateway_route_refreshes_total` |
+| Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
+| Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`. Select `operation="allocate_timestamp"` in the RPC histogram. |
+| Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
+| Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
+| Pressure and maintenance | `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
+
+Track condition failures (`condition_failed`) as definite rejections. A transaction
+conflict (`transaction_conflict`) also publishes no mutations. An unknown
+commit (`unknown_commit`) requires receipt reconciliation before retrying the
+business operation. Compare Gateway Apply paths independently to the Store
+timestamp allocation histogram and Raft lag when investigating tail latency.
+
+Each Store checks for physical key-order work every 30 seconds and visits one
+eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk
+space, healthy and caught-up replication, and an active replica outside a
+maintenance cut. An incoming foreground RPC cancels active sort work. An
+unchanged Tarp generation is skipped. Disk I/O counters depend on platform
+support. The maintenance worker records deferrals and the outcome of each
+attempt for comparison with foreground latency and apply lag.
+
+## Credential rotation
+
+1. For a CA rollover, distribute an overlapping trust bundle to clients,
+   operators, Gateways and Stores. Rotate each affected Hitch instance to the
+   expanded trust bundle while it still serves its original certificate.
+2. Stage the new certificate, private key and bundle at the configured file
+   paths. Publish them as one revision where the deployment supports an atomic
+   directory switch. Compute the generation from the public chain and trust
+   bundle before contacting the instance.
+3. Call `CredentialAdminService.RotateCredentials` with the exact instance
+   target and desired generation as an operator. A successful response returns
+   the active generation. Retry the same request if the reply is lost. Verify
+   the instance with a new connection before moving on to the next instance.
+4. Reconnect clients and operators using existing connections. Hitch drains
+   its outgoing idle connections when credentials change. Active connections
+   finish under the authentication negotiated at handshake. When the old CA is
+   ready to be withdrawn, close remaining connections before relying on that
+   removal. Roll the reduced trust bundle through the cluster and its clients.
+
+[Generation encoding and error details](rpc-contract.md#administrative-credential-rotation)
+
+## Quiesced backup and restore
+
+1. Withdraw public ingress, including established connections, and stop
+   submitting topology changes. Start every source Store with the same
+   `HITCH_STORE_BACKUP_CUT_ID`. Keep its data directory and ordinary identity
+   settings. This mode fences Gateway-originated work and new topology requests
+   while allowing Raft, recovery and existing topology work to finish.
+2. Wait for active topology operations to reach a terminal state and for
+   unresolved intents to drain. Keep the source fenced. Stop all source Stores
+   gracefully. Internal transaction recovery can allocate timestamps while it
+   drains. Shutdown seals the final allocator position; a successful shutdown
+   writes the cut seal for that Store.
+3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
+   a matching durable majority of the catalog and of every published shard.
+   If capture fails or stops partway, retain the previous completed cut. Bring
+   the fenced Stores up to let replication or recovery advance and retry to a
+   new destination. A backup is complete when its `manifest.json` is published.
+4. To restore, give all three new seed Stores the same completed backup directory
+   and the same new `HITCH_CLUSTER_INCARNATION`. Use fresh Store directories.
+   Each Store verifies the manifest, image sizes, digests and range coverage
+   before installing the image. Wait for quorums and verify reads and a new
+   conditional write before reconnecting clients. Point the clients at the
+   restored Gateways and discard old revisions, read views and cursors.
+
+The restored cluster derives the incarnation advertised in placement and used
+by peers from the configured incarnation input and the verified manifest. This
+fences a seed that starts with a different cut or with ordinary empty bootstrap
+settings. Keep the configured input unchanged when restarting these Stores.
+
+Keep the cut itself immutable and protect it as application data. The manifest
+identifies the timestamp and per-group positions covered by the backup. Its
+cluster SHA-256 hashes the ordered visible records, encoding each physical key
+and value with a four-byte big-endian length. The physical key starts with the
+four-byte big-endian Keyspace ID. Separate image digests cover retained terminal
+transaction decisions, which keep their source transaction identities. After a
+successful source capture, remove the cut variable when resuming the source
+cluster. For a restored cluster, the restore variable can be removed after the
+initialization of all new Stores is complete.
+
+[Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)

@@ -1,0 +1,406 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/tarp"
+)
+
+var durationBounds = [...]float64{0.001, 0.003, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}
+
+type durationMetric struct {
+	count   uint64
+	seconds float64
+	buckets [len(durationBounds)]uint64
+}
+
+func (m *durationMetric) add(duration time.Duration) {
+	seconds := duration.Seconds()
+	m.count++
+	m.seconds += seconds
+	for i, bound := range durationBounds {
+		if seconds <= bound {
+			m.buckets[i]++
+			return
+		}
+	}
+}
+
+type rpcMetricKey struct {
+	operation string
+	outcome   string
+}
+
+type raftObservation struct {
+	elections uint64
+	losses    uint64
+}
+
+type storeInterceptor struct{ operations *Operations }
+
+func (o *Operations) Interceptor() connect.Interceptor { return storeInterceptor{operations: o} }
+
+func (i storeInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
+		operation := metricOperation(request.Spec().Procedure)
+		start, finish := i.operations.startRequest(operation)
+		defer finish()
+		report, topology := request.Any().(*cluster.ReconcileStoreRequest)
+		if topology && report.GetCompleted() != nil {
+			completed := i.operations.beginForeground()
+			defer completed()
+		}
+		response, err := next(ctx, request)
+		var message any
+		if response != nil {
+			message = response.Any()
+		}
+		i.operations.recordRPC(operation, rpcOutcome(message, err), time.Since(start))
+		if topology && err == nil && report.GetCompleted() != nil {
+			i.operations.recordTopology(report.GetCompleted().GetKind())
+		}
+		return response, err
+	}
+}
+
+func (i storeInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (i storeInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, stream connect.StreamingHandlerConn) error {
+		operation := metricOperation(stream.Spec().Procedure)
+		start, finish := i.operations.startRequest(operation)
+		defer finish()
+		err := next(ctx, stream)
+		i.operations.recordRPC(operation, rpcOutcome(nil, err), time.Since(start))
+		return err
+	}
+}
+
+func (o *Operations) startRequest(operation string) (time.Time, func()) {
+	start := time.Now()
+	switch operation {
+	case "send_messages", "lookup_shard", "reconcile_store", "get_topology_change":
+		// Routine heartbeats and topology polling should leave an idle
+		// Store eligible for occasional checkpointing.
+		return start, func() {}
+	case "allocate_timestamp":
+		o.timestampInflight.Add(1)
+		finish := o.beginForeground()
+		return start, func() {
+			finish()
+			o.timestampInflight.Add(-1)
+		}
+	default:
+		return start, o.beginForeground()
+	}
+}
+
+func metricOperation(procedure string) string {
+	switch procedure[strings.LastIndexByte(procedure, '/')+1:] {
+	case "Get":
+		return "get"
+	case "BatchGet":
+		return "batch_get"
+	case "Scan":
+		return "scan"
+	case "Apply":
+		return "apply"
+	case "LookupShard":
+		return "lookup_shard"
+	case "AllocateTimestamp":
+		return "allocate_timestamp"
+	case "Prewrite":
+		return "prewrite"
+	case "FinishPrimary":
+		return "finish_primary"
+	case "GetPrimaryStatus":
+		return "get_primary_status"
+	case "ResolveLocks":
+		return "resolve_locks"
+	case "ReconcileStore":
+		return "reconcile_store"
+	case "SubmitTopologyChange":
+		return "submit_topology_change"
+	case "GetTopologyChange":
+		return "get_topology_change"
+	case "SendMessages":
+		return "send_messages"
+	case "InstallSnapshot":
+		return "install_snapshot"
+	case "RotateCredentials":
+		return "rotate_credentials"
+	default:
+		return "unknown"
+	}
+}
+
+func rpcOutcome(response any, err error) string {
+	if err != nil {
+		var envelope *connect.Error
+		if !errors.As(err, &envelope) {
+			return "unknown"
+		}
+		for _, detail := range envelope.Details() {
+			message, err := detail.Value()
+			if err != nil {
+				continue
+			}
+			if reason, ok := message.(*kv.ErrorDetail); ok {
+				switch reason.Reason {
+				case kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
+					return "transaction_conflict"
+				case kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
+					return "unknown_commit"
+				case kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
+					return "read_view_changed"
+				}
+			}
+		}
+		code := connect.CodeOf(err)
+		if code < connect.CodeCanceled || code > connect.CodeUnauthenticated {
+			return "unknown"
+		}
+		return code.String()
+	}
+	switch response := response.(type) {
+	case *cluster.ApplyResponse:
+		if response.GetResponse().GetConditionFailed() != nil {
+			return "condition_failed"
+		}
+		if response.GetRetry() != nil {
+			return "retry"
+		}
+	case *cluster.PrewriteResponse:
+		if response.GetConditionFailed() != nil {
+			return "condition_failed"
+		}
+	case *cluster.FinishPrimaryResponse:
+		if response.GetStatus().GetCommitted() != nil {
+			return "committed"
+		}
+		if response.GetStatus().GetRolledBack() != nil {
+			return "rolled_back"
+		}
+	}
+	return "ok"
+}
+
+func (o *Operations) recordRPC(operation, outcome string, duration time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	key := rpcMetricKey{operation, outcome}
+	metric := o.rpc[key]
+	if metric == nil {
+		metric = new(durationMetric)
+		o.rpc[key] = metric
+	}
+	metric.add(duration)
+}
+
+func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
+	var label string
+	switch kind {
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT:
+		label = "fence_parent"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD:
+		label = "bootstrap_child"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER:
+		label = "add_learner"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER:
+		label = "promote_learner"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP:
+		label = "transfer_leadership"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER:
+		label = "remove_voter"
+	default:
+		return
+	}
+	o.mu.Lock()
+	o.topology[label]++
+	o.mu.Unlock()
+}
+
+func (o *Operations) recordDeferral(reason string) {
+	o.mu.Lock()
+	o.deferrals[reason]++
+	o.mu.Unlock()
+}
+
+func (o *Operations) recordSort(outcome string, duration time.Duration, result tarp.CompactResult) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	metric := o.sort[outcome]
+	if metric == nil {
+		metric = new(durationMetric)
+		o.sort[outcome] = metric
+	}
+	metric.add(duration)
+	o.unlinked += uint64(max(result.UnlinkedBytes, 0))
+	o.retained = uint64(max(result.PinnedRetiredDataBytes, 0))
+}
+
+func (o *Operations) MetricsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		output := o.renderMetrics()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write(output)
+	})
+}
+
+func (o *Operations) renderMetrics() []byte {
+	o.collectMu.Lock()
+	defer o.collectMu.Unlock()
+	var output bytes.Buffer
+	type observed struct {
+		group *shard
+		value raftObservation
+	}
+	var observedGroups []observed
+	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
+	for _, group := range o.node.LocalGroups() {
+		if group.group == nil {
+			continue
+		}
+		stats := group.group.OperationalState()
+		observedGroups = append(observedGroups, observed{group, raftObservation{stats.Elections, stats.LeaderLosses}})
+		active++
+		if stats.Leader == 0 || group.group.Err() != nil {
+			unknown++
+		}
+		if group.group.IsLeader() {
+			leaders++
+		}
+		if stats.Committed > stats.Applied {
+			lag = max(lag, stats.Committed-stats.Applied)
+		}
+		replicationLag = max(replicationLag, stats.MaxReplicaLag)
+		if group.data != nil {
+			disk := group.data.MaintenanceStats()
+			intents += disk.Intents
+			live += disk.Storage.LiveRecordBytes
+			selected += disk.Storage.SelectedDataBytes
+			obsolete += disk.Storage.ObsoletePutBytes
+			segments += disk.Storage.SelectedSegments
+		}
+	}
+	o.mu.Lock()
+	seen := make(map[*shard]raftObservation, len(observedGroups))
+	for _, now := range observedGroups {
+		before := o.raftObserved[now.group]
+		o.raftElections += now.value.elections - before.elections
+		o.raftLosses += now.value.losses - before.losses
+		seen[now.group] = now.value
+	}
+	o.raftObserved = seen
+	writeRPCs(&output, o.rpc)
+	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
+	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
+	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
+	for _, outcome := range slices.Sorted(maps.Keys(o.sort)) {
+		writeHistogram(&output, "hitch_store_maintenance_duration_seconds", "outcome="+strconv.Quote(outcome), o.sort[outcome])
+	}
+	writeScalar(&output, "hitch_store_maintenance_unlinked_bytes_total", "counter", o.unlinked)
+	writeScalar(&output, "hitch_store_maintenance_pinned_retired_bytes", "gauge", o.retained)
+	writeScalar(&output, "hitch_store_raft_elections_observed_total", "counter", o.raftElections)
+	writeScalar(&output, "hitch_store_raft_leader_losses_total", "counter", o.raftLosses)
+	o.mu.Unlock()
+	writeScalar(&output, "hitch_store_raft_groups", "gauge", active)
+	writeScalar(&output, "hitch_store_raft_groups_without_leader", "gauge", unknown)
+	writeScalar(&output, "hitch_store_raft_local_leaders", "gauge", leaders)
+	writeScalar(&output, "hitch_store_raft_max_apply_lag_entries", "gauge", lag)
+	writeScalar(&output, "hitch_store_raft_max_replication_lag_entries", "gauge", replicationLag)
+	writeScalar(&output, "hitch_store_unresolved_intents", "gauge", intents)
+	writeScalar(&output, "hitch_store_tarp_live_bytes", "gauge", live)
+	writeScalar(&output, "hitch_store_tarp_selected_bytes", "gauge", selected)
+	writeScalar(&output, "hitch_store_tarp_obsolete_bytes", "gauge", obsolete)
+	writeScalar(&output, "hitch_store_tarp_selected_segments", "gauge", segments)
+	if free, err := filesystemFree(o.node.cfg.DataDir); err == nil {
+		writeScalar(&output, "hitch_store_disk_available_bytes", "gauge", free)
+	}
+	if read, written, ok := processDiskIO(); ok {
+		writeScalar(&output, "hitch_store_disk_read_bytes_total", "counter", read)
+		writeScalar(&output, "hitch_store_disk_written_bytes_total", "counter", written)
+	}
+	recovery := o.node.RecoveryStats()
+	writeScalar(&output, "hitch_store_recovery_expiry_decisions_total", "counter", recovery.ExpiryDecisions)
+	writeScalar(&output, "hitch_store_recovery_completed_total", "counter", recovery.Completed)
+	writeScalar(&output, "hitch_store_recovery_failed_attempts_total", "counter", recovery.FailedAttempts)
+	writeScalar(&output, "hitch_store_foreground_in_flight", "gauge", uint64(max(o.inflight.Load(), 0)))
+	writeScalar(&output, "hitch_store_timestamp_in_flight", "gauge", uint64(max(o.timestampInflight.Load(), 0)))
+	activeSort := uint64(0)
+	if o.sorting.Load() {
+		activeSort = 1
+	}
+	writeScalar(&output, "hitch_store_maintenance_active", "gauge", activeSort)
+	return output.Bytes()
+}
+
+func writeRPCs(output *bytes.Buffer, data map[rpcMetricKey]*durationMetric) {
+	const count = "hitch_store_rpc_requests_total"
+	const duration = "hitch_store_rpc_duration_seconds"
+	keys := slices.SortedFunc(maps.Keys(data), func(a, b rpcMetricKey) int {
+		if a.operation != b.operation {
+			return strings.Compare(a.operation, b.operation)
+		}
+		return strings.Compare(a.outcome, b.outcome)
+	})
+	writeType(output, count, "counter")
+	for _, key := range keys {
+		fmt.Fprintf(output, "%s{%s} %d\n", count, rpcLabels(key), data[key].count)
+	}
+	writeType(output, duration, "histogram")
+	for _, key := range keys {
+		writeHistogram(output, duration, rpcLabels(key), data[key])
+	}
+}
+
+func rpcLabels(key rpcMetricKey) string {
+	return "operation=" + strconv.Quote(key.operation) + ",outcome=" + strconv.Quote(key.outcome)
+}
+
+func writeSortedCounters(output *bytes.Buffer, name, label string, counters map[string]uint64) {
+	writeType(output, name, "counter")
+	for _, key := range slices.Sorted(maps.Keys(counters)) {
+		fmt.Fprintf(output, "%s{%s=%q} %d\n", name, label, key, counters[key])
+	}
+}
+
+func writeHistogram(output *bytes.Buffer, name, labels string, metric *durationMetric) {
+	var cumulative uint64
+	for i, bound := range durationBounds {
+		cumulative += metric.buckets[i]
+		fmt.Fprintf(output, "%s_bucket{%s,le=%q} %d\n", name, labels,
+			strconv.FormatFloat(bound, 'g', -1, 64), cumulative)
+	}
+	fmt.Fprintf(output, "%s_bucket{%s,le=\"+Inf\"} %d\n", name, labels, metric.count)
+	fmt.Fprintf(output, "%s_sum{%s} %g\n", name, labels, metric.seconds)
+	fmt.Fprintf(output, "%s_count{%s} %d\n", name, labels, metric.count)
+}
+
+func writeType(output *bytes.Buffer, name, kind string) {
+	fmt.Fprintf(output, "# TYPE %s %s\n", name, kind)
+}
+
+func writeScalar(output *bytes.Buffer, name, kind string, value uint64) {
+	writeType(output, name, kind)
+	fmt.Fprintf(output, "%s %d\n", name, value)
+}

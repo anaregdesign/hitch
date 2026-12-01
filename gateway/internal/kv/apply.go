@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/gateway/internal/routing"
@@ -11,7 +12,18 @@ import (
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 )
 
-func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyRequest]) (*connect.Response[pb.ApplyResponse], error) {
+func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyRequest]) (response *connect.Response[pb.ApplyResponse], err error) {
+	mode := ""
+	if h.observeApply != nil {
+		start := time.Now()
+		defer func() {
+			var result *pb.ApplyResponse
+			if response != nil {
+				result = response.Msg
+			}
+			h.observeApply(mode, time.Since(start), result, err)
+		}()
+	}
 	ctx, cancel := context.WithTimeout(ctx, callDeadline)
 	defer cancel()
 	input := req.Msg
@@ -34,6 +46,7 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 			continue
 		}
 		if !contains(route.Range, physical(input.KeyspaceId, keys[len(keys)-1])) {
+			mode = "2pc"
 			if h.distributed == nil {
 				return nil, status(connect.CodeUnavailable, "distributed transaction coordination is unavailable")
 			}
@@ -43,6 +56,7 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 			}
 			return connect.NewResponse(result), nil
 		}
+		mode = "1pc"
 		inc := route.Target.ClusterIncarnation
 		start, err := h.routes.AllocateTimestamp(ctx, inc)
 		if err != nil {

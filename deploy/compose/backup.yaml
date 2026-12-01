@@ -1,0 +1,32 @@
+x-backup-cut: &backup-cut
+  environment:
+    HITCH_STORE_BACKUP_CUT_ID: ${HITCH_COMPOSE_BACKUP_CUT_ID:?set one backup cut ID for all Stores}
+
+services:
+  store-1:
+    <<: *backup-cut
+  store-2:
+    <<: *backup-cut
+  store-3:
+    <<: *backup-cut
+  store-4:
+    <<: *backup-cut
+
+  cluster-backup:
+    image: hitch-store-dev:${COMPOSE_PROJECT_NAME:?generate the fixture environment with pki.go}
+    profiles: ["backup"]
+    network_mode: none
+    entrypoint: ["/usr/local/bin/hitch-cluster-backup"]
+    environment:
+      HITCH_BACKUP_SOURCE_DIRS: ${HITCH_COMPOSE_BACKUP_SOURCES:-/sources/1,/sources/2,/sources/3}
+      HITCH_BACKUP_DEST_DIR: /var/lib/hitch/cut
+      HITCH_BACKUP_CUT_ID: ${HITCH_COMPOSE_BACKUP_CUT_ID:?set one backup cut ID for all Stores}
+    volumes:
+      - store-1-data:/sources/1
+      - store-2-data:/sources/2
+      - store-3-data:/sources/3
+      - store-4-data:/sources/4
+      - backup-data:/var/lib/hitch
+
+volumes:
+  backup-data:

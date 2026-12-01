@@ -65,3 +65,49 @@ through the child. It also waits for recovery of an abandoned primary.
 ```sh
 HITCH_COMPOSE_TXN_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestPercolatorCompose ./integration
 ```
+
+## Operations and recovery
+
+Use a fresh fixture with the Stores and Gateway 1 running to check operator-only
+metrics, live leaf and trust-bundle rotation, election and intent recovery.
+The suite replaces the staged fixture files and stops one Store before starting
+it again. Use a new fixture for another run.
+
+```sh
+HITCH_COMPOSE_OPS_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
+  go -C store test -count=1 -v -run TestOperationalSurfaces ./integration
+```
+
+On a separate fresh fixture, check the scheduler while serving foreground
+reads, then confirm it completes work when idle and preserves all values in
+physical key order. Allow at least two 30-second scheduler intervals.
+
+```sh
+HITCH_COMPOSE_SORT_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
+  go -C store test -count=1 -v -run TestPhysicalOrderingCompose ./integration
+```
+
+For a recovery drill, create two new fixtures and build their images. The
+integration test starts the source, fences it with the backup overlay, waits for
+an interrupted transaction and a split, captures the stopped Store directories,
+and restores the cut under the second fixture's incarnation. Keep the usual
+fixture ports free before running it. Both sets of volumes are retained.
+
+```sh
+source_env=$(GOWORK=off GOTOOLCHAIN=go1.26.11 go run ./deploy/compose/pki.go)
+restore_env=$(GOWORK=off GOTOOLCHAIN=go1.26.11 go run ./deploy/compose/pki.go)
+for env_file in "$source_env" "$restore_env"; do
+  sh deploy/compose/hitch-compose.sh "$env_file" build store-1 gateway-1
+done
+HITCH_COMPOSE_BACKUP_SOURCE_ENV="$source_env" HITCH_COMPOSE_BACKUP_RESTORE_ENV="$restore_env" \
+  GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -v -run TestClusterBackupCompose ./integration
+sh deploy/compose/hitch-compose.sh "$source_env" down
+sh deploy/compose/hitch-compose.sh "$restore_env" down
+```
+
+The backup overlay adds the `cluster-backup` command and stores the completed cut
+in the project's `backup-data` volume. Set `HITCH_COMPOSE_BACKUP_CUT_ID` when
+using that overlay. For a source with a joined fourth Store, include its stopped
+data volume by setting `HITCH_COMPOSE_BACKUP_SOURCES=/sources/1,/sources/2,/sources/3,/sources/4`.
+Set `HITCH_COMPOSE_RESTORE_VOLUME` to the source project's full `backup-data`
+volume name when using the restore overlay.

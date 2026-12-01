@@ -1,0 +1,22 @@
+x-restore: &restore
+  environment:
+    HITCH_STORE_RESTORE_BACKUP_DIR: /var/lib/hitch-backup/cut
+
+services:
+  store-1:
+    <<: *restore
+    volumes:
+      - restored-cut:/var/lib/hitch-backup:ro
+  store-2:
+    <<: *restore
+    volumes:
+      - restored-cut:/var/lib/hitch-backup:ro
+  store-3:
+    <<: *restore
+    volumes:
+      - restored-cut:/var/lib/hitch-backup:ro
+
+volumes:
+  restored-cut:
+    external: true
+    name: ${HITCH_COMPOSE_RESTORE_VOLUME:?select the named backup volume}

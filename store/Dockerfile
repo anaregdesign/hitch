@@ -8,10 +8,12 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 RUN go build -trimpath -ldflags="-s -w" -o /out/hitch-store ./cmd/store \
+    && go build -trimpath -ldflags="-s -w" -o /out/hitch-cluster-backup ./cmd/cluster-backup \
     && mkdir -p /runtime/var/lib/hitch
 
 FROM scratch
 COPY --from=build /out/hitch-store /usr/local/bin/hitch-store
+COPY --from=build /out/hitch-cluster-backup /usr/local/bin/hitch-cluster-backup
 COPY --from=build --chown=65532:65532 /runtime/var/lib/ /var/lib/
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/hitch-store"]
