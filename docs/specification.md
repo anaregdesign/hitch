@@ -39,6 +39,14 @@ Each shard has three voters on separate Stores by default. The quorum is two. Pl
 
 At three Stores, every Store holds a replica of every shard in the default deployment. Verify capacity and load redistribution by adding a fourth Store and moving replicas and leaders while serving traffic. Include any metadata needed for routing and topology changes in the availability design. The table gives the Store and Gateway counts. If placement metadata runs as an independent service, it has its own availability requirements.
 
+## Startup configuration
+
+Read all startup configuration from `HITCH_*` environment variables. Each command reads and validates the variables it uses before opening storage or binding listeners. Reject any command-line arguments, including flags and positional parameters.
+
+Define and apply all startup defaults in Go when the corresponding optional variable is unset. Supply deployment-specific values through the environment. Report missing required variables and invalid values as startup errors.
+
+Maintain a single configuration reference at `docs/configuration.md` covering every Hitch command. List each environment variable, the commands that use it, its purpose and accepted format, and whether it is required or has a default. Keep the reference aligned with the Go configuration.
+
 ## Transport and identity
 
 Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. A Store uses its instance credential for the shard replicas it hosts. Authenticate Store peers by binding the certificate identity to the registered Store ID and checking the corresponding shard membership.
