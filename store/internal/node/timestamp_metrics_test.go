@@ -11,6 +11,7 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
@@ -126,6 +127,29 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		defer group.Close()
 		campaignForMetricsTest(t, ctx, group)
 		instance.groups[target.ShardId] = &shard{data: data, group: group, replicaID: 1}
+		// A shard intent keeps Scan on the fenced path. Place it in a
+		// separate Keyspace so the page needs no primary-status lookup.
+		pending := []byte("pending")
+		command, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
+			Target: target,
+			Transaction: &cluster.TxnRef{
+				KeyspaceId: 2, PrimaryKey: []byte("primary"), StartTs: 1,
+				ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
+			},
+			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{
+				{Key: pending, Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := group.Propose(ctx, command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mvcc.DecodePrewrite(result); err != nil {
+			t.Fatal(err)
+		}
 		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
 		scan := func(keyspace uint32) error {
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
@@ -149,7 +173,8 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 		body := string(ops.renderMetrics())
 		for _, expected := range []string{
-			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 2`,
+			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 3`,
+			`hitch_store_read_fallbacks_total{operation="scan",reason="applied_intents"} 3`,
 			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="ok"} 2`,
 			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="unavailable"} 1`,
 			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="ok"} 1`,

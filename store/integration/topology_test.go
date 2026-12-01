@@ -40,8 +40,18 @@ func TestOnlineTopology(t *testing.T) {
 	if err != nil || written.GetResponse().GetApplied() == nil {
 		t.Fatalf("write at split key = %v, %v", written, err)
 	}
+	beforeBoundary := []byte{0x90}
+	written, err = f.storeApply(parent, f.onePhase(parent, 1, beforeBoundary, []byte("before split boundary"), nil))
+	if err != nil || written.GetResponse().GetApplied() == nil {
+		t.Fatalf("write before split key = %v, %v", written, err)
+	}
 	public := topologyGateway(t, env)
 	waitForPublicValue(t, public, key)
+	scan := &kv.ScanRequest{KeyspaceId: 1, Limit: 1, Range: &kv.KeyRange{Start: beforeBoundary, End: []byte{0xa1}}}
+	page := readTopologyScanPage(t, public, scan)
+	if len(page.GetRecords()) != 1 || !bytes.Equal(page.GetRecords()[0].GetKey(), beforeBoundary) || len(page.GetNextPageToken()) == 0 {
+		t.Fatalf("page before split lost its exclusive continuation: %v", page)
+	}
 	stopTraffic := watchPublicValue(t, public, key, "split boundary")
 	defer stopTraffic()
 	f.compose("stop", "store-3")
@@ -58,6 +68,17 @@ func TestOnlineTopology(t *testing.T) {
 	child := f.lookup(physical, 3)
 	if child.Target.ShardId == parent.Target.ShardId || !bytes.Equal(child.Range.Start, physical) {
 		t.Fatalf("published child = %v", child)
+	}
+	scan.PageToken = page.GetNextPageToken()
+	empty := readTopologyScanPage(t, public, scan)
+	if len(empty.GetRecords()) != 0 || len(empty.GetNextPageToken()) == 0 {
+		t.Fatalf("empty remainder of the parent lost its inclusive boundary continuation: %v", empty)
+	}
+	scan.PageToken = empty.GetNextPageToken()
+	boundary := readTopologyScanPage(t, public, scan)
+	if len(boundary.GetRecords()) != 1 || !bytes.Equal(boundary.GetRecords()[0].GetKey(), key) ||
+		string(boundary.GetRecords()[0].GetValue()) != "split boundary" || len(boundary.GetNextPageToken()) != 0 {
+		t.Fatalf("first child page skipped the boundary key or continued outside the range: %v", boundary)
 	}
 	legacy := proto.CloneOf(original)
 	legacy.Transaction.StartTs = f.allocate()
@@ -240,6 +261,28 @@ func waitForPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("Gateway did not return split-boundary value: %v", last)
+}
+
+func readTopologyScanPage(t *testing.T, public kvv1connect.KVServiceClient, request *kv.ScanRequest) *kv.ScanResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	var last error
+	for ctx.Err() == nil {
+		reply, err := public.Scan(ctx, connect.NewRequest(request))
+		if err == nil {
+			return reply.Msg
+		}
+		last = err
+		switch connect.CodeOf(err) {
+		case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+			time.Sleep(50 * time.Millisecond)
+		default:
+			t.Fatalf("Gateway scan during topology change: %v", err)
+		}
+	}
+	t.Fatalf("Gateway scan did not recover after topology change: %v", last)
+	return nil
 }
 
 func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []byte, value string) func() {

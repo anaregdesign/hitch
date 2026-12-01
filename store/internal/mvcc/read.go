@@ -101,10 +101,10 @@ func (m *Machine) PinRead(timestamp uint64) (*ReadPin, error) {
 	return pin, nil
 }
 
-// PinCurrentPointRead is called after the routed Raft group's read barrier.
+// PinCurrentRead is called after the routed Raft group's read barrier.
 // Ownership, intent eligibility, and snapshot capture share the apply lock.
 // A nil pin with no error requests the timestamped path for primary resolution.
-func (m *Machine) PinCurrentPointRead(request proto.Message) (*ReadPin, error) {
+func (m *Machine) PinCurrentRead(request proto.Message) (*ReadPin, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.db == nil {
@@ -116,6 +116,8 @@ func (m *Machine) PinCurrentPointRead(request proto.Message) (*ReadPin, error) {
 		err = m.checkGet(request)
 	case *cluster.BatchGetRequest:
 		err = m.checkBatchGet(request)
+	case *cluster.ScanRequest:
+		err = m.checkScan(request)
 	default:
 		return nil, ErrInvalid
 	}
@@ -225,10 +227,7 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 		if err := unmarshalCommand(payload, request); err != nil {
 			return err
 		}
-		if err := checkTarget(request.Target, m.target); err != nil {
-			return err
-		}
-		return m.scanRange(request)
+		return m.checkScan(request)
 	case fencePrimary:
 		request := new(cluster.GetPrimaryStatusRequest)
 		if err := unmarshalCommand(payload, request); err != nil {
@@ -277,6 +276,13 @@ func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
 		}
 	}
 	return nil
+}
+
+func (m *Machine) checkScan(request *cluster.ScanRequest) error {
+	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+		return err
+	}
+	return m.scanRange(request)
 }
 
 func (pin *ReadPin) Get(ctx context.Context, request *cluster.GetRequest) (*cluster.GetResponse, error) {

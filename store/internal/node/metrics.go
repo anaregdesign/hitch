@@ -229,12 +229,12 @@ func (o *Operations) recordDuration(series map[rpcMetricKey]*durationMetric, ope
 	metric.add(duration)
 }
 
-func (o *Operations) recordPointReadFallback(operation, reason string) {
+func (o *Operations) recordReadFallback(operation, reason string) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
-	o.pointReadFallbacks[rpcMetricKey{operation, reason}]++
+	o.localReadFallbacks[rpcMetricKey{operation, reason}]++
 	o.mu.Unlock()
 }
 
@@ -341,10 +341,10 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
 	writeRequestMetrics(&output, o.readBarrier, "", "hitch_store_read_barrier_duration_seconds", "operation")
-	const pointReadFallbacks = "hitch_store_point_read_fallbacks_total"
-	writeType(&output, pointReadFallbacks, "counter")
-	for _, key := range requestMetricKeys(o.pointReadFallbacks) {
-		fmt.Fprintf(&output, "%s{operation=%q,reason=%q} %d\n", pointReadFallbacks, key.operation, key.outcome, o.pointReadFallbacks[key])
+	const readFallbacks = "hitch_store_read_fallbacks_total"
+	writeType(&output, readFallbacks, "counter")
+	for _, key := range requestMetricKeys(o.localReadFallbacks) {
+		fmt.Fprintf(&output, "%s{operation=%q,reason=%q} %d\n", readFallbacks, key.operation, key.outcome, o.localReadFallbacks[key])
 	}
 	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
