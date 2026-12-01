@@ -87,7 +87,7 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 		return err
 	}
 	newName := filepath.Base(dir)
-	staged, err := openTarp(dir)
+	staged, err := tarp.Open(dir, storageOptions())
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
@@ -98,7 +98,7 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 	if err = errors.Join(err, staged.Close()); err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
-	staged, err = openTarp(dir)
+	staged, err = tarp.OpenExisting(context.Background(), dir, m.dbMetrics.Options(storageOptions()))
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
@@ -107,9 +107,10 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 		return errors.Join(err, staged.Close())
 	}
 	old, oldName := m.db, m.generation
+	m.dbMetrics.Track(staged)
 	m.db, m.generation, m.state = staged, newName, next
 	m.target, m.bounds = route.Target, route.Range
-	if err := old.Close(); err != nil {
+	if err := m.dbMetrics.Close(old); err != nil {
 		return err
 	}
 	return os.RemoveAll(filepath.Join(m.dir, oldName))

@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+if [[ $# != 1 ]]; then
+    echo 'usage: benchmarks/run.sh NEW_OR_EMPTY_RESULTS_DIRECTORY' >&2
+    exit 2
+fi
+mkdir -p "$1"
+results=$(cd "$1" && pwd)
+if [[ -n "$(find "$results" -mindepth 1 -maxdepth 1 -print)" ]]; then
+    echo 'choose a new or empty results directory' >&2
+    exit 2
+fi
+
+export GOWORK=off GOTOOLCHAIN=go1.26.11
+export HITCH_BENCHMARK_PROMETHEUS_CONFIG="$root/benchmarks/prometheus.yaml"
+export HITCH_WORKLOAD_PAUSE=${HITCH_WORKLOAD_PAUSE:-3s}
+runtime=$(mktemp -d -t hitch-workloads)
+fixture=''
+stats_pid=''
+compose() { sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/benchmark.yaml" "$@"; }
+cleanup() {
+    if [[ -n "$stats_pid" ]]; then
+        kill "$stats_pid" 2>/dev/null || true
+        wait "$stats_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$fixture" ]]; then
+        compose logs --tail 80 >"$results/services.log" 2>&1 || true
+        compose --profile '*' down --volumes >"$results/cleanup.log" 2>&1 || cat "$results/cleanup.log" >&2
+    fi
+    rm -r -- "$runtime"
+}
+trap cleanup EXIT
+
+fixture=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)
+project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
+if [[ -n "${HITCH_BENCHMARK_SUBNET:-}" ]]; then
+    docker network create --driver bridge --subnet "$HITCH_BENCHMARK_SUBNET" \
+        --label "com.docker.compose.project=$project" --label com.docker.compose.network=default "${project}_default" >/dev/null
+fi
+{
+    git rev-parse HEAD
+    git status --short
+    uname -s -m
+    if command -v sw_vers >/dev/null; then
+        sw_vers
+        sysctl -n machdep.cpu.brand_string
+    fi
+    go version
+    docker context show
+    docker context inspect "$(docker context show)" --format '{{.Endpoints.docker.Host}}'
+    printf 'DOCKER_HOST=%s\nDOCKER_CONTEXT=%s\n' "${DOCKER_HOST:-}" "${DOCKER_CONTEXT:-}"
+    docker version --format 'Docker Engine {{.Server.Version}}'
+    docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
+    docker compose version
+} >"$results/environment.txt"
+
+compose build store-1 gateway-1 >"$results/build.log" 2>&1 || { tail -60 "$results/build.log" >&2; exit 1; }
+compose up -d --no-build store-1 store-2 store-3 gateway-1 gateway-2 prometheus
+compose exec -T prometheus /bin/promtool check config /etc/prometheus/prometheus.yml >"$results/promtool.txt"
+prometheus="http://$(compose port prometheus 9090)"
+python3 benchmarks/analyze.py ready "$prometheus" "$results"
+
+pki=$(dirname "$fixture")
+for port in 18441 18442 18443 18451 18452; do
+    endpoint="https://localhost:$port/metrics"
+    body="$results/metrics-$port.txt"
+    options=(--noproxy '*' --silent --show-error --max-time 5 --cacert "$pki/ca.pem")
+    curl "${options[@]}" --fail --cert "$pki/operator/cert.pem" --key "$pki/operator/key.pem" "$endpoint" >"$body"
+    status=$(curl "${options[@]}" --output /dev/null --write-out '%{http_code}' \
+        --cert "$pki/client/cert.pem" --key "$pki/client/key.pem" "$endpoint")
+    [[ "$status" == 403 ]]
+    if curl "${options[@]}" --fail "$endpoint" >/dev/null 2>&1; then
+        echo "unauthenticated metrics request succeeded on port $port" >&2
+        exit 1
+    fi
+    printf '%s operator=200 client=%s unauthenticated=denied\n' "$port" "$status" >>"$results/metrics-access.txt"
+    # Exporters can omit HELP for operationally obvious metrics. Keep the
+    # linter's output and fail on parsing errors or any other lint diagnostic.
+    lint="$results/promtool-$port.txt"
+    if ! compose exec -T prometheus /bin/promtool check metrics <"$body" >"$lint" 2>&1; then
+        if grep -Ev '^[a-zA-Z_:][a-zA-Z0-9_:]* no help text$' "$lint"; then
+            exit 1
+        fi
+        grep -q ' no help text$' "$lint"
+    fi
+done
+
+ids=$(compose ps -q store-1 store-2 store-3 gateway-1 gateway-2)
+(
+    while true; do
+        date -u '+%Y-%m-%dT%H:%M:%SZ'
+        printf '%s\n' "$ids" | xargs docker stats --no-stream --format '{{json .}}'
+        sleep 3
+    done
+) >"$results/resources.ndjson" 2>&1 &
+stats_pid=$!
+
+HITCH_COMPOSE_WORKLOAD_ENV="$fixture" go -C sdk test -count=1 -timeout=15m -v \
+    -run '^TestComposeWorkloads$' ./integration 2>&1 | tee "$results/workloads.log"
+sleep 3
+python3 benchmarks/analyze.py collect "$prometheus" "$results"
+printf '%s\n' "$results"

@@ -1,0 +1,565 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
+)
+
+const (
+	workloadTenants          = 16
+	workloadTenantDocs       = 96
+	workloadDocumentLen      = 1024
+	workloadSummaryLen       = 64
+	workloadPageSize         = 16
+	workloadPages            = 2
+	workloadReservationLimit = 4096
+)
+
+type workloadProfile struct {
+	name     string
+	workers  int
+	batch    int
+	readKind byte
+	skew     bool
+	mix      []workloadShare
+}
+
+type workloadShare struct {
+	Operation string `json:"operation"`
+	Percent   int    `json:"percent"`
+}
+
+const (
+	workloadGet        = "get"
+	workloadBatch      = "batch_get"
+	workloadList       = "index_list"
+	workloadHydrate    = "index_hydrate"
+	workloadReserve    = "reservation_1pc"
+	workloadReserve2PC = "reservation_2pc"
+	workloadBadFixture = "fixture_mismatch"
+)
+
+func workloadProfiles() []workloadProfile {
+	return []workloadProfile{
+		{name: "point-1", workers: 1, mix: []workloadShare{{workloadGet, 100}}},
+		{name: "point-8", workers: 8, mix: []workloadShare{{workloadGet, 100}}},
+		{name: "point-32", workers: 32, mix: []workloadShare{{workloadGet, 100}}},
+		{name: "batch-8", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "batch-32", workers: 8, batch: 32, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "batch-32-projection", workers: 8, batch: 32, readKind: 's', mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "index-list", workers: 8, mix: []workloadShare{{workloadList, 100}}},
+		{name: "index-hydrate", workers: 8, mix: []workloadShare{{workloadHydrate, 100}}},
+		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
+		{name: "reservation-2pc", workers: 8, mix: []workloadShare{{workloadReserve2PC, 100}}},
+		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
+		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
+	}
+}
+
+func TestComposeWorkloads(t *testing.T) {
+	env := os.Getenv("HITCH_COMPOSE_WORKLOAD_ENV")
+	if env == "" {
+		t.Skip("set HITCH_COMPOSE_WORKLOAD_ENV to a running three-Store and two-Gateway fixture")
+	}
+	duration := workloadDuration(t, "HITCH_WORKLOAD_DURATION", 6*time.Second, time.Second, time.Minute)
+	pause := workloadDuration(t, "HITCH_WORKLOAD_PAUSE", 3*time.Second, 3*time.Second, time.Minute)
+	repeats := 2
+	if raw := os.Getenv("HITCH_WORKLOAD_REPEATS"); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 10 {
+			t.Fatalf("HITCH_WORKLOAD_REPEATS must be an integer from 1 to 10, got %q", raw)
+		}
+		repeats = value
+	}
+	profiles := workloadProfiles()
+	if raw := os.Getenv("HITCH_WORKLOAD_PROFILES"); raw != "" {
+		selected := make(map[string]bool)
+		for name := range strings.SplitSeq(raw, ",") {
+			name = strings.TrimSpace(name)
+			if !slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.name == name }) {
+				t.Fatalf("unknown workload profile %q", name)
+			}
+			selected[name] = true
+		}
+		profiles = slices.DeleteFunc(profiles, func(profile workloadProfile) bool { return !selected[profile.name] })
+	}
+	var nonce [8]byte
+	cryptorand.Read(nonce[:])
+	dir := filepath.Dir(env)
+	roots := loadRoots(t, dir)
+	certificate := loadCertificate(t, filepath.Join(dir, "client"))
+	first, second := "https://localhost:18451", "https://localhost:18452"
+	spaces := []*sdk.Keyspace{
+		keyspace(t, newClient(t, roots, certificate, first, second), 1),
+		keyspace(t, newClient(t, roots, certificate, second, first), 1),
+	}
+	for _, space := range spaces {
+		for tenant := range 2 {
+			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
+		}
+	}
+	seedWorkload(t, spaces[0])
+	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
+		"keyspace": 1, "gateways": []string{first, second}, "tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
+		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
+		"index_records_per_page": workloadPageSize, "duration_ms": duration.Milliseconds(), "quiet_ms": pause.Milliseconds(),
+		"repetitions": repeats, "reservation_limit_per_worker": workloadReservationLimit, "operation_timeout_ms": 6000,
+	})
+	window := 0
+	// Rotate the profile order on alternating repetitions to reduce sequence bias.
+	for repeat := range repeats {
+		for offset := range profiles {
+			index := offset
+			if repeat%2 != 0 {
+				index = len(profiles) - 1 - offset
+			}
+			profile := profiles[index]
+			name := fmt.Sprintf("%s/run-%d", profile.name, repeat+1)
+			t.Run(name, func(t *testing.T) {
+				if !workloadQuiet(t.Context(), pause) {
+					t.Fatal(t.Context().Err())
+				}
+				runWorkload(t, spaces, profile, repeat+1, duration, pause, nonce, window)
+				window++
+			})
+		}
+	}
+	if !workloadQuiet(t.Context(), pause) {
+		t.Fatal(t.Context().Err())
+	}
+}
+
+func workloadDuration(t *testing.T, name string, fallback, minimum, maximum time.Duration) time.Duration {
+	t.Helper()
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value < minimum || value > maximum {
+		t.Fatalf("%s must be a duration between %s and %s, got %q", name, minimum, maximum, raw)
+	}
+	return value
+}
+
+func workloadQuiet(ctx context.Context, duration time.Duration) bool {
+	select {
+	case <-time.After(duration):
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func workloadPrefix(tenant int, kind byte) []byte {
+	// Default Compose split is [Keyspace 1, 0x80]. A tenant is shard-local.
+	partition := byte(0x24) | byte(tenant%2)<<7
+	return append(binary.BigEndian.AppendUint16([]byte{partition, 'w', 'b'}, uint16(tenant)), kind)
+}
+
+func workloadDocumentKey(tenant int, kind byte, document int) []byte {
+	return binary.BigEndian.AppendUint32(workloadPrefix(tenant, kind), uint32(document))
+}
+
+func workloadIndexKey(tenant, status, order int) []byte {
+	return binary.BigEndian.AppendUint32(append(workloadPrefix(tenant, 'i'), byte(status)), uint32(order))
+}
+
+func seedWorkload(t *testing.T, space *sdk.Keyspace) {
+	t.Helper()
+	for tenant := range workloadTenants {
+		for start := 0; start < workloadTenantDocs; start += 24 {
+			request := &kv.ApplyRequest{}
+			for document := start; document < start+24; document++ {
+				value := make([]byte, workloadDocumentLen)
+				rng := rand.New(rand.NewPCG(uint64(tenant+1), uint64(document+1)))
+				for offset := 0; offset < len(value); offset += 8 {
+					binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
+				}
+				key := workloadDocumentKey(tenant, 'd', document)
+				request.Mutations = append(request.Mutations,
+					baselinePut(key, value),
+					baselinePut(workloadDocumentKey(tenant, 's', document), value[:workloadSummaryLen]),
+					baselinePut(workloadIndexKey(tenant, document%2, document/2), key),
+					baselinePut(workloadDocumentKey(tenant, 'r', document), []byte("available")),
+				)
+			}
+			response, err := space.Apply(t.Context(), request)
+			if err != nil || response.GetApplied() == nil {
+				t.Fatalf("populate workload tenant %d from document %d: %v, %v", tenant, start, response, err)
+			}
+		}
+	}
+}
+
+type workloadCall struct {
+	operation string
+	outcome   string
+	latency   time.Duration
+	records   int
+	bytes     int
+	receipt   string
+}
+
+type workloadWorker struct {
+	space               *sdk.Keyspace
+	rng                 *rand.Rand
+	operations          []workloadCall
+	rpcs                []workloadCall
+	nonce               [8]byte
+	window, id, attempt int
+	reservations        int
+}
+
+func (w *workloadWorker) noteRPC(operation string, started time.Time, err error) string {
+	outcome := baselineOutcome(err)
+	if errors.Is(err, sdk.ErrReadViewChanged) {
+		outcome = "read_view_changed"
+	}
+	w.rpcs = append(w.rpcs, workloadCall{operation: operation, latency: time.Since(started), outcome: outcome})
+	return outcome
+}
+
+func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	operation := workloadSelect(w.rng.IntN(100), profile.mix)
+	tenant, document := w.rng.IntN(workloadTenants), w.rng.IntN(workloadTenantDocs)
+	if profile.skew && w.rng.IntN(10) < 9 {
+		tenant, document = w.rng.IntN(2), w.rng.IntN(8)
+	}
+	var sample workloadCall
+	switch operation {
+	case workloadGet:
+		key := workloadDocumentKey(tenant, 'd', document)
+		begin := time.Now()
+		response, err := w.space.Get(ctx, &kv.GetRequest{Key: key})
+		sample.outcome = w.noteRPC("Get", begin, err)
+		if err == nil {
+			record := response.GetRecord()
+			if !bytes.Equal(record.GetKey(), key) || len(record.GetValue()) != workloadDocumentLen {
+				sample.outcome = workloadBadFixture
+			} else {
+				sample.records, sample.bytes = 1, len(record.Value)
+			}
+		}
+	case workloadBatch:
+		// Preserve a chosen hot starting key and keep the batch in one tenant.
+		start := document % (workloadTenantDocs - profile.batch + 1)
+		keys := make([][]byte, profile.batch)
+		for i := range keys {
+			keys[i] = workloadDocumentKey(tenant, profile.readKind, start+i)
+		}
+		width := workloadDocumentLen
+		if profile.readKind == 's' {
+			width = workloadSummaryLen
+		}
+		sample = w.batchGet(ctx, keys, width, nil)
+	case workloadList, workloadHydrate:
+		sample = w.index(ctx, tenant, operation == workloadHydrate)
+	case workloadReserve, workloadReserve2PC:
+		w.reservations++
+		if len(profile.mix) == 1 {
+			// Disjoint stock keys isolate the protocol difference in the paired control.
+			document = (document/profile.workers)*profile.workers + w.id
+		}
+		sample = w.reserve(ctx, tenant, document, operation == workloadReserve2PC)
+	}
+	sample.operation, sample.latency = operation, time.Since(started)
+	w.operations = append(w.operations, sample)
+}
+
+func workloadSelect(draw int, mix []workloadShare) string {
+	for _, share := range mix {
+		if draw < share.Percent {
+			return share.Operation
+		}
+		draw -= share.Percent
+	}
+	panic("workload operation mix does not sum to 100 percent")
+}
+
+func (w *workloadWorker) batchGet(ctx context.Context, keys [][]byte, valueLen int, readView []byte) workloadCall {
+	started := time.Now()
+	response, err := w.space.BatchGet(ctx, &kv.BatchGetRequest{Keys: keys, ReadView: readView})
+	outcome := w.noteRPC("BatchGet", started, err)
+	if err != nil {
+		return workloadCall{outcome: outcome}
+	}
+	if len(response.Results) != len(keys) {
+		return workloadCall{outcome: workloadBadFixture}
+	}
+	for i, result := range response.Results {
+		record := result.GetRecord()
+		if !bytes.Equal(record.GetKey(), keys[i]) || len(record.GetValue()) != valueLen {
+			return workloadCall{outcome: workloadBadFixture}
+		}
+	}
+	return workloadCall{outcome: outcome, records: len(keys), bytes: len(keys) * valueLen}
+}
+
+func (w *workloadWorker) index(ctx context.Context, tenant int, hydrate bool) workloadCall {
+	count := workloadPageSize * workloadPages
+	status := w.rng.IntN(2)
+	start := w.rng.IntN(workloadTenantDocs/2 - count + 1)
+	request := &kv.ScanRequest{Limit: workloadPageSize, Range: &kv.KeyRange{
+		Start: workloadIndexKey(tenant, status, start), End: workloadIndexKey(tenant, status, start+count),
+	}}
+	result := workloadCall{outcome: "ok"}
+	for page := range workloadPages {
+		started := time.Now()
+		response, err := w.space.Scan(ctx, request)
+		outcome := w.noteRPC("Scan", started, err)
+		if err != nil {
+			return workloadCall{outcome: outcome}
+		}
+		if len(response.Records) != workloadPageSize || (page+1 < workloadPages) != (len(response.GetNextPageToken()) != 0) {
+			return workloadCall{outcome: workloadBadFixture}
+		}
+		keys := make([][]byte, 0, workloadPageSize)
+		for i, record := range response.Records {
+			order := start + page*workloadPageSize + i
+			if !bytes.Equal(record.GetKey(), workloadIndexKey(tenant, status, order)) ||
+				!bytes.Equal(record.GetValue(), workloadDocumentKey(tenant, 'd', 2*order+status)) {
+				return workloadCall{outcome: workloadBadFixture}
+			}
+			keys = append(keys, record.Value)
+		}
+		if hydrate {
+			if len(response.GetReadView()) == 0 {
+				return workloadCall{outcome: "read_view_unavailable"}
+			}
+			batch := w.batchGet(ctx, keys, workloadDocumentLen, response.ReadView)
+			if batch.outcome != "ok" {
+				return batch
+			}
+			result.records += batch.records
+			result.bytes += batch.bytes
+		} else {
+			result.records += len(keys)
+			for _, key := range keys {
+				result.bytes += len(key)
+			}
+		}
+		request.PageToken = response.GetNextPageToken()
+	}
+	return result
+}
+
+func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, crossShard bool) workloadCall {
+	stock := workloadDocumentKey(tenant, 'r', document)
+	partition := stock[0]
+	if crossShard {
+		partition ^= 0x80
+	}
+	receipt := append([]byte{partition, 'w', 'r'}, w.nonce[:]...)
+	receipt = binary.BigEndian.AppendUint32(receipt, uint32(w.window))
+	receipt = binary.BigEndian.AppendUint32(receipt, uint32(w.id))
+	receipt = binary.BigEndian.AppendUint32(receipt, uint32(w.attempt))
+	value := append([]byte("reservation/"), receipt[3:]...)
+	request := &kv.ApplyRequest{
+		Checks: []*kv.Check{
+			{Key: stock, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_PRESENT}},
+			{Key: receipt, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}},
+		},
+		Mutations: []*kv.Mutation{baselinePut(stock, value), baselinePut(receipt, value)},
+	}
+	started := time.Now()
+	response, err := w.space.Apply(ctx, request)
+	outcome := w.noteRPC("Apply", started, err)
+	result := workloadCall{outcome: outcome}
+	if err == nil {
+		switch {
+		case response.GetApplied() != nil:
+			result.records, result.bytes = 2, 2*len(value)
+		case response.GetConditionFailed() != nil:
+			result.outcome = "condition_failed"
+			w.rpcs[len(w.rpcs)-1].outcome = result.outcome
+		default:
+			result.outcome = workloadBadFixture
+		}
+	} else if outcome == "unknown_commit" {
+		started = time.Now()
+		check, err := w.space.Get(ctx, &kv.GetRequest{Key: receipt})
+		w.noteRPC("Get", started, err)
+		switch {
+		case err != nil:
+			result.receipt = "unavailable"
+		case check.GetRecord() == nil:
+			result.receipt = "absent_at_lookup"
+		case bytes.Equal(check.GetRecord().GetValue(), value):
+			result.receipt = "confirmed"
+		default:
+			result.outcome = workloadBadFixture
+		}
+	}
+	return result
+}
+
+type workloadTiming struct {
+	Profile            string          `json:"profile"`
+	Repetition         int             `json:"repetition"`
+	Workers            int             `json:"workers"`
+	BatchSize          int             `json:"batch_size,omitempty"`
+	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
+	Skewed             bool            `json:"skewed"`
+	Mix                []workloadShare `json:"mix_percent"`
+	DurationMS         int64           `json:"requested_duration_ms"`
+	QuietMS            int64           `json:"quiet_ms"`
+	StartedUnixMS      int64           `json:"started_unix_ms"`
+	OfferedUntilUnixMS int64           `json:"offered_until_unix_ms"`
+}
+
+type workloadResult struct {
+	workloadTiming
+	EndedUnixMS    int64                     `json:"ended_unix_ms"`
+	ElapsedMS      float64                   `json:"elapsed_ms"`
+	LimitedWorkers int                       `json:"limited_workers"`
+	Operations     map[string]*workloadStats `json:"operations"`
+	RPC            map[string]*workloadStats `json:"rpc"`
+}
+
+type workloadStats struct {
+	Attempted       int               `json:"attempted"`
+	Successful      int               `json:"successful"`
+	Outcomes        map[string]int    `json:"outcomes"`
+	Receipts        map[string]int    `json:"receipt_observations,omitempty"`
+	Records         int               `json:"records"`
+	ValueBytes      int               `json:"logical_value_bytes"`
+	AttemptedPerSec float64           `json:"attempted_per_sec"`
+	SuccessPerSec   float64           `json:"successful_per_sec"`
+	SuccessLatency  *workloadQuantile `json:"successful_latency_ms,omitempty"`
+	AllLatency      *workloadQuantile `json:"all_latency_ms,omitempty"`
+	// Kept only while calculating exact nearest-rank quantiles for this window.
+	latencies    []time.Duration
+	successTimes []time.Duration
+}
+
+type workloadQuantile struct {
+	P50 float64 `json:"p50"`
+	P95 float64 `json:"p95"`
+	P99 float64 `json:"p99"`
+}
+
+func summarizeWorkload(samples []workloadCall, elapsed time.Duration) map[string]*workloadStats {
+	stats := make(map[string]*workloadStats)
+	for _, sample := range samples {
+		stat := stats[sample.operation]
+		if stat == nil {
+			stat = &workloadStats{Outcomes: make(map[string]int)}
+			stats[sample.operation] = stat
+		}
+		stat.Attempted++
+		stat.Outcomes[sample.outcome]++
+		stat.latencies = append(stat.latencies, sample.latency)
+		if sample.outcome == "ok" {
+			stat.Successful++
+			stat.Records += sample.records
+			stat.ValueBytes += sample.bytes
+			stat.successTimes = append(stat.successTimes, sample.latency)
+		}
+		if sample.receipt != "" {
+			if stat.Receipts == nil {
+				stat.Receipts = make(map[string]int)
+			}
+			stat.Receipts[sample.receipt]++
+		}
+	}
+	for _, stat := range stats {
+		stat.AttemptedPerSec = float64(stat.Attempted) / elapsed.Seconds()
+		stat.SuccessPerSec = float64(stat.Successful) / elapsed.Seconds()
+		stat.AllLatency = workloadQuantiles(stat.latencies)
+		stat.SuccessLatency = workloadQuantiles(stat.successTimes)
+		stat.latencies, stat.successTimes = nil, nil
+	}
+	return stats
+}
+
+func workloadQuantiles(times []time.Duration) *workloadQuantile {
+	if len(times) == 0 {
+		return nil
+	}
+	slices.Sort(times)
+	quantile := func(p int) float64 { return float64(times[(len(times)*p+99)/100-1]) / float64(time.Millisecond) }
+	return &workloadQuantile{P50: quantile(50), P95: quantile(95), P99: quantile(99)}
+}
+
+func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window int) {
+	t.Helper()
+	started := time.Now()
+	offeredUntil := started.Add(duration)
+	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
+		Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
+	if profile.batch > 0 {
+		meta.BatchValueBytes = workloadDocumentLen
+		if profile.readKind == 's' {
+			meta.BatchValueBytes = workloadSummaryLen
+		}
+	}
+	workloadEvent(t, "HITCH_WORKLOAD_START", meta)
+	ctx := t.Context()
+	completed := make(chan workloadWorker, profile.workers)
+	for id := range profile.workers {
+		worker := workloadWorker{
+			space: spaces[id%len(spaces)], rng: rand.New(rand.NewPCG(uint64(repeat), uint64(id+1))),
+			nonce: nonce, window: window, id: id,
+		}
+		go func() {
+			for worker.reservations < workloadReservationLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
+				worker.invoke(ctx, profile)
+				worker.attempt++
+			}
+			completed <- worker
+		}()
+	}
+	var operations, rpcs []workloadCall
+	limited := 0
+	for range profile.workers {
+		worker := <-completed
+		operations = append(operations, worker.operations...)
+		rpcs = append(rpcs, worker.rpcs...)
+		if worker.reservations == workloadReservationLimit {
+			limited++
+		}
+	}
+	ended := time.Now()
+	elapsed := ended.Sub(started)
+	result := workloadResult{workloadTiming: meta, EndedUnixMS: ended.UnixMilli(), ElapsedMS: float64(elapsed) / float64(time.Millisecond),
+		LimitedWorkers: limited, Operations: summarizeWorkload(operations, elapsed), RPC: summarizeWorkload(rpcs, elapsed)}
+	workloadEvent(t, "HITCH_WORKLOAD_WINDOW", result)
+	for name, stat := range result.Operations {
+		if stat.Outcomes[workloadBadFixture] > 0 {
+			t.Errorf("%s returned %d fixture mismatches", name, stat.Outcomes[workloadBadFixture])
+		}
+	}
+	if len(operations) == 0 {
+		t.Error("the window submitted no operations")
+	}
+}
+
+func workloadEvent(t *testing.T, name string, payload any) {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("%s %s\n", name, body)
+}

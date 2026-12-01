@@ -9,6 +9,7 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -214,7 +215,7 @@ func openTestMachine(t *testing.T, dir string) *Machine {
 	t.Helper()
 	machine, err := Open(dir, &cluster.ShardTarget{
 		ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test-cluster"),
-	}, &cluster.PhysicalKeyRange{})
+	}, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, machine.Close()) })
 	return machine

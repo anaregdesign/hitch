@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -33,29 +34,32 @@ var (
 
 // Clock records the applied index, timestamp and last command in one batch.
 type Clock struct {
-	mu       sync.Mutex
-	db       *tarp.DB
-	applied  uint64
-	value    uint64
-	command  byte
-	outcome  []byte
-	topology *topology
+	mu        sync.Mutex
+	db        *tarp.DB
+	dbMetrics telemetry.TarpDatabase
+	applied   uint64
+	value     uint64
+	command   byte
+	outcome   []byte
+	topology  *topology
 }
 
-func Open(dir string, bootstrapIdentity []byte, requireExisting bool) (*Clock, error) {
+func Open(dir string, bootstrapIdentity []byte, requireExisting bool, dbMetrics telemetry.TarpDatabase) (*Clock, error) {
 	var db *tarp.DB
 	var err error
+	options := dbMetrics.Options(tarp.Options{})
 	if requireExisting {
-		db, err = tarp.OpenExisting(context.Background(), dir, tarp.Options{})
+		db, err = tarp.OpenExisting(context.Background(), dir, options)
 	} else {
-		db, err = tarp.Open(dir, tarp.Options{})
+		db, err = tarp.Open(dir, options)
 	}
 	if err != nil {
 		return nil, err
 	}
-	clock := &Clock{db: db}
+	dbMetrics.Track(db)
+	clock := &Clock{db: db, dbMetrics: dbMetrics}
 	if err := clock.load(bootstrapIdentity, requireExisting); err != nil {
-		return nil, errors.Join(err, db.Close())
+		return nil, errors.Join(err, clock.Close())
 	}
 	return clock, nil
 }
@@ -327,7 +331,7 @@ func (c *Clock) applyTopology(command byte, data []byte) (*topology, []byte, err
 }
 
 func (c *Clock) Close() error {
-	return c.db.Close()
+	return c.dbMetrics.Close(c.db)
 }
 
 func (c *Clock) Bootstrapped() (bool, error) {

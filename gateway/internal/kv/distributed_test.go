@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/hitch/gateway/internal/metrics"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -168,7 +172,10 @@ func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testi
 		}
 		return committed(41), nil
 	}
-	reply, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+	handler := transactionHandler(router)
+	observability := metrics.New(func() uint64 { return 0 }, func() (uint64, uint64) { return 0, 0 })
+	handler.SetPhaseObserver(observability.ObservePhase)
+	reply, err := handler.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
 		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("a")},
 		Mutations: []*pb.Mutation{
 			{Key: []byte("z"), Operation: &pb.Mutation_PutValue{}},
@@ -179,6 +186,23 @@ func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testi
 	if err != nil || !bytes.Equal(reply.Msg.GetApplied().GetRevision(), want) || commits == 0 || reads != 1 ||
 		!slices.Equal(phases, []uint64{2, 3, 3, 5}) {
 		t.Fatalf("distributed Apply result = %v, %v (phases %v, commits %d, reads %d)", reply, err, phases, commits, reads)
+	}
+	recorder := httptest.NewRecorder()
+	observability.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, sample := range []string{
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="begin",outcome="ok"} 1`,
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="prewrite_primary",outcome="ok"} 1`,
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="prewrite_secondary",outcome="ok"} 2`,
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="allocate_commit_ts",outcome="ok"} 1`,
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="commit_primary",outcome="unknown"} 1`,
+		`hitch_gateway_2pc_phase_duration_seconds_count{phase="primary_status",outcome="committed"} 1`,
+	} {
+		if !strings.Contains(recorder.Body.String(), sample+"\n") {
+			t.Errorf("missing metrics sample %s", sample)
+		}
+	}
+	if strings.Contains(recorder.Body.String(), `phase="rollback_primary"`) {
+		t.Fatal("rollback phase was recorded despite prior reconciliation of the primary")
 	}
 }
 

@@ -3,12 +3,14 @@ package catalog
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
 func TestClockReopenAndSnapshot(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "catalog")
 	identity := []byte("fixed initial membership")
-	clock, err := Open(directory, identity, false)
+	clock, err := Open(directory, identity, false, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,11 +31,11 @@ func TestClockReopenAndSnapshot(t *testing.T) {
 	if err := clock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if wrong, err := Open(directory, []byte("different membership"), true); err == nil {
+	if wrong, err := Open(directory, []byte("different membership"), true, telemetry.TarpDatabase{}); err == nil {
 		wrong.Close()
 		t.Fatal("changed bootstrap identity opened the catalog")
 	}
-	clock, err = Open(directory, identity, true)
+	clock, err = Open(directory, identity, true, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}

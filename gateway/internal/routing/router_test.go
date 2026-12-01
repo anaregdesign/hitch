@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/hitch/gateway/internal/metrics"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 )
@@ -145,6 +147,50 @@ func TestCatalogDeadlinePreservesOpportunityToTryAlternateSeed(t *testing.T) {
 	cancelClosed()
 	if _, err := router.Lookup(closed, position('m')); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request read cached route: %v", err)
+	}
+}
+
+func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *testing.T) {
+	first := serveCatalog(t, &catalogFixture{lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("seed offline"))
+	}})
+	second := serveCatalog(t, &catalogFixture{
+		lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+			return testRoute(2, 1, "test", nil, nil), nil
+		},
+		allocate: func() *cluster.AllocateTimestampResponse {
+			return &cluster.AllocateTimestampResponse{Timestamp: 8, ClusterIncarnation: []byte("test")}
+		},
+	})
+	router := newFixtureRouter(t, first, second)
+	observability := metrics.New(router.RouteRefreshes, router.RouteCacheLookups)
+	router.SetObservers(observability.StoreInterceptor(), observability.ObserveCatalog)
+	assertRoute(t, router.Lookup, position('a'), 2, "test")
+	assertRoute(t, router.Lookup, position('b'), 2, "test")
+	assertRoute(t, router.Refresh, position('c'), 2, "test")
+	if _, err := router.AllocateTimestamp(t.Context(), []byte("test")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrIncarnation) {
+		t.Fatalf("unexpected allocation result: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	observability.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, sample := range []string{
+		`hitch_gateway_route_cache_lookups_total{outcome="hit"} 1`,
+		`hitch_gateway_route_cache_lookups_total{outcome="miss"} 1`,
+		`hitch_gateway_route_refreshes_total 2`,
+		`hitch_gateway_catalog_duration_seconds_count{operation="lookup_shard",outcome="ok"} 2`,
+		`hitch_gateway_catalog_duration_seconds_count{operation="allocate_timestamp",outcome="ok"} 1`,
+		`hitch_gateway_catalog_duration_seconds_count{operation="allocate_timestamp",outcome="incarnation_changed"} 1`,
+		`hitch_gateway_store_rpc_requests_total{operation="lookup_shard",outcome="ok"} 2`,
+		`hitch_gateway_store_rpc_requests_total{operation="lookup_shard",outcome="unavailable"} 1`,
+		`hitch_gateway_store_rpc_requests_total{operation="allocate_timestamp",outcome="ok"} 2`,
+		`hitch_gateway_store_rpc_duration_seconds_bucket{operation="lookup_shard",outcome="unavailable",le="+Inf"} 1`,
+	} {
+		if !strings.Contains(recorder.Body.String(), sample+"\n") {
+			t.Errorf("missing metrics sample %s", sample)
+		}
 	}
 }
 

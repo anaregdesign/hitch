@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"go.etcd.io/raft/v3/tracker"
@@ -60,6 +61,10 @@ type Config struct {
 	Snapshot        func(index uint64) ([]byte, error)
 	Restore         func(index uint64, data []byte) error
 	RecoverApplied  func() (uint64, error)
+	JournalMetrics  telemetry.TarpDatabase
+	// ProposalTiming receives queue, durable commit, and application durations
+	// for a successfully applied command submitted by this replica.
+	ProposalTiming func(queue, commit, apply time.Duration)
 }
 
 // Group exposes durable Raft operations. Exactly one goroutine owns RawNode.
@@ -98,8 +103,10 @@ type groupFailure struct{ err error }
 type proposalID [16]byte
 
 type pendingProposal struct {
-	context context.Context
-	reply   chan<- proposalResult
+	context  context.Context
+	reply    chan<- proposalResult
+	queued   time.Time
+	accepted time.Time
 }
 
 type proposalResult struct {
@@ -158,7 +165,7 @@ func Open(cfg Config) (_ *Group, err error) {
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, j.db.Close())
+			err = errors.Join(err, cfg.JournalMetrics.Close(j.db))
 		}
 	}()
 	g := &Group{
@@ -256,7 +263,7 @@ func (g *Group) proposeCommand(ctx context.Context, term uint64, value []byte) (
 		return nil, ErrCommandSize
 	}
 	id, data := encodeProposal(value)
-	return g.propose(ctx, id, term, func() error { return g.raw.Propose(data) })
+	return g.propose(ctx, id, term, g.cfg.ProposalTiming != nil, func() error { return g.raw.Propose(data) })
 }
 
 // ReadBarrier waits for Raft's quorum-confirmed read index to be applied
@@ -320,12 +327,16 @@ func (g *Group) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
 	owned := proto.CloneOf(change)
 	id, data := encodeProposal(owned.GetContext())
 	owned.Context = data
-	_, err := g.propose(ctx, id, 0, func() error { return g.raw.ProposeConfChange(owned) })
+	_, err := g.propose(ctx, id, 0, false, func() error { return g.raw.ProposeConfChange(owned) })
 	return err
 }
 
-func (g *Group) propose(ctx context.Context, id proposalID, term uint64, submit func() error) ([]byte, error) {
+func (g *Group) propose(ctx context.Context, id proposalID, term uint64, measure bool, submit func() error) ([]byte, error) {
 	reply := make(chan proposalResult, 1)
+	var queued time.Time
+	if measure {
+		queued = time.Now()
+	}
 	err := g.enqueue(ctx, func() {
 		if err := ctx.Err(); err != nil {
 			reply <- proposalResult{err: err}
@@ -340,7 +351,11 @@ func (g *Group) propose(ctx context.Context, id proposalID, term uint64, submit 
 			reply <- proposalResult{err: fmt.Errorf("%w: %v", ErrOutcomeUnknown, err)}
 			return
 		}
-		g.pending[id] = pendingProposal{context: ctx, reply: reply}
+		pending := pendingProposal{context: ctx, reply: reply, queued: queued}
+		if measure {
+			pending.accepted = time.Now()
+		}
+		g.pending[id] = pending
 	})
 	if err != nil {
 		return nil, err
@@ -633,7 +648,7 @@ func (g *Group) run() {
 	defer close(g.done)
 	defer func() {
 		g.leader.Store(0)
-		if err := g.journal.db.Close(); err != nil {
+		if err := g.cfg.JournalMetrics.Close(g.journal.db); err != nil {
 			g.fail(err)
 		}
 	}()
@@ -706,6 +721,10 @@ func (g *Group) processReady() error {
 		if err := g.journal.saveReady(ready); err != nil {
 			return err
 		}
+		var durable time.Time
+		if len(ready.CommittedEntries) != 0 && len(g.pending) != 0 && g.cfg.ProposalTiming != nil {
+			durable = time.Now()
+		}
 		if !raft.IsEmptySnap(ready.Snapshot) {
 			snapshot = ready.Snapshot
 			if err := g.storage.ApplySnapshot(snapshot); err != nil {
@@ -745,7 +764,7 @@ func (g *Group) processReady() error {
 			g.cfg.Send(messages)
 		}
 		for _, entry := range ready.CommittedEntries {
-			if err := g.apply(entry); err != nil {
+			if err := g.apply(entry, durable); err != nil {
 				return err
 			}
 		}
@@ -799,7 +818,7 @@ func (g *Group) restore(snapshot *raftpb.Snapshot) error {
 	return nil
 }
 
-func (g *Group) apply(entry *raftpb.Entry) error {
+func (g *Group) apply(entry *raftpb.Entry, durable time.Time) error {
 	index := entry.GetIndex()
 	if index != g.Applied()+1 {
 		return fmt.Errorf("noncontiguous Raft applied index %d after %d", index, g.Applied())
@@ -849,6 +868,10 @@ func (g *Group) apply(entry *raftpb.Entry) error {
 	g.logBytes += uint64(len(entry.GetData()))
 	if p, ok := g.pending[id]; ok {
 		delete(g.pending, id)
+		if !p.accepted.IsZero() {
+			applied := time.Now()
+			g.cfg.ProposalTiming(p.accepted.Sub(p.queued), durable.Sub(p.accepted), applied.Sub(durable))
+		}
 		p.reply <- proposalResult{value: bytes.Clone(value)}
 	}
 	return nil

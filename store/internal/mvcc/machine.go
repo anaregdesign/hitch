@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -63,13 +64,14 @@ type Machine struct {
 	dir        string
 	generation string
 	db         *tarp.DB
+	dbMetrics  telemetry.TarpDatabase
 	target     *cluster.ShardTarget
 	bounds     *cluster.PhysicalKeyRange
 	state      state
 	readPins   map[uint64]*ReadPin
 }
 
-func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) (*Machine, error) {
+func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
 	if err := validateTarget(target); err != nil {
 		return nil, err
 	}
@@ -96,31 +98,29 @@ func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRa
 		}
 	}
 	var db *tarp.DB
+	options := dbMetrics.Options(storageOptions())
 	if fresh {
-		db, err = openTarp(path)
+		db, err = tarp.Open(path, options)
 	} else {
-		db, err = tarp.OpenExisting(context.Background(), path, storageOptions())
+		db, err = tarp.OpenExisting(context.Background(), path, options)
 	}
 	if err != nil {
 		return nil, err
 	}
+	dbMetrics.Track(db)
 	m := &Machine{
 		dir: dir, generation: string(name), db: db, target: proto.CloneOf(target),
-		bounds: proto.CloneOf(bounds), readPins: make(map[uint64]*ReadPin),
+		bounds: proto.CloneOf(bounds), readPins: make(map[uint64]*ReadPin), dbMetrics: dbMetrics,
 	}
 	if err := m.openState(fresh); err != nil {
-		return nil, errors.Join(err, db.Close())
+		return nil, errors.Join(err, dbMetrics.Close(db))
 	}
 	if fresh {
 		if err := publishGeneration(dir, string(name)); err != nil {
-			return nil, errors.Join(err, db.Close())
+			return nil, errors.Join(err, dbMetrics.Close(db))
 		}
 	}
 	return m, nil
-}
-
-func openTarp(path string) (*tarp.DB, error) {
-	return tarp.Open(path, storageOptions())
 }
 
 func storageOptions() tarp.Options { return tarp.Options{MaxRecordBytes: maxRecordSize} }
@@ -200,7 +200,7 @@ func (m *Machine) Close() error {
 		}
 	}
 	clear(m.readPins)
-	err = errors.Join(err, m.db.Close())
+	err = errors.Join(err, m.dbMetrics.Close(m.db))
 	m.db = nil
 	return err
 }

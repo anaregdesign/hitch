@@ -27,6 +27,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -81,6 +82,8 @@ type Node struct {
 	worker      sync.WaitGroup
 	snapSlots   chan struct{}
 	operations  *Operations
+	raftMetrics raftProposalMetrics
+	tarpMetrics telemetry.Tarp
 	restoring   *backup.Verified
 	backupReady bool
 
@@ -265,7 +268,7 @@ func (n *Node) bootstrap() error {
 	if err != nil {
 		return err
 	}
-	n.clock, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked)
+	n.clock, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
 	if err != nil {
 		return fmt.Errorf("open catalog: %w", err)
 	}
@@ -314,6 +317,8 @@ func (n *Node) bootstrap() error {
 		ID: n.cfg.StoreID, Peers: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
 		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogID, messages) },
 		Apply: n.clock.Apply, Snapshot: n.clock.Snapshot, Restore: n.clock.Restore, RecoverApplied: n.clock.Applied,
+		ProposalTiming: n.raftMetrics.observer(raftCatalog),
+		JournalMetrics: n.tarpMetrics.Database("catalog", "journal"),
 	})
 	if err != nil {
 		return fmt.Errorf("open catalog Raft: %w", err)
@@ -571,7 +576,7 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 			return nil, err
 		}
 	}
-	data, err := mvcc.Open(dataDir, route.Target, route.Range)
+	data, err := mvcc.Open(dataDir, route.Target, route.Range, n.tarpMetrics.Database("data", "state"))
 	if err != nil {
 		return nil, fmt.Errorf("open shard %d data: %w", id, err)
 	}
@@ -613,6 +618,8 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
 		Apply: data.Apply, Snapshot: data.Snapshot, Restore: data.Restore,
 		RecoverApplied: func() (uint64, error) { return data.Applied(), nil },
+		ProposalTiming: n.raftMetrics.observer(raftData),
+		JournalMetrics: n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open Raft group %d: %w", id, err)

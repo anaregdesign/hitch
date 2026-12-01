@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -22,7 +23,7 @@ type testCatalog struct {
 func openTestCatalog(t *testing.T) *testCatalog {
 	t.Helper()
 	directory := filepath.Join(t.TempDir(), "catalog")
-	clock, err := Open(directory, []byte("three provisioned seed Stores"), false)
+	clock, err := Open(directory, []byte("three provisioned seed Stores"), false, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
