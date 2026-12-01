@@ -18,6 +18,7 @@ import (
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -76,9 +77,14 @@ type Group struct {
 	reportMu sync.Mutex
 	reports  map[uint64]transportReport
 
-	leader  atomic.Uint64
-	applied atomic.Uint64
-	failure atomic.Pointer[groupFailure]
+	leader       atomic.Uint64
+	committed    atomic.Uint64
+	applied      atomic.Uint64
+	elections    atomic.Uint64
+	leaderLosses atomic.Uint64
+	replicaLag   atomic.Uint64
+	snapshotting atomic.Bool
+	failure      atomic.Pointer[groupFailure]
 
 	// Accessed only by the group loop after Open.
 	pending    map[proposalID]pendingProposal
@@ -193,6 +199,11 @@ func Open(cfg Config) (_ *Group, err error) {
 		}
 	}
 	g.applied.Store(j.state.Applied)
+	hard, _, err := storage.InitialState()
+	if err != nil {
+		return nil, err
+	}
+	g.committed.Store(hard.GetCommit())
 	g.raw, err = raft.NewRawNode(&raft.Config{
 		ID: cfg.ID, Storage: storage, Applied: j.state.Applied,
 		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
@@ -711,12 +722,20 @@ func (g *Group) processReady() error {
 			if err := g.storage.SetHardState(ready.HardState); err != nil {
 				return err
 			}
+			g.committed.Store(ready.HardState.GetCommit())
 		}
 		if err := g.storage.Append(ready.Entries); err != nil {
 			return err
 		}
 		if ready.SoftState != nil {
-			g.leader.Store(ready.Lead)
+			old := g.leader.Swap(ready.Lead)
+			if ready.Lead != old {
+				if ready.Lead != 0 {
+					g.elections.Add(1)
+				} else {
+					g.leaderLosses.Add(1)
+				}
+			}
 		}
 		if len(ready.Messages) > 0 && g.cfg.Send != nil {
 			messages := make([]*raftpb.Message, len(ready.Messages))
@@ -733,12 +752,32 @@ func (g *Group) processReady() error {
 		g.acceptReadStates(ready.ReadStates)
 		g.finishReads()
 		g.raw.Advance(ready)
+		g.observeReplication()
 		g.clearPending()
 		if err := g.checkpoint(false); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (g *Group) observeReplication() {
+	var lag uint64
+	var snapshotting bool
+	if g.IsLeader() {
+		committed := g.committed.Load()
+		g.raw.WithProgress(func(id uint64, _ raft.ProgressType, progress tracker.Progress) {
+			if id == g.cfg.ID {
+				return
+			}
+			if progress.Match < committed {
+				lag = max(lag, committed-progress.Match)
+			}
+			snapshotting = snapshotting || progress.State == tracker.StateSnapshot
+		})
+	}
+	g.replicaLag.Store(lag)
+	g.snapshotting.Store(snapshotting)
 }
 
 func (g *Group) restore(snapshot *raftpb.Snapshot) error {

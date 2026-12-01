@@ -5,6 +5,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -13,6 +15,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -32,6 +37,7 @@ func TestMutualTLSBindsBothStoreIdentities(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	listener.TLS = destination.ServerTLS()
+	listener.EnableHTTP2 = true
 	listener.StartTLS()
 	t.Cleanup(listener.Close)
 
@@ -91,6 +97,142 @@ func TestCredentialGenerationUsesCanonicalTrustSet(t *testing.T) {
 	if _, err := Load(Files{}, Store(1)); !errors.Is(err, ErrCredentialsUnavailable) {
 		t.Fatalf("missing credential error = %v", err)
 	}
+}
+
+func TestRotationCapturesOneGenerationForFreshTLSHandshakes(t *testing.T) {
+	pki := newIssuer(t)
+	other := newIssuer(t)
+	files := saveTLSFiles(t, t.TempDir(), pki, Store(1), 2)
+	main, err := Load(files, Store(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := main.Generation()
+	remote := pki.credential(t, Store(2), 3)
+	start := func(c *Credentials) *httptest.Server {
+		t.Helper()
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Client-Serial", r.TLS.PeerCertificates[0].SerialNumber.String())
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		server.TLS, server.EnableHTTP2 = c.ServerTLS(), true
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		return server
+	}
+	localServer := start(main)
+	remoteServer := start(remote)
+	inbound := http.DefaultTransport.(*http.Transport).Clone()
+	inbound.TLSClientConfig = remote.ClientTLS(Store(1))
+	inbound.TLSClientConfig.SessionTicketsDisabled = false
+	inbound.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(8)
+	outbound := main.ClientTransport(Store(2))
+	t.Cleanup(inbound.CloseIdleConnections)
+	t.Cleanup(outbound.CloseIdleConnections)
+	read := func(transport *http.Transport, origin string, wantServer, wantClient int64) {
+		t.Helper()
+		client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+		response, err := client.Get(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNoContent || response.TLS.DidResume ||
+			response.TLS.PeerCertificates[0].SerialNumber.Int64() != wantServer ||
+			response.Header.Get("X-Client-Serial") != strconv.FormatInt(wantClient, 10) {
+			t.Fatalf("unexpected TLS handshake: %v, client serial %s, server serial %s, resumed %t",
+				response.Status, response.Header.Get("X-Client-Serial"),
+				response.TLS.PeerCertificates[0].SerialNumber, response.TLS.DidResume)
+		}
+	}
+	read(inbound, localServer.URL, 2, 3)
+	read(outbound, remoteServer.URL, 3, 2)
+
+	trust := append(bytes.Clone(pki.pem), other.pem...)
+	otherCert, otherKey := other.leaf(t, Store(2), 5)
+	otherRemote, err := parseCredentials(otherCert, otherKey, trust, Store(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherServer := start(otherRemote)
+	if response, err := (&http.Client{Transport: outbound, Timeout: 3 * time.Second}).Get(otherServer.URL); err == nil {
+		response.Body.Close()
+		t.Fatal("outbound connection trusted the next CA before activation")
+	}
+	oldCert, err := os.ReadFile(files.CertFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey, err := os.ReadFile(files.KeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveTLSContents(t, files, oldCert, oldKey, trust)
+	trustOnly, err := parseSet(oldCert, oldKey, trust, Store(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wrong [sha256.Size]byte
+	if active, changed, err := main.Rotate(wrong); !errors.Is(err, ErrGenerationMismatch) || changed || active != initial {
+		t.Fatalf("staging mismatch changed active credentials: %x, %t, %v", active, changed, err)
+	}
+	if active, changed, err := main.Rotate(trustOnly.generation); err != nil || !changed || active != trustOnly.generation {
+		t.Fatalf("trust-only rotation did not activate: %x, %t, %v", active, changed, err)
+	}
+	read(outbound, otherServer.URL, 5, 2)
+
+	cert, key := pki.leaf(t, Store(1), 4)
+	saveTLSContents(t, files, cert, key, trust)
+	staged, err := parseSet(cert, key, trust, Store(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, changed, err := main.Rotate(staged.generation); err != nil || !changed || active != staged.generation {
+		t.Fatalf("certificate rotation did not activate: %x, %t, %v", active, changed, err)
+	}
+	inbound.CloseIdleConnections()
+	outbound.CloseIdleConnections()
+	read(inbound, localServer.URL, 4, 3)
+	read(outbound, remoteServer.URL, 3, 4)
+
+	saveTLSContents(t, files, cert, oldKey, trust)
+	if active, changed, err := main.Rotate(wrong); !errors.Is(err, ErrInvalidCredentials) || changed || active != staged.generation {
+		t.Fatalf("invalid replacement disturbed active credentials: %x, %t, %v", active, changed, err)
+	}
+	if active, changed, err := main.Rotate(staged.generation); err != nil || changed || active != staged.generation {
+		t.Fatalf("retry of active generation inspected staged files: %x, %t, %v", active, changed, err)
+	}
+}
+
+func saveTLSFiles(t *testing.T, directory string, pki issuer, id Identity, serial int64) Files {
+	t.Helper()
+	files := Files{
+		CertFile: filepath.Join(directory, "cert.pem"),
+		KeyFile:  filepath.Join(directory, "key.pem"),
+		CAFile:   filepath.Join(directory, "ca.pem"),
+	}
+	cert, key := pki.leaf(t, id, serial)
+	saveTLSContents(t, files, cert, key, pki.pem)
+	return files
+}
+
+func saveTLSContents(t *testing.T, files Files, cert, key, trust []byte) {
+	t.Helper()
+	for path, raw := range map[string][]byte{files.CertFile: cert, files.KeyFile: key, files.CAFile: trust} {
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func parseCredentials(cert, key, trust []byte, id Identity) (*Credentials, error) {
+	set, err := parseSet(cert, key, trust, id)
+	if err != nil {
+		return nil, err
+	}
+	holder := &Credentials{expected: id}
+	holder.active.Store(set)
+	return holder, nil
 }
 
 type issuer struct {

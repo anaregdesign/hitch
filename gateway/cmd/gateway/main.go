@@ -16,6 +16,7 @@ import (
 	"github.com/anaregdesign/hitch/gateway/internal/config"
 	"github.com/anaregdesign/hitch/gateway/internal/identity"
 	"github.com/anaregdesign/hitch/gateway/internal/kv"
+	"github.com/anaregdesign/hitch/gateway/internal/metrics"
 	"github.com/anaregdesign/hitch/gateway/internal/routing"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
@@ -60,12 +61,23 @@ func run(ctx context.Context) error {
 	}
 
 	handler := kv.New(router, cfg.GatewayID)
+	observability := metrics.New(router.RouteRefreshes)
+	handler.SetApplyObserver(observability.ObserveApply)
 	path, service := kvv1connect.NewKVServiceHandler(handler,
 		connect.WithReadMaxBytes(maxPublicMessageBytes),
 		connect.WithSendMaxBytes(maxPublicMessageBytes),
+		connect.WithInterceptors(observability.Interceptor()),
 	)
 	mux := http.NewServeMux()
 	mux.Handle(path, requireClient(service, cfg.RequestTimeout))
+	mux.Handle(credentialAdminHandler(cfg.GatewayID, credentials, router.DrainIdleConnections))
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !identity.IsOperator(r.TLS) {
+			http.Error(w, "authenticated Hitch operator required", http.StatusForbidden)
+			return
+		}
+		observability.ServeHTTP(w, r)
+	})
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
 		return err

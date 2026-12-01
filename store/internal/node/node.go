@@ -18,8 +18,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/hitch/pb/hitch/admin/v1/adminv1connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
@@ -78,6 +80,9 @@ type Node struct {
 	cancel      context.CancelFunc
 	worker      sync.WaitGroup
 	snapSlots   chan struct{}
+	operations  *Operations
+	restoring   *backup.Verified
+	backupReady bool
 
 	mu     sync.RWMutex
 	groups map[uint64]*shard
@@ -116,6 +121,10 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
+	restore, err := prepareRestore(&cfg)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
@@ -123,6 +132,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	node := &Node{
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
 		groups: make(map[uint64]*shard), peers: make(map[uint64]*peer), snapSlots: make(chan struct{}, 2),
+		restoring: restore,
 	}
 	defer func() {
 		if err != nil {
@@ -141,6 +151,9 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	if err != nil {
 		return nil, fmt.Errorf("open replica assignments: %w", err)
 	}
+	if err := backup.ClearSeal(cfg.DataDir); err != nil {
+		return nil, err
+	}
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
@@ -149,6 +162,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 			return nil, err
 		}
 	}
+	node.restoring = nil
 	for item, err := range node.assignments.ScanPrefix(startup, replicaAssignmentPrefix) {
 		if err != nil {
 			return nil, err
@@ -165,6 +179,10 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	}
 	node.startTopology()
 	node.startRecovery()
+	node.operations = node.StartMaintenance(MaintenanceOptions{
+		Suspended: func() bool { return cfg.BackupCutID != "" },
+	})
+	node.backupReady = true
 	return node, nil
 }
 
@@ -280,6 +298,11 @@ func (n *Node) bootstrap() error {
 	if err := n.clock.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
 		return err
 	}
+	if n.restoring != nil && !reopening {
+		if err := n.clock.BootstrapTimestamp(n.restoring.Manifest.Timestamp); err != nil {
+			return err
+		}
+	}
 
 	catalogRoute := n.initialRoute(catalogID, nil, replicas)
 	local := &shard{replicaID: n.cfg.StoreID, stores: make(map[uint64]uint64)}
@@ -298,7 +321,7 @@ func (n *Node) bootstrap() error {
 	n.mu.Lock()
 	n.groups[catalogID] = local
 	n.mu.Unlock()
-	for _, route := range routes {
+	for index, route := range routes {
 		id := route.Target.ShardId
 		record, err := n.loadAssignment(id)
 		if err != nil {
@@ -308,6 +331,9 @@ func (n *Node) bootstrap() error {
 			record = &replicaAssignment{
 				Format: assignmentFormat, ReplicaID: n.cfg.StoreID,
 				Initial: route, Observed: route, Bootstrap: true, Ready: reopening,
+			}
+			if err := n.seedRestoredReplica(index, record); err != nil {
+				return fmt.Errorf("seed restored shard %d: %w", id, err)
 			}
 			if err := n.saveAssignment(record); err != nil {
 				return err
@@ -763,15 +789,29 @@ func requireDir(path string) error {
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	limits := []connect.HandlerOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
+	if n.operations != nil {
+		limits = append(limits, connect.WithInterceptors(n.operations.Interceptor()))
+		mux.Handle("/metrics", n.operations.MetricsHandler())
+	}
 	mux.Handle(clusterv1connect.NewPlacementServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, limits...))
+	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
+	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		peer, err := identity.Peer(r.TLS)
 		if err != nil {
 			http.Error(w, "authenticated Hitch identity required", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/metrics" && peer.Role != identity.OperatorRole {
+			http.Error(w, "operator role required", http.StatusForbidden)
+			return
+		}
+		if n.blocksBackupRPC(peer.Role, r.URL.Path) {
+			_ = errorWriter.Write(w, r, rpcError(connect.CodeUnavailable, "Store is quiescing a cluster backup"))
 			return
 		}
 		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, peer)))
@@ -799,6 +839,9 @@ func (n *Node) Close() error {
 		failures = append(failures, n.clock.Close())
 	}
 	if n.assignments != nil {
+		if errors.Join(failures...) == nil {
+			failures = append(failures, n.sealBackup())
+		}
 		failures = append(failures, n.assignments.Close())
 	}
 	return errors.Join(failures...)

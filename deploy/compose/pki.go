@@ -66,6 +66,22 @@ func generate() error {
 	if err := os.WriteFile(filepath.Join(pkiDir, "ca.pem"), caPEM, 0o644); err != nil {
 		return err
 	}
+	rolloverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	rollover := *ca
+	rollover.SerialNumber = big.NewInt(101)
+	rollover.Subject = pkix.Name{CommonName: "Hitch local Compose rollover test CA"}
+	rolloverDER, err := x509.CreateCertificate(rand.Reader, &rollover, &rollover, rolloverKey.Public(), rolloverKey)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(pkiDir, "rollover-ca.pem"), pem.EncodeToMemory(&pem.Block{
+		Type: "CERTIFICATE", Bytes: rolloverDER,
+	}), 0o644); err != nil {
+		return err
+	}
 
 	for index, instance := range []struct {
 		dir  string
@@ -99,6 +115,13 @@ func generate() error {
 		}
 		if err := writeCredentials(dest, ca, caKey, caPEM, leaf); err != nil {
 			return err
+		}
+		if instance.dir == "gateway-1" || instance.dir == "store-1" {
+			next := *leaf
+			next.SerialNumber = big.NewInt(int64(index + 201))
+			if err := writeCredentials(dest+"-next", ca, caKey, caPEM, &next); err != nil {
+				return err
+			}
 		}
 	}
 

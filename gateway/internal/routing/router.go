@@ -139,6 +139,16 @@ func (r *Router) Close() {
 	r.closed = true
 }
 
+// DrainIdleConnections drops idle connections without retiring cached routes
+// or clients. The next connection uses the active credential generation.
+func (r *Router) DrainIdleConnections() {
+	r.clientsMu.Lock()
+	defer r.clientsMu.Unlock()
+	for _, client := range r.clients {
+		client.http.CloseIdleConnections()
+	}
+}
+
 func (r *Router) KV(replica *cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error) {
 	key, err := parseEndpoint(replica.GetStore())
 	if err != nil {
@@ -205,6 +215,10 @@ func (r *Router) Refresh(ctx context.Context, physical []byte) (*cluster.ShardRo
 	}
 	r.remember(route, sequence)
 	return route, nil
+}
+
+func (r *Router) RouteRefreshes() uint64 {
+	return r.lookupSequence.Load()
 }
 
 func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []byte) (uint64, error) {

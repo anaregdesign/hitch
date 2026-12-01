@@ -42,7 +42,7 @@ func TestOnlineTopology(t *testing.T) {
 	}
 	public := topologyGateway(t, env)
 	waitForPublicValue(t, public, key)
-	stopTraffic := watchPublicValue(t, public, key)
+	stopTraffic := watchPublicValue(t, public, key, "split boundary")
 	defer stopTraffic()
 	f.compose("stop", "store-3")
 	t.Cleanup(func() { f.compose("start", "store-3") })
@@ -242,7 +242,7 @@ func waitForPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []
 	t.Fatalf("Gateway did not return split-boundary value: %v", last)
 }
 
-func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []byte) func() {
+func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []byte, value string) func() {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
@@ -258,7 +258,7 @@ func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []by
 			request, stop := context.WithTimeout(ctx, time.Second)
 			reply, err := public.Get(request, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
 			stop()
-			if err == nil && string(reply.Msg.GetRecord().GetValue()) != "split boundary" {
+			if err == nil && string(reply.Msg.GetRecord().GetValue()) != value {
 				done <- fmt.Errorf("successful Gateway read lost the acknowledged value: %v", reply.Msg)
 				return
 			}
