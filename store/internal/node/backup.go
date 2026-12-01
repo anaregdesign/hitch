@@ -65,7 +65,7 @@ func (n *Node) blocksBackupRPC(role identity.Role, procedure string) bool {
 		clusterv1connect.TransactionServicePrewriteProcedure:
 		return role == identity.GatewayRole
 	case clusterv1connect.TransactionServiceFinishPrimaryProcedure, clusterv1connect.TransactionServiceGetPrimaryStatusProcedure,
-		clusterv1connect.PlacementServiceAllocateTimestampProcedure:
+		clusterv1connect.PlacementServiceAllocateTimestampProcedure, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure:
 		return role == identity.GatewayRole
 	default:
 		return false

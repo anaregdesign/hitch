@@ -944,19 +944,27 @@ func (n *Node) allocatePeer(ctx context.Context, peer *peer) (_ uint64, err erro
 func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
 	finish := n.operations.startTimestampRequest("local")
 	defer func() { finish(err) }()
-	current := n.Group(catalogID)
-	if current == nil {
-		return 0, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")
-	}
-	result, err := current.group.Propose(ctx, []byte{catalog.AllocateCommand})
+	result, err := n.proposeTimestamp(ctx, catalog.AllocateCommand)
 	if err != nil {
-		return 0, proposalError(err)
+		return 0, err
 	}
 	ts, err := catalog.Timestamp(result)
 	if err != nil {
 		return 0, connect.NewError(connect.CodeResourceExhausted, err)
 	}
 	return ts, nil
+}
+
+func (n *Node) proposeTimestamp(ctx context.Context, command byte) ([]byte, error) {
+	current := n.Group(catalogID)
+	if current == nil {
+		return nil, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")
+	}
+	result, err := current.group.Propose(ctx, []byte{command})
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	return result, nil
 }
 
 func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
@@ -969,5 +977,24 @@ func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster
 	}
 	return connect.NewResponse(&cluster.AllocateTimestampResponse{
 		Timestamp: ts, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
+	}), nil
+}
+
+func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (_ *connect.Response[cluster.AllocateOnePhaseTimestampsResponse], err error) {
+	if _, err := permit(ctx, "gateway"); err != nil {
+		return nil, err
+	}
+	finish := n.operations.startTimestampRequest("local")
+	defer func() { finish(err) }()
+	result, err := n.proposeTimestamp(ctx, catalog.AllocateOnePhaseCommand)
+	if err != nil {
+		return nil, err
+	}
+	start, commit, err := catalog.OnePhaseTimestamps(result)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeResourceExhausted, err)
+	}
+	return connect.NewResponse(&cluster.AllocateOnePhaseTimestampsResponse{
+		StartTimestamp: start, CommitTimestamp: commit, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
 	}), nil
 }

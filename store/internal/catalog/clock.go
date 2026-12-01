@@ -16,10 +16,11 @@ import (
 )
 
 const (
-	BarrierCommand   byte = 1
-	AllocateCommand  byte = 2
-	submitCommand    byte = 3
-	reconcileCommand byte = 4
+	BarrierCommand          byte = 1
+	AllocateCommand         byte = 2
+	submitCommand           byte = 3
+	reconcileCommand        byte = 4
+	AllocateOnePhaseCommand byte = 5
 )
 
 var (
@@ -137,15 +138,27 @@ func (c *Clock) Apply(index uint64, data []byte) ([]byte, error) {
 	nextTopology := c.topology
 	var outcome []byte
 	switch command {
-	case 0, BarrierCommand, AllocateCommand:
+	case 0, BarrierCommand, AllocateCommand, AllocateOnePhaseCommand:
 		if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
 			return nil, errors.New("invalid catalog clock command")
 		}
-		if command == AllocateCommand && nextValue != math.MaxUint64 {
-			// Reserve the final value as the durable exhausted outcome.
-			nextValue++
+		switch command {
+		case AllocateCommand:
+			if nextValue != math.MaxUint64 {
+				// Reserve the final value as the durable exhausted outcome.
+				nextValue++
+			}
+			if nextValue != math.MaxUint64 {
+				outcome = binary.BigEndian.AppendUint64(nil, nextValue)
+			}
+		case AllocateOnePhaseCommand:
+			// A reservation either consumes both available values or neither.
+			if nextValue <= math.MaxUint64-3 {
+				nextValue += 2
+				outcome = binary.BigEndian.AppendUint64(nil, nextValue-1)
+				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
+			}
 		}
-		outcome = result(nextValue, command)
 	case submitCommand, reconcileCommand:
 		var err error
 		nextTopology, outcome, err = c.applyTopology(command, data[1:])
@@ -161,18 +174,18 @@ func (c *Clock) Apply(index uint64, data []byte) ([]byte, error) {
 	return bytes.Clone(outcome), nil
 }
 
-func result(value uint64, command byte) []byte {
-	if command != AllocateCommand || value == math.MaxUint64 {
-		return nil
-	}
-	return binary.BigEndian.AppendUint64(nil, value)
-}
-
 func Timestamp(result []byte) (uint64, error) {
 	if len(result) != 8 {
 		return 0, ErrExhausted
 	}
 	return binary.BigEndian.Uint64(result), nil
+}
+
+func OnePhaseTimestamps(result []byte) (start, commit uint64, err error) {
+	if len(result) != 16 {
+		return 0, 0, ErrExhausted
+	}
+	return binary.BigEndian.Uint64(result[:8]), binary.BigEndian.Uint64(result[8:]), nil
 }
 
 func (c *Clock) Snapshot(index uint64) ([]byte, error) {
@@ -281,7 +294,7 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > reconcileCommand {
+	if len(data) != 17 || data[16] > AllocateOnePhaseCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
