@@ -28,16 +28,17 @@ const (
 )
 
 type Config struct {
-	StoreID          uint64
-	ListenAddr       string
-	DataDir          string
-	Bootstrap        bool
-	Incarnation      []byte
-	Seeds            map[uint64]string
-	InitialSplits    [][]byte
-	TLS              identity.Files
-	BackupCutID      string
-	RestoreBackupDir string
+	StoreID               uint64
+	ListenAddr            string
+	DataDir               string
+	Bootstrap             bool
+	Incarnation           []byte
+	Seeds                 map[uint64]string
+	InitialSplits         [][]byte
+	InitialSplitsExplicit bool
+	TLS                   identity.Files
+	BackupCutID           string
+	RestoreBackupDir      string
 }
 
 func Load() (Config, error) {
@@ -129,6 +130,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	if cfg.InitialSplits, err = parseSplits(splitsText); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SPLITS: %w", err)
 	}
+	cfg.InitialSplitsExplicit = hasSplits
 	return cfg, nil
 }
 
