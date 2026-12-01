@@ -13,7 +13,8 @@ HITCH_WORKLOAD_DURATION=8s HITCH_WORKLOAD_REPEATS=2 HITCH_WORKLOAD_PAUSE=3s \
 ```
 
 Use a new or empty results directory. The default workload runs every profile.
-Set `HITCH_WORKLOAD_PROFILES` to a comma-separated subset for a focused run. The
+Set `HITCH_WORKLOAD_PROFILES` to a comma-separated sequence for a focused run.
+Explicit sequences keep their order on each repetition. The
 Go test has a 15-minute overall timeout. Limit the product of profile count,
 duration and repetitions for longer investigations. If the Docker daemon's
 default address pool is full, `HITCH_BENCHMARK_SUBNET` accepts an unused Docker
@@ -28,10 +29,18 @@ window. The run alternates profile order between repetitions.
 | Profiles | Workload |
 | --- | --- |
 | `point-1`, `point-8`, `point-32` | Uniform document reads at 1, 8 and 32 concurrent workers |
-| `batch-8`, `batch-32`, `batch-32-projection` | Same-tenant batches of 8 or 32 records. The projection control fetches smaller stored values. |
+| `batch-8`, `batch-32`, `batch-32-projection`, `batch-32-fanout` | Same-tenant batches of 8 or 32 records. The projection control fetches smaller stored values. The fan-out control interleaves two shards and checks response order. |
 | `index-list`, `index-hydrate` | Two ordered index pages per query, with a guarded document BatchGet for each page in the hydration case |
 | `reservation-1pc`, `reservation-2pc` | Two existence checks and two writes to a stock key and a receipt key, routed to one or two ranges |
 | `mixed-uniform`, `mixed-skew` | 70% point reads, 15% batches, 10% same-shard reservations and 5% cross-shard reservations. The skewed profile draws 90% of its starting keys from 16 hot records. |
+| `write-heavy-skew` | Sixteen workers with skewed keys and 30% point reads, 10% batches, 25% same-shard reservations, and 35% cross-shard reservations. |
+
+Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
+reads after a transaction burst. The collector reports observed time from the
+last SDK completion to the first pair of consecutive zero intent samples on
+every Store, with one-second scrape resolution. A missing result means the
+capture could not confirm that all Stores drained before the next write
+profile or the end of the run.
 
 The runner checks operator access and verifies that client and anonymous
 requests cannot scrape the endpoints. Prometheus then scrapes all five nodes

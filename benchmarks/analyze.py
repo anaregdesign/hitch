@@ -19,6 +19,7 @@ EXPECTED_TARGETS = {
     *(('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)),
     *(('hitch-store', f'store-{i}:8443') for i in (1, 2, 3)),
 }
+STORE_TARGETS = sorted(target for target in EXPECTED_TARGETS if target[0] == 'hitch-store')
 WINDOW_MARKER = 'HITCH_WORKLOAD_WINDOW '
 COUNTER_SUFFIXES = ('_total', '_bucket', '_count', '_sum')
 
@@ -216,6 +217,39 @@ def check_commit_paths(window, deltas):
     return paths
 
 
+def offers_writes(window):
+    return any(offer['operation'].startswith('reservation_') for offer in window['mix_percent'])
+
+
+def summarize_intent_drain(end, cutoff, intents, health, scrape_durations):
+    # A scrape can see a follower before its local cleanup applies. Confirm
+    # zero on all replicas with two successive observations per instance.
+    confirmed, observed_until = [], []
+    for target in STORE_TARGETS:
+        stamps, values = intents[target]
+        _, health_stamps, health_values = health[target]
+        up = dict(zip(health_stamps, health_values))
+        durations = scrape_durations[target]
+        samples = [(stamp, value) for stamp, value in zip(stamps, values)
+                   if stamp > end + 0.05 and up.get(stamp) == 1
+                   and stamp + durations[stamp] < cutoff - 0.05]
+        settled, previous = None, None
+        for stamp, value in samples:
+            if value != 0 or (previous is not None and stamp - previous > 1.75):
+                settled, previous = None, None
+            if value == 0:
+                if previous is not None and settled is None:
+                    settled = previous
+                previous = stamp
+        confirmed.append(settled)
+        observed_until.append(samples[-1][0] if samples else end)
+    return {
+        'confirmed_zero_seconds': (round(max(confirmed) - end, 3)
+                                   if all(stamp is not None for stamp in confirmed) else None),
+        'observed_after_workload_seconds': round(min(observed_until) - end, 3),
+    }
+
+
 def collect(base, results):
     windows = read_windows(results / 'workloads.log')
     rtt, offset = server_offset(base)
@@ -243,6 +277,18 @@ def summarize(results, windows, data, rtt, offset):
         raise ValueError('Prometheus did not record scrape health and duration for all five targets')
     measured = [summarize_window(window, windows[i + 1] if i + 1 < len(windows) else None,
                                  offset, indexed, health, durations) for i, window in enumerate(windows)]
+    intents = {target_of(labels): (stamps, values) for labels, stamps, values in indexed
+               if labels['__name__'] == 'hitch_store_unresolved_intents'}
+    if not all(target in intents for target in STORE_TARGETS):
+        raise ValueError('Prometheus did not record the unresolved intent gauge on every Store')
+    next_write = math.inf
+    for result in reversed(measured):
+        window = result['workload']
+        if offers_writes(window):
+            if any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
+                end = window['ended_unix_ms'] / 1000 + offset
+                result['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations)
+            next_write = window['started_unix_ms'] / 1000 + offset
     write_json(results / 'windows.json', measured)
     print(f'Verified {len(measured)} workload windows with five live Prometheus targets.')
 

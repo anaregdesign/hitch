@@ -37,6 +37,7 @@ type workloadProfile struct {
 	batch    int
 	readKind byte
 	skew     bool
+	fanout   bool
 	mix      []workloadShare
 }
 
@@ -63,12 +64,14 @@ func workloadProfiles() []workloadProfile {
 		{name: "batch-8", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32", workers: 8, batch: 32, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32-projection", workers: 8, batch: 32, readKind: 's', mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "batch-32-fanout", workers: 8, batch: 32, readKind: 'd', fanout: true, mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "index-list", workers: 8, mix: []workloadShare{{workloadList, 100}}},
 		{name: "index-hydrate", workers: 8, mix: []workloadShare{{workloadHydrate, 100}}},
 		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
 		{name: "reservation-2pc", workers: 8, mix: []workloadShare{{workloadReserve2PC, 100}}},
 		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
+		{name: "write-heavy-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 30}, {workloadBatch, 10}, {workloadReserve, 25}, {workloadReserve2PC, 35}}},
 	}
 }
 
@@ -88,16 +91,18 @@ func TestComposeWorkloads(t *testing.T) {
 		repeats = value
 	}
 	profiles := workloadProfiles()
-	if raw := os.Getenv("HITCH_WORKLOAD_PROFILES"); raw != "" {
-		selected := make(map[string]bool)
-		for name := range strings.SplitSeq(raw, ",") {
+	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
+	if sequence != "" {
+		var selected []workloadProfile
+		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
-			if !slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.name == name }) {
+			index := slices.IndexFunc(profiles, func(profile workloadProfile) bool { return profile.name == name })
+			if index < 0 {
 				t.Fatalf("unknown workload profile %q", name)
 			}
-			selected[name] = true
+			selected = append(selected, profiles[index])
 		}
-		profiles = slices.DeleteFunc(profiles, func(profile workloadProfile) bool { return !selected[profile.name] })
+		profiles = selected
 	}
 	var nonce [8]byte
 	cryptorand.Read(nonce[:])
@@ -122,11 +127,11 @@ func TestComposeWorkloads(t *testing.T) {
 		"repetitions": repeats, "reservation_limit_per_worker": workloadReservationLimit, "operation_timeout_ms": 6000,
 	})
 	window := 0
-	// Rotate the profile order on alternating repetitions to reduce sequence bias.
+	// Alternate the default order. An explicit sequence can exercise carryover.
 	for repeat := range repeats {
 		for offset := range profiles {
 			index := offset
-			if repeat%2 != 0 {
+			if sequence == "" && repeat%2 != 0 {
 				index = len(profiles) - 1 - offset
 			}
 			profile := profiles[index]
@@ -261,11 +266,15 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 			}
 		}
 	case workloadBatch:
-		// Preserve a chosen hot starting key and keep the batch in one tenant.
+		// Fanout alternates tenants on opposite sides of the fixture split.
 		start := document % (workloadTenantDocs - profile.batch + 1)
 		keys := make([][]byte, profile.batch)
 		for i := range keys {
-			keys[i] = workloadDocumentKey(tenant, profile.readKind, start+i)
+			keyTenant := tenant
+			if profile.fanout {
+				keyTenant ^= i % 2
+			}
+			keys[i] = workloadDocumentKey(keyTenant, profile.readKind, start+i)
 		}
 		width := workloadDocumentLen
 		if profile.readKind == 's' {
@@ -419,6 +428,7 @@ type workloadTiming struct {
 	Workers            int             `json:"workers"`
 	BatchSize          int             `json:"batch_size,omitempty"`
 	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
+	BatchFanout        bool            `json:"batch_fanout,omitempty"`
 	Skewed             bool            `json:"skewed"`
 	Mix                []workloadShare `json:"mix_percent"`
 	DurationMS         int64           `json:"requested_duration_ms"`
@@ -506,7 +516,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 	started := time.Now()
 	offeredUntil := started.Add(duration)
 	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
-		Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		BatchFanout: profile.fanout, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
 		StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen

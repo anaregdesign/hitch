@@ -43,6 +43,14 @@ fi
 {
     git rev-parse HEAD
     git status --short
+    python3 - benchmarks/run.sh benchmarks/analyze.py sdk/integration/workloads_test.go <<'PY'
+import hashlib
+from pathlib import Path
+from sys import argv
+
+for name in argv[1:]:
+    print(hashlib.sha256(Path(name).read_bytes()).hexdigest(), name)
+PY
     uname -s -m
     if command -v sw_vers >/dev/null; then
         sw_vers
