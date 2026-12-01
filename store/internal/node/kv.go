@@ -19,14 +19,14 @@ func (n *Node) routeTarget(target *cluster.ShardTarget) (*shard, error) {
 	if !bytes.Equal(target.ClusterIncarnation, n.cfg.Incarnation) {
 		return nil, rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
 	}
-	current := n.groups[target.ShardId]
+	current := n.Group(target.ShardId)
 	if current == nil {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
 	}
-	if !proto.Equal(target, current.route.Target) {
+	if !proto.Equal(target, current.data.Target()) {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
 	}
-	if current.group.Leader() != n.cfg.StoreID {
+	if current.group.Leader() != current.replicaID {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
 	return current, nil

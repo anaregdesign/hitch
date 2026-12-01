@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/anaregdesign/tarp"
@@ -31,6 +32,7 @@ type diskState struct {
 	ConfState   []byte
 	Snapshot    []byte
 	SnapshotSum []byte
+	EverMember  bool
 }
 
 // Only the group loop reads or changes the journal after recovery.
@@ -98,7 +100,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := j.write(&tarp.WriteBatch{}, diskState{ID: cfg.ID, ConfState: conf}); err != nil {
+		if err := j.write(&tarp.WriteBatch{}, diskState{ID: cfg.ID, ConfState: conf, EverMember: len(cfg.Peers) != 0}); err != nil {
 			return nil, nil, nil, err
 		}
 		return j, storage, nil, nil
@@ -121,6 +123,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	if err := proto.Unmarshal(j.state.ConfState, storage.conf); err != nil {
 		return nil, nil, nil, fmt.Errorf("decode Raft membership: %w", err)
 	}
+	j.state.EverMember = j.state.EverMember || containsPeer(storage.conf, cfg.ID)
 	if err := storage.SetHardState(hard); err != nil {
 		return nil, nil, nil, err
 	}
@@ -206,6 +209,7 @@ func (j *journal) saveReady(ready raft.Ready) error {
 		// Installing an incoming snapshot replaces the previous log suffix.
 		deleteEntries(batch, base+1, next.Last)
 		next.Last = ready.Snapshot.GetMetadata().GetIndex()
+		next.EverMember = next.EverMember || containsPeer(ready.Snapshot.GetMetadata().GetConfState(), next.ID)
 	}
 	if len(ready.Entries) > 0 {
 		first := ready.Entries[0].GetIndex()
@@ -245,8 +249,14 @@ func (j *journal) saveApplied(index uint64, conf *raftpb.ConfState) error {
 			return err
 		}
 		next.ConfState = data
+		next.EverMember = next.EverMember || containsPeer(conf, next.ID)
 	}
 	return j.write(&tarp.WriteBatch{}, next)
+}
+
+func containsPeer(conf *raftpb.ConfState, id uint64) bool {
+	return slices.Contains(conf.GetVoters(), id) || slices.Contains(conf.GetVotersOutgoing(), id) ||
+		slices.Contains(conf.GetLearners(), id) || slices.Contains(conf.GetLearnersNext(), id)
 }
 
 func (j *journal) compact(snapshot *raftpb.Snapshot) error {

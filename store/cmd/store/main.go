@@ -35,7 +35,7 @@ func run(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	instance, err := node.Open(cfg, credentials)
+	instance, err := node.OpenContext(ctx, cfg, credentials)
 	if err != nil {
 		return err
 	}

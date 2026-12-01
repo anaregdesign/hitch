@@ -92,14 +92,17 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		if hasIncarnation || hasSplits {
 			return Config{}, errors.New("HITCH_CLUSTER_INCARNATION and HITCH_STORE_SPLITS require HITCH_STORE_BOOTSTRAP=true")
 		}
+		if _, seed := cfg.Seeds[cfg.StoreID]; seed {
+			return Config{}, errors.New("a catalog voter must use HITCH_STORE_BOOTSTRAP=true")
+		}
 		return cfg, nil
 	}
 	if _, ok := cfg.Seeds[cfg.StoreID]; !ok {
 		return Config{}, errors.New("HITCH_STORE_SEEDS must include the local Store when bootstrapping")
 	}
 	cfg.Incarnation, err = hex.DecodeString(incarnationText)
-	if err != nil || len(cfg.Incarnation) != incarnationSize {
-		return Config{}, errors.New("HITCH_CLUSTER_INCARNATION must be a 16-byte value in hexadecimal")
+	if err != nil || len(cfg.Incarnation) != incarnationSize || bytes.Equal(cfg.Incarnation, make([]byte, incarnationSize)) {
+		return Config{}, errors.New("HITCH_CLUSTER_INCARNATION must be a nonzero 16-byte value in hexadecimal")
 	}
 	if cfg.InitialSplits, err = parseSplits(splitsText); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SPLITS: %w", err)
@@ -149,7 +152,7 @@ func parseSeeds(value string) (map[uint64]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		origin, err := parseOrigin(address)
+		origin, err := CanonicalOrigin(address)
 		if err != nil {
 			return nil, err
 		}
@@ -165,7 +168,7 @@ func parseSeeds(value string) (map[uint64]string, error) {
 	return seeds, nil
 }
 
-func parseOrigin(address string) (string, error) {
+func CanonicalOrigin(address string) (string, error) {
 	origin, err := url.Parse(address)
 	if err != nil || origin.Scheme != "https" || origin.Hostname() == "" || origin.User != nil ||
 		origin.RawPath != "" || (origin.Path != "" && origin.Path != "/") || origin.ForceQuery ||

@@ -1,0 +1,273 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
+	"github.com/anaregdesign/hitch/store/internal/identity"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestOnlineTopology(t *testing.T) {
+	env := os.Getenv("HITCH_COMPOSE_TOPOLOGY_ENV")
+	if env == "" {
+		t.Skip("set HITCH_COMPOSE_TOPOLOGY_ENV to the Store topology fixture")
+	}
+	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
+	var admins []endpoint
+	for id := uint64(1); id <= 4; id++ {
+		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		if id < 4 {
+			admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
+		}
+	}
+	key := []byte{0xa0}
+	physical := []byte{0, 0, 0, 1, key[0]}
+	parent := f.lookup(physical, 0)
+	original := f.onePhase(parent, 1, key, []byte("split boundary"), nil)
+	written, err := f.storeApply(parent, original)
+	if err != nil || written.GetResponse().GetApplied() == nil {
+		t.Fatalf("write at split key = %v, %v", written, err)
+	}
+	public := topologyGateway(t, env)
+	waitForPublicValue(t, public, key)
+	stopTraffic := watchPublicValue(t, public, key)
+	defer stopTraffic()
+	f.compose("stop", "store-3")
+	t.Cleanup(func() { f.compose("start", "store-3") })
+	parent = f.lookup(physical, 3)
+	id := operationID(t, parent.Target.ClusterIncarnation)
+	request := &cluster.SubmitTopologyChangeRequest{
+		Id: id, Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
+			Target: parent.Target, PhysicalSplitKey: physical,
+		}},
+	}
+	submitChange(t, admins, request)
+	awaitChange(t, admins, id)
+	child := f.lookup(physical, 3)
+	if child.Target.ShardId == parent.Target.ShardId || !bytes.Equal(child.Range.Start, physical) {
+		t.Fatalf("published child = %v", child)
+	}
+	legacy := proto.CloneOf(original)
+	legacy.Transaction.StartTs = f.allocate()
+	legacy.ProposedCommitTs = f.allocate()
+	if answer, err := f.storeApply(parent, legacy); err == nil {
+		t.Fatalf("previous parent accepted a write at the child boundary: %v", answer)
+	}
+	cutLeader := leaderStore(child)
+	f.compose("kill", fmt.Sprintf("store-%d", cutLeader))
+	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", cutLeader)) })
+	f.compose("start", "store-3")
+	child = f.lookup(physical, cutLeader)
+	f.checkValue(child, 1, key, "split boundary")
+	if status := f.status(child, original.Transaction); status.GetCommitted() == nil {
+		t.Fatalf("primary decision did not follow split key: %v", status)
+	}
+	f.compose("start", fmt.Sprintf("store-%d", cutLeader))
+	f.compose("up", "-d", "--no-build", "store-4")
+	registerID := operationID(t, child.Target.ClusterIncarnation)
+	register := &cluster.SubmitTopologyChangeRequest{
+		Id: registerID, Change: &cluster.SubmitTopologyChangeRequest_RegisterStore{RegisterStore: &cluster.StoreEndpoint{StoreId: 4, Origin: "https://store-4:8443"}},
+	}
+	submitChange(t, admins, register)
+	awaitChange(t, admins, registerID)
+	moveID := operationID(t, child.Target.ClusterIncarnation)
+	move := &cluster.SubmitTopologyChangeRequest{
+		Id: moveID, Change: &cluster.SubmitTopologyChangeRequest_MoveReplica{MoveReplica: &cluster.MoveReplica{
+			Target: child.Target, SourceReplicaId: child.LeaderReplicaId, DestinationStoreId: 4,
+		}},
+	}
+	submitChange(t, admins, move)
+	awaitChange(t, admins, moveID)
+	submitChange(t, admins, move)
+	awaitChange(t, admins, moveID)
+	final := lookupPublished(t, f, physical)
+	if len(final.Replicas) != 3 || final.Target.MembershipVersion != child.Target.MembershipVersion+3 {
+		t.Fatalf("unexpected final replica configuration: %v", final)
+	}
+	var destination uint64
+	for _, replica := range final.Replicas {
+		if replica.ReplicaId == child.LeaderReplicaId || replica.Learner {
+			t.Fatalf("retired voter or learner still present: %v", final)
+		}
+		if replica.Store.StoreId == 4 {
+			destination = replica.ReplicaId
+		}
+	}
+	if destination == 0 {
+		t.Fatalf("fourth Store not in final config: %v", final)
+	}
+	final.LeaderReplicaId = destination
+	f.checkValue(final, 1, key, "split boundary")
+	waitForPublicValue(t, public, key)
+
+	catalogLeader := uint64(0)
+	for i, peer := range admins {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		_, err := peer.admin.GetTopologyChange(ctx, connect.NewRequest(&cluster.GetTopologyChangeRequest{Id: moveID}))
+		cancel()
+		if err == nil {
+			catalogLeader = uint64(i + 1)
+			break
+		}
+	}
+	if catalogLeader == 0 {
+		t.Fatal("could not identify the catalog leader")
+	}
+	f.compose("kill", fmt.Sprintf("store-%d", catalogLeader))
+	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", catalogLeader)) })
+	awaitChange(t, admins, moveID)
+	submitChange(t, admins, move)
+}
+
+func operationID(t *testing.T, incarnation []byte) *cluster.TopologyChangeId {
+	t.Helper()
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		t.Fatal(err)
+	}
+	return &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: id}
+}
+
+func submitChange(t *testing.T, peers []endpoint, request *cluster.SubmitTopologyChangeRequest) {
+	t.Helper()
+	timeout, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var last error
+	for timeout.Err() == nil {
+		for _, peer := range peers {
+			ctx, stop := context.WithTimeout(timeout, 1200*time.Millisecond)
+			response, err := peer.admin.SubmitTopologyChange(ctx, connect.NewRequest(request))
+			stop()
+			if err == nil && proto.Equal(response.Msg.Operation.Id, request.Id) {
+				return
+			}
+			if connect.CodeOf(err) != connect.CodeUnavailable {
+				last = err
+			}
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	t.Fatalf("submit topology operation: %v", last)
+}
+
+func awaitChange(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId) {
+	t.Helper()
+	timeout, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	defer cancel()
+	for timeout.Err() == nil {
+		for _, peer := range peers {
+			ctx, stop := context.WithTimeout(timeout, 1200*time.Millisecond)
+			response, err := peer.admin.GetTopologyChange(ctx, connect.NewRequest(&cluster.GetTopologyChangeRequest{Id: id}))
+			stop()
+			if err != nil {
+				continue
+			}
+			switch op := response.Msg.Operation; op.State {
+			case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED:
+				return
+			case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED:
+				t.Fatal(op.Detail)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("topology operation %x did not complete", id.RequestId)
+}
+
+func lookupPublished(t *testing.T, f *fixture, physical []byte) *cluster.ShardRoute {
+	t.Helper()
+	for id := uint64(1); id <= 3; id++ {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		response, err := f.setup[id].placement.LookupShard(ctx, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
+		cancel()
+		if err == nil {
+			return response.Msg.Route
+		}
+	}
+	t.Fatal("catalog failed all route lookups")
+	return nil
+}
+
+func leaderStore(route *cluster.ShardRoute) uint64 {
+	for _, replica := range route.Replicas {
+		if replica.ReplicaId == route.LeaderReplicaId {
+			return replica.Store.StoreId
+		}
+	}
+	return 0
+}
+
+func topologyGateway(t *testing.T, env string) kvv1connect.KVServiceClient {
+	t.Helper()
+	dir := filepath.Dir(env)
+	credentials, err := identity.Load(identity.Files{
+		CertFile: filepath.Join(dir, "client", "cert.pem"), KeyFile: filepath.Join(dir, "client", "key.pem"),
+		CAFile: filepath.Join(dir, "ca.pem"),
+	}, identity.Identity{Role: identity.ClientRole, ID: "test-client"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.TLSClientConfig = credentials.ClientTLS(identity.Identity{Role: identity.GatewayRole, ID: "gateway-1"})
+	t.Cleanup(transport.CloseIdleConnections)
+	return kvv1connect.NewKVServiceClient(&http.Client{Transport: transport}, "https://localhost:18451")
+}
+
+func waitForPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	var last error
+	for ctx.Err() == nil {
+		reply, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+		if err == nil && string(reply.Msg.GetRecord().GetValue()) == "split boundary" {
+			return
+		}
+		last = err
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("Gateway did not return split-boundary value: %v", last)
+}
+
+func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []byte) func() {
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				done <- nil
+				return
+			case <-ticker.C:
+			}
+			request, stop := context.WithTimeout(ctx, time.Second)
+			reply, err := public.Get(request, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+			stop()
+			if err == nil && string(reply.Msg.GetRecord().GetValue()) != "split boundary" {
+				done <- fmt.Errorf("successful Gateway read lost the acknowledged value: %v", reply.Msg)
+				return
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}

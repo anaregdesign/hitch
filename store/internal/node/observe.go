@@ -1,0 +1,43 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+)
+
+func (n *Node) refreshObservedRoutes(ctx context.Context) {
+	for _, local := range n.LocalGroups() {
+		if local.data == nil {
+			continue
+		}
+		current := local.Route()
+		position := current.Range.Start
+		if position == nil {
+			position = []byte{0, 0, 0, 1}
+		}
+		observed := n.catalogRoute(ctx, position)
+		if observed == nil || observed.Target.ShardId != current.Target.ShardId {
+			continue
+		}
+		_ = n.ObserveRoute(observed)
+	}
+}
+
+func (n *Node) catalogRoute(ctx context.Context, position []byte) *cluster.ShardRoute {
+	if local := n.Group(catalogID); local != nil && local.group.IsLeader() {
+		return n.clock.Lookup(position)
+	}
+	for _, peer := range n.CatalogPeers() {
+		hop, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		response, err := peer.catalog.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: position}))
+		cancel()
+		if err == nil && bytes.Equal(response.Msg.GetRoute().GetTarget().GetClusterIncarnation(), n.cfg.Incarnation) {
+			return response.Msg.Route
+		}
+	}
+	return nil
+}

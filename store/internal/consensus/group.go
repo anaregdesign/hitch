@@ -26,6 +26,7 @@ const (
 	MaxCommandBytes = 7 << 20
 	proposalVersion = 1
 	maxLogBytes     = 64 << 20
+	maxReadBarriers = 1024
 )
 
 var (
@@ -34,6 +35,8 @@ var (
 	ErrOutcomeUnknown = errors.New("Raft proposal outcome is unknown")
 	ErrSnapshotStale  = errors.New("Raft snapshot was superseded or rejected")
 	ErrCommandSize    = errors.New("Raft command exceeds the maximum size")
+	ErrPeerNotMember  = errors.New("Raft peer is outside the applied membership")
+	ErrReadBusy       = errors.New("too many pending Raft read barriers")
 )
 
 // Config binds a Raft replica to its durable application state. Apply receives
@@ -79,6 +82,7 @@ type Group struct {
 
 	// Accessed only by the group loop after Open.
 	pending    map[proposalID]pendingProposal
+	reads      map[proposalID]pendingRead
 	recovered  uint64
 	snapshotAt uint64
 	logBytes   uint64
@@ -95,6 +99,12 @@ type pendingProposal struct {
 type proposalResult struct {
 	value []byte
 	err   error
+}
+
+type pendingRead struct {
+	context context.Context
+	reply   chan<- error
+	index   uint64
 }
 
 type transportReport struct {
@@ -152,6 +162,7 @@ func Open(cfg Config) (_ *Group, err error) {
 		stop:     make(chan struct{}), done: make(chan struct{}),
 		reports:    make(map[uint64]transportReport),
 		pending:    make(map[proposalID]pendingProposal),
+		reads:      make(map[proposalID]pendingRead),
 		snapshotAt: snapshot.GetMetadata().GetIndex(),
 	}
 	if cfg.RecoverApplied != nil {
@@ -187,7 +198,7 @@ func Open(cfg Config) (_ *Group, err error) {
 		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
 		MaxSizePerMsg: MaxCommandBytes + 4096, MaxCommittedSizePerReady: 32 << 20,
 		MaxUncommittedEntriesSize: 32 << 20, MaxInflightMsgs: 16, MaxInflightBytes: 32 << 20,
-		CheckQuorum: true, PreVote: true, DisableProposalForwarding: true,
+		CheckQuorum: true, PreVote: true, DisableProposalForwarding: true, ReadOnlyOption: raft.ReadOnlySafe,
 		Logger: &raft.DefaultLogger{Logger: log.New(io.Discard, "", 0)},
 	})
 	if err != nil {
@@ -222,6 +233,55 @@ func (g *Group) Propose(ctx context.Context, value []byte) ([]byte, error) {
 	}
 	id, data := encodeProposal(value)
 	return g.propose(ctx, id, func() error { return g.raw.Propose(data) })
+}
+
+// ReadBarrier waits for Raft's quorum-confirmed read index to be applied
+// durably on this replica. A follower forwards the request to its known leader.
+func (g *Group) ReadBarrier(ctx context.Context) error {
+	var id proposalID
+	rand.Read(id[:])
+	reply := make(chan error, 1)
+	if err := g.enqueue(ctx, func() {
+		if err := ctx.Err(); err != nil {
+			reply <- err
+			return
+		}
+		if g.Leader() == 0 {
+			reply <- ErrNotLeader
+			return
+		}
+		if len(g.reads) >= maxReadBarriers {
+			reply <- ErrReadBusy
+			return
+		}
+		g.reads[id] = pendingRead{context: ctx, reply: reply}
+		g.raw.ReadIndex(id[:])
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-g.done:
+		return errors.Join(ErrClosed, g.Err())
+	}
+}
+
+// ForceSnapshot checkpoints the current durable apply point and its Raft
+// membership. Retrying at the same index keeps the existing snapshot.
+func (g *Group) ForceSnapshot(ctx context.Context) error {
+	return g.call(ctx, func() error {
+		if g.cfg.Snapshot == nil || g.Applied() == 0 {
+			return errors.New("Raft group has no checkpointable application state")
+		}
+		if err := g.checkpoint(true); err != nil {
+			g.fail(err)
+			return err
+		}
+		return nil
+	})
 }
 
 // Change proposes a learner, promotion or removal through Raft's configuration
@@ -293,6 +353,17 @@ func decodeProposal(data []byte) (proposalID, []byte, error) {
 }
 
 func (g *Group) Step(ctx context.Context, message *raftpb.Message) error {
+	return g.step(ctx, message, nil)
+}
+
+// StepVerified admits authenticated peer traffic only under the membership
+// checked on the RawNode thread. Bootstrap permits an assigned inbound learner
+// to consume its first catch-up traffic before it appears in the config.
+func (g *Group) StepVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
+	return g.step(ctx, message, g.peerCheck(bootstrap))
+}
+
+func (g *Group) step(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
 	if message == nil || message.GetTo() != g.cfg.ID || message.GetFrom() == 0 {
 		return errors.New("invalid Raft peer message identity")
 	}
@@ -300,17 +371,74 @@ func (g *Group) Step(ctx context.Context, message *raftpb.Message) error {
 		return errors.New("Raft snapshots require Install")
 	}
 	owned := proto.CloneOf(message)
-	return g.call(ctx, func() error { return g.raw.Step(owned) })
+	return g.call(ctx, func() error {
+		if admit != nil {
+			if err := admit(owned); err != nil {
+				return err
+			}
+		}
+		if !g.journal.state.EverMember && g.probeBeforeSnapshot(owned) {
+			return nil
+		}
+		return g.raw.Step(owned)
+	})
+}
+
+func (g *Group) probeBeforeSnapshot(message *raftpb.Message) bool {
+	var response raftpb.Message
+	switch message.GetType() {
+	case raftpb.MsgApp:
+		// An empty log cannot replay an old membership change without the
+		// original voters. A negative response backs the leader up to its
+		// compacted snapshot. At index zero, wait for the next heartbeat.
+		if message.GetIndex() == 0 {
+			return true
+		}
+		response.Type = raftpb.MsgAppResp.Enum()
+		response.Index = proto.Uint64(message.GetIndex())
+		response.Reject = proto.Bool(true)
+	case raftpb.MsgHeartbeat:
+		// Allow another replication probe without acknowledging log progress
+		// or participating in an outstanding ReadIndex quorum.
+		response.Type = raftpb.MsgHeartbeatResp.Enum()
+	default:
+		return false
+	}
+	if g.cfg.Send != nil && message.GetTerm() != 0 {
+		response.To = proto.Uint64(message.GetFrom())
+		response.From = proto.Uint64(g.cfg.ID)
+		response.Term = proto.Uint64(message.GetTerm())
+		g.cfg.Send([]*raftpb.Message{&response})
+	}
+	return true
 }
 
 func (g *Group) Install(ctx context.Context, message *raftpb.Message) error {
+	return g.install(ctx, message, nil)
+}
+
+// InstallVerified checks current membership again before accepting a staged
+// snapshot, including when the sender's retry would otherwise be idempotent.
+func (g *Group) InstallVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
+	return g.install(ctx, message, g.peerCheck(bootstrap))
+}
+
+func (g *Group) install(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
 	if message == nil || message.GetType() != raftpb.MsgSnap || message.GetTo() != g.cfg.ID ||
 		message.GetFrom() == 0 || raft.IsEmptySnap(message.GetSnapshot()) {
 		return errors.New("invalid Raft snapshot message")
 	}
 	owned := proto.CloneOf(message)
 	return g.call(ctx, func() error {
+		if admit != nil {
+			if err := admit(owned); err != nil {
+				return err
+			}
+		}
 		snapshot := owned.GetSnapshot()
+		if !g.journal.state.EverMember && !containsPeer(snapshot.GetMetadata().GetConfState(), g.cfg.ID) {
+			return ErrSnapshotStale
+		}
 		index := snapshot.GetMetadata().GetIndex()
 		if index <= g.Applied() {
 			sum := sha256.Sum256(snapshot.GetData())
@@ -336,6 +464,37 @@ func (g *Group) Install(ctx context.Context, message *raftpb.Message) error {
 		}
 		return nil
 	})
+}
+
+func (g *Group) CheckPeer(ctx context.Context, source uint64, kind raftpb.MessageType, bootstrap bool) error {
+	return g.call(ctx, func() error { return g.verifyPeer(source, kind, bootstrap) })
+}
+
+func (g *Group) peerCheck(bootstrap bool) func(*raftpb.Message) error {
+	return func(message *raftpb.Message) error {
+		return g.verifyPeer(message.GetFrom(), message.GetType(), bootstrap)
+	}
+}
+
+func (g *Group) verifyPeer(source uint64, kind raftpb.MessageType, bootstrap bool) error {
+	membership := g.raw.Status().Config
+	assigned := func(replica uint64) bool {
+		_, voter := membership.Voters[0][replica]
+		_, outgoing := membership.Voters[1][replica]
+		_, learner := membership.Learners[replica]
+		_, nextLearner := membership.LearnersNext[replica]
+		return voter || outgoing || learner || nextLearner
+	}
+	if assigned(source) && assigned(g.cfg.ID) {
+		return nil
+	}
+	// An assigned learner responds to probes until it installs its first
+	// snapshot. A former member never becomes a pristine learner again.
+	if bootstrap && !g.journal.state.EverMember &&
+		(kind == raftpb.MsgApp || kind == raftpb.MsgHeartbeat || kind == raftpb.MsgSnap) {
+		return nil
+	}
+	return ErrPeerNotMember
 }
 
 func (g *Group) Campaign(ctx context.Context) error {
@@ -467,6 +626,7 @@ func (g *Group) run() {
 		case <-ticker.C:
 			g.raw.Tick()
 			g.clearPending()
+			g.finishReads()
 		case <-g.notify:
 			g.processReports()
 		case f := <-g.requests:
@@ -486,6 +646,30 @@ func (g *Group) clearPending() {
 			delete(g.pending, id)
 		} else if proposal.context.Err() != nil {
 			delete(g.pending, id)
+		}
+	}
+}
+
+func (g *Group) acceptReadStates(states []raft.ReadState) {
+	for _, state := range states {
+		if len(state.RequestCtx) != len(proposalID{}) || state.Index == 0 {
+			continue
+		}
+		id := proposalID(state.RequestCtx)
+		if waiter, ok := g.reads[id]; ok && waiter.index == 0 {
+			waiter.index = state.Index
+			g.reads[id] = waiter
+		}
+	}
+}
+
+func (g *Group) finishReads() {
+	for id, waiter := range g.reads {
+		if waiter.context.Err() != nil {
+			delete(g.reads, id)
+		} else if waiter.index != 0 && waiter.index <= g.Applied() {
+			waiter.reply <- nil
+			delete(g.reads, id)
 		}
 	}
 }
@@ -532,9 +716,11 @@ func (g *Group) processReady() error {
 				return err
 			}
 		}
+		g.acceptReadStates(ready.ReadStates)
+		g.finishReads()
 		g.raw.Advance(ready)
 		g.clearPending()
-		if err := g.checkpoint(); err != nil {
+		if err := g.checkpoint(false); err != nil {
 			return err
 		}
 	}
@@ -615,9 +801,10 @@ func (g *Group) apply(entry *raftpb.Entry) error {
 	return nil
 }
 
-func (g *Group) checkpoint() error {
+func (g *Group) checkpoint(force bool) error {
 	index := g.Applied()
-	if g.cfg.Snapshot == nil || (index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
+	if g.cfg.Snapshot == nil || index <= g.snapshotAt ||
+		(!force && index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
 		return nil
 	}
 	data, err := g.cfg.Snapshot(index)

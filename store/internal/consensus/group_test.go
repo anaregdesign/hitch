@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/proto"
 )
 
 type testApp struct {
@@ -95,6 +97,7 @@ type testNetwork struct {
 	mu        sync.RWMutex
 	nodes     map[uint64]*testReplica
 	blocked   map[uint64]bool
+	holdLog   map[uint64]bool
 	delivered map[uint64]*raftpb.Message
 	messages  chan *raftpb.Message
 }
@@ -113,6 +116,9 @@ func (n *testNetwork) deliver(ctx context.Context, message *raftpb.Message) {
 	from := n.nodes[message.GetFrom()]
 	to := n.nodes[message.GetTo()]
 	drop := n.blocked[message.GetFrom()] || n.blocked[message.GetTo()]
+	if kind := message.GetType(); kind == raftpb.MsgApp || kind == raftpb.MsgSnap {
+		drop = drop || n.holdLog[message.GetTo()]
+	}
 	n.mu.RUnlock()
 	if from == nil || to == nil {
 		return
@@ -155,6 +161,15 @@ func (n *testNetwork) isolate(id uint64, blocked bool) {
 	n.blocked[id] = blocked
 }
 
+func (n *testNetwork) holdReplication(id uint64, blocked bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.holdLog == nil {
+		n.holdLog = make(map[uint64]bool)
+	}
+	n.holdLog[id] = blocked
+}
+
 func (n *testNetwork) leader(exclude uint64) uint64 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
@@ -176,6 +191,149 @@ func waitForTest(t *testing.T, session context.Context, description string, cond
 			t.Fatalf("waiting for %s: %v", description, session.Err())
 		case <-ticker.C:
 		}
+	}
+}
+
+func TestAuthenticatedPeerCannotStepAfterRemoval(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	group, err := Open(Config{
+		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"),
+		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "the single voter to become leader", group.IsLeader)
+	change := func(kind raftpb.ConfChangeType) {
+		t.Helper()
+		err := group.Change(ctx, &raftpb.ConfChangeV2{Changes: []*raftpb.ConfChangeSingle{
+			{Type: kind.Enum(), NodeId: proto.Uint64(2)},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	change(raftpb.ConfChangeAddLearnerNode)
+	if err := group.CheckPeer(ctx, 2, raftpb.MsgSnap, false); err != nil {
+		t.Fatal(err)
+	}
+	change(raftpb.ConfChangeRemoveNode)
+
+	state, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := &raftpb.Message{Type: raftpb.MsgVote.Enum(), From: proto.Uint64(2), To: proto.Uint64(1), Term: proto.Uint64(state.GetTerm() + 1)}
+	if err := group.StepVerified(ctx, packet, false); !errors.Is(err, ErrPeerNotMember) {
+		t.Fatalf("retired vote error = %v", err)
+	}
+	packet.Type = raftpb.MsgSnap.Enum()
+	packet.Snapshot = &raftpb.Snapshot{Metadata: &raftpb.SnapshotMetadata{
+		Index: proto.Uint64(group.Applied() + 1), Term: proto.Uint64(state.GetTerm() + 1),
+	}}
+	if err := group.InstallVerified(ctx, packet, false); !errors.Is(err, ErrPeerNotMember) {
+		t.Fatalf("staged snapshot from retired peer error = %v", err)
+	}
+	after, err := group.Status(ctx)
+	if err != nil || after.GetTerm() != state.GetTerm() || !group.IsLeader() {
+		t.Fatalf("rejected retired messages changed the group state: %v", err)
+	}
+}
+
+func TestPristineLearnerStartsFromSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	outbound := make(chan *raftpb.Message, 8)
+	replica, err := Open(Config{
+		ID: 2, Dir: filepath.Join(root, "raft"),
+		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
+		Send: func(messages []*raftpb.Message) {
+			for _, message := range messages {
+				outbound <- message
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = replica.Close() })
+	step := func(message *raftpb.Message) {
+		t.Helper()
+		message.From, message.To, message.Term = proto.Uint64(1), proto.Uint64(2), proto.Uint64(1)
+		if err := replica.StepVerified(ctx, message, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	next := func() *raftpb.Message {
+		t.Helper()
+		select {
+		case received := <-outbound:
+			return received
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	historical, err := proto.Marshal(&raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(2)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step(&raftpb.Message{Type: raftpb.MsgApp.Enum(), Commit: proto.Uint64(1),
+		Entries: []*raftpb.Entry{{Type: raftpb.EntryConfChangeV2.Enum(), Index: proto.Uint64(1), Term: proto.Uint64(1), Data: historical}},
+	})
+	step(&raftpb.Message{Type: raftpb.MsgApp.Enum(), Index: proto.Uint64(7)})
+	if response := next(); response.GetType() != raftpb.MsgAppResp || !response.GetReject() || response.GetIndex() != 7 {
+		t.Fatalf("unexpected pristine append response: %v", response)
+	}
+	step(&raftpb.Message{Type: raftpb.MsgHeartbeat.Enum(), Commit: proto.Uint64(7), Context: []byte("read index")})
+	if response := next(); response.GetType() != raftpb.MsgHeartbeatResp || len(response.GetContext()) != 0 {
+		t.Fatalf("pristine heartbeat participated in a read quorum: %v", response)
+	}
+	if replica.Applied() != 0 || app.applyCount.Load() != 0 {
+		t.Fatal("pristine learner applied history without initial membership")
+	}
+	snapshot := &raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(1), To: proto.Uint64(2), Term: proto.Uint64(1),
+		Snapshot: &raftpb.Snapshot{
+			Metadata: &raftpb.SnapshotMetadata{Index: proto.Uint64(7), Term: proto.Uint64(1),
+				ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+			},
+			Data: []byte("checkpoint"),
+		},
+	}
+	if err := replica.InstallVerified(ctx, snapshot, true); !errors.Is(err, ErrSnapshotStale) {
+		t.Fatalf("snapshot without learner: %v", err)
+	}
+	snapshot.Snapshot.Metadata.ConfState.Learners = []uint64{2}
+	if err := replica.InstallVerified(ctx, snapshot, true); err != nil {
+		t.Fatal(err)
+	}
+	_, command := encodeProposal([]byte("live append"))
+	step(&raftpb.Message{Type: raftpb.MsgApp.Enum(), Index: proto.Uint64(7), LogTerm: proto.Uint64(1), Commit: proto.Uint64(8),
+		Entries: []*raftpb.Entry{{Type: raftpb.EntryNormal.Enum(), Index: proto.Uint64(8), Term: proto.Uint64(1), Data: command}},
+	})
+	waitForTest(t, ctx, "learner to apply history after snapshot", func() bool { return replica.Applied() == 8 })
+	if got := app.value(); got != "live append" {
+		t.Fatalf("learner value = %q", got)
 	}
 }
 
@@ -268,6 +426,61 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 		})
 	}
 	lagging := firstLeader%3 + 1
+	n.holdReplication(lagging, true)
+	propose("waiting for follower apply")
+	follower := n.nodes[lagging]
+	readDone := make(chan error, 1)
+	go func() { readDone <- follower.group.ReadBarrier(session) }()
+	waitForTest(t, session, "follower read index ahead of durable apply", func() bool {
+		var awaiting bool
+		if err := follower.group.call(session, func() error {
+			for _, read := range follower.group.reads {
+				awaiting = awaiting || read.index > follower.group.Applied()
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return awaiting
+	})
+	select {
+	case err := <-readDone:
+		t.Fatalf("follower completed read barrier without applying the read index: %v", err)
+	default:
+	}
+	n.holdReplication(lagging, false)
+	if err := <-readDone; err != nil || follower.app.value() != "waiting for follower apply" {
+		t.Fatalf("follower read barrier did not wait for durable value: %v", err)
+	}
+	leader := n.nodes[firstLeader].group
+	if err := leader.Change(session, &raftpb.ConfChangeV2{Changes: []*raftpb.ConfChangeSingle{
+		{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: proto.Uint64(4)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // Force once and verify the same-index retry.
+		if err := leader.ForceSnapshot(session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := leader.call(session, func() error {
+		snapshot, err := leader.storage.Snapshot()
+		if err != nil {
+			return err
+		}
+		meta := snapshot.GetMetadata()
+		journalIndex, err := leader.journal.snapshotIndex()
+		if err != nil {
+			return err
+		}
+		if meta.GetIndex() != leader.Applied() || journalIndex != meta.GetIndex() ||
+			!slices.Contains(meta.GetConfState().GetLearners(), uint64(4)) {
+			return errors.New("forced snapshot omitted the durable configuration")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	n.isolate(lagging, true)
 	for i := 0; i < 13; i++ {
 		propose(fmt.Sprintf("value-%d", i))
@@ -295,6 +508,12 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 		return firstLeader != 0
 	})
 	n.isolate(firstLeader, true)
+	readCtx, stopRead := context.WithTimeout(session, 70*time.Millisecond)
+	readErr := n.nodes[firstLeader].group.ReadBarrier(readCtx)
+	stopRead()
+	if !errors.Is(readErr, context.DeadlineExceeded) && !errors.Is(readErr, ErrNotLeader) {
+		t.Fatalf("isolated replica completed a read barrier: %v", readErr)
+	}
 	ctx, stop := context.WithTimeout(session, 70*time.Millisecond)
 	_, err := n.nodes[firstLeader].group.Propose(ctx, []byte("minority-write"))
 	stop()

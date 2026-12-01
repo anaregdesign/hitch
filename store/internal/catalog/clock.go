@@ -9,30 +9,37 @@ import (
 	"math"
 	"sync"
 
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
-	BarrierCommand  byte = 1
-	AllocateCommand byte = 2
+	BarrierCommand   byte = 1
+	AllocateCommand  byte = 2
+	submitCommand    byte = 3
+	reconcileCommand byte = 4
 )
 
 var (
-	formatKey = []byte("hitch/catalog/format")
-	stateKey  = []byte("hitch/catalog/clock")
-	readyKey  = []byte("hitch/catalog/bootstrapped")
-	format    = []byte("hitch-catalog-v1\x00")
+	formatKey  = []byte("hitch/catalog/format")
+	stateKey   = []byte("hitch/catalog/clock")
+	outcomeKey = []byte("hitch/catalog/outcome")
+	readyKey   = []byte("hitch/catalog/bootstrapped")
+	format     = []byte("hitch-catalog-v2\x00")
 
 	ErrExhausted = errors.New("timestamp space exhausted")
 )
 
 // Clock records the applied index, timestamp and last command in one batch.
 type Clock struct {
-	mu      sync.Mutex
-	db      *tarp.DB
-	applied uint64
-	value   uint64
-	command byte
+	mu       sync.Mutex
+	db       *tarp.DB
+	applied  uint64
+	value    uint64
+	command  byte
+	outcome  []byte
+	topology *topology
 }
 
 func Open(dir string, bootstrapIdentity []byte, requireExisting bool) (*Clock, error) {
@@ -72,17 +79,34 @@ func (c *Clock) load(identity []byte, requireExisting bool) error {
 		return errors.New("unsupported catalog format or changed bootstrap identity")
 	}
 	stored, err = c.db.Get(stateKey)
-	if errors.Is(err, tarp.ErrNotFound) {
-		return nil
+	switch {
+	case err == nil:
+		index, value, command, err := decodeState(stored)
+		if err != nil {
+			return err
+		}
+		c.applied, c.value, c.command = index, value, command
+	case !errors.Is(err, tarp.ErrNotFound):
+		return err
 	}
+	stored, err = c.db.Get(outcomeKey)
+	switch {
+	case err == nil:
+		c.outcome = stored
+	case !errors.Is(err, tarp.ErrNotFound):
+		return err
+	}
+	var rows []catalogRow
+	for entry, err := range c.db.ScanRange(context.Background(), topologyPrefix, []byte{topologyPrefix[0] + 1}) {
+		if err != nil {
+			return err
+		}
+		rows = append(rows, catalogRow{entry.Key, entry.Value})
+	}
+	c.topology, err = readTopology(rows)
 	if err != nil {
 		return err
 	}
-	index, value, command, err := decodeState(stored)
-	if err != nil {
-		return err
-	}
-	c.applied, c.value, c.command = index, value, command
 	return nil
 }
 
@@ -96,26 +120,41 @@ func (c *Clock) Apply(index uint64, data []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var command byte
-	if len(data) == 1 && (data[0] == BarrierCommand || data[0] == AllocateCommand) {
+	if len(data) > 0 {
 		command = data[0]
-	} else if len(data) != 0 {
-		return nil, errors.New("unsupported catalog command")
 	}
 	if index < c.applied || (index == c.applied && command != c.command) {
 		return nil, fmt.Errorf("catalog command at index %d conflicts with applied index %d", index, c.applied)
 	}
 	if index == c.applied {
-		return result(c.value, c.command), nil
+		return bytes.Clone(c.outcome), nil
 	}
-	next := c.value
-	if command == AllocateCommand && next != math.MaxUint64 {
-		// Reserve the final value as the durable exhausted outcome.
-		next++
+	nextValue := c.value
+	nextTopology := c.topology
+	var outcome []byte
+	switch command {
+	case 0, BarrierCommand, AllocateCommand:
+		if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
+			return nil, errors.New("invalid catalog clock command")
+		}
+		if command == AllocateCommand && nextValue != math.MaxUint64 {
+			// Reserve the final value as the durable exhausted outcome.
+			nextValue++
+		}
+		outcome = result(nextValue, command)
+	case submitCommand, reconcileCommand:
+		var err error
+		nextTopology, outcome, err = c.applyTopology(command, data[1:])
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("unsupported catalog command")
 	}
-	if err := c.persist(index, next, command); err != nil {
+	if err := c.persist(index, nextValue, command, outcome, nextTopology, false); err != nil {
 		return nil, err
 	}
-	return result(next, command), nil
+	return bytes.Clone(outcome), nil
 }
 
 func result(value uint64, command byte) []byte {
@@ -138,31 +177,96 @@ func (c *Clock) Snapshot(index uint64) ([]byte, error) {
 	if index < c.applied {
 		return nil, fmt.Errorf("catalog snapshot index %d precedes state index %d", index, c.applied)
 	}
-	// A later Raft index can consist only of Raft-internal entries or no-ops.
-	return append(bytes.Clone(format), encodeState(index, c.value, c.command)...), nil
+	if index != c.applied {
+		return nil, fmt.Errorf("catalog snapshot index %d differs from state index %d", index, c.applied)
+	}
+	raw := append(bytes.Clone(format), encodeState(index, c.value, c.command)...)
+	raw = appendField(raw, c.outcome)
+	rows, err := topologyRows(c.topology, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		raw = appendField(appendField(raw, row.key), row.value)
+	}
+	return raw, nil
 }
 
 func (c *Clock) Restore(index uint64, data []byte) error {
 	if !bytes.HasPrefix(data, format) {
 		return errors.New("unsupported catalog snapshot format")
 	}
-	applied, value, command, err := decodeState(data[len(format):])
+	raw := data[len(format):]
+	if len(raw) < 17 {
+		return errors.New("incomplete catalog snapshot")
+	}
+	applied, value, command, err := decodeState(raw[:17])
 	if err != nil || applied != index {
 		return errors.New("catalog snapshot does not match its index")
+	}
+	outcome, raw, err := readField(raw[17:])
+	if err != nil {
+		return err
+	}
+	var rows []catalogRow
+	for len(raw) > 0 {
+		key, tail, err := readField(raw)
+		if err != nil {
+			return err
+		}
+		data, tail, err := readField(tail)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, catalogRow{key, data})
+		raw = tail
+	}
+	topology, err := readTopology(rows)
+	if err != nil {
+		return err
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if index < c.applied || value < c.value {
 		return errors.New("catalog snapshot would regress state")
 	}
-	return c.persist(index, value, command)
+	if c.topology != nil && (topology == nil || !bytes.Equal(topology.incarnation, c.topology.incarnation)) {
+		return errors.New("catalog snapshot belongs to another incarnation")
+	}
+	return c.persist(index, value, command, outcome, topology, true)
 }
 
-func (c *Clock) persist(index, value uint64, command byte) error {
-	if err := c.db.Put(stateKey, encodeState(index, value, command)); err != nil {
+func (c *Clock) persist(index, value uint64, command byte, outcome []byte, next *topology, replacing bool) error {
+	batch := &tarp.WriteBatch{}
+	batch.Put(stateKey, encodeState(index, value, command))
+	if len(outcome) != 0 {
+		batch.Put(outcomeKey, outcome)
+	} else if len(c.outcome) != 0 {
+		batch.Delete(outcomeKey)
+	}
+	previous := c.topology
+	if replacing {
+		for row, err := range c.db.ScanRange(context.Background(), topologyPrefix, []byte{topologyPrefix[0] + 1}) {
+			if err != nil {
+				return err
+			}
+			batch.Delete(row.Key)
+		}
+		previous = nil
+	}
+	if next != previous {
+		rows, err := topologyRows(next, previous)
+		if err != nil {
+			return err
+		}
+		if err := applyRows(c.db, rows, batch); err != nil {
+			return err
+		}
+	} else if err := c.db.Apply(batch); err != nil {
 		return err
 	}
 	c.applied, c.value, c.command = index, value, command
+	c.outcome, c.topology = bytes.Clone(outcome), next
 	return nil
 }
 
@@ -173,10 +277,53 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > AllocateCommand {
+	if len(data) != 17 || data[16] > reconcileCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
+}
+
+func appendField(raw, value []byte) []byte {
+	return append(binary.BigEndian.AppendUint32(raw, uint32(len(value))), value...)
+}
+
+func readField(raw []byte) (value, rest []byte, err error) {
+	if len(raw) < 4 {
+		return nil, nil, errors.New("truncated catalog snapshot")
+	}
+	size := int(binary.BigEndian.Uint32(raw))
+	if size > len(raw)-4 {
+		return nil, nil, errors.New("truncated catalog snapshot field")
+	}
+	return raw[4 : 4+size], raw[4+size:], nil
+}
+
+func (c *Clock) applyTopology(command byte, data []byte) (*topology, []byte, error) {
+	if c.topology == nil {
+		return nil, nil, errors.New("catalog topology is uninitialized")
+	}
+	t := c.topology.edit()
+	var response proto.Message
+	var logicErr error
+	switch command {
+	case submitCommand:
+		request := new(cluster.SubmitTopologyChangeRequest)
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, request); err != nil {
+			return nil, nil, err
+		}
+		response, logicErr = t.submit(request)
+	case reconcileCommand:
+		request := new(cluster.ReconcileStoreRequest)
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, request); err != nil {
+			return nil, nil, err
+		}
+		response, logicErr = t.reconcile(request)
+	}
+	outcome, err := topologyOutcome(response, logicErr)
+	if logicErr != nil {
+		t = c.topology
+	}
+	return t, outcome, err
 }
 
 func (c *Clock) Close() error {
