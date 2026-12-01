@@ -28,6 +28,14 @@ The initial API direction is point and batch reads, ordered range reads, and a c
 
 Scale-out must let operators add a Store to a running cluster and move replicas and leadership to it. A fixed shard map is suitable for bootstrap and early testing. The usable scale-out deployment requires online range splitting and replica movement. Metadata must let Gateways discover the current range ownership. Stores validate each request against their applied shard range and epoch. At most one shard may serve a key at any point in a split. The parent stops serving the transferred range before that range becomes active on the child.
 
+### Storage engine boundary
+
+Hitch uses Tarp through its public Go API. Tarp owns the local database files and their recovery, ordered byte-key reads, durable atomic write batches, point-in-time read snapshots, physical compaction, and local backup and restore primitives. [Tarp storage contract](https://github.com/anaregdesign/tarp#readme)
+
+Hitch owns its KV semantics and record encoding, Raft log and state-machine semantics, shard ownership and routing, and replication across Stores. Hitch coordinates shard snapshot transfer and installation, cluster backup cutoffs and restore, and the resource budget and scheduling for background key ordering. It translates local storage outcomes into Hitch recovery behavior and RPC results.
+
+File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/tarp/issues) for defects, performance bottlenecks, and missing capabilities attributable to the storage engine. Link the upstream Issue from the relevant Hitch Issue. Include the affected Tarp version and the required behavior or performance target. Add a minimal reproducer or benchmark evidence, with relevant settings, when available.
+
 ## Minimum deployments and availability
 
 | Deployment | Store instances | Gateway instances | Behavior after one instance fails |
@@ -39,11 +47,27 @@ Each shard has three voters on separate Stores by default. The quorum is two. Pl
 
 At three Stores, every Store holds a replica of every shard in the default deployment. Verify capacity and load redistribution by adding a fourth Store and moving replicas and leaders while serving traffic. Include any metadata needed for routing and topology changes in the availability design. The table gives the Store and Gateway counts. If placement metadata runs as an independent service, it has its own availability requirements.
 
+## Startup configuration
+
+Read all startup configuration from `HITCH_*` environment variables. Each command reads and validates the variables it uses before opening storage or binding listeners. Reject any command-line arguments, including flags and positional parameters.
+
+Define and apply all startup defaults in Go when the corresponding optional variable is unset. Supply deployment-specific values through the environment. Report missing required variables and invalid values as startup errors.
+
+Maintain a single configuration reference at `docs/configuration.md` covering every Hitch command. List each environment variable, the commands that use it, its purpose and accepted format, and whether it is required or has a default. Keep the reference aligned with the Go configuration.
+
 ## Transport and identity
 
 Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. A Store uses its instance credential for the shard replicas it hosts. Authenticate Store peers by binding the certificate identity to the registered Store ID and checking the corresponding shard membership.
 
-Manage issuance policy by component and rotate credentials per instance. If a private key is exposed, isolate the affected instance or revoke its credential, then rotate that credential independently. [etcd transport security](https://etcd.io/docs/v3.6/op-guide/security/)
+Manage issuance policy by component. If a private key is exposed, isolate the affected instance or revoke its credential, then rotate that credential independently. [etcd transport security](https://etcd.io/docs/v3.6/op-guide/security/)
+
+### Credential rotation
+
+Provide an administrative Connect RPC that lets an authorized mTLS operator activate replacement credentials on a specific Gateway or Store instance without restarting it. The deployment PKI provisions the certificate, private key, and trust bundle locally at paths configured at startup. Keep private key material local to the instance and outside RPC payloads and logs.
+
+Validate the replacement key pair, instance identity, intended TLS usage, and trust bundle before switching credentials atomically. If validation fails, keep the active credential set and report the failure. Apply the active set to new inbound and outbound TLS handshakes. Return the active credential generation so an operator can verify the change.
+
+Existing connections retain the authentication established at their handshake. Document how to drain or reconnect them and how to stage a CA rollover with overlapping trust. Rotate instances incrementally to preserve quorum and client access. [Flashlight credential reload design](https://github.com/anaregdesign/flashlight/pull/76) · [Kubernetes Secret volumes](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod)
 
 ## Observability and performance
 
