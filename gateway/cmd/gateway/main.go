@@ -52,14 +52,6 @@ func run(ctx context.Context) error {
 	}
 	defer router.Close()
 
-	slog.Info("Gateway discovering catalog", "gateway_id", cfg.GatewayID)
-	if err := awaitCatalog(ctx, router); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return nil
-		}
-		return err
-	}
-
 	handler := kv.New(router, cfg.GatewayID)
 	observability := metrics.New(router.RouteRefreshes)
 	handler.SetApplyObserver(observability.ObserveApply)
@@ -78,49 +70,36 @@ func run(ctx context.Context) error {
 		}
 		observability.ServeHTTP(w, r)
 	})
-	listener, err := net.Listen("tcp", cfg.ListenAddr)
-	if err != nil {
-		return err
-	}
 	server := &http.Server{
 		Handler:           mux,
 		TLSConfig:         credentials.ServerTLS(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
 	}
-	result := make(chan error, 1)
-	go func() { result <- server.ServeTLS(listener, "", "") }()
-	slog.Info("Gateway listening", "gateway_id", cfg.GatewayID, "address", listener.Addr())
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdown); err != nil {
-			return errors.Join(fmt.Errorf("graceful shutdown: %w", err), server.Close())
+	var probeListener net.Listener
+	if cfg.ReadinessAddr != "" {
+		probeListener, err = net.Listen("tcp", cfg.ReadinessAddr)
+		if err != nil {
+			return fmt.Errorf("listen for Gateway readiness: %w", err)
 		}
-		return nil
+		slog.Info("Gateway readiness listening", "gateway_id", cfg.GatewayID, "address", probeListener.Addr())
 	}
+	bindPublic := func() (net.Listener, error) {
+		listener, err := net.Listen("tcp", cfg.ListenAddr)
+		if err == nil {
+			slog.Info("Gateway listening", "gateway_id", cfg.GatewayID, "address", listener.Addr())
+		}
+		return listener, err
+	}
+	slog.Info("Gateway discovering catalog", "gateway_id", cfg.GatewayID)
+	return serveGateway(ctx, server, bindPublic, probeListener, func(ctx context.Context) error {
+		return refreshCatalog(ctx, router)
+	})
 }
 
-func awaitCatalog(ctx context.Context, router *routing.Router) error {
-	const retry = 250 * time.Millisecond
-	ticker := time.NewTicker(retry)
-	defer ticker.Stop()
-	for {
-		query, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := router.Lookup(query, []byte{0, 0, 0, 1})
-		cancel()
-		if err == nil {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
+func refreshCatalog(ctx context.Context, router *routing.Router) error {
+	_, err := router.Refresh(ctx, []byte{0, 0, 0, 1})
+	return err
 }
 
 func requireClient(next http.Handler, timeout time.Duration) http.Handler {

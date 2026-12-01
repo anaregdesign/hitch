@@ -105,7 +105,15 @@ Each shard has three voters on separate Stores by default. The quorum is two. Pl
 
 At three Stores, every Store holds a replica of every shard and of the catalog. A minority partition cannot acknowledge a write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
 
-Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure the SDK with the Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Gateways become client-ready after catalog discovery. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
+Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure the SDK with the Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
+
+Gateways become ready after authenticated catalog discovery and after their
+client listener starts accepting connections. Kubernetes uses a dedicated HTTP
+readiness listener that reports the latest bounded catalog probe. Each probe
+uses a fresh authenticated lookup to the catalog quorum. A failed probe
+removes the Gateway from the client Service until a later probe succeeds. The
+Gateway process and mTLS listener remain available during a temporary catalog
+failure. [Kubernetes readiness probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/#readiness-probe)
 
 ## Startup configuration
 

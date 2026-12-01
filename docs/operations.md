@@ -39,6 +39,25 @@ each data directory to its original incarnation and refuses mismatched data.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
 
+## Gateway readiness
+
+Set `HITCH_GATEWAY_READINESS_ADDR` for a dedicated `GET /readyz` probe.
+The listener returns `200` when the client listener has started and the
+latest authenticated catalog probe succeeded. It returns `503` during startup
+and after a failed probe. The response reports readiness only. Keep the probe
+port on the deployment network and publish the regular mTLS Gateway port to
+clients. The endpoint reads the stored readiness result, so additional
+health checks do not generate catalog traffic. Each ready-listener instance
+starts a catalog sample every two seconds with a two-second overall deadline
+and up to three seed requests. The next successful sample restores readiness.
+
+Kubernetes removes an unready Gateway from the client Service and adds it back
+when catalog access recovers. Service readiness controls endpoint selection
+for new connections. Clients can use separate Gateway origins for SDK read
+failover. Keep Store peer addresses reachable while their Raft groups form
+quorums.
+[Kubernetes reference](../deploy/kubernetes/README.md)
+
 ## Transaction recovery
 
 The primary Store leader waits five seconds from its first observation of a
