@@ -10,6 +10,9 @@ cleanup() {
     if [[ -n "$fixture" ]]; then
         compose --profile '*' down || true
     fi
+    if [[ -d "$dir/modules" ]]; then
+        chmod -R u+w "$dir/modules"
+    fi
     rm -rf "$dir"
 }
 trap cleanup EXIT
@@ -45,6 +48,6 @@ go list -m github.com/anaregdesign/hitch/sdk github.com/anaregdesign/hitch/pb
 
 compose up -d --no-build store-1 store-2 store-3 gateway-1
 HITCH_SMOKE_PHASE=write go run smoke.go
-compose restart
+compose restart store-1 store-2 store-3 gateway-1
 HITCH_SMOKE_PHASE=read go run smoke.go
 echo "Published images and Go modules passed an mTLS write, read and restart smoke test."
