@@ -73,19 +73,20 @@ type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
-	cfg         config.Config
-	clock       *catalog.Clock
-	credentials *identity.Credentials
-	txnRecovery recoveryState
-	ctx         context.Context
-	cancel      context.CancelFunc
-	worker      sync.WaitGroup
-	snapSlots   chan struct{}
-	operations  *Operations
-	raftMetrics raftProposalMetrics
-	tarpMetrics telemetry.Tarp
-	restoring   *backup.Verified
-	backupReady bool
+	cfg           config.Config
+	clock         *catalog.Clock
+	credentials   *identity.Credentials
+	txnRecovery   recoveryState
+	ctx           context.Context
+	cancel        context.CancelFunc
+	worker        sync.WaitGroup
+	snapSlots     chan struct{}
+	operations    *Operations
+	raftMetrics   raftProposalMetrics
+	raftTransport raftTransportMetrics
+	tarpMetrics   telemetry.Tarp
+	restoring     *backup.Verified
+	backupReady   bool
 
 	mu     sync.RWMutex
 	groups map[uint64]*shard
