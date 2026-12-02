@@ -101,5 +101,6 @@ The [benchmark report](../docs/workload-benchmark.md) records the initial
 measurements and follow-up Issues. Follow-up reports cover
 [point reads and transaction recovery](../docs/performance-cycle-1.md),
 [1PC timestamp reservation](../docs/performance-cycle-2.md),
-[ordered Scan](../docs/performance-cycle-3.md), and
-[Raft peer dispatch](../docs/performance-cycle-4.md).
+[ordered Scan](../docs/performance-cycle-3.md),
+[Raft peer dispatch](../docs/performance-cycle-4.md), and
+[reads scoped to transaction locks](../docs/performance-cycle-5.md).
