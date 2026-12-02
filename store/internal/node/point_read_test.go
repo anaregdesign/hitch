@@ -65,7 +65,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		}
 	}
 	propose(command)
-	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
 	applied := group.Applied()
 	latest, err := instance.Get(auth, connect.NewRequest(get))
@@ -219,7 +219,7 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	instance := &Node{cfg: config.Config{StoreID: 1, Incarnation: incarnation}, replicas: map[uint64]*raftReplica{
 		target.ShardId: {shardState: data, raft: leader, replicaID: 1},
 	}}
-	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
 	key := []byte("absent")
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
 	if _, err := instance.Get(auth, connect.NewRequest(get)); err != nil {

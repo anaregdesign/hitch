@@ -10,29 +10,17 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
-	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 )
 
-func TestGatewayReadinessFollowsFreshCatalogWhileRPCStaysUp(t *testing.T) {
+func TestGatewayReadinessFollowsCatalogAvailabilityWhileRPCStaysUp(t *testing.T) {
 	var available atomic.Bool
-	_, catalogHandler := clusterv1connect.NewPlacementServiceHandler(&readinessCatalog{available: &available})
-	catalog := httptest.NewTLSServer(catalogHandler)
-	t.Cleanup(catalog.Close)
-	router, err := routing.New([]*cluster.StoreEndpoint{{StoreId: 1, Origin: catalog.URL}},
-		func(uint64, string) (*http.Client, error) { return catalog.Client(), nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(router.Close)
+	tlsFixture := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tlsFixture.Close)
 
 	probe := readinessListener(t)
 	probeURL := "http://" + probe.Addr().String()
 	public := &http.Server{
-		TLSConfig: catalog.TLS.Clone(),
+		TLSConfig: tlsFixture.TLS.Clone(),
 		Handler:   http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }),
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -55,7 +43,10 @@ func TestGatewayReadinessFollowsFreshCatalogWhileRPCStaysUp(t *testing.T) {
 			return listener, err
 		}
 		done <- serveGateway(ctx, public, bind, probe, func(ctx context.Context) error {
-			return checkCatalog(ctx, router)
+			if !available.Load() {
+				return errors.New("fixture catalog is unavailable")
+			}
+			return nil
 		})
 	}()
 	waitForReadiness(t, ctx, probeURL, http.StatusServiceUnavailable)
@@ -84,14 +75,11 @@ func TestGatewayReadinessFollowsFreshCatalogWhileRPCStaysUp(t *testing.T) {
 	checkProbeRequest(t, ctx, probeURL+"/readyz", http.MethodPost, http.StatusMethodNotAllowed)
 
 	available.Store(false)
-	if _, err := router.Lookup(ctx, []byte{0, 0, 0, 1}); err != nil {
-		t.Fatalf("fixture should still have a cached route during the failure: %v", err)
-	}
 	waitForReadiness(t, ctx, probeURL, http.StatusServiceUnavailable)
-	checkPublicListener(t, catalog.Client(), ctx, rpcURL)
+	checkPublicListener(t, tlsFixture.Client(), ctx, rpcURL)
 	available.Store(true)
 	waitForReadiness(t, ctx, probeURL, http.StatusOK)
-	checkPublicListener(t, catalog.Client(), ctx, rpcURL)
+	checkPublicListener(t, tlsFixture.Client(), ctx, rpcURL)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -140,24 +128,6 @@ func TestGatewayShutdownCancelsInFlightReadinessCheck(t *testing.T) {
 		connection.Close()
 		t.Fatal("readiness listener remained open after shutdown")
 	}
-}
-
-type readinessCatalog struct {
-	clusterv1connect.UnimplementedPlacementServiceHandler
-	available *atomic.Bool
-}
-
-func (c *readinessCatalog) LookupShard(context.Context, *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
-	if !c.available.Load() {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture catalog is unavailable"))
-	}
-	return connect.NewResponse(&cluster.LookupShardResponse{Route: &cluster.ShardRoute{
-		Target: &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test-incarnation")},
-		Range:  new(cluster.PhysicalKeyRange),
-		Replicas: []*cluster.ShardReplica{{
-			ReplicaId: 1, Store: &cluster.StoreEndpoint{StoreId: 1, Origin: "https://store-1:8443"},
-		}},
-	}}), nil
 }
 
 func readinessListener(t *testing.T) net.Listener {

@@ -73,19 +73,3 @@ func publicError(err error) *RPCError {
 func invalidRequest(message string) error {
 	return publicError(connect.NewError(connect.CodeInvalidArgument, errors.New(message)))
 }
-
-func applyError(err error) error {
-	result := publicError(err)
-	if result.Reason == kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
-		return result
-	}
-	if connect.IsWireError(err) {
-		switch result.Code {
-		case connect.CodeInvalidArgument, connect.CodePermissionDenied, connect.CodeUnauthenticated,
-			connect.CodeResourceExhausted, connect.CodeAborted, connect.CodeUnimplemented:
-			return result
-		}
-	}
-	result.Reason = kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT
-	return result
-}

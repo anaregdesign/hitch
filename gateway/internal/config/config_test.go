@@ -8,11 +8,13 @@ import (
 
 func TestGatewayStartupSettings(t *testing.T) {
 	vars := map[string]string{
-		"HITCH_GATEWAY_ID":    "gateway-1",
-		"HITCH_STORE_SEEDS":   "1=https://A:443/,2=https://b:18442,3=https://[::1]:18443",
-		"HITCH_TLS_CA_FILE":   "ca.pem",
-		"HITCH_TLS_CERT_FILE": "cert.pem",
-		"HITCH_TLS_KEY_FILE":  "key.pem",
+		"HITCH_GATEWAY_ID":                "gateway-1",
+		"HITCH_STORE_SEEDS":               "1=https://A:443/,2=https://b:18442,3=https://[::1]:18443",
+		"HITCH_TLS_CA_FILE":               "ca.pem",
+		"HITCH_TLS_CERT_FILE":             "cert.pem",
+		"HITCH_TLS_KEY_FILE":              "key.pem",
+		"HITCH_COORDINATOR_TLS_CERT_FILE": "coordinator-cert.pem",
+		"HITCH_COORDINATOR_TLS_KEY_FILE":  "coordinator-key.pem",
 	}
 	lookup := func(name string) (string, bool) {
 		value, ok := vars[name]
@@ -28,6 +30,14 @@ func TestGatewayStartupSettings(t *testing.T) {
 	if cfg.SeedStores[0].Origin != "https://a" || cfg.SeedStores[2].Origin != "https://[::1]:18443" {
 		t.Fatalf("noncanonical seed Store origins: %v", cfg.SeedStores)
 	}
+	if cfg.TLS.CoordinatorCertFile != "coordinator-cert.pem" || cfg.TLS.CoordinatorKeyFile != "coordinator-key.pem" {
+		t.Fatalf("unexpected coordinator credential paths: %+v", cfg.TLS)
+	}
+	delete(vars, "HITCH_COORDINATOR_TLS_CERT_FILE")
+	if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_COORDINATOR_TLS_CERT_FILE") {
+		t.Fatalf("expected missing coordinator certificate to be rejected, got %v", err)
+	}
+	vars["HITCH_COORDINATOR_TLS_CERT_FILE"] = "coordinator-cert.pem"
 	if _, err := Parse([]string{"--help"}, lookup); err == nil || !strings.Contains(err.Error(), "command-line arguments") {
 		t.Fatalf("expected argument rejection, got %v", err)
 	}

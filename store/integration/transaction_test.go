@@ -24,7 +24,7 @@ func TestPercolatorCompose(t *testing.T) {
 	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
 	var admins []endpoint
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 		admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
 	}
 	public := topologyGateway(t, env)
@@ -167,7 +167,7 @@ func (f *fixture) commitAfterSplit(ctx context.Context, public kvv1connect.KVSer
 	f.t.Helper()
 	txn := f.prepareTransaction([]byte{0x70, 'm'}, []byte{0xa1, 'm'}, "primary and secondary after split")
 	previous := f.lookup(txnPhysical(txn.ref.PrimaryKey), 0)
-	guard := f.client(leaderStore(previous), "gateway-2", identity.Identity{Role: identity.GatewayRole, ID: "gateway-2"})
+	guard := f.client(leaderStore(previous), "coordinator-2", identity.Identity{Role: identity.CoordinatorRole, ID: "gateway-2"})
 	if _, err := guard.txn.FinishPrimary(ctx, connect.NewRequest(&cluster.FinishPrimaryRequest{
 		Target: previous.Target, Transaction: txn.ref,
 		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR}},

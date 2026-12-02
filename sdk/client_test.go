@@ -1,7 +1,6 @@
 package sdk_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,14 +13,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/sdk"
+	"google.golang.org/protobuf/proto"
 )
 
 type testPKI struct {
@@ -78,56 +80,66 @@ func (p *testPKI) mint(t *testing.T, role, name string, usage x509.ExtKeyUsage) 
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-func (p *testPKI) serve(t *testing.T, role string, handler http.Handler) *httptest.Server {
+func (p *testPKI) serve(t *testing.T, role, id string, handler http.Handler) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(handler)
 	server.EnableHTTP2 = true
 	server.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.pool,
-		Certificates: []tls.Certificate{p.mint(t, role, "test", x509.ExtKeyUsageServerAuth)},
+		Certificates: []tls.Certificate{p.mint(t, role, id, x509.ExtKeyUsageServerAuth)},
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
 	return server
 }
 
-func (p *testPKI) client(t *testing.T, origins ...string) *sdk.Client {
+func (p *testPKI) credentials(t *testing.T, id string) sdk.Credentials {
 	t.Helper()
-	client, err := sdk.NewClient(sdk.Config{
-		Origins: origins, Certificate: p.mint(t, "client", "sdk-test", x509.ExtKeyUsageClientAuth),
-		RootCAs: p.pool, AttemptTimeout: time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
+	return sdk.Credentials{
+		Certificate: p.mint(t, "coordinator", id, x509.ExtKeyUsageClientAuth),
+		RootCAs:     p.pool,
 	}
-	t.Cleanup(client.CloseIdleConnections)
-	return client
 }
 
-type testService struct {
-	kvv1connect.UnimplementedKVServiceHandler
-	get      func(*kv.GetRequest) (*kv.GetResponse, error)
-	batchGet func(*kv.BatchGetRequest) (*kv.BatchGetResponse, error)
-	apply    func(*kv.ApplyRequest) (*kv.ApplyResponse, error)
+type testStore struct {
+	clusterv1connect.UnimplementedPlacementServiceHandler
+	clusterv1connect.UnimplementedStoreKVServiceHandler
+	clusterv1connect.UnimplementedTransactionServiceHandler
+	route  atomic.Pointer[cluster.ShardRoute]
+	get    func(*cluster.GetRequest) *kv.GetResponse
+	apply  func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error)
+	status func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
+	pair   func() (*cluster.AllocateOnePhaseTimestampsResponse, error)
 }
 
-func (s testService) Get(_ context.Context, req *connect.Request[kv.GetRequest]) (*connect.Response[kv.GetResponse], error) {
-	response, err := s.get(req.Msg)
-	if err != nil {
-		return nil, err
+func (s *testStore) LookupShard(context.Context, *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
+	if route := s.route.Load(); route != nil {
+		return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
 	}
-	return connect.NewResponse(response), nil
+	return nil, connect.NewError(connect.CodeUnavailable, errors.New("Catalog unavailable"))
 }
 
-func (s testService) BatchGet(_ context.Context, req *connect.Request[kv.BatchGetRequest]) (*connect.Response[kv.BatchGetResponse], error) {
-	response, err := s.batchGet(req.Msg)
-	if err != nil {
-		return nil, err
+func (s *testStore) AllocateOnePhaseTimestamps(context.Context, *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (*connect.Response[cluster.AllocateOnePhaseTimestampsResponse], error) {
+	if s.route.Load() == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("Catalog unavailable"))
 	}
-	return connect.NewResponse(response), nil
+	if s.pair != nil {
+		pair, err := s.pair()
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(pair), nil
+	}
+	return connect.NewResponse(&cluster.AllocateOnePhaseTimestampsResponse{
+		StartTimestamp: 11, CommitTimestamp: 12, ClusterIncarnation: []byte("sdk-cluster"),
+	}), nil
 }
 
-func (s testService) Apply(_ context.Context, req *connect.Request[kv.ApplyRequest]) (*connect.Response[kv.ApplyResponse], error) {
+func (s *testStore) Get(_ context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
+	return connect.NewResponse(&cluster.GetResponse{Response: s.get(req.Msg)}), nil
+}
+
+func (s *testStore) Apply(_ context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
 	response, err := s.apply(req.Msg)
 	if err != nil {
 		return nil, err
@@ -135,92 +147,167 @@ func (s testService) Apply(_ context.Context, req *connect.Request[kv.ApplyReque
 	return connect.NewResponse(response), nil
 }
 
-func (s testService) handler() http.Handler {
-	_, handler := kvv1connect.NewKVServiceHandler(s)
-	return handler
+func (s *testStore) GetPrimaryStatus(_ context.Context, req *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
+	if s.status == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("primary status unavailable"))
+	}
+	status, err := s.status(req.Msg)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&cluster.GetPrimaryStatusResponse{Status: status}), nil
 }
 
-func TestLostApplyIsOneDispatchAndReadsFailOver(t *testing.T) {
-	pki := newTestPKI(t)
-	var primaryApplies, backupApplies, backupReads atomic.Int32
-	var committed atomic.Bool
-	get := func(req *kv.GetRequest) (*kv.GetResponse, error) {
-		if req.KeyspaceId != 42 {
-			t.Errorf("wire Keyspace is %d, want 42", req.KeyspaceId)
-		}
-		response := &kv.GetResponse{}
-		if committed.Load() {
-			response.Record = &kv.Record{Key: req.Key, Value: []byte("receipt")}
-		}
-		return response, nil
+func (s *testStore) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(clusterv1connect.NewPlacementServiceHandler(s))
+	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(s))
+	mux.Handle(clusterv1connect.NewTransactionServiceHandler(s))
+	return mux
+}
+
+func testShard(seed sdk.SeedStore) *cluster.ShardRoute {
+	return &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("sdk-cluster")},
+		Range:  new(cluster.PhysicalKeyRange),
+		Replicas: []*cluster.ShardReplica{
+			{ReplicaId: 1, Store: &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin}},
+		},
+		LeaderReplicaId: 1,
 	}
-	primary := pki.serve(t, "gateway", testService{
-		get: get,
-		apply: func(req *kv.ApplyRequest) (*kv.ApplyResponse, error) {
-			primaryApplies.Add(1)
-			if req.KeyspaceId != 42 || req.Mutations[0].GetPutValue() == nil {
-				t.Errorf("unexpected Apply on wire: %v", req)
-			}
-			committed.Store(true)
-			panic(http.ErrAbortHandler) // Drop the whole response after dispatch.
-		},
-	}.handler())
-	backup := pki.serve(t, "gateway", testService{
-		get: func(req *kv.GetRequest) (*kv.GetResponse, error) {
-			backupReads.Add(1)
-			return get(req)
-		},
-		apply: func(*kv.ApplyRequest) (*kv.ApplyResponse, error) {
-			backupApplies.Add(1)
-			return nil, connect.NewError(connect.CodeInternal, errors.New("unexpected Apply replay"))
-		},
-	}.handler())
-	client := pki.client(t, primary.URL, backup.URL)
-	space, err := client.Keyspace(42)
+}
+
+func (p *testPKI) seed(t *testing.T, id uint64, handler http.Handler) sdk.SeedStore {
+	t.Helper()
+	server := p.serve(t, "store", strconv.FormatUint(id, 10), handler)
+	return sdk.SeedStore{StoreID: id, Origin: server.URL}
+}
+
+func (p *testPKI) client(t *testing.T, observe func(sdk.Event), seeds ...sdk.SeedStore) *sdk.Client {
+	t.Helper()
+	for len(seeds) < 3 {
+		seeds = append(seeds, p.seed(t, uint64(len(seeds)+1), (&testStore{}).handler()))
+	}
+	client, err := sdk.NewClient(sdk.Config{
+		SeedStores: seeds, Credentials: p.credentials(t, "sdk-test"),
+		OperationTimeout: 2 * time.Second, Observe: observe,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt := []byte("receipts/9")
-	before, err := space.Get(t.Context(), &kv.GetRequest{Key: receipt})
-	if err != nil || before.GetRecord() != nil {
-		t.Fatalf("initial read returned %v (%v)", before, err)
+	t.Cleanup(client.Close)
+	return client
+}
+
+func applyReceipt() *kv.ApplyRequest {
+	key := []byte("receipts/9")
+	return &kv.ApplyRequest{
+		Checks:    []*kv.Check{{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
+		Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte("receipt")}}},
 	}
-	apply := &kv.ApplyRequest{
-		Checks:    []*kv.Check{{Key: receipt, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
-		Mutations: []*kv.Mutation{{Key: receipt, Operation: &kv.Mutation_PutValue{PutValue: []byte("receipt")}}},
-	}
-	if _, err := space.Apply(t.Context(), apply); !errors.Is(err, sdk.ErrUnknownCommit) {
-		t.Fatalf("lost Apply response should leave an unknown outcome: %v", err)
-	}
-	if apply.KeyspaceId != 0 || primaryApplies.Load() != 1 || backupApplies.Load() != 0 {
-		t.Fatalf("Apply request mutated or replayed: id=%d primary=%d backup=%d", apply.KeyspaceId, primaryApplies.Load(), backupApplies.Load())
-	}
-	primary.Close()
-	after, err := space.Get(t.Context(), &kv.GetRequest{Key: receipt})
-	if err != nil || !bytes.Equal(after.GetRecord().GetValue(), []byte("receipt")) || backupReads.Load() != 1 {
-		t.Fatalf("did not read the committed receipt at the backup Gateway: %v (%v)", after, err)
+}
+
+func TestDirectApplyReconcilesLostResponse(t *testing.T) {
+	for _, canReadDecision := range []bool{true, false} {
+		t.Run(strconv.FormatBool(canReadDecision), func(t *testing.T) {
+			pki := newTestPKI(t)
+			var applied atomic.Pointer[cluster.TxnRef]
+			var dispatches, reconciliations atomic.Int32
+			result := &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: &kv.Applied{Revision: []byte("revision")}}}
+			store := &testStore{
+				get: func(req *cluster.GetRequest) *kv.GetResponse {
+					if req.GetRequest().GetKeyspaceId() != 42 {
+						t.Errorf("Get did not bind Keyspace 42: %v", req)
+					}
+					return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("receipt")}}
+				},
+				apply: func(req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+					dispatches.Add(1)
+					if txn := req.GetTransaction(); txn.GetCoordinatorId() != "sdk-test" ||
+						txn.GetKeyspaceId() != 42 || req.GetRequest().GetKeyspaceId() != 42 ||
+						txn.GetStartTs() != 11 || req.GetProposedCommitTs() != 12 {
+						t.Errorf("unexpected direct Apply: %v", req)
+					}
+					applied.Store(req.GetTransaction())
+					panic(http.ErrAbortHandler) // Drop the whole reply after dispatch.
+				},
+				status: func(req *cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+					reconciliations.Add(1)
+					if !proto.Equal(req.GetTransaction(), applied.Load()) {
+						t.Errorf("outcome lookup changed transaction: %v", req)
+					}
+					if !canReadDecision {
+						return nil, connect.NewError(connect.CodeUnavailable, errors.New("primary temporarily unavailable"))
+					}
+					return &cluster.PrimaryStatus{OnePhaseResult: result}, nil
+				},
+			}
+			seed := pki.seed(t, 1, store.handler())
+			store.route.Store(testShard(seed))
+			var observedApply []sdk.Event
+			client := pki.client(t, func(event sdk.Event) {
+				if event.Kind == sdk.EventApply {
+					observedApply = append(observedApply, event)
+				}
+			}, seed)
+			space, err := client.Keyspace(42)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := applyReceipt()
+			output, err := space.Apply(t.Context(), input)
+			if canReadDecision {
+				if err != nil || !proto.Equal(output, result) {
+					t.Fatalf("reconciled Apply = %v, %v", output, err)
+				}
+			} else if !errors.Is(err, sdk.ErrUnknownCommit) {
+				t.Fatalf("unresolved Apply error = %v", err)
+			}
+			if input.KeyspaceId != 0 || dispatches.Load() != 1 || reconciliations.Load() == 0 {
+				t.Fatalf("request mutated or replayed: id=%d dispatches=%d reconciliations=%d",
+					input.KeyspaceId, dispatches.Load(), reconciliations.Load())
+			}
+			want := "ok"
+			if !canReadDecision {
+				want = "unknown_commit"
+			}
+			if len(observedApply) != 1 || observedApply[0].Operation != "1pc" || observedApply[0].Outcome != want {
+				t.Fatalf("Apply observations = %+v, want one 1pc %s", observedApply, want)
+			}
+			record, err := space.Get(t.Context(), &kv.GetRequest{Key: input.Mutations[0].Key})
+			if err != nil || string(record.GetRecord().GetValue()) != "receipt" {
+				t.Fatalf("direct receipt = %v, %v", record, err)
+			}
+		})
 	}
 }
 
 func TestApplyDoesNotFollowRedirect(t *testing.T) {
 	pki := newTestPKI(t)
-	var redirected, first atomic.Int32
-	destination := pki.serve(t, "gateway", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var first, redirected atomic.Int32
+	destination := pki.seed(t, 2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		redirected.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
-	initial := pki.serve(t, "gateway", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		first.Add(1)
-		http.Redirect(w, r, destination.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	store := new(testStore)
+	delegate := store.handler()
+	initial := pki.seed(t, 1, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == clusterv1connect.StoreKVServiceApplyProcedure {
+			first.Add(1)
+			http.Redirect(w, r, destination.Origin+r.URL.Path, http.StatusTemporaryRedirect)
+			return
+		}
+		delegate.ServeHTTP(w, r)
 	}))
-	client := pki.client(t, initial.URL, destination.URL)
+	store.route.Store(testShard(initial))
+	client := pki.client(t, nil, initial, destination)
 	space, err := client.Keyspace(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = space.Apply(t.Context(), &kv.ApplyRequest{})
+	_, err = space.Apply(t.Context(), applyReceipt())
 	if !errors.Is(err, sdk.ErrUnknownCommit) || first.Load() != 1 || redirected.Load() != 0 {
-		t.Fatalf("redirect dispatched more than once or did not preserve uncertainty: %v (%d, %d)", err, first.Load(), redirected.Load())
+		t.Fatalf("redirect replay or uncertainty mismatch: %v (%d, %d)", err, first.Load(), redirected.Load())
 	}
 }
 
@@ -231,15 +318,15 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 		t.Fatal(err)
 	}
 	var dispatches atomic.Int32
-	server := pki.serve(t, "gateway", testService{
-		apply: func(*kv.ApplyRequest) (*kv.ApplyResponse, error) {
-			dispatches.Add(1)
-			err := connect.NewError(connect.CodeAborted, errors.New("concurrent write"))
-			err.AddDetail(detail)
-			return nil, err
-		},
-	}.handler())
-	client := pki.client(t, server.URL)
+	store := &testStore{apply: func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+		dispatches.Add(1)
+		err := connect.NewError(connect.CodeAborted, errors.New("concurrent write"))
+		err.AddDetail(detail)
+		return nil, err
+	}}
+	seed := pki.seed(t, 1, store.handler())
+	store.route.Store(testShard(seed))
+	client := pki.client(t, nil, seed)
 	if _, err := client.Keyspace(0); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("zero Keyspace returned %v", err)
 	}
@@ -253,71 +340,123 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 	if _, err := space.Apply(t.Context(), nil); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("nil request returned %v", err)
 	}
-	_, err = space.Apply(t.Context(), &kv.ApplyRequest{})
+	_, err = space.Apply(t.Context(), applyReceipt())
 	var typed *sdk.RPCError
 	var wire *connect.Error
 	if !errors.Is(err, sdk.ErrTransactionConflict) || errors.Is(err, sdk.ErrUnknownCommit) ||
 		!errors.As(err, &typed) || typed.Code != connect.CodeAborted || !errors.As(err, &wire) || len(wire.Details()) != 1 {
-		t.Fatalf("SDK discarded the public Connect failure: %v", err)
+		t.Fatalf("SDK discarded the Store failure: %v", err)
 	}
 	if dispatches.Load() != 1 {
-		t.Fatalf("got %d public dispatches, want 1", dispatches.Load())
+		t.Fatalf("got %d Store dispatches, want 1", dispatches.Load())
 	}
 }
 
-func TestReadFailoverRejectsCertificateFromWrongRole(t *testing.T) {
+func TestCatalogFailureBeforeApplyIsDefinitive(t *testing.T) {
 	pki := newTestPKI(t)
-	var wrongRoleRequests atomic.Int32
-	untrusted := pki.serve(t, "store", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		wrongRoleRequests.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	wanted := []byte("read via the Gateway")
-	valid := pki.serve(t, "gateway", testService{
-		get: func(req *kv.GetRequest) (*kv.GetResponse, error) {
-			return &kv.GetResponse{Record: &kv.Record{Key: req.Key, Value: wanted}}, nil
-		},
-	}.handler())
-	client := pki.client(t, untrusted.URL, valid.URL)
-	space, err := client.Keyspace(7)
+	store := &testStore{pair: func() (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("timestamp allocator offline"))
+	}}
+	seed := pki.seed(t, 1, store.handler())
+	store.route.Store(testShard(seed))
+	client := pki.client(t, nil, seed)
+	space, err := client.Keyspace(9)
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := space.Get(t.Context(), &kv.GetRequest{Key: []byte("key")})
-	if err != nil || !bytes.Equal(response.GetRecord().GetValue(), wanted) || wrongRoleRequests.Load() != 0 {
-		t.Fatalf("Gateway role verification or failover failed: %v (%v)", response, err)
+	_, err = space.Apply(t.Context(), applyReceipt())
+	if connect.CodeOf(err) != connect.CodeUnavailable || errors.Is(err, sdk.ErrUnknownCommit) {
+		t.Fatalf("failed timestamp allocation returned %v", err)
 	}
 }
 
-func TestBatchGetDoesNotFailOverOnCrossShardError(t *testing.T) {
+func TestPingChecksCatalogEvenWithCachedRoute(t *testing.T) {
 	pki := newTestPKI(t)
-	crossShard, err := connect.NewErrorDetail(&kv.ErrorDetail{Reason: kv.ErrorReason_ERROR_REASON_CROSS_SHARD})
+	store := &testStore{get: func(req *cluster.GetRequest) *kv.GetResponse {
+		return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("existing record")}}
+	}}
+	seed := pki.seed(t, 1, store.handler())
+	store.route.Store(testShard(seed))
+	client := pki.client(t, nil, seed)
+	space, err := client.Keyspace(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := pki.serve(t, "gateway", testService{
-		batchGet: func(req *kv.BatchGetRequest) (*kv.BatchGetResponse, error) {
-			if req.KeyspaceId != 7 || len(req.Keys) != 2 {
-				t.Errorf("unexpected BatchGet on wire: %v", req)
-			}
-			err := connect.NewError(connect.CodeFailedPrecondition, errors.New("cross-shard read batch"))
-			err.AddDetail(crossShard)
-			return nil, err
-		},
-	}.handler())
-	var backupRequests atomic.Int32
-	second := pki.serve(t, "gateway", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		backupRequests.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	client := pki.client(t, first.URL, second.URL)
+	request := &kv.GetRequest{Key: []byte("cached")}
+	if _, err := space.Get(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	store.route.Store(nil)
+	if err := client.Ping(t.Context()); err == nil {
+		t.Fatal("Ping served a cached route while Catalog was unavailable")
+	}
+	result, err := space.Get(t.Context(), request)
+	if err != nil || string(result.GetRecord().GetValue()) != "existing record" {
+		t.Fatalf("failed Ping prevented cached Get: %v, %v", result, err)
+	}
+}
+
+func TestBatchGetRejectsKeysAcrossShards(t *testing.T) {
+	pki := newTestPKI(t)
+	store := new(testStore)
+	seed := pki.seed(t, 1, store.handler())
+	route := testShard(seed)
+	route.Range.End = []byte{0, 0, 0, 7, 'm'}
+	store.route.Store(route)
+	client := pki.client(t, nil, seed)
 	space, err := client.Keyspace(7)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = space.BatchGet(t.Context(), &kv.BatchGetRequest{Keys: [][]byte{[]byte("a"), []byte("z")}})
-	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition ||
-		backupRequests.Load() != 0 {
-		t.Fatalf("BatchGet retried an authoritative cross-shard response: %v (%d)", err, backupRequests.Load())
+	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("cross-shard BatchGet returned %v", err)
+	}
+}
+
+func TestCatalogFailoverChecksStoreIdentityAndRotatesCredentials(t *testing.T) {
+	pki := newTestPKI(t)
+	var wrongIdentityRequests atomic.Int32
+	wrong := pki.serve(t, "store", "10", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wrongIdentityRequests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	store := new(testStore)
+	delegate := store.handler()
+	var serial atomic.Int64
+	seed := pki.seed(t, 2, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serial.Store(r.TLS.PeerCertificates[0].SerialNumber.Int64())
+		delegate.ServeHTTP(w, r)
+	}))
+	store.route.Store(testShard(seed))
+	client := pki.client(t, nil, sdk.SeedStore{StoreID: 1, Origin: wrong.URL}, seed)
+	if err := client.Ping(t.Context()); err != nil || wrongIdentityRequests.Load() != 0 || serial.Load() == 0 {
+		t.Fatalf("Catalog failover did not enforce exact Store mTLS identity: %v (%d, %d)",
+			err, wrongIdentityRequests.Load(), serial.Load())
+	}
+	if err := client.UpdateCredentials(pki.credentials(t, "another-identity")); err == nil {
+		t.Fatal("rotation unexpectedly changed coordinator identity")
+	}
+	serverOnly := sdk.Credentials{
+		Certificate: pki.mint(t, "coordinator", "sdk-test", x509.ExtKeyUsageServerAuth),
+		RootCAs:     pki.pool,
+	}
+	oldSerial := serial.Load()
+	if err := client.UpdateCredentials(serverOnly); err == nil {
+		t.Fatal("rotation unexpectedly accepted a server-only certificate")
+	}
+	if err := client.Ping(t.Context()); err != nil || serial.Load() != oldSerial {
+		t.Fatalf("failed rotation changed the active certificate: %v (%d)", err, serial.Load())
+	}
+	rotated := pki.credentials(t, "sdk-test")
+	leaf, err := x509.ParseCertificate(rotated.Certificate.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.UpdateCredentials(rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Ping(t.Context()); err != nil || serial.Load() != leaf.SerialNumber.Int64() {
+		t.Fatalf("Catalog request used previous certificate after rotation: %v (%d)", err, serial.Load())
 	}
 }

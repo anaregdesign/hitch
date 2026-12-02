@@ -6,17 +6,14 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
 )
 
-func (h *Handler) Get(ctx context.Context, req *connect.Request[pb.GetRequest]) (*connect.Response[pb.GetResponse], error) {
-	ctx, cancel := context.WithTimeout(ctx, callDeadline)
-	defer cancel()
-	input := req.Msg
+func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetResponse, error) {
 	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
 		return nil, err
 	}
@@ -36,10 +33,7 @@ func (h *Handler) Get(ctx context.Context, req *connect.Request[pb.GetRequest]) 
 		})
 }
 
-func (h *Handler) BatchGet(ctx context.Context, req *connect.Request[pb.BatchGetRequest]) (*connect.Response[pb.BatchGetResponse], error) {
-	ctx, cancel := context.WithTimeout(ctx, callDeadline)
-	defer cancel()
-	input := req.Msg
+func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
 	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
 		return nil, err
 	}
@@ -80,7 +74,7 @@ func (h *Handler) BatchGet(ctx context.Context, req *connect.Request[pb.BatchGet
 
 func readReplica[R any](ctx context.Context, routes routes, position []byte,
 	call func(context.Context, *cluster.ShardRoute, clusterv1connect.StoreKVServiceClient) (*R, error),
-) (*connect.Response[R], error) {
+) (*R, error) {
 	lookup := routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := lookup(ctx, position)
@@ -107,7 +101,7 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 					return nil, status(connect.CodeResourceExhausted, "response exceeds the encoded budget")
 				}
 				routes.ObserveLeaderHint(route, replica.ReplicaId)
-				return connect.NewResponse(answer), nil
+				return answer, nil
 			}
 			if failure := routeFailure(err); failure != nil {
 				routes.ObserveRouteHint(failure.RouteHint)

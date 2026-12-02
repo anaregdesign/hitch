@@ -27,7 +27,7 @@ func TestOnlineTopology(t *testing.T) {
 	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
 	var admins []endpoint
 	for id := uint64(1); id <= 4; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 		if id < 4 {
 			admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
 		}

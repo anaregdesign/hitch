@@ -6,9 +6,10 @@ Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, 
 
 | Term | Meaning |
 | --- | --- |
-| Gateway | The stateless Hitch process that serves the public `KVService`, resolves shard routes, and coordinates `Apply` transactions. A Gateway can cache routes and leader hints in memory. |
+| Gateway | The optional stateless Hitch process that serves the public `KVService` and invokes the Go SDK in process. |
+| SDK | The Go client that connects directly to Hitch, resolves shard routes, and coordinates `Apply` transactions. An SDK client can cache routes and leader hints in memory. |
 | Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
-| Seed Store | A bootstrap Store whose configured endpoint gives other Stores and Gateways access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
+| Seed Store | A bootstrap Store whose configured endpoint gives other Stores and SDK clients access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
 | Keyspace | The public logical namespace selected by a nonzero `uint32` ID. A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
 | Logical key | The caller's nonempty key bytes within a Keyspace. |
 | Physical key | The four-byte big-endian Keyspace ID followed by a logical key. Hitch uses this encoding for routing and ownership checks. |
@@ -39,21 +40,21 @@ In `RaftTransportService`, the Protobuf names `RaftMessage.shard_id` and `Snapsh
 
 | RPC service | Where it runs and what it does |
 | --- | --- |
-| `KVService` | Public KV operations on the Gateway, used by the SDK and other authenticated clients. |
-| `StoreKVService` | Internal KV operations on a Store that target one shard. The Gateway calls this service after routing the request. |
+| `KVService` | Public KV operations on the optional Gateway, used by authenticated Connect clients. |
+| `StoreKVService` | Internal KV operations on a Store that target one shard. The SDK calls this service after routing the request. |
 | `TransactionService` | Internal transaction phases on a Store, including prewrite, primary decisions and status, and lock resolution. |
 | `PlacementService` | Catalog lookup, timestamp allocation, and Store reconciliation on seed Store endpoints. |
 | `RaftTransportService` | Store-to-Store Raft message and snapshot delivery for shard and catalog Raft groups. Use *Raft transport* for the mechanism. |
 | `TopologyAdminService` | Operator procedures on seed Store endpoints for submitting and inspecting topology changes. |
 | `CredentialAdminService` | Operator credential rotation on the target Gateway or Store. |
 
-Use *Gateway* for the public process, *shard routing* for its route selection, `StoreKVService` for its internal KV destination, and *Raft transport* for Store-to-Store replication traffic. These names replace ambiguous phrases such as *Shard Gateway* and *Raft Gateway*.
+Use *Gateway* for the public process, *shard routing* for the SDK's route selection, `StoreKVService` for its internal KV destination, and *Raft transport* for Store-to-Store replication traffic. These names replace ambiguous phrases such as *Shard Gateway* and *Raft Gateway*.
 
 ## Transactions
 
 | Term | Meaning |
 | --- | --- |
-| Coordinator | The Gateway instance that drives a transaction attempt. Its authenticated Gateway ID is recorded with the transaction. |
+| Coordinator | The SDK runtime that drives a transaction attempt in a trusted application or the Gateway. Its authenticated coordinator ID is recorded with the transaction. |
 | Primary key | The transaction's selected logical key that anchors its durable decision. Use *primary shard* for the shard currently owning that key and *leader of the primary shard's Raft group* when referring to its leader replica. |
 | Participating shard | A shard that currently owns at least one key checked or mutated by the transaction. Each such key is a *participant key*. |
 | One-phase commit (1PC) | The transaction path that applies checks and mutations in one Raft command on the shard owning all participant keys. |

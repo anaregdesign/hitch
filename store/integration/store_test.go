@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const coordinator = "test-gateway"
+const coordinator = "test-coordinator"
 
 type fixture struct {
 	t     *testing.T
@@ -45,7 +45,7 @@ func TestFixedRangeStore(t *testing.T) {
 	}
 	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
 
 	a := f.lookup([]byte{0, 0, 0, 1, 'a'}, 0)
@@ -53,6 +53,7 @@ func TestFixedRangeStore(t *testing.T) {
 	if a.Target.ShardId == b.Target.ShardId {
 		t.Fatal("fixed range boundary did not select separate Raft shards")
 	}
+	f.checkCoordinatorAdmission(a)
 	f.checkMaximumApply(b)
 	key := bytes.Repeat([]byte{0xff}, 16*1024)
 	written := f.onePhase(b, 1, key, []byte("first"), nil)
@@ -80,7 +81,10 @@ func TestFixedRangeStore(t *testing.T) {
 		t.Fatalf("guarded Apply on an existing key = %v, %v", answer, err)
 	}
 	late := f.onePhase(b, 1, key, []byte("late"), nil)
-	f.checkValue(b, 1, key, "first")
+	// A primary status lookup establishes the durable read fence under test.
+	if f.status(b, late.Transaction).GetUnknown() == nil {
+		t.Fatal("the delayed transaction was already visible before dispatch")
+	}
 	if answer, err := f.storeApply(b, late); err != nil || answer.GetRetry() == nil {
 		t.Fatalf("delayed 1PC did not return its durable rejection: %v, %v", answer, err)
 	}
@@ -111,6 +115,28 @@ func TestFixedRangeStore(t *testing.T) {
 	f.checkValue(b, 1, key, "first")
 	f.checkValue(b, math.MaxUint32, key, "second")
 	f.checkRaftIdentity(b)
+}
+
+func (f *fixture) checkCoordinatorAdmission(route *cluster.ShardRoute) {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(f.t.Context(), 5*time.Second)
+	defer cancel()
+	for _, credential := range []struct {
+		folder string
+		peer   identity.Identity
+	}{
+		{folder: "client", peer: identity.Identity{Role: identity.ClientRole, ID: "test-client"}},
+		{folder: "gateway-1", peer: identity.Identity{Role: identity.GatewayRole, ID: "gateway-1"}},
+	} {
+		client := f.client(leaderStore(route), credential.folder, credential.peer)
+		_, err := client.kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
+			Target:  route.Target,
+			Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("a")},
+		}))
+		if connect.CodeOf(err) != connect.CodePermissionDenied {
+			f.t.Fatalf("%s role on a Store read returned %v", credential.peer.Role, err)
+		}
+	}
 }
 
 func (f *fixture) client(server uint64, certFolder string, localIdentity identity.Identity) endpoint {

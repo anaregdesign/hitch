@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
 type transactionKey struct {
@@ -26,7 +26,7 @@ type prewriteResult struct {
 	condition          *pb.ConditionFailed
 }
 
-func (h *Handler) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 	keys, err := applyKeys(input)
 	if err != nil {
 		return nil, err
@@ -86,13 +86,13 @@ func transactionKeys(request *pb.ApplyRequest, keys [][]byte) []transactionKey {
 	return transaction
 }
 
-func (h *Handler) recordPhase(phase string, start time.Time, outcome string, err error) {
+func (h *Coordinator) recordPhase(phase string, start time.Time, outcome string, err error) {
 	if h.observePhase != nil {
 		h.observePhase(phase, time.Since(start), outcome, err)
 	}
 }
 
-func (h *Handler) beginTwoPhase(ctx context.Context, keyspaceID uint32, primaryKey []byte) (_ *cluster.TxnRef, err error) {
+func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, primaryKey []byte) (_ *cluster.TxnRef, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("begin", start, "", err) }()
 	primaryPhysicalKey := physicalPosition(keyspaceID, primaryKey)
@@ -117,7 +117,7 @@ func (h *Handler) beginTwoPhase(ctx context.Context, keyspaceID uint32, primaryK
 	return nil, unavailable(ctx)
 }
 
-func (h *Handler) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey, manifest *cluster.PrimaryPrewrite) (result prewriteResult, err error) {
+func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey, manifest *cluster.PrimaryPrewrite) (result prewriteResult, err error) {
 	start := time.Now()
 	defer func() {
 		phase := "prewrite_secondary"
@@ -209,7 +209,7 @@ func reportedCheck(set *cluster.TxnWriteSet, index uint32) bool {
 	return false
 }
 
-func (h *Handler) allocateCommitTimestamp(ctx context.Context, ref *cluster.TxnRef, minCommitTimestamp uint64) (_ uint64, err error) {
+func (h *Coordinator) allocateCommitTimestamp(ctx context.Context, ref *cluster.TxnRef, minCommitTimestamp uint64) (_ uint64, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("allocate_commit_ts", start, "", err) }()
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
@@ -224,7 +224,7 @@ func (h *Handler) allocateCommitTimestamp(ctx context.Context, ref *cluster.TxnR
 	return 0, unavailable(ctx)
 }
 
-func (h *Handler) requestTwoPhaseRollback(ctx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef,
+func (h *Coordinator) requestTwoPhaseRollback(ctx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef,
 	condition *pb.ConditionFailed, failure error,
 ) (*pb.ApplyResponse, error) {
 	decision := h.finishPrimary(ctx, ref, 0)
@@ -264,7 +264,7 @@ func twoPhaseResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster
 	return nil, detail(connect.CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
-func (h *Handler) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
+func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() {
 		phase := "commit_primary"
@@ -290,7 +290,7 @@ func (h *Handler) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commit
 	})
 }
 
-func (h *Handler) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (result *cluster.PrimaryStatus) {
+func (h *Coordinator) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() { h.recordPhase("primary_status", start, phasePrimaryOutcome(result), nil) }()
 	return h.contactPrimary(ctx, ref, func(ctx context.Context, client clusterv1connect.TransactionServiceClient, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
@@ -315,7 +315,7 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 	}
 }
 
-func (h *Handler) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(
+func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(
 	context.Context, clusterv1connect.TransactionServiceClient, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
 	physicalKey := physicalPosition(ref.KeyspaceId, ref.PrimaryKey)

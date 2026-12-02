@@ -55,6 +55,8 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		{"HITCH_TLS_CERT_FILE", &cfg.TLS.CertFile},
 		{"HITCH_TLS_KEY_FILE", &cfg.TLS.KeyFile},
 		{"HITCH_TLS_CA_FILE", &cfg.TLS.CAFile},
+		{"HITCH_COORDINATOR_TLS_CERT_FILE", &cfg.TLS.CoordinatorCertFile},
+		{"HITCH_COORDINATOR_TLS_KEY_FILE", &cfg.TLS.CoordinatorKeyFile},
 	}
 	for _, item := range required {
 		value, ok := lookup(item.name)

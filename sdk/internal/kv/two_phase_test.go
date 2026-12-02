@@ -5,15 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
-	"net/http"
-	"net/http/httptest"
+	"maps"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/metrics"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -67,8 +64,8 @@ func (r *transactionRouter) TransactionClient(*cluster.ShardReplica) (clusterv1c
 
 func (*transactionRouter) ObserveRouteHint(*cluster.ShardRoute) {}
 
-func transactionHandler(r *transactionRouter) *Handler {
-	h := &Handler{routes: r, coordinatorID: "gateway-a"}
+func transactionHandler(r *transactionRouter) *Coordinator {
+	h := &Coordinator{routes: r, coordinatorID: "gateway-a"}
 	h.applyTwoPhase = h.coordinateTwoPhaseApply
 	return h
 }
@@ -175,8 +172,8 @@ func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 			for _, key := range []string{"z", "g", "a", "d"} {
 				input.Mutations = append(input.Mutations, &pb.Mutation{Key: []byte(key), Operation: &pb.Mutation_PutValue{}})
 			}
-			reply, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(input))
-			if err != nil || reply.Msg.GetApplied() == nil || calls != len(tc.steps) || allocations != 3 {
+			reply, err := transactionHandler(router).Apply(t.Context(), input)
+			if err != nil || reply.GetApplied() == nil || calls != len(tc.steps) || allocations != 3 {
 				t.Fatalf("Apply = %v, %v after %d prewrites and %d allocations", reply, err, calls, allocations)
 			}
 		})
@@ -215,10 +212,10 @@ func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
 		}
 		return rolledBack(), nil
 	}
-	reply, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+	reply, err := transactionHandler(router).Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("d"), absent("a")},
-	}))
-	if err != nil || reply.Msg.GetConditionFailed().GetCheckIndex() != 1 || allocations != 1 || prewrites != 1 || rollbacks != 1 {
+	})
+	if err != nil || reply.GetConditionFailed().GetCheckIndex() != 1 || allocations != 1 || prewrites != 1 || rollbacks != 1 {
 		t.Fatalf("Apply = %v, %v after %d allocations, %d prewrites and %d rollbacks", reply, err, allocations, prewrites, rollbacks)
 	}
 }
@@ -307,37 +304,37 @@ func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.
 		return committed(41), nil
 	}
 	handler := transactionHandler(router)
-	observability := metrics.New(func() uint64 { return 0 }, func() (uint64, uint64) { return 0, 0 })
-	handler.SetPhaseObserver(observability.ObservePhase)
-	reply, err := handler.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+	observed := make(map[string]int)
+	handler.SetPhaseObserver(func(phase string, _ time.Duration, outcome string, err error) {
+		if err != nil {
+			t.Errorf("%s phase error: %v", phase, err)
+		}
+		observed[phase+" "+outcome]++
+	})
+	reply, err := handler.Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("a")},
 		Mutations: []*pb.Mutation{
 			{Key: []byte("z"), Operation: &pb.Mutation_PutValue{}},
 			{Key: []byte("p"), Operation: &pb.Mutation_PutValue{PutValue: []byte("value")}},
 		},
-	}))
+	})
 	want := binary.BigEndian.AppendUint64(bytes.Clone(route2.Target.ClusterIncarnation), 41)
-	if err != nil || !bytes.Equal(reply.Msg.GetApplied().GetRevision(), want) || commits == 0 || reads != 1 ||
+	if err != nil || !bytes.Equal(reply.GetApplied().GetRevision(), want) || commits == 0 || reads != 1 ||
 		!slices.Equal(phases, []uint64{2, 3, 3, 5}) {
 		t.Fatalf("2PC Apply result = %v, %v (phases %v, commits %d, reads %d)", reply, err, phases, commits, reads)
 	}
-	recorder := httptest.NewRecorder()
-	observability.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	for _, sample := range []string{
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="begin",outcome="ok"} 1`,
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="prewrite_primary",outcome="ok"} 1`,
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="prewrite_secondary",outcome="ok"} 2`,
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="allocate_commit_ts",outcome="ok"} 1`,
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="commit_primary",outcome="unknown"} 1`,
-		`hitch_gateway_2pc_phase_duration_seconds_count{phase="primary_status",outcome="committed"} 1`,
-	} {
-		if !strings.Contains(recorder.Body.String(), sample+"\n") {
-			t.Errorf("missing metrics sample %s", sample)
-		}
+	wantPhases := map[string]int{
+		"begin ":                   1,
+		"prewrite_primary ":        1,
+		"prewrite_secondary ":      2,
+		"allocate_commit_ts ":      1,
+		"commit_primary unknown":   1,
+		"primary_status committed": 1,
 	}
-	if strings.Contains(recorder.Body.String(), `phase="rollback_primary"`) {
-		t.Fatal("rollback phase was recorded despite prior reconciliation of the primary")
+	if !maps.Equal(observed, wantPhases) {
+		t.Fatalf("phase observations = %v, want %v", observed, wantPhases)
 	}
+
 }
 
 func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
@@ -376,14 +373,14 @@ func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
-			response, err := transactionHandler(router).Apply(ctx, connect.NewRequest(&pb.ApplyRequest{
+			response, err := transactionHandler(router).Apply(ctx, &pb.ApplyRequest{
 				KeyspaceId: 1, Checks: []*pb.Check{absent("z"), absent("a")},
-			}))
+			})
 			if rollbacks == 0 || allocations != 1 {
 				t.Fatalf("condition failure ran the wrong phases: allocations %d, rollbacks %d", allocations, rollbacks)
 			}
 			if settle {
-				if err != nil || response.Msg.GetConditionFailed() == nil || response.Msg.GetConditionFailed().CheckIndex != 0 {
+				if err != nil || response.GetConditionFailed() == nil || response.GetConditionFailed().CheckIndex != 0 {
 					t.Fatalf("durable rollback lost original condition result: %v, %v", response, err)
 				}
 			} else if publicReason(err) != pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
@@ -422,10 +419,10 @@ func TestTwoPhaseRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
 		// A delayed commit won before the rollback was ordered.
 		return committed(2), nil
 	}
-	result, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+	result, err := transactionHandler(router).Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: 1, Checks: []*pb.Check{absent("z"), absent("a")},
-	}))
-	if err != nil || result.Msg.GetApplied() == nil || len(result.Msg.GetApplied().Revision) != 0 {
+	})
+	if err != nil || result.GetApplied() == nil || len(result.GetApplied().Revision) != 0 {
 		t.Fatalf("committed check-only transaction lost its terminal outcome: %v, %v", result, err)
 	}
 }

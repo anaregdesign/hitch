@@ -89,23 +89,23 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Errorf("missing real Tarp phase metric %q", want)
 		}
 	}
-	t.Run("one-phase pair uses one proposal and requires Gateway admission", func(t *testing.T) {
+	t.Run("one-phase pair uses one proposal and requires coordinator admission", func(t *testing.T) {
 		request := &cluster.AllocateOnePhaseTimestampsRequest{}
 		before := group.Applied()
-		for _, role := range []identity.Role{identity.StoreRole, identity.OperatorRole, identity.ClientRole} {
+		for _, role := range []identity.Role{identity.StoreRole, identity.OperatorRole, identity.ClientRole, identity.GatewayRole} {
 			auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: role})
 			if _, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodePermissionDenied {
 				t.Fatalf("role %s was allowed to reserve a 1PC pair: %v", role, err)
 			}
 		}
-		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
 		pair, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request))
 		if err != nil || pair.Msg.StartTimestamp != 2 || pair.Msg.CommitTimestamp != 3 || group.Applied() != before+1 {
 			t.Fatalf("pair resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", pair, err, group.Applied(), before)
 		}
 		backup := &Node{cfg: config.Config{BackupCutID: "test cut"}}
-		if !backup.blocksBackupRPC(identity.GatewayRole, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure) {
-			t.Fatal("a quiesced backup cut admitted a Gateway timestamp reservation")
+		if !backup.blocksBackupRPC(identity.CoordinatorRole, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure) {
+			t.Fatal("a quiesced backup cut admitted a coordinator timestamp reservation")
 		}
 	})
 	t.Run("store reads distinguish timestamp, fence and snapshot", func(t *testing.T) {
@@ -150,7 +150,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		if _, err := mvcc.DecodePrewrite(result); err != nil {
 			t.Fatal(err)
 		}
-		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
 		scan := func(keyspace uint32, view []byte) error {
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
 				Target: target, KeyspaceId: keyspace, ReadView: view,

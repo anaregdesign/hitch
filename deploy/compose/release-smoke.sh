@@ -19,8 +19,9 @@ trap cleanup EXIT
 
 : "${HITCH_RELEASE_STORE_IMAGE:?set the Store image reference by digest}"
 : "${HITCH_RELEASE_GATEWAY_IMAGE:?set the Gateway image reference by digest}"
-sdk_version=${HITCH_RELEASE_SDK_VERSION:-v0.1.0}
-pb_version=${HITCH_RELEASE_PB_VERSION:-v0.1.0}
+: "${HITCH_RELEASE_SDK_VERSION:?set the published direct SDK version}"
+sdk_version=$HITCH_RELEASE_SDK_VERSION
+pb_version=${HITCH_RELEASE_PB_VERSION:-v0.2.0}
 docker_endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
 mkdir "$dir/docker" "$dir/module"
 for image in "$HITCH_RELEASE_STORE_IMAGE" "$HITCH_RELEASE_GATEWAY_IMAGE"; do
@@ -35,7 +36,8 @@ done
 
 export GOWORK=off GOTOOLCHAIN=go1.26.11
 fixture=$(TMPDIR="$dir" go run "$here/pki.go")
-export HITCH_SMOKE_PKI_DIR="$(dirname "$fixture")" HITCH_SMOKE_ORIGIN=https://localhost:18451
+pki_dir="$(dirname "$fixture")"
+project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
 cp "$root/deploy/smoke.go" "$dir/module/smoke.go"
 export GOMODCACHE="$dir/modules" GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
 export GOPRIVATE='' GONOSUMDB='' GONOPROXY='' GOFLAGS=''
@@ -45,9 +47,20 @@ go get "github.com/anaregdesign/hitch/sdk@$sdk_version"
 [[ "$(go list -m -f '{{.Version}}' github.com/anaregdesign/hitch/sdk)" == "$sdk_version" ]]
 [[ "$(go list -m -f '{{.Version}}' github.com/anaregdesign/hitch/pb)" == "$pb_version" ]]
 go list -m github.com/anaregdesign/hitch/sdk github.com/anaregdesign/hitch/pb
+CGO_ENABLED=0 GOOS=linux GOARCH="$(docker version --format '{{.Server.Arch}}')" \
+    go build -trimpath -o "$dir/module/hitch-smoke" smoke.go
 
-compose up -d --no-build store-1 store-2 store-3 gateway-1
-HITCH_SMOKE_PHASE=write go run smoke.go
-compose restart store-1 store-2 store-3 gateway-1
-HITCH_SMOKE_PHASE=read go run smoke.go
-echo "Published images and Go modules passed an mTLS write, read and restart smoke test."
+direct() {
+    docker run --rm --network "${project}_default" \
+        --volume "$pki_dir:/fixture:ro" --volume "$dir/module/hitch-smoke:/hitch-smoke:ro" \
+        --env HITCH_SMOKE_PKI_DIR=/fixture --env "HITCH_SMOKE_PHASE=$1" \
+        golang:1.26.11-bookworm /hitch-smoke
+}
+
+compose up -d --no-build store-1 store-2 store-3
+direct write
+compose restart store-1 store-2 store-3
+direct read
+compose up -d --no-build gateway-1
+HITCH_SMOKE_PKI_DIR="$pki_dir" HITCH_SMOKE_ORIGIN=https://localhost:18451 HITCH_SMOKE_PHASE=read go run smoke.go
+echo "Published images and Go modules passed direct mTLS write, restart, and Gateway read smoke checks."

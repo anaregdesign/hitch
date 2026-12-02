@@ -12,10 +12,11 @@ import (
 type Role string
 
 const (
-	StoreRole    Role = "store"
-	GatewayRole  Role = "gateway"
-	OperatorRole Role = "operator"
-	ClientRole   Role = "client"
+	StoreRole       Role = "store"
+	GatewayRole     Role = "gateway"
+	CoordinatorRole Role = "coordinator"
+	OperatorRole    Role = "operator"
+	ClientRole      Role = "client"
 )
 
 type Identity struct {
@@ -78,7 +79,7 @@ func (i Identity) valid() bool {
 	case StoreRole:
 		_, ok := i.StoreID()
 		return ok
-	case GatewayRole, OperatorRole, ClientRole:
+	case GatewayRole, CoordinatorRole, OperatorRole, ClientRole:
 		return validName(i.ID)
 	default:
 		return false

@@ -99,7 +99,7 @@ The release rerun recorded 3,651 successes and 849 transaction conflicts. It ret
 
 ## Reproduce
 
-Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Stores and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
+Use the `v0.1.0` checkout with Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Stores and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
 
 | Suite | Environment variable pointing to the fixture `.env` | Command after `go -C <module> test -count=1 -v ./integration` |
 | --- | --- | --- |

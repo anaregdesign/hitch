@@ -8,13 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/metrics"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 )
@@ -200,8 +198,25 @@ func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *te
 		},
 	})
 	router := newFixtureRouter(t, first, second)
-	observability := metrics.New(router.RouteRefreshes, router.RouteCacheLookups)
-	router.SetObservers(observability.StoreInterceptor(), observability.ObserveCatalog)
+	samples := make(map[string]int)
+	router.SetObservers(Observers{
+		InterceptStore: connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
+			return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
+				reply, err := next(ctx, request)
+				result := "ok"
+				if err != nil {
+					result = connect.CodeOf(err).String()
+				}
+				samples["rpc "+request.Spec().Procedure+" "+result]++
+				return reply, err
+			}
+		}),
+		Catalog: func(operation string, _ time.Duration, result string) {
+			samples["catalog "+operation+" "+result]++
+		},
+		RouteCache:   func(result string) { samples["cache "+result]++ },
+		RouteRefresh: func() { samples["refresh"]++ },
+	})
 	assertRoute(t, router.Lookup, position('a'), 2, "test")
 	assertRoute(t, router.Lookup, position('b'), 2, "test")
 	assertRoute(t, router.Refresh, position('c'), 2, "test")
@@ -211,24 +226,22 @@ func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *te
 	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrClusterIncarnationChanged) {
 		t.Fatalf("unexpected allocation result: %v", err)
 	}
-	recorder := httptest.NewRecorder()
-	observability.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	for _, sample := range []string{
-		`hitch_gateway_route_cache_lookups_total{outcome="hit"} 1`,
-		`hitch_gateway_route_cache_lookups_total{outcome="miss"} 1`,
-		`hitch_gateway_route_refreshes_total 2`,
-		`hitch_gateway_catalog_duration_seconds_count{operation="lookup_shard",outcome="ok"} 2`,
-		`hitch_gateway_catalog_duration_seconds_count{operation="allocate_timestamp",outcome="ok"} 1`,
-		`hitch_gateway_catalog_duration_seconds_count{operation="allocate_timestamp",outcome="incarnation_changed"} 1`,
-		`hitch_gateway_store_rpc_requests_total{operation="lookup_shard",outcome="ok"} 2`,
-		`hitch_gateway_store_rpc_requests_total{operation="lookup_shard",outcome="unavailable"} 1`,
-		`hitch_gateway_store_rpc_requests_total{operation="allocate_timestamp",outcome="ok"} 2`,
-		`hitch_gateway_store_rpc_duration_seconds_bucket{operation="lookup_shard",outcome="unavailable",le="+Inf"} 1`,
+	for sample, want := range map[string]int{
+		"cache hit":                     1,
+		"cache miss":                    1,
+		"refresh":                       2,
+		"catalog lookup_shard ok":       2,
+		"catalog allocate_timestamp ok": 1,
+		"catalog allocate_timestamp incarnation_changed":                                1,
+		"rpc " + clusterv1connect.PlacementServiceLookupShardProcedure + " ok":          2,
+		"rpc " + clusterv1connect.PlacementServiceLookupShardProcedure + " unavailable": 1,
+		"rpc " + clusterv1connect.PlacementServiceAllocateTimestampProcedure + " ok":    2,
 	} {
-		if !strings.Contains(recorder.Body.String(), sample+"\n") {
-			t.Errorf("missing metrics sample %s", sample)
+		if samples[sample] != want {
+			t.Errorf("metric %s = %d, want %d", sample, samples[sample], want)
 		}
 	}
+
 }
 
 func TestLeaderHintsCannotReplaceRoutingAuthority(t *testing.T) {

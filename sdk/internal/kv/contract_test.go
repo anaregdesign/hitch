@@ -57,17 +57,17 @@ func makeRoute(id uint64, start, end []byte) *cluster.ShardRoute {
 
 func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 	before := makeRoute(2, nil, nil)
-	initial := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
+	initial := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
 		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("a")}}, HasMore: true}
 	}}}}
-	first, err := initial.Scan(t.Context(), connect.NewRequest(&pb.ScanRequest{KeyspaceId: 1, Limit: 1}))
-	if err != nil || len(first.Msg.NextPageToken) == 0 {
+	first, err := initial.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, Limit: 1})
+	if err != nil || len(first.NextPageToken) == 0 {
 		t.Fatalf("first page = %v, %v", first, err)
 	}
 	boundary := physicalPosition(1, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	left.Target.RangeEpoch++
-	fresh := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}, store: scanStore{scan: func(req *cluster.ScanRequest) *cluster.ScanResponse {
+	fresh := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}, store: scanStore{scan: func(req *cluster.ScanRequest) *cluster.ScanResponse {
 		if req.Target.ShardId == 2 {
 			if !bytes.Equal(req.PhysicalAfterKey, physicalPosition(1, []byte("a"))) {
 				t.Errorf("exclusive resume was %x", req.PhysicalAfterKey)
@@ -79,24 +79,24 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 		}
 		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("m")}}}
 	}}}}
-	empty, err := fresh.Scan(t.Context(), connect.NewRequest(&pb.ScanRequest{KeyspaceId: 1, PageToken: first.Msg.NextPageToken}))
-	if err != nil || len(empty.Msg.Records) != 0 || len(empty.Msg.NextPageToken) == 0 {
+	empty, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: first.NextPageToken})
+	if err != nil || len(empty.Records) != 0 || len(empty.NextPageToken) == 0 {
 		t.Fatalf("empty left page = %v, %v", empty, err)
 	}
-	last, err := fresh.Scan(t.Context(), connect.NewRequest(&pb.ScanRequest{KeyspaceId: 1, PageToken: empty.Msg.NextPageToken}))
-	if err != nil || len(last.Msg.Records) != 1 || string(last.Msg.Records[0].Key) != "m" || len(last.Msg.NextPageToken) != 0 {
+	last, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken})
+	if err != nil || len(last.Records) != 1 || string(last.Records[0].Key) != "m" || len(last.NextPageToken) != 0 {
 		t.Fatalf("last page = %v, %v", last, err)
 	}
 	for _, wrong := range []*pb.ScanRequest{
-		{KeyspaceId: 2, PageToken: empty.Msg.NextPageToken},
-		{KeyspaceId: 1, Range: &pb.KeyRange{Start: []byte("b")}, PageToken: empty.Msg.NextPageToken},
+		{KeyspaceId: 2, PageToken: empty.NextPageToken},
+		{KeyspaceId: 1, Range: &pb.KeyRange{Start: []byte("b")}, PageToken: empty.NextPageToken},
 	} {
-		if _, err := fresh.Scan(t.Context(), connect.NewRequest(wrong)); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
+		if _, err := fresh.Scan(t.Context(), wrong); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
 			t.Fatalf("bad cursor returned %v", err)
 		}
 	}
 	right.Target.ClusterIncarnation = []byte("restored")
-	if _, err := fresh.Scan(t.Context(), connect.NewRequest(&pb.ScanRequest{KeyspaceId: 1, PageToken: empty.Msg.NextPageToken})); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
+	if _, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken}); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
 		t.Fatalf("pre-restore cursor returned %v", err)
 	}
 }
@@ -129,14 +129,14 @@ func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
 		},
 		Mutations: []*pb.Mutation{{Key: []byte("b"), Operation: &pb.Mutation_PutValue{}}},
 	}
-	h := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}}, applyTwoPhase: func(_ context.Context, received *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+	h := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}}, applyTwoPhase: func(_ context.Context, received *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 		if !proto.Equal(received, input) {
 			t.Fatalf("request changed during routing: %v", received)
 		}
 		return &pb.ApplyResponse{Result: &pb.ApplyResponse_ConditionFailed{ConditionFailed: &pb.ConditionFailed{CheckIndex: 0}}}, nil
 	}}
-	result, err := h.Apply(t.Context(), connect.NewRequest(input))
-	if err != nil || result.Msg.GetConditionFailed() == nil {
+	result, err := h.Apply(t.Context(), input)
+	if err != nil || result.GetConditionFailed() == nil {
 		t.Fatalf("coordinator result = %v, %v", result, err)
 	}
 }
@@ -180,7 +180,7 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 	fresh := makeRoute(2, nil, nil)
 	fresh.Target.ClusterIncarnation = []byte("restored")
 	dispatches := 0
-	h := &Handler{routes: &restoredRouter{
+	h := &Coordinator{routes: &restoredRouter{
 		restored: fresh, testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 			dispatches++
 			if !bytes.Equal(req.Transaction.ClusterIncarnation, fresh.Target.ClusterIncarnation) {
@@ -189,10 +189,10 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 			return nil
 		}}},
 	}}
-	reply, err := h.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+	reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
-	}))
-	if err != nil || reply.Msg.GetApplied() == nil || dispatches != 1 {
+	})
+	if err != nil || reply.GetApplied() == nil || dispatches != 1 {
 		t.Fatalf("first Apply after restore = %v, %v, dispatches %d", reply, err, dispatches)
 	}
 }
@@ -250,11 +250,11 @@ func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
 					return decision, nil
 				},
 			}
-			h := &Handler{routes: r, coordinatorID: "gateway"}
-			response, err := h.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+			h := &Coordinator{routes: r, coordinatorID: "gateway"}
+			response, err := h.Apply(t.Context(), &pb.ApplyRequest{
 				KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
-			}))
-			if err != nil || response.Msg.GetApplied() == nil || dispatches != 1 {
+			})
+			if err != nil || response.GetApplied() == nil || dispatches != 1 {
 				t.Fatalf("Apply returned %v, %v after %d dispatches", response, err, dispatches)
 			}
 			if afterDispatch && (reservations != 1 || lookups != 1 || dispatched.StartTs != 1) {

@@ -18,8 +18,8 @@ x-store-environment: &store-environment
 
 x-gateway: &gateway
   build:
-    context: ../../gateway
-    dockerfile: Dockerfile
+    context: ../..
+    dockerfile: gateway/Dockerfile
   image: hitch-gateway-dev:${COMPOSE_PROJECT_NAME:?generate the fixture environment with pki.go}
   profiles: ["gateway"]
   depends_on:
@@ -32,6 +32,8 @@ x-gateway-environment: &gateway-environment
   HITCH_TLS_CERT_FILE: /etc/hitch/pki/cert.pem
   HITCH_TLS_KEY_FILE: /etc/hitch/pki/key.pem
   HITCH_TLS_CA_FILE: /etc/hitch/pki/ca.pem
+  HITCH_COORDINATOR_TLS_CERT_FILE: /etc/hitch/coordinator/cert.pem
+  HITCH_COORDINATOR_TLS_KEY_FILE: /etc/hitch/coordinator/key.pem
 
 services:
   store-1:
@@ -86,6 +88,7 @@ services:
       HITCH_GATEWAY_ID: gateway-1
     volumes:
       - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/gateway-1:/etc/hitch/pki:ro
+      - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/coordinator-1:/etc/hitch/coordinator:ro
     ports:
       - "127.0.0.1:18451:8443"
 
@@ -96,6 +99,7 @@ services:
       HITCH_GATEWAY_ID: gateway-2
     volumes:
       - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/gateway-2:/etc/hitch/pki:ro
+      - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/coordinator-2:/etc/hitch/coordinator:ro
     ports:
       - "127.0.0.1:18452:8443"
 

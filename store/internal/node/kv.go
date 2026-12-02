@@ -178,7 +178,7 @@ func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req prot
 }
 
 func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
-	if _, err := permit(ctx, identity.GatewayRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -205,7 +205,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 }
 
 func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchGetRequest]) (*connect.Response[cluster.BatchGetResponse], error) {
-	if _, err := permit(ctx, identity.GatewayRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -232,7 +232,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 }
 
 func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanRequest]) (*connect.Response[cluster.ScanResponse], error) {
-	if _, err := permit(ctx, identity.GatewayRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -256,7 +256,7 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 }
 
 func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
-	id, err := permit(ctx, identity.GatewayRole)
+	id, err := permit(ctx, identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +286,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 }
 
 func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.PrewriteRequest]) (*connect.Response[cluster.PrewriteResponse], error) {
-	id, err := permit(ctx, identity.GatewayRole)
+	id, err := permit(ctx, identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +319,7 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 		}
 		return n.finishExpiredPrimary(ctx, req.Msg)
 	} else {
-		id, err := permit(ctx, identity.GatewayRole)
+		id, err := permit(ctx, identity.CoordinatorRole)
 		if err != nil {
 			return nil, err
 		}
@@ -353,15 +353,20 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 }
 
 func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
-	id, err := permit(ctx, identity.GatewayRole, identity.StoreRole)
+	id, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole)
 	if err != nil {
 		return nil, err
+	}
+	if id.Role == identity.CoordinatorRole {
+		if err := requireCoordinator(req.Msg.Transaction, id.ID); err != nil {
+			return nil, err
+		}
 	}
 	current, err := n.routeTarget(req.Msg.Target)
 	if err != nil {
 		return nil, err
 	}
-	if id.Role == "store" {
+	if id.Role == identity.StoreRole {
 		// An applied terminal outcome for this exact transaction is immutable.
 		// Pending and absent records still need a fresh, durable read fence.
 		status, err := current.shardState.TerminalPrimary(ctx, req.Msg.Target, req.Msg.Transaction)
@@ -401,7 +406,7 @@ func requireCoordinator(txn *cluster.TxnRef, authenticatedID string) error {
 		return rpcError(connect.CodeInvalidArgument, "transaction reference is required")
 	}
 	if txn.CoordinatorId != authenticatedID {
-		return rpcError(connect.CodePermissionDenied, "coordinator does not match the authenticated Gateway")
+		return rpcError(connect.CodePermissionDenied, "transaction coordinator does not match the authenticated identity")
 	}
 	return nil
 }

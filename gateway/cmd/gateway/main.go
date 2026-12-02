@@ -15,11 +15,9 @@ import (
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/gateway/internal/config"
 	"github.com/anaregdesign/hitch/gateway/internal/identity"
-	"github.com/anaregdesign/hitch/gateway/internal/kv"
 	"github.com/anaregdesign/hitch/gateway/internal/metrics"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
-	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
+	"github.com/anaregdesign/hitch/sdk"
 )
 
 const maxPublicMessageBytes = 4 << 20
@@ -38,33 +36,27 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	credentials, err := identity.Load(cfg.TLS, cfg.GatewayID)
-	if err != nil {
-		return err
-	}
-	seedStores := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
+	seedStores := make([]sdk.SeedStore, 0, len(cfg.SeedStores))
 	for _, seedStore := range cfg.SeedStores {
-		seedStores = append(seedStores, &cluster.StoreEndpoint{StoreId: seedStore.StoreID, Origin: seedStore.Origin})
+		seedStores = append(seedStores, sdk.SeedStore(seedStore))
 	}
-	router, err := routing.New(seedStores, credentials.StoreClient)
+	observability := metrics.New()
+	credentials, err := identity.Load(cfg.TLS, cfg.GatewayID, sdk.Config{
+		SeedStores: seedStores, OperationTimeout: cfg.RequestTimeout, Observe: observability.Observe,
+	})
 	if err != nil {
 		return err
 	}
-	defer router.Close()
+	defer credentials.Close()
 
-	handler := kv.New(router, cfg.GatewayID)
-	observability := metrics.New(router.RouteRefreshes, router.RouteCacheLookups)
-	router.SetObservers(observability.StoreInterceptor(), observability.ObserveCatalog)
-	handler.SetApplyObserver(observability.ObserveApply)
-	handler.SetPhaseObserver(observability.ObservePhase)
-	path, service := kvv1connect.NewKVServiceHandler(handler,
+	path, service := kvv1connect.NewKVServiceHandler(kvService{credentials},
 		connect.WithReadMaxBytes(maxPublicMessageBytes),
 		connect.WithSendMaxBytes(maxPublicMessageBytes),
 		connect.WithInterceptors(observability.Interceptor()),
 	)
 	mux := http.NewServeMux()
 	mux.Handle(path, requireClient(service, cfg.RequestTimeout))
-	mux.Handle(credentialAdminHandler(cfg.GatewayID, credentials, router.DrainIdleConnections))
+	mux.Handle(credentialAdminHandler(cfg.GatewayID, credentials))
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if !identity.IsOperator(r.TLS) {
 			http.Error(w, "authenticated Hitch operator required", http.StatusForbidden)
@@ -95,13 +87,8 @@ func run(ctx context.Context) error {
 	}
 	slog.Info("Gateway checking catalog availability", "gateway_id", cfg.GatewayID)
 	return serveGateway(ctx, server, bindPublic, probeListener, func(ctx context.Context) error {
-		return checkCatalog(ctx, router)
+		return credentials.Client().Ping(ctx)
 	})
-}
-
-func checkCatalog(ctx context.Context, router *routing.Router) error {
-	_, err := router.Refresh(ctx, []byte{0, 0, 0, 1})
-	return err
 }
 
 func requireClient(next http.Handler, timeout time.Duration) http.Handler {

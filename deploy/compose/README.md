@@ -9,9 +9,9 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build
 sh deploy/compose/hitch-compose.sh "$fixture_env" ps
 ```
 
-Each invocation of the PKI generator creates a private temporary directory, a unique Compose project, three independent Store credentials and an outbound test Gateway credential. The three Store containers use independent project-scoped data volumes and share the Store image. The wrapper uses the generated environment file even when the shell already has Compose project or fixture settings.
+Each invocation of the PKI generator creates a private temporary directory, a unique Compose project, separate Store credentials, and a test coordinator credential. The three Store containers use independent project-scoped data volumes and share the Store image. The wrapper uses the generated environment file even when the shell already has Compose project or fixture settings.
 
-Connect to the Stores at `https://localhost:18441`, `https://localhost:18442` and `https://localhost:18443`. The fixture directory is the parent of `$fixture_env`. Trust its `ca.pem`, present `gateway/cert.pem` and `gateway/key.pem` for Gateway-authorized procedures, and present `store-2/cert.pem` and `store-2/key.pem` to exercise internal procedures as Store 2.
+Connect to the Stores at `https://localhost:18441`, `https://localhost:18442` and `https://localhost:18443`. The fixture directory is the parent of `$fixture_env`. Trust its `ca.pem`, use `coordinator/cert.pem` and `coordinator/key.pem` for SDK procedures, and use `store-2/cert.pem` and `store-2/key.pem` to exercise internal procedures as Store 2.
 
 Run the fixed-range integration suite against a freshly generated fixture. It kills one Store and restarts the service containers while retaining their data.
 
@@ -42,16 +42,30 @@ HITCH_COMPOSE_BOOTSTRAP_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
 sh deploy/compose/hitch-compose.sh "$fixture_env" down
 ```
 
-## Gateway and SDK
+## Direct SDK and optional Gateway
 
-Start one Gateway for the basic SDK suite. Select both Gateways to exercise client failover.
+The direct SDK uses the advertised Store origins `https://store-1:8443`, `https://store-2:8443`, and `https://store-3:8443`. Run it on the fixture network with the coordinator certificate and the fixture CA. The direct integration test exercises the Flashlight workload using three Stores.
+
+```sh
+test_dir=$(mktemp -d)
+project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture_env")
+arch=$(docker version --format '{{.Server.Arch}}')
+CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOWORK=off go -C sdk test -c -o "$test_dir/direct.test" ./integration
+docker run --rm --network "${project}_default" \
+  -v "$(dirname "$fixture_env"):/fixture:ro" -v "$test_dir/direct.test:/direct.test:ro" \
+  -e HITCH_COMPOSE_DIRECT_PKI_DIR=/fixture golang:1.26.11-bookworm /direct.test -test.run '^TestFlashlightDirect$' -test.v
+```
+
+Start two Gateways to exercise the optional public endpoint and client failover.
 
 ```sh
 sh deploy/compose/hitch-compose.sh "$fixture_env" build gateway-1
 sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gateway-2
 ```
 
-Configure the SDK with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
+Configure a generated Connect client with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway uses its own outbound coordinator credential and waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
+
+To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
 
 ## Online scale-out
 

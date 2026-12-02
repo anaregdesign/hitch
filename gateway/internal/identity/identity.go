@@ -3,7 +3,6 @@ package identity
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -12,15 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"time"
+
+	"github.com/anaregdesign/hitch/sdk"
 )
 
 var (
@@ -30,14 +27,17 @@ var (
 )
 
 type Files struct {
-	CertFile string
-	KeyFile  string
-	CAFile   string
+	CertFile            string
+	KeyFile             string
+	CAFile              string
+	CoordinatorCertFile string
+	CoordinatorKeyFile  string
 }
 
 type Credentials struct {
 	files     Files
 	gatewayID string
+	config    sdk.Config
 	rotation  sync.Mutex
 	active    atomic.Pointer[credentialSet]
 }
@@ -45,37 +45,47 @@ type Credentials struct {
 type credentialSet struct {
 	certificate tls.Certificate
 	roots       *x509.CertPool
+	client      *sdk.Client
 	generation  [sha256.Size]byte
 }
 
-func Load(files Files, gatewayID string) (*Credentials, error) {
-	active, err := loadSet(files, gatewayID)
+func Load(files Files, gatewayID string, config sdk.Config) (*Credentials, error) {
+	credentials := &Credentials{files: files, gatewayID: gatewayID, config: config}
+	active, err := credentials.loadSet()
 	if err != nil {
 		return nil, err
 	}
-	credentials := &Credentials{files: files, gatewayID: gatewayID}
 	credentials.active.Store(active)
 	return credentials, nil
 }
 
-func loadSet(files Files, gatewayID string) (*credentialSet, error) {
-	certPEM, err := readFile(files.CertFile)
+func (c *Credentials) loadSet() (*credentialSet, error) {
+	trustPEM, err := readFile(c.files.CAFile)
 	if err != nil {
 		return nil, err
 	}
-	keyPEM, err := readFile(files.KeyFile)
-	if err != nil {
-		return nil, err
-	}
-	trustPEM, err := readFile(files.CAFile)
-	if err != nil {
-		return nil, err
-	}
-	candidate, err := parseSet(certPEM, keyPEM, trustPEM, gatewayID)
+	roots, anchors, err := loadTrustBundle(trustPEM)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
 	}
-	return candidate, nil
+	server, err := loadCertificate(c.files.CertFile, c.files.KeyFile, roots, "gateway", c.gatewayID, x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return nil, err
+	}
+	coordinator, err := loadCertificate(c.files.CoordinatorCertFile, c.files.CoordinatorKeyFile, roots, "coordinator", c.gatewayID, x509.ExtKeyUsageClientAuth)
+	if err != nil {
+		return nil, err
+	}
+	config := c.config
+	config.Credentials = sdk.Credentials{Certificate: coordinator, RootCAs: roots}
+	client, err := sdk.NewClient(config)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
+	}
+	return &credentialSet{
+		certificate: server, roots: roots, client: client,
+		generation: credentialGeneration(server.Certificate, coordinator.Certificate, anchors),
+	}, nil
 }
 
 func readFile(name string) ([]byte, error) {
@@ -86,49 +96,54 @@ func readFile(name string) ([]byte, error) {
 	return data, nil
 }
 
-func parseSet(certPEM, keyPEM, trustPEM []byte, gatewayID string) (*credentialSet, error) {
+func loadCertificate(certFile, keyFile string, roots *x509.CertPool, expectedRole, expectedID string, usage x509.ExtKeyUsage) (tls.Certificate, error) {
+	certPEM, err := readFile(certFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyPEM, err := readFile(keyFile)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certificate, err := parseCertificate(certPEM, keyPEM, roots, expectedRole, expectedID, usage)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
+	}
+	return certificate, nil
+}
+
+func parseCertificate(certPEM, keyPEM []byte, roots *x509.CertPool, expectedRole, expectedID string, usage x509.ExtKeyUsage) (tls.Certificate, error) {
 	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, err
+		return tls.Certificate{}, err
 	}
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
 	if err != nil {
-		return nil, err
+		return tls.Certificate{}, err
 	}
 	role, id, err := certificateIdentity(leaf)
 	if err != nil {
-		return nil, err
+		return tls.Certificate{}, err
 	}
-	if role != "gateway" || id != gatewayID {
-		return nil, fmt.Errorf("certificate identity %s/%s does not match Gateway %s", role, id, gatewayID)
+	if role != expectedRole || id != expectedID {
+		return tls.Certificate{}, fmt.Errorf("certificate identity %s/%s does not match %s/%s", role, id, expectedRole, expectedID)
 	}
 
-	roots, anchors, err := loadTrustBundle(trustPEM)
-	if err != nil {
-		return nil, err
-	}
 	intermediates := x509.NewCertPool()
 	for _, der := range certificate.Certificate[1:] {
 		intermediate, err := x509.ParseCertificate(der)
 		if err != nil {
-			return nil, err
+			return tls.Certificate{}, err
 		}
 		intermediates.AddCert(intermediate)
 	}
-	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth} {
-		_, err := leaf.Verify(x509.VerifyOptions{
-			Roots: roots, Intermediates: intermediates,
-			KeyUsages: []x509.ExtKeyUsage{usage},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("validate Gateway certificate: %w", err)
-		}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots: roots, Intermediates: intermediates, KeyUsages: []x509.ExtKeyUsage{usage},
+	}); err != nil {
+		return tls.Certificate{}, fmt.Errorf("validate %s certificate: %w", expectedRole, err)
 	}
 	certificate.Leaf = leaf
-	return &credentialSet{
-		certificate: certificate, roots: roots,
-		generation: credentialGeneration(certificate.Certificate, anchors),
-	}, nil
+	return certificate, nil
 }
 
 func loadTrustBundle(trust []byte) (*x509.CertPool, [][]byte, error) {
@@ -159,10 +174,11 @@ func loadTrustBundle(trust []byte) (*x509.CertPool, [][]byte, error) {
 	return roots, slices.CompactFunc(anchors, bytes.Equal), nil
 }
 
-func credentialGeneration(chain, anchors [][]byte) [sha256.Size]byte {
+func credentialGeneration(serverChain, coordinatorChain, anchors [][]byte) [sha256.Size]byte {
 	digest := sha256.New()
-	digest.Write([]byte("hitch-credentials-v1\x00"))
-	hashCertificateList(digest, chain)
+	digest.Write([]byte("hitch-gateway-credentials-v1\x00"))
+	hashCertificateList(digest, serverChain)
+	hashCertificateList(digest, coordinatorChain)
 	hashCertificateList(digest, anchors)
 	var generation [sha256.Size]byte
 	digest.Sum(generation[:0])
@@ -180,22 +196,25 @@ func hashCertificateList(digest hash.Hash, certificates [][]byte) {
 	}
 }
 
-func (c *Credentials) Rotate(desired [sha256.Size]byte) (active [sha256.Size]byte, changed bool, err error) {
+func (c *Credentials) Rotate(desired [sha256.Size]byte) ([sha256.Size]byte, error) {
 	c.rotation.Lock()
 	defer c.rotation.Unlock()
-	active = c.active.Load().generation
-	if active == desired {
-		return active, false, nil
+	active := c.active.Load()
+	if active.generation == desired {
+		return active.generation, nil
 	}
-	candidate, err := loadSet(c.files, c.gatewayID)
+	candidate, err := c.loadSet()
 	if err != nil {
-		return active, false, err
+		return active.generation, err
 	}
 	if candidate.generation != desired {
-		return active, false, ErrGenerationMismatch
+		candidate.client.Close()
+		return active.generation, ErrGenerationMismatch
 	}
 	c.active.Store(candidate)
-	return desired, true, nil
+	// Requests that already acquired the previous client keep their transaction identity and connections.
+	active.client.CloseIdleConnections()
+	return desired, nil
 }
 
 func (s *credentialSet) serverTLS() *tls.Config {
@@ -224,45 +243,14 @@ func (c *Credentials) ServerTLS() *tls.Config {
 	}
 }
 
-func (c *Credentials) StoreClient(storeID uint64, origin string) (*http.Client, error) {
-	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
-		return nil, errors.New("Store endpoint requires an HTTPS origin")
-	}
-	if storeID == 0 {
-		return nil, errors.New("Store endpoint requires a nonzero Store ID")
-	}
-	expected := strconv.FormatUint(storeID, 10)
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil
-	transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		active := c.active.Load()
-		config := &tls.Config{
-			MinVersion:             tls.VersionTLS13,
-			Certificates:           []tls.Certificate{active.certificate},
-			RootCAs:                active.roots,
-			NextProtos:             []string{"h2", "http/1.1"},
-			SessionTicketsDisabled: true,
-			VerifyConnection: func(state tls.ConnectionState) error {
-				role, id, err := peerIdentity(&state)
-				if err != nil {
-					return err
-				}
-				if role != "store" || id != expected {
-					return fmt.Errorf("TLS peer identity %s/%s does not match Store %s", role, id, expected)
-				}
-				return nil
-			},
-		}
-		dialer := &tls.Dialer{Config: config}
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		return dialer.DialContext(ctx, network, address)
-	}
-	return &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, nil
+func (c *Credentials) Client() *sdk.Client {
+	return c.active.Load().client
+}
+
+func (c *Credentials) Close() {
+	c.rotation.Lock()
+	defer c.rotation.Unlock()
+	c.Client().Close()
 }
 
 func IsClient(state *tls.ConnectionState) bool {
@@ -312,7 +300,7 @@ func validIdentity(role, id string) bool {
 	case "store":
 		number, err := strconv.ParseUint(id, 10, 64)
 		return err == nil && number != 0 && id == strconv.FormatUint(number, 10)
-	case "gateway", "operator", "client":
+	case "gateway", "coordinator", "operator", "client":
 		return ValidName(id)
 	default:
 		return false
