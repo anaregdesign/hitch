@@ -22,10 +22,44 @@ func TestFlashlightCompose(t *testing.T) {
 		t.Skip("set HITCH_COMPOSE_FIXTURE_ENV to the running Compose fixture's environment file")
 	}
 	dir := filepath.Dir(env)
-	client := newClient(t, loadRoots(t, dir), loadCertificate(t, filepath.Join(dir, "client")),
+	client := newGatewayClient(t, loadRoots(t, dir), loadCertificate(t, filepath.Join(dir, "client")),
 		"https://localhost:18451", "https://localhost:18452")
-	first := keyspace(t, client, 1)
-	second := keyspace(t, client, 9011)
+	exerciseFlashlight(t, keyspace(t, client, 1), keyspace(t, client, 9011))
+}
+
+func TestFlashlightDirect(t *testing.T) {
+	dir := os.Getenv("HITCH_COMPOSE_DIRECT_PKI_DIR")
+	if dir == "" {
+		t.Skip("set HITCH_COMPOSE_DIRECT_PKI_DIR and run this test on the three-Store fixture network")
+	}
+	client, err := sdk.NewClient(sdk.Config{
+		SeedStores: []sdk.SeedStore{
+			{StoreID: 1, Origin: "https://store-1:8443"},
+			{StoreID: 2, Origin: "https://store-2:8443"},
+			{StoreID: 3, Origin: "https://store-3:8443"},
+		},
+		Credentials: sdk.Credentials{
+			Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")),
+			RootCAs:     loadRoots(t, dir),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	first, err := client.Keyspace(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := client.Keyspace(9011)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exerciseFlashlight(t, first, second)
+}
+
+func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
@@ -43,7 +77,7 @@ func TestFlashlightCompose(t *testing.T) {
 	waitGet(t, ctx, first, grant)
 	put(t, ctx, first, grant, []byte("first issuer"))
 	put(t, ctx, second, grant, []byte("second issuer"))
-	redeem := func(space *sdk.Keyspace, issuer string) {
+	redeem := func(space kvKeyspace, issuer string) {
 		record := flashlightRecord(t, ctx, space, grant, []byte(issuer))
 		request := &kv.ApplyRequest{
 			Checks: []*kv.Check{
@@ -125,7 +159,7 @@ func TestFlashlightCompose(t *testing.T) {
 	}
 }
 
-func flashlightIndexView(t *testing.T, ctx context.Context, space *sdk.Keyspace, bounds *kv.KeyRange, key, value []byte) []byte {
+func flashlightIndexView(t *testing.T, ctx context.Context, space kvKeyspace, bounds *kv.KeyRange, key, value []byte) []byte {
 	t.Helper()
 	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
@@ -150,7 +184,7 @@ func flashlightIndexView(t *testing.T, ctx context.Context, space *sdk.Keyspace,
 	}
 }
 
-func flashlightApply(t *testing.T, ctx context.Context, space *sdk.Keyspace, request *kv.ApplyRequest) []byte {
+func flashlightApply(t *testing.T, ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) []byte {
 	t.Helper()
 	response, err := flashlightAttempt(ctx, space, request)
 	if err != nil || len(response.GetApplied().GetRevision()) == 0 {
@@ -159,7 +193,7 @@ func flashlightApply(t *testing.T, ctx context.Context, space *sdk.Keyspace, req
 	return response.GetApplied().GetRevision()
 }
 
-func flashlightRejected(t *testing.T, ctx context.Context, space *sdk.Keyspace, request *kv.ApplyRequest) {
+func flashlightRejected(t *testing.T, ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) {
 	t.Helper()
 	response, err := flashlightAttempt(ctx, space, request)
 	if err != nil || response.GetConditionFailed() == nil {
@@ -167,7 +201,7 @@ func flashlightRejected(t *testing.T, ctx context.Context, space *sdk.Keyspace, 
 	}
 }
 
-func flashlightAttempt(ctx context.Context, space *sdk.Keyspace, request *kv.ApplyRequest) (*kv.ApplyResponse, error) {
+func flashlightAttempt(ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) (*kv.ApplyResponse, error) {
 	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -184,7 +218,7 @@ func flashlightAttempt(ctx context.Context, space *sdk.Keyspace, request *kv.App
 	}
 }
 
-func flashlightRecord(t *testing.T, ctx context.Context, space *sdk.Keyspace, key, expected []byte) *kv.Record {
+func flashlightRecord(t *testing.T, ctx context.Context, space kvKeyspace, key, expected []byte) *kv.Record {
 	t.Helper()
 	response, err := space.Get(ctx, &kv.GetRequest{Key: key})
 	record := response.GetRecord()

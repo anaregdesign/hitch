@@ -1,17 +1,20 @@
 # Hitch Go SDK
 
-The SDK calls the Gateway's public `KVService` over Connect and uses the tagged Protobuf Go module. Configure one or more Gateway HTTPS origins, a client certificate with a `hitch://client/<id>` URI SAN, and the CA roots that issue Gateway certificates. The SDK verifies the Gateway's hostname and its `hitch://gateway/<id>` role. A shared Gateway DNS name needs to appear on every certificate that serves it.
+The SDK connects directly to a Hitch cluster over Connect and uses the tagged Protobuf Go module. Configure the three catalog voter Store IDs and HTTPS origins, a certificate with a `hitch://coordinator/<id>` URI SAN, and the cluster CA roots. The SDK discovers shard replicas through the catalog. Make the advertised Store origins reachable from the SDK process. Each connection verifies the Store hostname and its exact `hitch://store/<id>` identity.
 
 ```go
 client, err := sdk.NewClient(sdk.Config{
-    Origins:     []string{"https://gateway-a.example", "https://gateway-b.example"},
-    Certificate: clientCertificate,
-    RootCAs:     clusterRoots,
+    SeedStores: []sdk.SeedStore{
+        {StoreID: 1, Origin: "https://store-1.example:8443"},
+        {StoreID: 2, Origin: "https://store-2.example:8443"},
+        {StoreID: 3, Origin: "https://store-3.example:8443"},
+    },
+    Credentials: sdk.Credentials{Certificate: coordinatorCertificate, RootCAs: clusterRoots},
 })
 if err != nil {
     return err
 }
-defer client.CloseIdleConnections()
+defer client.Close()
 
 space, err := client.Keyspace(42)
 if err != nil {
@@ -30,11 +33,13 @@ Import `github.com/anaregdesign/hitch/sdk` as `sdk` and `github.com/anaregdesign
 
 The Keyspace handle supplies the ID without changing the request. A request can also carry the same ID explicitly. Reuse the original logical range and each returned scan continuation when scanning. An empty page can continue into a different shard. Use a returned read view to require the same observed state in a follow-up read within the same Keyspace and shard. See the [Hitch glossary](../docs/glossary.md#reads).
 
-Reads can fail over after a transient error. The SDK tries each configured origin at most once and remembers the last origin that served a read. The caller's context bounds the full operation. `AttemptTimeout` also bounds each attempt and defaults to five seconds.
+Share one client across concurrent calls. The SDK caches routes, tries eligible replicas, and refreshes routes after placement changes. The earlier of the caller's deadline and `OperationTimeout` bounds the full operation. The default operation timeout is ten seconds. Call `Ping(ctx)` to check catalog connectivity and `UpdateCredentials` to replace the certificate and roots while keeping the same coordinator identity.
+
+Applications that use the optional Gateway can connect with the generated `kvv1connect.KVServiceClient` and a `hitch://client/<id>` credential.
 
 ## Apply outcomes
 
-`Apply` uses the preferred origin once. A failed precondition is returned in `ApplyResponse.condition_failed`. Recognize typed RPC errors with `errors.Is` and inspect the original Connect error with `errors.As`. When `errors.Is(err, sdk.ErrUnknownCommit)` is true, the writes may already be durable.
+`Apply` routes one logical operation and selects 1PC or 2PC. The SDK retries eligible phases using their original transaction identity and checks the primary when a reply is lost. A failed precondition is returned in `ApplyResponse.condition_failed`. Recognize typed RPC errors with `errors.Is` and inspect the original Connect error with `errors.As`. When `errors.Is(err, sdk.ErrUnknownCommit)` is true, the writes may already be durable.
 
 An application can add a unique receipt to the same Apply as the business writes. Use an absence check on the receipt key and put an operation-specific value under that key in the mutation batch.
 

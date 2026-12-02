@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -171,7 +173,7 @@ func observeStoreRecovery(ctx context.Context, t *testing.T, env string, operato
 	t.Helper()
 	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
 	primaryKey, secondary := []byte{0x60, 'o'}, []byte{0xb1, 'o'}
 	f.prepareTransaction(primaryKey, secondary, "abandoned operations fixture")
@@ -257,8 +259,8 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 	transport.TLSClientConfig = config
 	defer transport.CloseIdleConnections()
 	client := adminv1connect.NewCredentialAdminServiceClient(&http.Client{Transport: transport}, url)
-	current := loadOpsCredentials(t, root, name, expected).Generation()
-	next := loadOpsCredentials(t, root, name+"-next", expected).Generation()
+	current := opsCredentialGeneration(t, root, name, expected)
+	next := opsCredentialGeneration(t, root, name+"-next", expected)
 	cert := readOpsFile(t, filepath.Join(root, name+"-next", "cert.pem"))
 	key := readOpsFile(t, filepath.Join(root, name+"-next", "key.pem"))
 	request := func(generation [32]byte) (*connect.Response[admin.RotateCredentialsResponse], error) {
@@ -283,19 +285,33 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 		t.Fatalf("non-operator rotation = %v", err)
 	}
 
-	stageOpsFile(t, filepath.Join(root, name, "key.pem"), key)
 	invalid := admin.CredentialRotationFailureReason_CREDENTIAL_ROTATION_FAILURE_REASON_INVALID_REPLACEMENT
-	for cut := time.Now().Add(5 * time.Second); ; {
-		_, err := request(next)
-		if matchesRotationFailure(err, current, invalid) {
-			break
+	waitForInvalidCandidate := func() {
+		t.Helper()
+		for cut := time.Now().Add(5 * time.Second); ; {
+			_, err := request(next)
+			if matchesRotationFailure(err, current, invalid) {
+				return
+			}
+			if err == nil || time.Now().After(cut) {
+				t.Fatalf("want rotation failure %v with active generation %x, got %v", invalid, current, err)
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
-		if err == nil || time.Now().After(cut) {
-			t.Fatalf("want rotation failure %v with active generation %x, got %v", invalid, current, err)
-		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	stageOpsFile(t, filepath.Join(root, name, "cert.pem"), cert)
+	stageOpsFile(t, filepath.Join(root, name, "key.pem"), key)
+	waitForInvalidCandidate()
+	if expected.Role == identity.GatewayRole {
+		coordinator := coordinatorDirectory(name)
+		coordinatorKey := readOpsFile(t, filepath.Join(root, coordinator+"-next", "key.pem"))
+		coordinatorCert := readOpsFile(t, filepath.Join(root, coordinator+"-next", "cert.pem"))
+		stageOpsFile(t, filepath.Join(root, coordinator, "key.pem"), coordinatorKey)
+		stageOpsFile(t, filepath.Join(root, name, "cert.pem"), cert)
+		waitForInvalidCandidate()
+		stageOpsFile(t, filepath.Join(root, coordinator, "cert.pem"), coordinatorCert)
+	} else {
+		stageOpsFile(t, filepath.Join(root, name, "cert.pem"), cert)
+	}
 	loseReply := &rotationReplyLoss{transport: transport}
 	lossClient := adminv1connect.NewCredentialAdminServiceClient(&http.Client{Transport: loseReply}, url)
 	for cut := time.Now().Add(5 * time.Second); ; {
@@ -344,7 +360,7 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 	caPath := filepath.Join(root, name, "ca.pem")
 	bundle := append(readOpsFile(t, caPath), readOpsFile(t, filepath.Join(root, "rollover-ca.pem"))...)
 	stageOpsFile(t, caPath, bundle)
-	rollover := loadOpsCredentials(t, root, name, expected).Generation()
+	rollover := opsCredentialGeneration(t, root, name, expected)
 	if rollover == next {
 		t.Fatal("expanding the trust bundle did not change the generation")
 	}
@@ -354,6 +370,51 @@ func rotateFixture(ctx context.Context, t *testing.T, root string, operator *ide
 	if !matchesRotationFailure(err, rollover, mismatch) {
 		t.Fatalf("want rotation failure %v with active generation %x, got %v", mismatch, rollover, err)
 	}
+}
+
+func coordinatorDirectory(gatewayDirectory string) string {
+	return "coordinator-" + strings.TrimPrefix(gatewayDirectory, "gateway-")
+}
+
+func opsCredentialGeneration(t *testing.T, root, directory string, expected identity.Identity) [sha256.Size]byte {
+	t.Helper()
+	if expected.Role == identity.StoreRole {
+		return loadOpsCredentials(t, root, directory, expected).Generation()
+	}
+	serverChain := opsCertificateDER(t, filepath.Join(root, directory, "cert.pem"))
+	coordinatorChain := opsCertificateDER(t, filepath.Join(root, coordinatorDirectory(directory), "cert.pem"))
+	anchors := opsCertificateDER(t, filepath.Join(root, directory, "ca.pem"))
+	slices.SortFunc(anchors, bytes.Compare)
+	anchors = slices.CompactFunc(anchors, bytes.Equal)
+	digest := sha256.New()
+	digest.Write([]byte("hitch-gateway-credentials-v1\x00"))
+	for _, certificates := range [][][]byte{serverChain, coordinatorChain, anchors} {
+		digest.Write(binary.BigEndian.AppendUint32(nil, uint32(len(certificates))))
+		for _, cert := range certificates {
+			digest.Write(binary.BigEndian.AppendUint32(nil, uint32(len(cert))))
+			digest.Write(cert)
+		}
+	}
+	var generation [sha256.Size]byte
+	digest.Sum(generation[:0])
+	return generation
+}
+
+func opsCertificateDER(t *testing.T, path string) [][]byte {
+	t.Helper()
+	var certificates [][]byte
+	for data := bytes.TrimSpace(readOpsFile(t, path)); len(data) > 0; {
+		block, rest := pem.Decode(data)
+		if block == nil || block.Type != "CERTIFICATE" {
+			t.Fatalf("invalid PEM certificate in %s", path)
+		}
+		certificates = append(certificates, block.Bytes)
+		data = bytes.TrimSpace(rest)
+	}
+	if len(certificates) == 0 {
+		t.Fatalf("no PEM certificates in %s", path)
+	}
+	return certificates
 }
 
 var errRotationReplyLost = errors.New("discarded the successfully applied credential rotation response")

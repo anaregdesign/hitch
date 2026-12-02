@@ -965,7 +965,7 @@ func (n *Node) proposeTimestamp(ctx context.Context, command byte) ([]byte, erro
 }
 
 func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
-	if _, err := permit(ctx, identity.GatewayRole, identity.StoreRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole); err != nil {
 		return nil, err
 	}
 	ts, err := n.allocateLocal(ctx)
@@ -978,7 +978,7 @@ func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster
 }
 
 func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (_ *connect.Response[cluster.AllocateOnePhaseTimestampsResponse], err error) {
-	if _, err := permit(ctx, identity.GatewayRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	finish := n.operations.startTimestampRequest("local")

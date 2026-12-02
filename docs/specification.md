@@ -9,14 +9,31 @@ See the [glossary](glossary.md) for the terms used in this specification and in 
 The first planned integration is Flashlight, the document database used by Flint. Flashlight currently runs as a single-node service backed directly by Tarp. The planned Flashlight query engine will use Hitch through its Go SDK. Flint will continue to use the Flashlight service and SDK. [Flashlight](https://github.com/anaregdesign/flashlight) · [Flint backend contract](https://github.com/anaregdesign/flint/issues/1)
 
 ```text
-Flint → Flashlight → Hitch Gateway → Hitch Store → Tarp
+Flint → Flashlight with Hitch Go SDK → Hitch Store → Tarp
 ```
 
 Flashlight owns documents, secondary indexes, and query execution. Hitch owns ordered byte keys, value storage, replication, and routing. The integration must support Flint's conditional updates for one-time grant consumption, account and credential uniqueness, and account recovery. Flashlight uses the KV contract to keep document and index mutations consistent. [Flint backend contract](https://github.com/anaregdesign/flint/issues/1) · [Flashlight database design](https://github.com/anaregdesign/flashlight/blob/main/docs/database-design.md)
 
+## Direct Go SDK and optional Gateway
+
+This section specifies the architecture for the [direct SDK migration](https://github.com/anaregdesign/hitch/issues/49). The Gateway-based examples and qualification records for v0.1 describe that release.
+
+```text
+Direct          Application with Go SDK → Catalog and Stores
+Via Gateway     Application → Gateway with the same Go SDK → Catalog and Stores
+```
+
+Make the direct Store path the standard Go SDK entry point. Configure the SDK with the Store IDs and HTTPS origins of all three catalog voters, a dedicated coordinator credential, and the Store CA roots. Bind a Keyspace to a client that is safe for concurrent use and shares its route cache and connections across calls. Discover shard replica endpoints through the catalog, verify the hostname and Store ID on each connection, and refresh routes within the operation deadline when leadership or ownership changes.
+
+Make the SDK responsible for KV validation, shard routing, Scan continuation and page sizing, and 1PC and Percolator 2PC coordination. The catalog Raft group provides placement and timestamp allocation. Each shard Raft group enforces ownership and persists its state. Store recovery completes work from the durable transaction decision after coordinator failure.
+
+Ship the Gateway as an optional Connect endpoint for applications that need only a Gateway URL and a client credential. Run the same SDK in process. The Gateway owns public authentication, ingress deadlines and message limits, readiness, credential administration, and the metrics endpoint. The SDK supplies operation and phase observations to its host. Use the generated public Connect client for Go applications that choose this path.
+
+Use `sdk/` for the direct Go client and `gateway/` for the optional adapter in the same repository. The Gateway depends on the SDK. Package and qualify a Store-only deployment with a direct SDK caller and a deployment with the Gateway adapter. Exercise the same KV semantics on both paths, including leader failover, Scan continuation, lost Apply replies, and recovery after coordinator exit. Compare direct and Gateway latency against the same Store layout and workload. See the [direct SDK RPC contract](rpc-contract.md#direct-sdk-and-optional-gateway).
+
 ## RPC-first design
 
-Define the domain model and RPC contracts in Protobuf before implementing the service behavior. Specify the public KV API used by the SDK and the internal RPCs used by Gateway and Store. The contract must define key and range semantics, revisions and preconditions, read consistency and snapshot scope, write atomicity, errors, and retry behavior.
+Define the domain model and RPC contracts in Protobuf before implementing the service behavior. Specify the KV operations shared by the SDK and optional public Gateway, and the internal RPCs used by the SDK and Store. The contract must define key and range semantics, revisions and preconditions, read consistency and snapshot scope, write atomicity, errors, and retry behavior.
 
 ### Keyspaces
 
@@ -31,26 +48,26 @@ Shard boundaries partition the physical key domain. A shard can hold multiple Ke
 | Public operation | v0.1 guarantee |
 | --- | --- |
 | `Get`, `BatchGet` | One linearizable read point per call. A batch preserves input order, duplicates and misses. A batch spanning current shards produces a typed rejection. |
-| `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or Gateway restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
+| `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or client restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use one Raft command for 1PC when the shard still owns all keys and can enforce timestamp ordering at apply time. For Percolator 2PC, persist locks and provisional writes in each participating shard's Raft group before committing the decision at the logical primary key. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. An SDK that loses an `Apply` response after dispatch reports an unknown outcome. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use one Raft command for 1PC when the shard still owns all keys and can enforce timestamp ordering at apply time. For Percolator 2PC, persist locks and provisional writes in each participating shard's Raft group before committing the decision at the logical primary key. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
 - Order physical positions lexicographically. A shard owns a contiguous half-open range `[start, end)`. Support splitting those ranges on a running cluster as data volume or load changes.
 - Give each shard an independent Raft group and an elected leader. A single Store can host leader replicas for some shard Raft groups and follower replicas for others. Distribute replicas and leaders across Stores. [TiKV Multi-Raft](https://tikv.org/deep-dive/scalability/multi-raft/)
-- Keep the Gateway stateless. It may cache shard routes and leader hints in memory and can recover routing information after a restart. The SDK calls the Gateway API. The Gateway resolves the target range and routes requests to the Store hosting the shard leader, refreshing stale routes after a leader election or range change.
+- The SDK caches shard routes and leader hints in memory. It resolves target ranges and contacts the Store hosting the shard leader, refreshing stale routes after a leader election or range change.
 - Persist Raft state and the KV state machine using Tarp. A 1PC write is acknowledged after quorum commit and durable local apply. For 2PC, all participants must durably prewrite and the primary decision must durably commit before acknowledgement. A single Store failure must preserve acknowledged writes.
 - Use spare CPU and disk I/O for background physical key ordering in Tarp. Prioritize foreground reads and writes and Raft replication when resources are contested. Shard boundaries follow physical key order independently of Tarp's physical sort progress.
 
 ### Bootstrap, placement, and scale-out
 
-Run the catalog Raft group on the three bootstrap Stores. Its replicated state includes the cluster incarnation, Store identities and endpoints, shard ranges and replica membership, topology operations, per-Store assignments and the timestamp allocation high-water mark. Gateways start with seed Store addresses and obtain authoritative routes from the catalog. A restarted Store recovers its persisted identity and local replica state. A joining Store obtains membership from the existing cluster.
+Run the catalog Raft group on the three bootstrap Stores. Its replicated state includes the cluster incarnation, Store identities and endpoints, shard ranges and replica membership, topology operations, per-Store assignments and the timestamp allocation high-water mark. SDK clients start with the three seed Store addresses and obtain authoritative routes from the catalog. A restarted Store recovers its persisted identity and local replica state. A joining Store obtains membership from the existing cluster.
 
 Provision the same fresh incarnation input, canonical seed Store IDs and origins, and ordered initial split boundaries on all bootstrap Stores. Derive the effective incarnation from their common layout. Each Store checks its configured Store ID and the agreed layout against its durable startup marker before opening its existing data. A Store with different bootstrap inputs cannot contribute a vote to the catalog Raft group or any shard Raft group of the agreed cluster. Discover the effective incarnation through placement.
 
-The catalog publishes a nonoverlapping partition of the physical key domain. Before serving, a Store checks the cluster incarnation, shard ID, range epoch, membership version and key ownership against applied state. A Gateway with stale routing information refreshes through the catalog within the caller's deadline. Timestamp allocation for transactions and timestamped reads relies on a quorum of the catalog Raft group. Current point reads and individual Scan pages use a Raft read barrier in the shard Raft group. An unguarded read can use its MVCC read snapshot without allocating a timestamp when no unresolved intent overlaps the request. A request carrying a read view requires a shard-wide intent check. See the [RPC contract](rpc-contract.md#point-and-batch-reads).
+The catalog publishes a nonoverlapping partition of the physical key domain. Before serving, a Store checks the cluster incarnation, shard ID, range epoch, membership version and key ownership against applied state. An SDK client with stale routing information refreshes through the catalog within the caller's deadline. Timestamp allocation for transactions and timestamped reads relies on a quorum of the catalog Raft group. Current point reads and individual Scan pages use a Raft read barrier in the shard Raft group. An unguarded read can use its MVCC read snapshot without allocating a timestamp when no unresolved intent overlaps the request. A request carrying a read view requires a shard-wide intent check. See the [RPC contract](rpc-contract.md#point-and-batch-reads).
 
 The operator can submit and inspect a split or replica move through the catalog. Repeating an operation with its original identity after a timeout returns the recorded operation. The catalog persists progress across elections.
 
@@ -100,14 +117,15 @@ File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/
 
 | Deployment | Store instances | Gateway instances | Behavior after one instance fails |
 | --- | ---: | ---: | --- |
-| Store fault tolerance | 3 | 1 | A Store failure leaves a quorum. A Gateway failure interrupts client access. |
-| Hitch request-path high availability | 3 | 2 | A single Store or Gateway can fail while Hitch recovers automatically. |
+| Direct SDK | 3 | 0 | A Store failure leaves a quorum. The SDK discovers the new leader. |
+| Single Gateway | 3 | 1 | A Store failure leaves a quorum. A Gateway failure interrupts access through the Gateway. |
+| Redundant Gateway | 3 | 2 | A Store failure leaves a quorum. Clients can use a healthy Gateway after a Gateway failure. |
 
 Each shard has three voters on separate Stores by default. The quorum is two. Place voting replicas on separate hosts. Place the two high-availability Gateways on separate hosts and route requests automatically to a healthy Gateway through client failover or a redundant endpoint. Shard elections can briefly interrupt requests to the affected shards.
 
 At three Stores, every Store hosts a replica of the catalog Raft group and of every shard Raft group. A minority partition cannot acknowledge a write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
 
-Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure the SDK with the Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
+Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure public Connect clients with Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
 
 Gateways become ready after authenticated catalog discovery and after their
 client listener starts accepting connections. Kubernetes uses a dedicated HTTP
@@ -119,7 +137,7 @@ failure. [Kubernetes readiness probes](https://kubernetes.io/docs/concepts/workl
 
 ## Startup configuration
 
-Read all startup configuration from `HITCH_*` environment variables. Each command reads and validates the variables it uses before opening storage or binding listeners. Reject any command-line arguments, including flags and positional parameters.
+Read command startup configuration from `HITCH_*` environment variables. Each command reads and validates the variables it uses before opening storage or binding listeners. Reject any command-line arguments, including flags and positional parameters. Applications supply SDK configuration when constructing a client.
 
 Define and apply all startup defaults in Go when the corresponding optional variable is unset. Supply deployment-specific values through the environment. Report missing required variables and invalid values as startup errors.
 
@@ -127,7 +145,7 @@ Maintain a single configuration reference at `docs/configuration.md` covering ev
 
 ## Transport and identity
 
-Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. A Store uses its instance credential for the replicas it hosts. Authenticate the sending Store in Raft transport by binding the certificate identity to the registered Store ID and checking the sending replica's Raft group membership.
+Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. Give each trusted SDK instance a coordinator certificate, including the outbound SDK inside each Gateway. A Store uses its instance credential for the replicas it hosts. Authenticate the sending Store in Raft transport by binding the certificate identity to the registered Store ID and checking the sending replica's Raft group membership.
 
 Manage issuance policy by component. If a private key is exposed, isolate the affected instance or revoke its credential, then rotate that credential independently. [etcd transport security](https://etcd.io/docs/v3.6/op-guide/security/)
 
@@ -135,7 +153,7 @@ Manage issuance policy by component. If a private key is exposed, isolate the af
 
 Provide an administrative Connect RPC that lets an authorized mTLS operator activate replacement credentials on a specific Gateway or Store instance without restarting it. The deployment PKI provisions the certificate, private key, and trust bundle locally at paths configured at startup. Keep private key material local to the instance and outside RPC payloads and logs.
 
-The operator identifies the desired generation from the public certificate chain and trust bundle. Validate the locally staged key pair, instance identity, intended TLS usage, trust bundle and requested generation before switching credentials atomically. If validation fails, keep the active set and report its generation to the authorized operator. Apply the new set to fresh inbound and outbound TLS handshakes. Retrying a successful request for the active generation is idempotent.
+The operator identifies the desired generation from the public certificate chains and trust bundle. A Gateway generation covers both its server and coordinator certificates. Validate the locally staged key pairs, instance identities, intended TLS usages, trust bundle and requested generation before switching credentials atomically. If validation fails, keep the active set and report its generation to the authorized operator. New Gateway requests use the active SDK client. Retrying a successful request for the active generation is idempotent.
 
 Existing connections retain the authentication established at their handshake. Document how to drain or reconnect them and how to stage a CA rollover with overlapping trust. Rotate instances incrementally to preserve quorum and client access. [Flashlight credential reload design](https://github.com/anaregdesign/flashlight/pull/76) · [Kubernetes Secret volumes](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod)
 
@@ -166,11 +184,11 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 | Subproject | Responsibility |
 | --- | --- |
 | `pb/` | Authoritative Protobuf definitions and generated Go Protobuf and Connect RPC code. |
-| `gateway/` | Stateless public KV endpoint and request routing. |
+| `gateway/` | Optional stateless public Connect adapter over the SDK. |
 | `store/` | Hosts replicas of the catalog and shard Raft groups, manages local persistence, and serves internal RPCs. |
-| `sdk/` | Go client for the public Gateway API, used by Flashlight. |
+| `sdk/` | Direct Go client for Hitch, including shard routing and transaction coordination. |
 
-`gateway/`, `store/`, and `sdk/` depend on the released `pb` module at their RPC boundaries. Keep external dependencies to a minimum and prefer the Go standard library where it meets the requirements. Official implementations of public protocols, including Protobuf, Connect RPC, and Prometheus tooling, are acceptable as needed. Select the Raft library during implementation design.
+`gateway/`, `store/`, and `sdk/` depend on the released `pb` module at their RPC boundaries. Build the Gateway with the SDK from the same checkout. Keep external dependencies to a minimum and prefer the Go standard library where it meets the requirements. Official implementations of public protocols, including Protobuf, Connect RPC, and Prometheus tooling, are acceptable as needed. Select the Raft library during implementation design.
 
 ## Development and releases
 
@@ -183,7 +201,7 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 
 ## Local integration tests
 
-Run local integration tests with Docker Compose on the developer's workstation. Build the Gateway and Store containers from the checkout under test. Start three Stores and one Gateway for the basic suite. Add a second Gateway for client failover tests and a fourth Store for replica relocation tests. Exercise public Connect RPCs through the Go SDK over mTLS. Provide test configuration through environment variables and use a dedicated data volume per Store so a container restart can verify recovery from persisted state.
+Run local integration tests with Docker Compose on the developer's workstation. Build the Gateway and Store containers from the checkout under test. Start three Stores for the direct SDK suite. Add Gateways for the public Connect suite and a fourth Store for replica relocation tests. Use mTLS on both paths. Provide test configuration through environment variables and use a dedicated data volume per Store so a container restart can verify recovery from persisted state.
 
 ## Release qualification
 

@@ -49,7 +49,7 @@ func TestComposeBaseline(t *testing.T) {
 	}
 	dir := filepath.Dir(env)
 	roots := loadRoots(t, dir)
-	client := newClient(t, roots, loadCertificate(t, filepath.Join(dir, "client")), "https://localhost:18451", "https://localhost:18452")
+	client := newGatewayClient(t, roots, loadCertificate(t, filepath.Join(dir, "client")), "https://localhost:18451", "https://localhost:18452")
 	space := keyspace(t, client, 1)
 	ctx := t.Context()
 	ready, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -90,7 +90,7 @@ func TestComposeBaseline(t *testing.T) {
 	}
 }
 
-func runBaseline(ctx context.Context, space *sdk.Keyspace, scenario baselineScenario, repeat int) ([]baselineSample, time.Duration) {
+func runBaseline(ctx context.Context, space kvKeyspace, scenario baselineScenario, repeat int) ([]baselineSample, time.Duration) {
 	value := bytes.Repeat([]byte{'w'}, scenario.payload)
 	results := make(chan []baselineSample, scenario.workers)
 	start := time.Now()

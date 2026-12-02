@@ -12,9 +12,8 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
 )
 
 var bounds = [...]float64{.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 5}
@@ -42,24 +41,25 @@ type labels struct {
 }
 
 type Metrics struct {
-	mu         sync.Mutex
-	requests   map[labels]uint64
-	duration   map[string]histogram
-	applies    map[labels]uint64
-	applyTime  map[string]histogram
-	storeRPC   map[labels]histogram
-	catalog    map[labels]histogram
-	phases     map[labels]histogram
-	routes     func() uint64
-	cacheStats func() (hits, misses uint64)
+	mu          sync.Mutex
+	requests    map[labels]uint64
+	duration    map[string]histogram
+	applies     map[labels]uint64
+	applyTime   map[string]histogram
+	storeRPC    map[labels]histogram
+	catalog     map[labels]histogram
+	phases      map[labels]histogram
+	routes      uint64
+	cacheHits   uint64
+	cacheMisses uint64
 }
 
-func New(routeRefreshes func() uint64, cacheStats func() (uint64, uint64)) *Metrics {
+func New() *Metrics {
 	return &Metrics{
 		requests: make(map[labels]uint64), duration: make(map[string]histogram),
-		applies: make(map[labels]uint64), applyTime: make(map[string]histogram), routes: routeRefreshes,
+		applies: make(map[labels]uint64), applyTime: make(map[string]histogram),
 		storeRPC: make(map[labels]histogram), catalog: make(map[labels]histogram),
-		phases: make(map[labels]histogram), cacheStats: cacheStats,
+		phases: make(map[labels]histogram),
 	}
 }
 
@@ -85,125 +85,46 @@ func (m *Metrics) Interceptor() connect.Interceptor {
 	})
 }
 
-// StoreInterceptor measures each attempted unary call by procedure and outcome.
-func (m *Metrics) StoreInterceptor() connect.Interceptor {
-	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
-			start := time.Now()
-			response, err := next(ctx, request)
-			duration := time.Since(start)
-			if operation := storeOperation(request); operation != "" {
-				m.record(m.storeRPC, labels{operation, outcome(err, response)}, duration)
-			}
-			return response, err
-		}
-	})
-}
-
-func storeOperation(request connect.AnyRequest) string {
-	switch request.Spec().Procedure {
-	case clusterv1connect.PlacementServiceLookupShardProcedure:
-		return "lookup_shard"
-	case clusterv1connect.PlacementServiceAllocateTimestampProcedure:
-		return "allocate_timestamp"
-	case clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure:
-		return "allocate_one_phase_timestamps"
-	case clusterv1connect.StoreKVServiceGetProcedure:
-		return "get"
-	case clusterv1connect.StoreKVServiceBatchGetProcedure:
-		return "batch_get"
-	case clusterv1connect.StoreKVServiceScanProcedure:
-		return "scan"
-	case clusterv1connect.StoreKVServiceApplyProcedure:
-		return "apply"
-	case clusterv1connect.TransactionServicePrewriteProcedure:
-		if prewrite, ok := request.Any().(*cluster.PrewriteRequest); ok {
-			if prewrite.GetPrimary() != nil {
-				return "prewrite_primary"
-			}
-			return "prewrite_secondary"
-		}
-	case clusterv1connect.TransactionServiceFinishPrimaryProcedure:
-		if finish, ok := request.Any().(*cluster.FinishPrimaryRequest); ok {
-			switch {
-			case finish.GetCommit() != nil:
-				return "commit_primary"
-			case finish.GetRollback() != nil:
-				return "rollback_primary"
-			}
-		}
-	case clusterv1connect.TransactionServiceGetPrimaryStatusProcedure:
-		return "get_primary_status"
-	}
-	return ""
-}
-
-// ObserveCatalog records one logical catalog call, including retries across seed Stores.
-func (m *Metrics) ObserveCatalog(operation string, duration time.Duration, result string) {
-	switch operation {
-	case "lookup_shard", "allocate_timestamp", "allocate_one_phase_timestamps":
-		m.record(m.catalog, labels{operation, result}, duration)
-	}
-}
-
-// ObservePhase records one logical 2PC phase, including internal retries.
-func (m *Metrics) ObservePhase(phase string, duration time.Duration, result string, err error) {
-	switch phase {
-	case "begin", "prewrite_primary", "prewrite_secondary", "allocate_commit_ts", "commit_primary", "rollback_primary", "primary_status":
-		if result == "" {
-			result = outcome(err, nil)
-		}
-		m.record(m.phases, labels{phase, result}, duration)
-	}
-}
-
-func (m *Metrics) record(series map[labels]histogram, key labels, duration time.Duration) {
-	m.mu.Lock()
-	h := series[key]
-	h.observe(duration)
-	series[key] = h
-	m.mu.Unlock()
-}
-
-func (m *Metrics) ObserveApply(mode string, duration time.Duration, result *pb.ApplyResponse, err error) {
-	if mode != "1pc" && mode != "2pc" {
-		return
-	}
-	code := outcome(err, nil)
-	if err == nil && result.GetConditionFailed() != nil {
-		code = "condition_failed"
-	}
+// Observe records SDK events across Gateway credential generations.
+func (m *Metrics) Observe(event sdk.Event) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.applies[labels{mode, code}]++
-	h := m.applyTime[mode]
-	h.observe(duration)
-	m.applyTime[mode] = h
+	key := labels{event.Operation, event.Outcome}
+	var series map[labels]histogram
+	switch event.Kind {
+	case sdk.EventStoreRPC:
+		series = m.storeRPC
+	case sdk.EventCatalog:
+		series = m.catalog
+	case sdk.EventPhase:
+		series = m.phases
+	case sdk.EventApply:
+		m.applies[key]++
+		h := m.applyTime[event.Operation]
+		h.observe(event.Duration)
+		m.applyTime[event.Operation] = h
+	case sdk.EventRouteCache:
+		switch event.Outcome {
+		case "hit":
+			m.cacheHits++
+		case "miss":
+			m.cacheMisses++
+		}
+	case sdk.EventRouteRefresh:
+		m.routes++
+	}
+	if series != nil {
+		h := series[key]
+		h.observe(event.Duration)
+		series[key] = h
+	}
 }
 
 func outcome(err error, response connect.AnyResponse) string {
 	if err == nil {
 		if response != nil {
-			switch result := response.Any().(type) {
-			case *pb.ApplyResponse:
-				if result.GetConditionFailed() != nil {
-					return "condition_failed"
-				}
-			case *cluster.ApplyResponse:
-				if result.GetResponse().GetConditionFailed() != nil {
-					return "condition_failed"
-				}
-				if result.GetRetry() != nil {
-					return "retry"
-				}
-			case *cluster.PrewriteResponse:
-				if result.GetConditionFailed() != nil {
-					return "condition_failed"
-				}
-			case *cluster.FinishPrimaryResponse:
-				return primaryOutcome(result.GetStatus())
-			case *cluster.GetPrimaryStatusResponse:
-				return primaryOutcome(result.GetStatus())
+			if result, ok := response.Any().(*pb.ApplyResponse); ok && result.GetConditionFailed() != nil {
+				return "condition_failed"
 			}
 		}
 		return "ok"
@@ -215,8 +136,7 @@ func outcome(err error, response connect.AnyResponse) string {
 			if detailErr != nil {
 				continue
 			}
-			switch message := message.(type) {
-			case *pb.ErrorDetail:
+			if message, ok := message.(*pb.ErrorDetail); ok {
 				switch message.Reason {
 				case pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
 					return "unknown_commit"
@@ -224,15 +144,6 @@ func outcome(err error, response connect.AnyResponse) string {
 					return "transaction_conflict"
 				case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 					return "read_view_changed"
-				}
-			case *cluster.RoutingFailure:
-				switch message.Reason {
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER:
-					return "not_leader"
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET:
-					return "stale_shard_target"
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
-					return "wrong_shard"
 				}
 			}
 		}
@@ -243,19 +154,6 @@ func outcome(err error, response connect.AnyResponse) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "deadline_exceeded"
-	default:
-		return "unknown"
-	}
-}
-
-func primaryOutcome(status *cluster.PrimaryStatus) string {
-	switch {
-	case status.GetCommitted() != nil:
-		return "committed"
-	case status.GetRolledBack() != nil:
-		return "rolled_back"
-	case status.GetPending() != nil:
-		return "pending"
 	default:
 		return "unknown"
 	}
@@ -272,6 +170,7 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requests, duration := maps.Clone(m.requests), maps.Clone(m.duration)
 	applies, applyTime := maps.Clone(m.applies), maps.Clone(m.applyTime)
 	storeRPC, catalog, phases := maps.Clone(m.storeRPC), maps.Clone(m.catalog), maps.Clone(m.phases)
+	routes, hits, misses := m.routes, m.cacheHits, m.cacheMisses
 	m.mu.Unlock()
 	writeCounters(w, "hitch_gateway_rpc_requests_total", "method", requests)
 	writeHistograms(w, "hitch_gateway_rpc_duration_seconds", "method", duration)
@@ -285,8 +184,7 @@ func (m *Metrics) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	writeOutcomeHistograms(w, "hitch_gateway_catalog_duration_seconds", "operation", catalog)
 	writeOutcomeHistograms(w, "hitch_gateway_2pc_phase_duration_seconds", "phase", phases)
 	fmt.Fprintln(w, "# TYPE hitch_gateway_route_refreshes_total counter")
-	fmt.Fprintf(w, "hitch_gateway_route_refreshes_total %d\n", m.routes())
-	hits, misses := m.cacheStats()
+	fmt.Fprintf(w, "hitch_gateway_route_refreshes_total %d\n", routes)
 	fmt.Fprintln(w, "# TYPE hitch_gateway_route_cache_lookups_total counter")
 	fmt.Fprintf(w, "hitch_gateway_route_cache_lookups_total{outcome=\"hit\"} %d\n", hits)
 	fmt.Fprintf(w, "hitch_gateway_route_cache_lookups_total{outcome=\"miss\"} %d\n", misses)

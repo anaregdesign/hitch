@@ -119,9 +119,9 @@ func TestComposeWorkloads(t *testing.T) {
 	roots := loadRoots(t, dir)
 	certificate := loadCertificate(t, filepath.Join(dir, "client"))
 	first, second := "https://localhost:18451", "https://localhost:18452"
-	spaces := []*sdk.Keyspace{
-		keyspace(t, newClient(t, roots, certificate, first, second), 1),
-		keyspace(t, newClient(t, roots, certificate, second, first), 1),
+	spaces := []kvKeyspace{
+		keyspace(t, newGatewayClient(t, roots, certificate, first, second), 1),
+		keyspace(t, newGatewayClient(t, roots, certificate, second, first), 1),
 	}
 	for _, space := range spaces {
 		for tenant := range 2 {
@@ -209,7 +209,7 @@ func workloadIndexKey(tenant, status, order int) []byte {
 	return binary.BigEndian.AppendUint32(append(workloadPrefix(tenant, 'i'), byte(status)), uint32(order))
 }
 
-func seedWorkload(t *testing.T, space *sdk.Keyspace) {
+func seedWorkload(t *testing.T, space kvKeyspace) {
 	t.Helper()
 	for tenant := range workloadTenants {
 		for start := 0; start < workloadTenantDocs; start += 24 {
@@ -251,7 +251,7 @@ type workloadCall struct {
 }
 
 type workloadWorker struct {
-	space               *sdk.Keyspace
+	space               kvKeyspace
 	rng                 *rand.Rand
 	operations          []workloadCall
 	rpcs                []workloadCall
@@ -596,7 +596,7 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 	return &workloadQuantile{P50: quantile(50), P95: quantile(95), P99: quantile(99)}
 }
 
-func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int) {
+func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int) {
 	t.Helper()
 	started := time.Now()
 	offeredUntil := started.Add(duration)

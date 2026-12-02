@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,11 +58,17 @@ type cachedRoute struct {
 	sequence uint64
 }
 
+type Observers struct {
+	InterceptStore connect.Interceptor
+	Catalog        func(string, time.Duration, string)
+	RouteCache     func(string)
+	RouteRefresh   func()
+}
+
 type Router struct {
-	seedStores     []storeEndpointKey
-	factory        func(uint64, string) (*http.Client, error)
-	interceptor    connect.Interceptor
-	observeCatalog func(string, time.Duration, string)
+	seedStores []storeEndpointKey
+	factory    func(uint64, string) (*http.Client, error)
+	observe    Observers
 
 	clientsMu sync.Mutex
 	clients   map[storeEndpointKey]storeClients
@@ -70,8 +80,6 @@ type Router struct {
 	lastAcceptedRead      uint64
 	lookupSequence        atomic.Uint64
 	preferredSeedStore    atomic.Uint32
-	cacheHits             atomic.Uint64
-	cacheMisses           atomic.Uint64
 }
 
 func New(seedStores []*cluster.StoreEndpoint, factory func(uint64, string) (*http.Client, error)) (*Router, error) {
@@ -96,19 +104,40 @@ func New(seedStores []*cluster.StoreEndpoint, factory func(uint64, string) (*htt
 }
 
 // SetObservers configures metrics before the router serves any requests.
-func (r *Router) SetObservers(interceptor connect.Interceptor, catalog func(string, time.Duration, string)) {
-	r.interceptor = interceptor
-	r.observeCatalog = catalog
+func (r *Router) SetObservers(observers Observers) {
+	r.observe = observers
 }
 
 func parseStoreEndpoint(endpoint *cluster.StoreEndpoint) (storeEndpointKey, error) {
 	value := endpoint.GetOrigin()
 	origin, err := url.Parse(value)
 	if endpoint.GetStoreId() == 0 || err != nil || origin.Scheme != "https" || origin.Hostname() == "" ||
-		origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" {
+		origin.User != nil || (origin.Path != "" && origin.Path != "/") || origin.RawPath != "" ||
+		origin.RawQuery != "" || origin.ForceQuery || strings.Contains(value, "#") || strings.HasSuffix(origin.Host, ":") {
 		return storeEndpointKey{}, errors.New("Store endpoint requires a nonzero ID and HTTPS origin")
 	}
-	return storeEndpointKey{storeID: endpoint.StoreId, origin: origin.String()}, nil
+	host := strings.ToLower(origin.Hostname())
+	var ipv6 bool
+	if strings.Contains(host, ":") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" || origin.Host[0] != '[' {
+			return storeEndpointKey{}, errors.New("Store endpoint requires a bracketed IPv6 address without a zone")
+		}
+		host, ipv6 = addr.String(), true
+	}
+	if rawPort := origin.Port(); rawPort != "" {
+		port, err := strconv.ParseUint(rawPort, 10, 16)
+		if err != nil || port == 0 {
+			return storeEndpointKey{}, errors.New("Store endpoint port must be in 1..65535")
+		}
+		if port != 443 {
+			return storeEndpointKey{storeID: endpoint.StoreId, origin: "https://" + net.JoinHostPort(host, strconv.FormatUint(port, 10))}, nil
+		}
+	}
+	if ipv6 {
+		host = "[" + host + "]"
+	}
+	return storeEndpointKey{storeID: endpoint.StoreId, origin: "https://" + host}, nil
 }
 
 func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
@@ -130,8 +159,8 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 	direct := *client
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxMessageBytes), connect.WithSendMaxBytes(maxMessageBytes)}
-	if r.interceptor != nil {
-		opts = append(opts, connect.WithInterceptors(r.interceptor))
+	if r.observe.InterceptStore != nil {
+		opts = append(opts, connect.WithInterceptors(r.observe.InterceptStore))
 	}
 	result := storeClients{
 		http:         &direct,
@@ -146,18 +175,32 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 func (r *Router) Close() {
 	r.clientsMu.Lock()
 	defer r.clientsMu.Unlock()
-	for _, client := range r.clients {
-		client.http.CloseIdleConnections()
-	}
+	r.drainIdleConnections()
 	clear(r.clients)
 	r.closed = true
 }
 
-// DrainIdleConnections drops idle connections without retiring cached routes
-// or clients. The next connection uses the active credential generation.
+// ReplaceClientFactory stops using the old transports for subsequent routed RPCs.
+func (r *Router) ReplaceClientFactory(factory func(uint64, string) (*http.Client, error)) error {
+	r.clientsMu.Lock()
+	defer r.clientsMu.Unlock()
+	if r.closed {
+		return errors.New("router closed")
+	}
+	r.drainIdleConnections()
+	clear(r.clients)
+	r.factory = factory
+	return nil
+}
+
+// DrainIdleConnections drops idle connections without retiring cached routes or clients.
 func (r *Router) DrainIdleConnections() {
 	r.clientsMu.Lock()
 	defer r.clientsMu.Unlock()
+	r.drainIdleConnections()
+}
+
+func (r *Router) drainIdleConnections() {
 	for _, client := range r.clients {
 		client.http.CloseIdleConnections()
 	}
@@ -197,12 +240,16 @@ func (r *Router) Lookup(ctx context.Context, position []byte) (*cluster.ShardRou
 		if time.Now().Before(entry.expires) && contains(entry.route.Range, position) {
 			route := proto.CloneOf(entry.route)
 			r.routesMu.RUnlock()
-			r.cacheHits.Add(1)
+			if r.observe.RouteCache != nil {
+				r.observe.RouteCache("hit")
+			}
 			return route, nil
 		}
 	}
 	r.routesMu.RUnlock()
-	r.cacheMisses.Add(1)
+	if r.observe.RouteCache != nil {
+		r.observe.RouteCache("miss")
+	}
 	return r.Refresh(ctx, position)
 }
 
@@ -211,6 +258,9 @@ func (r *Router) Refresh(ctx context.Context, position []byte) (*cluster.ShardRo
 		return nil, ErrInvalidRoute
 	}
 	sequence := r.lookupSequence.Add(1)
+	if r.observe.RouteRefresh != nil {
+		r.observe.RouteRefresh()
+	}
 	var route *cluster.ShardRoute
 	err := r.callCatalog(ctx, "lookup_shard", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
 		reply, err := client.LookupShard(attempt, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: position}))
@@ -231,14 +281,6 @@ func (r *Router) Refresh(ctx context.Context, position []byte) (*cluster.ShardRo
 	}
 	r.remember(route, sequence)
 	return route, nil
-}
-
-func (r *Router) RouteRefreshes() uint64 {
-	return r.lookupSequence.Load()
-}
-
-func (r *Router) RouteCacheLookups() (hits, misses uint64) {
-	return r.cacheHits.Load(), r.cacheMisses.Load()
 }
 
 func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []byte) (uint64, error) {
@@ -290,7 +332,7 @@ func validateTimestampIncarnation(expected, received []byte) error {
 }
 
 func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) (err error) {
-	if r.observeCatalog != nil {
+	if r.observe.Catalog != nil {
 		start := time.Now()
 		defer func() {
 			result := "ok"
@@ -307,7 +349,7 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 			default:
 				result = "unknown"
 			}
-			r.observeCatalog(operation, time.Since(start), result)
+			r.observe.Catalog(operation, time.Since(start), result)
 		}()
 	}
 	var attempted []error

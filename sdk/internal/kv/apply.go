@@ -7,26 +7,19 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
-func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyRequest]) (response *connect.Response[pb.ApplyResponse], err error) {
+func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (response *pb.ApplyResponse, err error) {
 	mode := ""
 	if h.observeApply != nil {
 		start := time.Now()
 		defer func() {
-			var result *pb.ApplyResponse
-			if response != nil {
-				result = response.Msg
-			}
-			h.observeApply(mode, time.Since(start), result, err)
+			h.observeApply(mode, time.Since(start), response, err)
 		}()
 	}
-	ctx, cancel := context.WithTimeout(ctx, callDeadline)
-	defer cancel()
-	input := req.Msg
 	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
 		return nil, err
 	}
@@ -54,7 +47,7 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 			if err != nil {
 				return nil, err
 			}
-			return connect.NewResponse(result), nil
+			return result, nil
 		}
 		mode = "1pc"
 		incarnation := route.Target.ClusterIncarnation
@@ -75,15 +68,16 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 		if err != nil {
 			return nil, err
 		}
-		return connect.NewResponse(result), nil
+		return result, nil
 	}
 	return nil, unavailable(ctx)
 }
 
 // applyOnePhase keeps the transaction identity when it refreshes the shard route.
 // A retry from this method means the transaction attempt cannot publish mutations.
-func (h *Handler) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest) (*pb.ApplyResponse, bool, error) {
+func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest) (*pb.ApplyResponse, bool, error) {
 	ref := request.Transaction
+	checks := len(request.Request.GetChecks())
 	primaryPhysicalKey := physicalPosition(ref.KeyspaceId, keys[0])
 	lastPhysicalKey := physicalPosition(ref.KeyspaceId, keys[len(keys)-1])
 	for refresh := 0; refresh < maxAttempts && ctx.Err() == nil; refresh++ {
@@ -108,13 +102,13 @@ func (h *Handler) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, 
 			cancel()
 			if err == nil {
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
-				if result := resp.Msg.GetResponse(); result != nil && result.Result != nil {
+				if result := resp.Msg.GetResponse(); validApplyResult(result, checks) {
 					return result, false, nil
 				}
 				if resp.Msg.GetRetry() != nil {
 					return nil, true, nil
 				}
-				return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref)
+				return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref, checks)
 			}
 			if failure := routeFailure(err); failure != nil {
 				h.routes.ObserveRouteHint(failure.RouteHint)
@@ -126,13 +120,21 @@ func (h *Handler) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, 
 			if effectFreeApplyError(err) {
 				return nil, false, err
 			}
-			return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref)
+			return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref, checks)
 		}
 		if pause(ctx, refresh) != nil {
 			break
 		}
 	}
 	return nil, false, unavailable(ctx)
+}
+
+func validApplyResult(result *pb.ApplyResponse, checks int) bool {
+	if result.GetApplied() != nil {
+		return true
+	}
+	failed := result.GetConditionFailed()
+	return failed != nil && uint64(failed.CheckIndex) < uint64(checks)
 }
 
 func effectFreeApplyError(err error) bool {
@@ -149,7 +151,7 @@ func effectFreeApplyError(err error) bool {
 	}
 }
 
-func (h *Handler) resolveOnePhaseOutcome(ctx context.Context, primaryPhysicalKey []byte, ref *cluster.TxnRef) (*pb.ApplyResponse, bool, error) {
+func (h *Coordinator) resolveOnePhaseOutcome(ctx context.Context, primaryPhysicalKey []byte, ref *cluster.TxnRef, checks int) (*pb.ApplyResponse, bool, error) {
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := h.routes.Refresh(ctx, primaryPhysicalKey)
 		if err != nil {
@@ -186,8 +188,11 @@ func (h *Handler) resolveOnePhaseOutcome(ctx context.Context, primaryPhysicalKey
 				}
 				result = rolledBack.Msg.GetStatus()
 			}
-			if reply := result.GetOnePhaseResult(); reply != nil && reply.Result != nil {
-				return reply, false, nil
+			if reply := result.GetOnePhaseResult(); reply != nil {
+				if validApplyResult(reply, checks) {
+					return reply, false, nil
+				}
+				continue
 			}
 			if result.GetRolledBack() != nil {
 				return nil, true, nil

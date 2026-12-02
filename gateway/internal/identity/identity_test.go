@@ -18,6 +18,7 @@ func TestAuthorizeOnlyVerifiedPublicClientIdentity(t *testing.T) {
 	}{
 		{name: "client", ids: []string{"hitch://client/test-client"}, verified: true, want: true},
 		{name: "gateway", ids: []string{"hitch://gateway/gateway-1"}, verified: true},
+		{name: "coordinator", ids: []string{"hitch://coordinator/gateway-1"}, verified: true},
 		{name: "operator", ids: []string{"hitch://operator/admin"}, verified: true, operator: true},
 		{name: "unverified", ids: []string{"hitch://client/test-client"}},
 		{name: "ambiguous", ids: []string{"hitch://client/test-client", "hitch://store/1"}, verified: true},
@@ -47,8 +48,8 @@ func TestAuthorizeOnlyVerifiedPublicClientIdentity(t *testing.T) {
 }
 
 func TestGenerationMatchesPublicFraming(t *testing.T) {
-	generation := credentialGeneration([][]byte{{0, 1}, {2}}, [][]byte{{3}, {4, 5}})
-	const want = "c7e3e1e10b5d89fb11cfed790fe7a9c98221659a379a6d76250592d6b0e36261"
+	generation := credentialGeneration([][]byte{{0, 1}, {2}}, [][]byte{{6}}, [][]byte{{3}, {4, 5}})
+	const want = "92ecc9f4ddbaffd273f7eea6a8067035ee7f0b921f5dfc2f0ceff74fab6ba5e6"
 	if got := hex.EncodeToString(generation[:]); got != want {
 		t.Fatalf("credential generation = %s, want %s", got, want)
 	}

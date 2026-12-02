@@ -53,12 +53,12 @@ func releaseFixtureFor(t *testing.T) *releaseFixture {
 	}
 }
 
-func (f *releaseFixture) keyspace(origins ...string) *sdk.Keyspace {
+func (f *releaseFixture) keyspace(origins ...string) kvKeyspace {
 	f.t.Helper()
 	if len(origins) == 0 {
 		origins = f.origins
 	}
-	return keyspace(f.t, newClient(f.t, f.roots, f.client, origins...), 1)
+	return keyspace(f.t, newGatewayClient(f.t, f.roots, f.client, origins...), 1)
 }
 
 func (f *releaseFixture) command(ctx context.Context, name string, args ...string) (string, error) {
@@ -202,7 +202,7 @@ func (w receiptWrite) request() *kv.ApplyRequest {
 	return request
 }
 
-func (w receiptWrite) verify(ctx context.Context, space *sdk.Keyspace, expectedRevision []byte) (string, error) {
+func (w receiptWrite) verify(ctx context.Context, space kvKeyspace, expectedRevision []byte) (string, error) {
 	a, err := space.Get(ctx, &kv.GetRequest{Key: w.key})
 	if err != nil {
 		return "", err
@@ -366,7 +366,7 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 	}
 }
 
-func waitReceipt(t *testing.T, ctx context.Context, space *sdk.Keyspace, write receiptWrite, revision []byte) string {
+func waitReceipt(t *testing.T, ctx context.Context, space kvKeyspace, write receiptWrite, revision []byte) string {
 	t.Helper()
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

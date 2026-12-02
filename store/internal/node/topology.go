@@ -35,7 +35,7 @@ func topologyError(err error) error {
 }
 
 func (n *Node) LookupShard(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
-	if _, err := permit(ctx, identity.GatewayRole, identity.StoreRole, identity.OperatorRole); err != nil {
+	if _, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole, identity.OperatorRole); err != nil {
 		return nil, err
 	}
 	if !mvcc.ValidPhysicalPosition(req.Msg.PhysicalKey) {

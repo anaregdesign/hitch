@@ -11,10 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func (h *Handler) Scan(ctx context.Context, req *connect.Request[pb.ScanRequest]) (*connect.Response[pb.ScanResponse], error) {
-	ctx, cancel := context.WithTimeout(ctx, callDeadline)
-	defer cancel()
-	input := req.Msg
+func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.ScanResponse, error) {
 	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
 		return nil, err
 	}

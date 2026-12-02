@@ -15,12 +15,11 @@ import (
 type credentialAdmin struct {
 	gatewayID   string
 	credentials *identity.Credentials
-	drain       func()
 }
 
-func credentialAdminHandler(gatewayID string, credentials *identity.Credentials, drain func()) (string, http.Handler) {
+func credentialAdminHandler(gatewayID string, credentials *identity.Credentials) (string, http.Handler) {
 	path, handler := adminv1connect.NewCredentialAdminServiceHandler(&credentialAdmin{
-		gatewayID: gatewayID, credentials: credentials, drain: drain,
+		gatewayID: gatewayID, credentials: credentials,
 	})
 	errorWriter := connect.NewErrorWriter()
 	return path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -42,12 +41,9 @@ func (a *credentialAdmin) RotateCredentials(_ context.Context, request *connect.
 	if target.GetGatewayId() != a.gatewayID {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("rotation target does not match this Gateway"))
 	}
-	active, changed, err := a.credentials.Rotate([sha256.Size]byte(desired))
+	active, err := a.credentials.Rotate([sha256.Size]byte(desired))
 	if err != nil {
 		return nil, rotationFailure(err, active)
-	}
-	if changed {
-		a.drain()
 	}
 	return connect.NewResponse(&admin.RotateCredentialsResponse{ActiveGeneration: active[:]}), nil
 }

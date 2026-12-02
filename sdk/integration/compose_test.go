@@ -17,7 +17,6 @@ import (
 	"connectrpc.com/connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
-	"github.com/anaregdesign/hitch/sdk"
 )
 
 func TestGatewayCompose(t *testing.T) {
@@ -28,7 +27,7 @@ func TestGatewayCompose(t *testing.T) {
 	origins := []string{"https://localhost:18451", "https://localhost:18452"}
 	roots := loadRoots(t, filepath.Dir(env))
 	clientCertificate := loadCertificate(t, filepath.Join(filepath.Dir(env), "client"))
-	client := newClient(t, roots, clientCertificate, origins...)
+	client := newGatewayClient(t, roots, clientCertificate, origins...)
 	left := keyspace(t, client, 1)
 	right := keyspace(t, client, math.MaxUint32)
 
@@ -56,7 +55,7 @@ func TestGatewayCompose(t *testing.T) {
 	if err != nil || len(page.Records) != 0 || len(page.NextPageToken) == 0 {
 		t.Fatalf("first empty shard page = %v, %v", page, err)
 	}
-	fresh := keyspace(t, newClient(t, roots, clientCertificate, origins[1]), 1)
+	fresh := keyspace(t, newGatewayClient(t, roots, clientCertificate, origins[1]), 1)
 	resumed, err := fresh.Scan(ctx, &kv.ScanRequest{PageToken: page.NextPageToken})
 	if err != nil || len(resumed.Records) != 1 || !bytes.Equal(resumed.Records[0].Key, boundaryKey) || len(resumed.NextPageToken) != 0 {
 		t.Fatalf("page on second Gateway = %v, %v", resumed, err)
@@ -83,29 +82,19 @@ func TestGatewayCompose(t *testing.T) {
 			t.Fatalf("zero Keyspace returned %v", err)
 		}
 	}
-	gatewayCert := loadCertificate(t, filepath.Join(filepath.Dir(env), "gateway"))
-	misplaced := rawClient(t, roots, gatewayCert, origins[0])
+	coordinatorCert := loadCertificate(t, filepath.Join(filepath.Dir(env), "coordinator"))
+	misplaced := rawClient(t, roots, coordinatorCert, origins[0])
 	if _, err := misplaced.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: boundaryKey})); connect.CodeOf(err) != connect.CodePermissionDenied {
-		t.Fatalf("Gateway identity on a public procedure returned %v", err)
+		t.Fatalf("coordinator identity on a public procedure returned %v", err)
 	}
 
 	compose(t, env, "kill", "gateway-1")
 	t.Cleanup(func() { compose(t, env, "start", "gateway-1") })
-	failover := keyspace(t, newClient(t, roots, clientCertificate, origins...), math.MaxUint32)
+	failover := keyspace(t, newGatewayClient(t, roots, clientCertificate, origins...), math.MaxUint32)
 	witness, err := failover.Get(ctx, &kv.GetRequest{Key: boundaryKey})
 	if err != nil || string(witness.GetRecord().GetValue()) != "separate namespace" {
 		t.Fatalf("read after Gateway loss = %v, %v", witness, err)
 	}
-}
-
-func newClient(t *testing.T, roots *x509.CertPool, certificate tls.Certificate, origins ...string) *sdk.Client {
-	t.Helper()
-	client, err := sdk.NewClient(sdk.Config{Origins: origins, Certificate: certificate, RootCAs: roots, AttemptTimeout: 3 * time.Second})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(client.CloseIdleConnections)
-	return client
 }
 
 func rawClient(t *testing.T, roots *x509.CertPool, certificate tls.Certificate, origin string) kvv1connect.KVServiceClient {
@@ -139,16 +128,12 @@ func loadCertificate(t *testing.T, dir string) tls.Certificate {
 	return certificate
 }
 
-func keyspace(t *testing.T, client *sdk.Client, id uint32) *sdk.Keyspace {
+func keyspace(t *testing.T, client *gatewayClient, id uint32) kvKeyspace {
 	t.Helper()
-	space, err := client.Keyspace(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return space
+	return &gatewayKeyspace{client: client, id: id}
 }
 
-func put(t *testing.T, ctx context.Context, space *sdk.Keyspace, key, value []byte) {
+func put(t *testing.T, ctx context.Context, space kvKeyspace, key, value []byte) {
 	t.Helper()
 	response, err := space.Apply(ctx, &kv.ApplyRequest{Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}}})
 	if err != nil || response.GetApplied() == nil {
@@ -156,7 +141,7 @@ func put(t *testing.T, ctx context.Context, space *sdk.Keyspace, key, value []by
 	}
 }
 
-func waitGet(t *testing.T, ctx context.Context, space *sdk.Keyspace, key []byte) {
+func waitGet(t *testing.T, ctx context.Context, space kvKeyspace, key []byte) {
 	t.Helper()
 	wait, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -171,7 +156,7 @@ func waitGet(t *testing.T, ctx context.Context, space *sdk.Keyspace, key []byte)
 		case <-wait.Done():
 		}
 	}
-	t.Fatalf("Gateway did not become ready: %v", err)
+	t.Fatalf("KV endpoint did not become ready: %v", err)
 }
 
 func compose(t *testing.T, env string, args ...string) {

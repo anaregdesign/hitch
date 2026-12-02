@@ -1,105 +1,92 @@
-// Package sdk provides a Go client for Hitch's public key-value service.
+// Package sdk provides a Go client that connects directly to Hitch Stores.
 package sdk
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/url"
-	"strings"
-	"sync/atomic"
 	"time"
 
-	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
-const (
-	messageLimit          = 4 << 20
-	defaultAttemptTimeout = 5 * time.Second
-)
+const defaultOperationTimeout = 10 * time.Second
 
-// Config selects Gateway HTTPS origins and client mTLS credentials.
-type Config struct {
-	Origins     []string
-	Certificate tls.Certificate
-	RootCAs     *x509.CertPool
-
-	// AttemptTimeout bounds one attempt at a Gateway. Zero uses five seconds.
-	// A caller's earlier context deadline takes precedence.
-	AttemptTimeout time.Duration
+// SeedStore names a Catalog voter and its HTTPS origin.
+type SeedStore struct {
+	StoreID uint64
+	Origin  string
 }
 
-// Client owns the connections to a set of Gateways. It is safe for concurrent use.
+// Credentials authenticates a transaction coordinator and verifies Store certificates.
+type Credentials struct {
+	Certificate tls.Certificate
+	RootCAs     *x509.CertPool
+}
+
+// Config selects the Catalog voters and coordinator mTLS identity.
+type Config struct {
+	SeedStores  []SeedStore
+	Credentials Credentials
+
+	// OperationTimeout bounds an entire SDK operation, including retries.
+	// Zero uses ten seconds. An earlier context deadline takes precedence.
+	OperationTimeout time.Duration
+
+	// Observe receives metrics events synchronously. It must be safe for
+	// concurrent calls and should not block.
+	Observe func(Event)
+}
+
+// Client owns route and connection state for one Hitch cluster. It is safe for
+// concurrent use.
 type Client struct {
-	endpoints      []kvv1connect.KVServiceClient
-	transport      *http.Transport
-	attemptTimeout time.Duration
-	preferred      atomic.Uint64
+	router           *routing.Router
+	coordinator      *kv.Coordinator
+	coordinatorID    string
+	operationTimeout time.Duration
 }
 
 // NewClient validates configuration and prepares connections on demand.
 func NewClient(cfg Config) (*Client, error) {
-	if len(cfg.Origins) == 0 {
-		return nil, errors.New("at least one Gateway origin is required")
+	if len(cfg.SeedStores) != 3 {
+		return nil, errors.New("three Catalog seed Stores are required")
 	}
-	if cfg.AttemptTimeout < 0 {
-		return nil, errors.New("Gateway attempt timeout must be nonnegative")
+	if cfg.OperationTimeout < 0 {
+		return nil, errors.New("operation timeout must be nonnegative")
 	}
-	if cfg.AttemptTimeout == 0 {
-		cfg.AttemptTimeout = defaultAttemptTimeout
+	if cfg.OperationTimeout == 0 {
+		cfg.OperationTimeout = defaultOperationTimeout
 	}
-	tlsConfig, err := clientTLS(cfg.Certificate, cfg.RootCAs)
+	credentials, err := prepareCredentials(cfg.Credentials)
 	if err != nil {
 		return nil, err
 	}
-	transport := &http.Transport{
-		TLSClientConfig:     tlsConfig,
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: cfg.AttemptTimeout,
+	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
+	for _, seed := range cfg.SeedStores {
+		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
 	}
-	httpClient := &http.Client{
-		Transport: gatewayTransport{transport},
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	router, err := routing.New(seeds, credentials.storeClient)
+	if err != nil {
+		return nil, err
 	}
-	opts := []connect.ClientOption{connect.WithReadMaxBytes(messageLimit), connect.WithSendMaxBytes(messageLimit)}
-	client := &Client{transport: transport, attemptTimeout: cfg.AttemptTimeout}
-	seen := make(map[string]struct{}, len(cfg.Origins))
-	for _, address := range cfg.Origins {
-		origin, err := gatewayOrigin(address)
-		if err != nil {
-			return nil, err
-		}
-		if _, exists := seen[origin]; exists {
-			return nil, fmt.Errorf("duplicate Gateway origin %s", origin)
-		}
-		seen[origin] = struct{}{}
-		client.endpoints = append(client.endpoints, kvv1connect.NewKVServiceClient(httpClient, origin, opts...))
+	coordinator := kv.New(router, credentials.id)
+	if cfg.Observe != nil {
+		configureObservers(router, coordinator, cfg.Observe)
 	}
-	return client, nil
-}
-
-func gatewayOrigin(address string) (string, error) {
-	parsed, err := url.Parse(address)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawPath != "" ||
-		(parsed.Path != "" && parsed.Path != "/") {
-		return "", errors.New("Gateway origin must be an HTTPS origin without a path, credentials, query, or fragment")
-	}
-	return "https://" + strings.ToLower(parsed.Host), nil
+	return &Client{
+		router: router, coordinator: coordinator, coordinatorID: credentials.id,
+		operationTimeout: cfg.OperationTimeout,
+	}, nil
 }
 
 // Keyspace binds a nonzero Keyspace ID for future requests.
 func (c *Client) Keyspace(id uint32) (*Keyspace, error) {
-	if c == nil || len(c.endpoints) == 0 {
-		return nil, invalidRequest("a configured Gateway client is required")
+	if c == nil || c.router == nil {
+		return nil, invalidRequest("a configured Hitch client is required")
 	}
 	if id == 0 {
 		return nil, invalidRequest("Keyspace ID must be nonzero")
@@ -107,10 +94,43 @@ func (c *Client) Keyspace(id uint32) (*Keyspace, error) {
 	return &Keyspace{client: c, id: id}, nil
 }
 
-// CloseIdleConnections closes connections that are not serving requests. The
-// client remains usable.
+// Ping verifies connectivity to the Catalog with a fresh route lookup.
+func (c *Client) Ping(ctx context.Context) error {
+	if c == nil || c.router == nil {
+		return invalidRequest("a configured Hitch client is required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
+	defer cancel()
+	_, err := c.router.Refresh(ctx, []byte{0, 0, 0, 1})
+	return err
+}
+
+// UpdateCredentials installs a new certificate and trust roots for subsequent
+// Store RPCs. The authenticated coordinator ID must stay the same.
+func (c *Client) UpdateCredentials(cfg Credentials) error {
+	if c == nil || c.router == nil {
+		return invalidRequest("a configured Hitch client is required")
+	}
+	credentials, err := prepareCredentials(cfg)
+	if err != nil {
+		return err
+	}
+	if credentials.id != c.coordinatorID {
+		return errors.New("replacement credentials must retain the coordinator ID")
+	}
+	return c.router.ReplaceClientFactory(credentials.storeClient)
+}
+
+// CloseIdleConnections closes idle Store connections. The client remains usable.
 func (c *Client) CloseIdleConnections() {
-	if c != nil && c.transport != nil {
-		c.transport.CloseIdleConnections()
+	if c != nil && c.router != nil {
+		c.router.DrainIdleConnections()
+	}
+}
+
+// Close retires the client and releases its idle connections.
+func (c *Client) Close() {
+	if c != nil && c.router != nil {
+		c.router.Close()
 	}
 }

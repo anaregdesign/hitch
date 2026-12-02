@@ -59,8 +59,11 @@ following environment variables and no arguments.
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
 | `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
+| `HITCH_COORDINATOR_TLS_CERT_FILE` | Required | Path to the Gateway SDK's outbound leaf-first PEM certificate chain. |
+| `HITCH_COORDINATOR_TLS_KEY_FILE` | Required | Path to the Gateway SDK's outbound PEM private key. |
 
-Provision a Gateway certificate with both server and client TLS authentication,
-the DNS or IP SANs for the Gateway's public origins, and one Hitch URI SAN of the
-form `hitch://gateway/<name>`. Use `hitch://client/<name>` for public API clients
-and `hitch://operator/<name>` for operators.
+Provision a server-auth certificate for the Gateway with the DNS or IP SANs for
+its public origins and one `hitch://gateway/<name>` URI SAN. Provision a separate
+client-auth certificate with `hitch://coordinator/<name>` for the SDK. Both names
+match `HITCH_GATEWAY_ID`. Use `hitch://client/<name>` for public API clients and
+`hitch://operator/<name>` for operators.

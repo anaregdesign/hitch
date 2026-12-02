@@ -9,10 +9,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/gateway/internal/routing"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,7 +23,6 @@ const (
 	maxOperations    = 128
 	maxReadViewBytes = 512
 	maxAttempts      = 4
-	callDeadline     = 10 * time.Second
 	replicaDeadline  = time.Second
 )
 
@@ -41,7 +40,7 @@ type routes interface {
 // twoPhaseApply coordinates two-phase commit for a public Apply request.
 type twoPhaseApply func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
 
-type Handler struct {
+type Coordinator struct {
 	routes        routes
 	coordinatorID string
 	applyTwoPhase twoPhaseApply
@@ -49,19 +48,19 @@ type Handler struct {
 	observePhase  func(string, time.Duration, string, error)
 }
 
-func (h *Handler) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {
+func (h *Coordinator) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {
 	h.observeApply = observe
 }
 
 // SetPhaseObserver configures transaction timing before the handler serves requests.
-func (h *Handler) SetPhaseObserver(observe func(phase string, duration time.Duration, outcome string, err error)) {
+func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.Duration, outcome string, err error)) {
 	h.observePhase = observe
 }
 
-func New(router *routing.Router, coordinatorID string) *Handler {
-	handler := &Handler{routes: router, coordinatorID: coordinatorID}
-	handler.applyTwoPhase = handler.coordinateTwoPhaseApply
-	return handler
+func New(router *routing.Router, coordinatorID string) *Coordinator {
+	coordinator := &Coordinator{routes: router, coordinatorID: coordinatorID}
+	coordinator.applyTwoPhase = coordinator.coordinateTwoPhaseApply
+	return coordinator
 }
 
 func status(code connect.Code, message string) error {

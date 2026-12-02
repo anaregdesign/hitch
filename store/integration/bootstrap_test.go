@@ -33,7 +33,7 @@ func TestBootstrapLayoutMismatch(t *testing.T) {
 	f := &fixture{t: t, env: env, setup: make(map[uint64]endpoint)}
 	f.compose("-f", override, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
 	key := []byte{0x60, 'b'}
 	physical := txnPhysical(key)

@@ -54,8 +54,7 @@ and up to three seed requests. The next successful sample restores readiness.
 
 Kubernetes removes an unready Gateway from the client Service and adds it back
 when catalog access recovers. Service readiness controls endpoint selection
-for new connections. Clients can use separate Gateway origins for SDK read
-failover. Keep Store endpoints for Raft transport reachable while the groups
+for new connections. Public Connect clients can use separate Gateway origins for read failover. Keep Store endpoints for Raft transport reachable while the groups
 form quorums.
 [Kubernetes reference](../deploy/kubernetes/README.md)
 
@@ -157,10 +156,11 @@ attempt for comparison with foreground latency and apply lag.
 1. For a CA rollover, distribute an overlapping trust bundle to clients,
    operators, Gateways and Stores. Rotate each affected Hitch instance to the
    expanded trust bundle while it still serves its original certificate.
-2. Stage the new certificate, private key and bundle at the configured file
-   paths. Publish them as one revision where the deployment supports an atomic
-   directory switch. Compute the generation from the public chain and trust
-   bundle before contacting the instance.
+2. Stage the new key pairs and bundle at the configured file paths. For a
+   Gateway, stage both the server and coordinator key pairs. Publish them as
+   one revision where the deployment supports an atomic directory switch.
+   Compute the generation from the public chains and trust bundle before
+   contacting the instance.
 3. Call `CredentialAdminService.RotateCredentials` with the exact instance
    target and desired generation as an operator. A successful response returns
    the active generation. Retry the same request if the reply is lost. Verify
@@ -178,7 +178,7 @@ attempt for comparison with foreground latency and apply lag.
 1. Withdraw public ingress, including established connections, and stop
    submitting topology changes. Start every source Store with the same
    `HITCH_STORE_BACKUP_CUT_ID`. Keep its data directory and ordinary identity
-   settings. This mode fences Gateway-originated work and new topology requests
+   settings. This mode fences all coordinator work and new topology requests
    while allowing Raft, recovery and existing topology work to finish.
 2. Wait for active topology operations to reach a terminal state and for
    unresolved intents to drain. Keep the source fenced. Stop all source Stores
@@ -194,8 +194,9 @@ attempt for comparison with foreground latency and apply lag.
    and the same new `HITCH_CLUSTER_INCARNATION`. Use fresh Store directories.
    Each Store verifies the manifest, image sizes, digests and range coverage
    before installing the backup images. Wait for quorums and verify reads and a new
-   conditional write before reconnecting clients. Point the clients at the
-   restored Gateways and discard old revisions, read views and scan continuations.
+   conditional write before reconnecting clients. Open new SDK clients against the restored seed
+   Stores, or reconnect through a Gateway using those Stores. Discard old
+   revisions, read views and scan continuations.
 
 The restored cluster derives the incarnation advertised in placement and used
 in Raft transport from the configured incarnation input, the verified manifest,

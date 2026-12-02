@@ -229,9 +229,9 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	instance, local, target := openRecoveryTestPrimary(t, ctx)
 	group := local.raft
 	store := instance.storeCaller(ctx)
-	gateway := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
+	coordinator := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole, ID: "coordinator"})
 	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
-		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
+		PrimaryKey: []byte("primary"), CoordinatorId: "coordinator"}
 	request := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn}
 	prepareRecoveryTestPrimary(t, ctx, group, target, txn, [][]byte{[]byte("primary"), []byte("secondary")})
 	if _, err := instance.GetPrimaryStatus(store, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeUnavailable {
@@ -241,11 +241,14 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	if reply, err := instance.GetPrimaryStatus(store, connect.NewRequest(request)); err != nil || reply.Msg.GetStatus().GetCommitted().GetCommitTs() != 2 {
 		t.Fatalf("exact terminal primary required the missing catalog: %v, %v", reply, err)
 	}
-	if _, err := instance.GetPrimaryStatus(gateway, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeUnavailable {
-		t.Fatalf("gateway unexpectedly skipped the catalog: %v", err)
+	if _, err := instance.GetPrimaryStatus(coordinator, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("coordinator unexpectedly skipped the catalog: %v", err)
 	}
 	changed := proto.CloneOf(request)
-	changed.Transaction.CoordinatorId = "different gateway"
+	changed.Transaction.CoordinatorId = "different-coordinator"
+	if _, err := instance.GetPrimaryStatus(coordinator, connect.NewRequest(changed)); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("coordinator looked up a transaction bound to a different identity: %v", err)
+	}
 	if _, err := instance.GetPrimaryStatus(store, connect.NewRequest(changed)); connect.CodeOf(err) != connect.CodeAborted {
 		t.Fatalf("looked up a mismatched transaction as terminal: %v", err)
 	}

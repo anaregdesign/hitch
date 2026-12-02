@@ -38,7 +38,7 @@ func TestClusterBackupCompose(t *testing.T) {
 	f := &fixture{t: t, env: sourceEnv, setup: make(map[uint64]endpoint)}
 	var admins []endpoint
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "gateway", identity.Identity{Role: identity.GatewayRole, ID: coordinator})
+		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 		admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
 	}
 	public := topologyGateway(t, sourceEnv)
@@ -101,6 +101,16 @@ func TestClusterBackupCompose(t *testing.T) {
 	finish()
 	if err == nil {
 		t.Fatal("fenced Stores still accepted a Gateway read")
+	}
+	direct := f.client(leaderStore(primary), "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
+	fencedCtx, finish = context.WithTimeout(ctx, 2*time.Second)
+	_, err = direct.kv.Get(fencedCtx, connect.NewRequest(&cluster.GetRequest{
+		Target:  primary.Target,
+		Request: &kv.GetRequest{KeyspaceId: 1, Key: abandoned.ref.PrimaryKey},
+	}))
+	finish()
+	if connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "quiescing") {
+		t.Fatalf("direct coordinator during backup cut returned %v", err)
 	}
 	cut("stop", "gateway-1", "store-1", "store-2", "store-3")
 	cutoffAge := time.Since(lastAck)
@@ -230,12 +240,23 @@ func backupPut(t *testing.T, ctx context.Context, public kvv1connect.KVServiceCl
 
 func verifyBackupRecords(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, namespace uint32, expected map[string]string, logical hash.Hash) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	var previous, cursor []byte
 	seen := 0
 	for {
 		result, err := public.Scan(ctx, connect.NewRequest(&kv.ScanRequest{KeyspaceId: namespace, Limit: 1, PageToken: cursor}))
+		// Each restored shard elects independently. Keep the cursor while
+		// an earlier page is ready and the next shard is still electing.
+		if connect.CodeOf(err) == connect.CodeUnavailable {
+			select {
+			case <-ctx.Done():
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+		}
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("scan restored Keyspace %d: %v", namespace, err)
 		}
 		for _, record := range result.Msg.Records {
 			want, present := expected[string(record.Key)]

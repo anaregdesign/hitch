@@ -92,9 +92,11 @@ func generate() error {
 		{dir: "store-2", role: "store", id: "2"},
 		{dir: "store-3", role: "store", id: "3"},
 		{dir: "store-4", role: "store", id: "4"},
-		{dir: "gateway", role: "gateway", id: "test-gateway"},
 		{dir: "gateway-1", role: "gateway", id: "gateway-1"},
 		{dir: "gateway-2", role: "gateway", id: "gateway-2"},
+		{dir: "coordinator", role: "coordinator", id: "test-coordinator"},
+		{dir: "coordinator-1", role: "coordinator", id: "gateway-1"},
+		{dir: "coordinator-2", role: "coordinator", id: "gateway-2"},
 		{dir: "client", role: "client", id: "test-client"},
 		{dir: "operator", role: "operator", id: "test-operator"},
 	} {
@@ -116,7 +118,7 @@ func generate() error {
 		if err := writeCredentials(dest, ca, caKey, caPEM, leaf); err != nil {
 			return err
 		}
-		if instance.dir == "gateway-1" || instance.dir == "store-1" {
+		if instance.dir == "gateway-1" || instance.dir == "coordinator-1" || instance.dir == "store-1" {
 			next := *leaf
 			next.SerialNumber = big.NewInt(int64(index + 201))
 			if err := writeCredentials(dest+"-next", ca, caKey, caPEM, &next); err != nil {
