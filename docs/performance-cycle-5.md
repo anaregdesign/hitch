@@ -5,7 +5,7 @@ quorum-confirmed snapshot while unrelated keys in the shard have intents.
 The Store verifies the exact requested keys or the remaining Scan interval
 on the snapshot it returns. The lock check is outside the replica and MVCC
 apply locks. An overlapping intent takes the timestamped fence path. The
-read-view token still requires a shard snapshot with zero intents.
+read view still requires a shard snapshot with zero intents.
 
 The two-shard Compose run used eight-second windows with 96 offered
 operations/s and two repetitions per build. `mixed-index-skew` reads document

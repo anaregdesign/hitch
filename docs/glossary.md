@@ -15,6 +15,7 @@ Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, 
 | Physical position | A boundary or lookup position in physical key order. It can be a physical key or a bare four-byte Keyspace prefix. |
 | Shard | A contiguous, half-open range in physical key order, served by its own Raft group. A split keeps the parent shard ID for the lower range and assigns a new shard ID to the upper range. |
 | Shard route | The catalog's description of a shard, including its range, target, replicas and an optional leader hint. A Store validates ownership against applied state. |
+| Shard map | The catalog's complete set of active shard routes, ordered by physical range. |
 | Shard target | The shard ID, range epoch, membership version, and cluster incarnation that fence a routed request. |
 | Catalog | The replicated metadata and timestamp authority for the cluster. Its state includes shard routes, Store endpoints, topology changes, replica assignments, and the timestamp high-water mark. |
 | Cluster incarnation | The identity of a cluster's current history. A restore creates a new incarnation. Routed requests, transaction references, read views, and scan continuations carry this identity. |
