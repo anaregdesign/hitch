@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -213,17 +214,61 @@ func (f *fixture) awaitAbandonedRollback(ctx context.Context, public kvv1connect
 	f.t.Helper()
 	abandoned := f.prepareTransaction([]byte{0x59, 'u'}, []byte{0xf0, 'u'}, "abandoned")
 	route := f.lookup(txnPhysical(abandoned.ref.PrimaryKey), 0)
-	for until := time.Now().Add(20 * time.Second); ; {
-		status := f.status(route, abandoned.ref)
-		if status.GetRolledBack() != nil {
-			break
+	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var last error
+	for deadline.Err() == nil {
+		attempt, cancel := context.WithTimeout(deadline, time.Second)
+		response, err := f.setup[leaderStore(route)].txn.GetPrimaryStatus(attempt, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
+			Target: route.Target, Transaction: abandoned.ref,
+		}))
+		cancel()
+		if err != nil {
+			if !retryPrimaryStatus(err) {
+				f.t.Fatal(err)
+			}
+			last = err
+			if deadline.Err() != nil {
+				break
+			}
+			route = f.lookup(txnPhysical(abandoned.ref.PrimaryKey), 0)
+			time.Sleep(100 * time.Millisecond)
+			continue
 		}
-		if status.GetPending() == nil || time.Now().After(until) {
+		status := response.Msg.Status
+		if status.GetRolledBack() != nil {
+			if transactionGet(f.t, ctx, public, 1, abandoned.secondary) != nil {
+				f.t.Fatal("abandoned secondary published its provisional record")
+			}
+			return
+		}
+		if status.GetPending() == nil {
 			f.t.Fatalf("abandoned primary did not roll back: %v", status)
 		}
+		last = nil
 		time.Sleep(100 * time.Millisecond)
 	}
-	if transactionGet(f.t, ctx, public, 1, abandoned.secondary) != nil {
-		f.t.Fatal("abandoned secondary published its provisional record")
+	f.t.Fatalf("abandoned primary did not roll back before the deadline: %v", last)
+}
+
+func retryPrimaryStatus(err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
+		return true
 	}
+	var wire *connect.Error
+	if errors.As(err, &wire) {
+		for _, detail := range wire.Details() {
+			value, err := detail.Value()
+			if failure, ok := value.(*cluster.RoutingFailure); err == nil && ok {
+				switch failure.GetReason() {
+				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER,
+					cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET,
+					cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
