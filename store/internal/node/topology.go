@@ -35,54 +35,54 @@ func topologyError(err error) error {
 }
 
 func (n *Node) LookupShard(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
-	if _, err := permit(ctx, "gateway", "store", "operator"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole, identity.StoreRole, identity.OperatorRole); err != nil {
 		return nil, err
 	}
-	if !validAddress(req.Msg.PhysicalKey) {
-		return nil, rpcError(connect.CodeInvalidArgument, "invalid physical key")
+	if !mvcc.ValidPhysicalPosition(req.Msg.PhysicalKey) {
+		return nil, rpcError(connect.CodeInvalidArgument, "invalid physical position")
 	}
 	if err := n.catalogBarrier(ctx); err != nil {
 		return nil, err
 	}
-	route := n.clock.Lookup(req.Msg.PhysicalKey)
+	route := n.catalog.Lookup(req.Msg.PhysicalKey)
 	if route == nil {
 		return nil, rpcError(connect.CodeUnavailable, "catalog route unavailable")
 	}
-	if local := n.Group(route.Target.ShardId); local != nil {
-		route.LeaderReplicaId = local.group.Leader()
+	if local := n.localReplica(route.Target.ShardId); local != nil {
+		route.LeaderReplicaId = local.raft.Leader()
 	}
 	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
 }
 
 func (n *Node) catalogBarrier(ctx context.Context) error {
-	local := n.Group(catalogID)
-	if local == nil || !local.group.IsLeader() {
+	local := n.localReplica(catalogGroupID)
+	if local == nil || !local.raft.IsLeader() {
 		return rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
-	if err := local.group.ReadBarrier(ctx); err != nil {
+	if err := local.raft.QuorumReadBarrier(ctx); err != nil {
 		return proposalError(err)
 	}
 	return nil
 }
 
 func (n *Node) SubmitTopologyChange(ctx context.Context, req *connect.Request[cluster.SubmitTopologyChangeRequest]) (*connect.Response[cluster.SubmitTopologyChangeResponse], error) {
-	if _, err := permit(ctx, "operator"); err != nil {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
 		return nil, err
 	}
-	local := n.Group(catalogID)
-	if local == nil || !local.group.IsLeader() {
+	local := n.localReplica(catalogGroupID)
+	if local == nil || !local.raft.IsLeader() {
 		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
 	command, err := catalog.SubmitCommand(req.Msg)
 	if err != nil {
 		return nil, topologyError(err)
 	}
-	if endpoint := req.Msg.GetRegisterStore(); endpoint != nil && n.clock.Store(endpoint.StoreId) == nil {
+	if endpoint := req.Msg.GetRegisterStore(); endpoint != nil && n.catalog.Store(endpoint.StoreId) == nil {
 		if err := n.verifyStore(ctx, endpoint); err != nil {
 			return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 		}
 	}
-	applied, err := local.group.Propose(ctx, command)
+	applied, err := local.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -115,13 +115,13 @@ func (n *Node) verifyStore(ctx context.Context, endpoint *cluster.StoreEndpoint)
 }
 
 func (n *Node) GetTopologyChange(ctx context.Context, req *connect.Request[cluster.GetTopologyChangeRequest]) (*connect.Response[cluster.GetTopologyChangeResponse], error) {
-	if _, err := permit(ctx, "operator"); err != nil {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
 		return nil, err
 	}
 	if err := n.catalogBarrier(ctx); err != nil {
 		return nil, err
 	}
-	state, err := n.clock.Operation(req.Msg.Id)
+	state, err := n.catalog.Operation(req.Msg.Id)
 	if err != nil {
 		return nil, topologyError(err)
 	}
@@ -129,7 +129,7 @@ func (n *Node) GetTopologyChange(ctx context.Context, req *connect.Request[clust
 }
 
 func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.ReconcileStoreRequest]) (*connect.Response[cluster.ReconcileStoreResponse], error) {
-	id, err := permit(ctx, "store")
+	id, err := permit(ctx, identity.StoreRole)
 	if err != nil {
 		return nil, err
 	}
@@ -139,15 +139,15 @@ func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.
 	if !bytes.Equal(req.Msg.ClusterIncarnation, n.cfg.Incarnation) {
 		return nil, rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
 	}
-	local := n.Group(catalogID)
-	if local == nil || !local.group.IsLeader() {
+	local := n.localReplica(catalogGroupID)
+	if local == nil || !local.raft.IsLeader() {
 		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
 	if req.Msg.Completed == nil {
 		if err := n.catalogBarrier(ctx); err != nil {
 			return nil, err
 		}
-		step, err := n.clock.Assigned(req.Msg.StoreId)
+		step, err := n.catalog.Assigned(req.Msg.StoreId)
 		if err != nil {
 			return nil, topologyError(err)
 		}
@@ -157,7 +157,7 @@ func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.
 	if err != nil {
 		return nil, topologyError(err)
 	}
-	applied, err := local.group.Propose(ctx, command)
+	applied, err := local.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -204,17 +204,17 @@ func (n *Node) pollTopology(ctx context.Context, completed *cluster.TopologyStep
 	request := &cluster.ReconcileStoreRequest{
 		StoreId: n.cfg.StoreID, ClusterIncarnation: n.cfg.Incarnation, Completed: completed,
 	}
-	if local := n.Group(catalogID); local != nil && local.group.IsLeader() {
-		response, err := n.ReconcileStore(context.WithValue(ctx, peerKey{}, identity.Store(n.cfg.StoreID)), connect.NewRequest(request))
+	if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
+		response, err := n.ReconcileStore(context.WithValue(ctx, callerIdentityKey{}, identity.Store(n.cfg.StoreID)), connect.NewRequest(request))
 		if err != nil {
 			return nil, err
 		}
 		return response.Msg.Step, nil
 	}
 	var failure error
-	for _, peer := range n.CatalogPeers() {
+	for _, peer := range n.catalogSeedStores() {
 		hop, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		response, err := peer.catalog.ReconcileStore(hop, connect.NewRequest(request))
+		response, err := peer.placement.ReconcileStore(hop, connect.NewRequest(request))
 		cancel()
 		if err == nil {
 			return response.Msg.Step, nil
@@ -231,10 +231,10 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 	if err := n.ObserveRoute(step.Source); err != nil {
 		return false
 	}
-	parent := n.Group(step.Source.Target.ShardId)
+	parent := n.localReplica(step.Source.Target.ShardId)
 	switch step.Id.Kind {
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT:
-		if parent == nil || !parent.group.IsLeader() {
+		if parent == nil || !parent.raft.IsLeader() {
 			return false
 		}
 		command, err := mvcc.FenceSplitCommand(step)
@@ -244,25 +244,25 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		if parent == nil || childRoute == nil {
 			return false
 		}
-		child := n.Group(childRoute.Target.ShardId)
+		child := n.localReplica(childRoute.Target.ShardId)
 		if child == nil {
 			// Export runs locally and can outlast a catalog poll's deadline.
-			seed, err := parent.data.SplitSeed(n.ctx, childRoute)
+			seed, err := parent.shardState.SplitSeed(n.ctx, childRoute)
 			if err != nil || n.ctx.Err() != nil {
 				return false
 			}
-			child, err = n.OpenDataReplica(childRoute, seed, false)
+			child, err = n.assignShardReplica(childRoute, seed, false)
 			if err != nil {
 				return false
 			}
 		}
-		return child.group.ReadBarrier(ctx) == nil
+		return child.raft.QuorumReadBarrier(ctx) == nil
 	default:
 		return n.moveReplica(ctx, step, parent)
 	}
 }
 
-func proposeTopology(ctx context.Context, replica *shard, command []byte) bool {
-	result, err := replica.group.Propose(ctx, command)
+func proposeTopology(ctx context.Context, replica *raftReplica, command []byte) bool {
+	result, err := replica.raft.Propose(ctx, command)
 	return err == nil && mvcc.CheckOutcome(result) == nil
 }

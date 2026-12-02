@@ -10,8 +10,8 @@ import (
 )
 
 func (n *Node) refreshObservedRoutes(ctx context.Context) {
-	for _, local := range n.LocalGroups() {
-		if local.data == nil {
+	for _, local := range n.localReplicas() {
+		if local.shardState == nil {
 			continue
 		}
 		current := local.Route()
@@ -28,12 +28,12 @@ func (n *Node) refreshObservedRoutes(ctx context.Context) {
 }
 
 func (n *Node) catalogRoute(ctx context.Context, position []byte) *cluster.ShardRoute {
-	if local := n.Group(catalogID); local != nil && local.group.IsLeader() {
-		return n.clock.Lookup(position)
+	if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
+		return n.catalog.Lookup(position)
 	}
-	for _, peer := range n.CatalogPeers() {
+	for _, peer := range n.catalogSeedStores() {
 		hop, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		response, err := peer.catalog.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: position}))
+		response, err := peer.placement.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: position}))
 		cancel()
 		if err == nil && bytes.Equal(response.Msg.GetRoute().GetTarget().GetClusterIncarnation(), n.cfg.Incarnation) {
 			return response.Msg.Route

@@ -3,7 +3,7 @@
 The Scan operator uses a quorum-confirmed snapshot when the shard has no
 unresolved intents. A known intent chooses the fenced path before a read
 barrier, and the Store still checks the exact snapshot after every barrier.
-The Gateway cursor, read view, and response budget rules are unchanged.
+The Gateway's scan continuation, read view, and response budget rules are unchanged.
 
 ## Intent-free queries
 

@@ -43,7 +43,7 @@ func TestReleaseReconcilesLostApplyReceipts(t *testing.T) {
 	fixture := releaseFixtureFor(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	healthy := fixture.namespace()
+	healthy := fixture.keyspace()
 	waitGet(t, ctx, healthy, []byte{0x10})
 	serverCertificate := loadCertificate(t, filepath.Join(filepath.Dir(fixture.env), "gateway-1"))
 	upstream := rawClient(t, fixture.roots, fixture.client, fixture.origins[0])
@@ -60,7 +60,7 @@ func TestReleaseReconcilesLostApplyReceipts(t *testing.T) {
 					f := *fixture
 					f.t = t
 					change := f.pair(protocol.name+"-"+fault.name, 1, protocol.cross)
-					business, receipt := f.route(ctx, change.key), f.route(ctx, change.receipt)
+					business, receipt := f.shardRoute(ctx, change.key), f.shardRoute(ctx, change.receipt)
 					if (business.Target.ShardId != receipt.Target.ShardId) != protocol.cross {
 						t.Fatalf("%s fixture key placement uses shards %d and %d", protocol.name, business.Target.ShardId, receipt.Target.ShardId)
 					}
@@ -74,7 +74,7 @@ func TestReleaseReconcilesLostApplyReceipts(t *testing.T) {
 					}
 					server.StartTLS()
 					t.Cleanup(server.Close)
-					faulty := f.namespace(server.URL, f.origins[1])
+					faulty := f.keyspace(server.URL, f.origins[1])
 					_, err := faulty.Apply(ctx, change.request())
 					if !errors.Is(err, sdk.ErrUnknownCommit) || fixtureGateway.calls.Load() != 1 {
 						t.Fatalf("lost response was replayed or lost its uncertainty: %v (calls %d)", err, fixtureGateway.calls.Load())

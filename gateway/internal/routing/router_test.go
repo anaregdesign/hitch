@@ -127,7 +127,7 @@ func TestRefreshReplacesOverlappingRouteAndInvalidatesOldIncarnation(t *testing.
 	state.Store(2)
 	assertRoute(t, router.Refresh, position('a'), 2, "new")
 	assertRoute(t, router.Lookup, position('z'), 9, "new")
-	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrIncarnation) {
+	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrClusterIncarnationChanged) {
 		t.Fatalf("old allocation result: %v", err)
 	}
 	if value, err := router.AllocateTimestamp(t.Context(), []byte("new")); err != nil || value != 17 {
@@ -150,7 +150,7 @@ func TestCatalogDeadlinePreservesOpportunityToTryAlternateSeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if route.Target.GetShardId() != 2 || router.preferredSeed.Load() != 1 {
+	if route.Target.GetShardId() != 2 || router.preferredSeedStore.Load() != 1 {
 		t.Fatalf("alternate seed was not selected: %v", route)
 	}
 	closed, cancelClosed := context.WithCancel(t.Context())
@@ -178,11 +178,11 @@ func TestOnePhaseTimestampsSkipTimedOutAndInvalidSeedReplies(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	firstTS, lastTS, err := router.AllocateOnePhaseTimestamps(ctx, incarnation)
-	if err != nil || firstTS != 27 || lastTS != 28 || router.preferredSeed.Load() != 2 {
+	if err != nil || firstTS != 27 || lastTS != 28 || router.preferredSeedStore.Load() != 2 {
 		t.Fatalf("allocation did not wait for the first valid pair: (%d,%d), %v", firstTS, lastTS, err)
 	}
 	firstTS, lastTS, err = router.AllocateOnePhaseTimestamps(ctx, []byte("old"))
-	if !errors.Is(err, ErrIncarnation) || firstTS != 0 || lastTS != 0 {
+	if !errors.Is(err, ErrClusterIncarnationChanged) || firstTS != 0 || lastTS != 0 {
 		t.Fatalf("allocation accepted a different incarnation: (%d,%d), %v", firstTS, lastTS, err)
 	}
 }
@@ -208,7 +208,7 @@ func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *te
 	if _, err := router.AllocateTimestamp(t.Context(), []byte("test")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrIncarnation) {
+	if _, err := router.AllocateTimestamp(t.Context(), []byte("old")); !errors.Is(err, ErrClusterIncarnationChanged) {
 		t.Fatalf("unexpected allocation result: %v", err)
 	}
 	recorder := httptest.NewRecorder()
@@ -242,15 +242,15 @@ func TestLeaderHintsCannotReplaceRoutingAuthority(t *testing.T) {
 	}
 	hint := testRoute(2, 2, "test", nil, nil)
 	hint.LeaderReplicaId = 2
-	router.ObserveHint(hint)
+	router.ObserveRouteHint(hint)
 	still := assertRoute(t, router.Lookup, position('q'), 2, "test")
 	if still.LeaderReplicaId != 0 || still.Target.RangeEpoch != 1 {
 		t.Fatal("hint changed newer route authority")
 	}
-	router.ObserveLeader(route, 2)
+	router.ObserveLeaderHint(route, 2)
 	known := assertRoute(t, router.Lookup, position('q'), 2, "test")
 	var order []uint64
-	for _, candidate := range Candidates(known) {
+	for _, candidate := range CandidateReplicas(known) {
 		order = append(order, candidate.GetReplicaId())
 	}
 	if !reflect.DeepEqual(order, []uint64{2, 1}) {

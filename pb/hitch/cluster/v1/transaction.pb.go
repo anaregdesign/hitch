@@ -81,8 +81,8 @@ type TxnRef struct {
 	StartTs            uint64 `protobuf:"varint,2,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
 	PrimaryKey         []byte `protobuf:"bytes,3,opt,name=primary_key,json=primaryKey,proto3" json:"primary_key,omitempty"`
 	ClusterIncarnation []byte `protobuf:"bytes,4,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
-	// Stable Gateway identity. The primary verifies it against mTLS when the
-	// coordinator prepares the primary or requests an explicit decision.
+	// Stable Gateway ID. The primary shard's serving Store verifies it against
+	// mTLS when the coordinator prewrites the primary or requests a decision.
 	CoordinatorId string `protobuf:"bytes,5,opt,name=coordinator_id,json=coordinatorId,proto3" json:"coordinator_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

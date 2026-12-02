@@ -25,5 +25,5 @@ write conflict counts remain part of the workload outcomes.
 The Store unit tests separately cover a read fence crossing a delayed write,
 pair exhaustion, persisted high-water replay, and snapshot recovery. The
 Gateway tests cover alternate catalog seeds and reply loss before and after
-dispatching the transaction. Upgrade every catalog voter before deploying a
-Gateway that reserves pairs.
+dispatching the transaction. Upgrade every Store hosting a catalog voter before
+deploying a Gateway that reserves pairs.

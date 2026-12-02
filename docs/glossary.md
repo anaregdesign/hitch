@@ -1,0 +1,86 @@
+# Hitch glossary
+
+Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, Store, Keyspace, and Raft in prose. Use the exact spelling of Protobuf names, configuration keys, metric labels, and persisted fields when referring to those contracts.
+
+## Components and placement
+
+| Term | Meaning |
+| --- | --- |
+| Gateway | The stateless Hitch process that serves the public `KVService`, resolves shard routes, and coordinates `Apply` transactions. A Gateway can cache routes and leader hints in memory. |
+| Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
+| Seed Store | A bootstrap Store whose configured endpoint gives other Stores and Gateways access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
+| Keyspace | The public logical namespace selected by a nonzero `uint32` ID. A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
+| Logical key | The caller's nonempty key bytes within a Keyspace. |
+| Physical key | The four-byte big-endian Keyspace ID followed by a logical key. Hitch uses this encoding for routing and ownership checks. |
+| Physical position | A boundary or lookup position in physical key order. It can be a physical key or a bare four-byte Keyspace prefix. |
+| Shard | A contiguous, half-open range in physical key order, served by its own Raft group. A split keeps the parent shard ID for the lower range and assigns a new shard ID to the upper range. |
+| Shard route | The catalog's description of a shard, including its range, target, replicas and an optional leader hint. A Store validates ownership against applied state. |
+| Shard target | The shard ID, range epoch, membership version, and cluster incarnation that fence a routed request. |
+| Catalog | The replicated metadata and timestamp authority for the cluster. Its state includes shard routes, Store endpoints, topology changes, replica assignments, and the timestamp high-water mark. |
+| Cluster incarnation | The identity of a cluster's current history. A restore creates a new incarnation. Routed requests, transaction references, read views, and scan continuations carry this identity. |
+
+## Raft
+
+| Term | Meaning |
+| --- | --- |
+| Raft group | The members that replicate one log and state machine. Use `groupID` when code handles both shard and catalog Raft groups. |
+| Shard Raft group | The Raft group that replicates one shard's KV and transaction state. Its group ID is the shard ID. Use `shardID` when a value specifically identifies that shard. |
+| Catalog Raft group | The dedicated Raft group that replicates catalog state. Its reserved group ID is `1`. |
+| Replica | One member of a Raft group, hosted on a Store and identified by a replica ID within the group. Use *local replica* for the member and Raft state hosted by the current Store. |
+| Leader, follower, voter, learner | Raft roles or membership states of a replica. A Store can host replicas with different roles at the same time. Use `leaderReplicaID` for the Raft leader's replica ID and `storeID` for a Store's identity. |
+| Raft peer | A replica addressed by Raft messages or snapshot transfer. Its transport address identifies both its Store and its replica ID. |
+| Store peer | The other Store process at an authenticated internal RPC endpoint. One Store peer can carry traffic for several Raft groups. |
+| Applied index | The Raft log index through which a local replica has applied state-machine changes. |
+
+In `RaftTransportService`, the Protobuf names `RaftMessage.shard_id` and `SnapshotHeader.shard` also carry the catalog Raft group ID or target. The Prometheus Raft group label `data` refers to shard Raft groups. Use the glossary terms when describing these values outside the contract.
+
+## Services
+
+| RPC service | Where it runs and what it does |
+| --- | --- |
+| `KVService` | Public KV operations on the Gateway, used by the SDK and other authenticated clients. |
+| `StoreKVService` | Internal KV operations on a Store that target one shard. The Gateway calls this service after routing the request. |
+| `TransactionService` | Internal transaction phases on a Store, including prewrite, primary decisions and status, and lock resolution. |
+| `PlacementService` | Catalog lookup, timestamp allocation, and Store reconciliation on seed Store endpoints. |
+| `RaftTransportService` | Store-to-Store Raft message and snapshot delivery for shard and catalog Raft groups. Use *Raft transport* for the mechanism. |
+| `TopologyAdminService` | Operator procedures on seed Store endpoints for submitting and inspecting topology changes. |
+| `CredentialAdminService` | Operator credential rotation on the target Gateway or Store. |
+
+Use *Gateway* for the public process, *shard routing* for its route selection, `StoreKVService` for its internal KV destination, and *Raft transport* for Store-to-Store replication traffic. These names replace ambiguous phrases such as *Shard Gateway* and *Raft Gateway*.
+
+## Transactions
+
+| Term | Meaning |
+| --- | --- |
+| Coordinator | The Gateway instance that drives a transaction attempt. Its authenticated Gateway ID is recorded with the transaction. |
+| Primary key | The transaction's selected logical key that anchors its durable decision. Use *primary shard* for the shard currently owning that key and *leader of the primary shard's Raft group* when referring to its leader replica. |
+| Participating shard | A shard that currently owns at least one key checked or mutated by the transaction. Each such key is a *participant key*. |
+| One-phase commit (1PC) | The transaction path that applies checks and mutations in one Raft command on the shard owning all participant keys. |
+| Two-phase commit (2PC) | The Percolator transaction path that prewrites each participating shard and then durably records the decision at the primary key. |
+| Prewrite | The 2PC phase that durably records transaction locks and provisional mutations in a participating shard. |
+| Transaction intent | A prewritten per-key record that holds the transaction lock and any provisional mutation. Use *lock* for the guard on that key, including a check-only key. |
+| Primary status | The reported state of the primary record. A *primary decision* is its terminal outcome, commit or rollback. |
+| Lock resolution | Applying the primary decision to a participant key. A committed mutation is materialized or a rollback clears its intent. |
+
+## Reads
+
+| Term | Meaning |
+| --- | --- |
+| Raft read index | The log index confirmed by a quorum. A *Raft read barrier* obtains this index and waits for the local replica to apply through it. |
+| Read fence | A timestamp bound applied through Raft for a timestamped read. A later 1PC commit timestamp must exceed the bound. |
+| Read view | The opaque token for the state observed in one Keyspace and shard. It binds the range epoch, cluster incarnation, and mutation generation. Supply it to guard a follow-up read. |
+| Scan continuation | The opaque token for resuming a scan at a physical position within its original logical range, Keyspace, and cluster incarnation. The public fields are `page_token` and `next_page_token`. Use *cursor* for the internal representation of that position. |
+| Record revision | An opaque value for an individual record, compared for equality by a check. All puts committed in one `Apply` share a revision. |
+
+## Storage and recovery
+
+| Term | Meaning |
+| --- | --- |
+| Tarp snapshot | A local, point-in-time storage view used for reads and for exporting state. |
+| MVCC read snapshot | The local Tarp snapshot pinned at a shard's applied state for a single read RPC. |
+| Raft snapshot | The state-machine image and Raft metadata at an applied index, used to catch up another replica in the same group. |
+| Shard split | Dividing a shard's range and assigning the upper range to a new child shard Raft group. The *split seed* is the frozen state used to bootstrap the child. |
+| Replica move | Replacing one replica of a shard Raft group with a replica on a different Store. The incoming replica first joins as a learner. |
+| Cluster backup cut | A coordinated, durable recovery point across the catalog and shard Raft groups. A *restore seed* initializes fresh replica state from the verified backup. |
+
+See the [specification](specification.md) for architecture and the [RPC contract](rpc-contract.md) for behavior and wire names.

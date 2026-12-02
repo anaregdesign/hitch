@@ -63,7 +63,7 @@ func TestReadSeesCommittedSecondaryBeforeMaterialization(t *testing.T) {
 		t.Fatalf("wrong read while secondary still held an intent: %v, resolver calls: %d", after, calls)
 	}
 	query := &cluster.ScanRequest{Target: machine.Target(), KeyspaceId: 1, PhysicalRange: &cluster.PhysicalKeyRange{
-		Start: Address(1, nil), End: Address(2, nil),
+		Start: PhysicalPosition(1, nil), End: PhysicalPosition(2, nil),
 	}}
 	pin = pinTestRead(t, machine, 6, 9, query)
 	scanned, err := pin.Scan(committed, query)

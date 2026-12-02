@@ -96,7 +96,7 @@ func captureCatalog(ctx context.Context, stores map[uint64]source) (Artifact, ca
 		}
 		if position.Index != state.Index || len(position.Conf.Voters) != 3 ||
 			!bytes.Equal(state.Incarnation, store.seal.Incarnation) {
-			failures = errors.Join(failures, errors.New("catalog Raft and application cut do not match"))
+			failures = errors.Join(failures, errors.New("catalog Raft and state-machine positions differ at the backup cut"))
 			continue
 		}
 		current := artifact(catalogName, position, state.Snapshot)
@@ -140,7 +140,7 @@ func captureShard(ctx context.Context, stores map[uint64]source, route *cluster.
 		}
 		current := artifact(shardFile(route.Target.ShardId), position, app.Image)
 		if position.Index != app.Index || app.MaxTimestamp > timestamp || !slices.Equal(current.Voters, voters) {
-			failures = errors.Join(failures, errors.New("shard cut differs from Raft membership or catalog clock"))
+			failures = errors.Join(failures, errors.New("shard backup cut has mismatched applied indexes, voters, or timestamp high-water marks"))
 			continue
 		}
 		candidates = append(candidates, current)
@@ -197,8 +197,8 @@ func Load(directory string) (*Verified, error) {
 		id := target.GetShardId()
 		if id <= 1 || ids[id] || target.RangeEpoch == 0 || target.MembershipVersion == 0 ||
 			!bytes.Equal(target.ClusterIncarnation, m.Incarnation) || bounds == nil || !bytes.Equal(prior, bounds.Start) ||
-			(bounds.Start != nil && !mvcc.ValidPosition(bounds.Start)) ||
-			(i < len(m.Shards)-1 && (!mvcc.ValidPosition(bounds.End) || bytes.Compare(bounds.Start, bounds.End) >= 0)) ||
+			(bounds.Start != nil && !mvcc.ValidPhysicalPosition(bounds.Start)) ||
+			(i < len(m.Shards)-1 && (!mvcc.ValidPhysicalPosition(bounds.End) || bytes.Compare(bounds.Start, bounds.End) >= 0)) ||
 			(i == len(m.Shards)-1 && bounds.End != nil) {
 			return nil, errors.New("backup manifest contains incomplete or overlapping shard ranges")
 		}

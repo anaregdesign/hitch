@@ -6,13 +6,14 @@ import "hitch/cluster/v1/routing.proto";
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
-// PlacementService exposes catalog lookup to Gateways, Stores, and operators.
-// Timestamp allocation is restricted to Gateways and Stores.
+// PlacementService serves the catalog on seed Store endpoints. Gateways,
+// Stores, and operators can look up routes. Gateways and Stores can allocate
+// timestamps according to each procedure's authorization rules.
 service PlacementService {
   rpc LookupShard(LookupShardRequest) returns (LookupShardResponse);
   rpc AllocateTimestamp(AllocateTimestampRequest) returns (AllocateTimestampResponse);
   // An authenticated Gateway reserves two adjacent timestamps in one durable
-  // catalog operation for one single-shard transaction attempt.
+  // catalog Raft operation for one single-shard transaction attempt.
   rpc AllocateOnePhaseTimestamps(AllocateOnePhaseTimestampsRequest) returns (AllocateOnePhaseTimestampsResponse);
   // A registered Store polls for work and may acknowledge its previous step.
   rpc ReconcileStore(ReconcileStoreRequest) returns (ReconcileStoreResponse);

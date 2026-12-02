@@ -32,7 +32,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 	defer stop()
 	dir := t.TempDir()
-	instance := &Node{ctx: ctx, cfg: config.Config{DataDir: dir, Incarnation: []byte("test incarnation")}, groups: make(map[uint64]*shard)}
+	instance := &Node{ctx: ctx, cfg: config.Config{DataDir: dir, Incarnation: []byte("test incarnation")}, replicas: make(map[uint64]*raftReplica)}
 	instance.operations = instance.StartMaintenance(MaintenanceOptions{Interval: -1})
 	ops := instance.operations
 	// This direct call bypasses the interceptor, so even a local rejection
@@ -44,7 +44,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	}
 	defer clock.Close()
 	group, err := consensus.Open(consensus.Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
 		Apply: clock.Apply, RecoverApplied: clock.Applied,
 		ProposalTiming: instance.raftMetrics.observer(raftCatalog),
 		JournalMetrics: instance.tarpMetrics.Database("catalog", "journal"),
@@ -54,14 +54,14 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	}
 	defer group.Close()
 	campaignForMetricsTest(t, ctx, group)
-	instance.groups[catalogID] = &shard{group: group}
+	instance.replicas[catalogGroupID] = &raftReplica{raft: group}
 	if value, err := instance.allocateLocal(ctx); err != nil || value != 1 {
 		t.Fatalf("co-located durable allocation returned %d, %v", value, err)
 	}
 	_, handler := clusterv1connect.NewPlacementServiceHandler(timestampPeerService{incarnation: instance.cfg.Incarnation})
 	server := httptest.NewServer(handler)
 	defer server.Close()
-	peer := &peer{catalog: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL)}
+	peer := &storePeer{placement: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL)}
 	if value, err := instance.allocatePeer(ctx, peer); err != nil || value != 2 {
 		t.Fatalf("peer allocation returned %d, %v", value, err)
 	}
@@ -93,12 +93,12 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		request := &cluster.AllocateOnePhaseTimestampsRequest{}
 		before := group.Applied()
 		for _, role := range []identity.Role{identity.StoreRole, identity.OperatorRole, identity.ClientRole} {
-			auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: role})
+			auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: role})
 			if _, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodePermissionDenied {
 				t.Fatalf("role %s was allowed to reserve a 1PC pair: %v", role, err)
 			}
 		}
-		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
 		pair, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request))
 		if err != nil || pair.Msg.StartTimestamp != 2 || pair.Msg.CommitTimestamp != 3 || group.Applied() != before+1 {
 			t.Fatalf("pair resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", pair, err, group.Applied(), before)
@@ -116,9 +116,9 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 		defer data.Close()
 		group, err := consensus.Open(consensus.Config{
-			ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft-data"),
+			ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft-data"),
 			Apply: data.Apply, RecoverApplied: func() (uint64, error) { return data.Applied(), nil },
-			ProposalTiming: instance.raftMetrics.observer(raftData),
+			ProposalTiming: instance.raftMetrics.observer(raftShard),
 			JournalMetrics: instance.tarpMetrics.Database("data", "journal"),
 		})
 		if err != nil {
@@ -126,7 +126,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 		defer group.Close()
 		campaignForMetricsTest(t, ctx, group)
-		instance.groups[target.ShardId] = &shard{data: data, group: group, replicaID: 1}
+		instance.replicas[target.ShardId] = &raftReplica{shardState: data, raft: group, replicaID: 1}
 		// An overlapping check-only intent keeps Scan on the fenced
 		// path without requiring a primary-status lookup.
 		pending := []byte("pending")
@@ -150,11 +150,11 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		if _, err := mvcc.DecodePrewrite(result); err != nil {
 			t.Fatal(err)
 		}
-		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
 		scan := func(keyspace uint32, view []byte) error {
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
 				Target: target, KeyspaceId: keyspace, ReadView: view,
-				PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(keyspace, nil), End: mvcc.Address(2, nil)},
+				PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(keyspace, nil), End: mvcc.PhysicalPosition(2, nil)},
 			}))
 			return err
 		}
@@ -167,10 +167,10 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		if err := scan(1, []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
 			t.Fatalf("guarded scan on a shard with unresolved intents: %v", err)
 		}
-		catalog := instance.groups[catalogID]
-		delete(instance.groups, catalogID)
+		catalog := instance.replicas[catalogGroupID]
+		delete(instance.replicas, catalogGroupID)
 		err = scan(1, nil)
-		instance.groups[catalogID] = catalog
+		instance.replicas[catalogGroupID] = catalog
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("scan without a catalog: %v", err)
 		}
@@ -201,7 +201,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	})
 }
 
-func campaignForMetricsTest(t *testing.T, ctx context.Context, group *consensus.Group) {
+func campaignForMetricsTest(t *testing.T, ctx context.Context, group *consensus.Replica) {
 	t.Helper()
 	if err := group.Campaign(ctx); err != nil {
 		t.Fatal(err)
@@ -209,7 +209,7 @@ func campaignForMetricsTest(t *testing.T, ctx context.Context, group *consensus.
 	for !group.IsLeader() {
 		select {
 		case <-ctx.Done():
-			t.Fatal("Raft group did not elect its local voter")
+			t.Fatal("local Raft replica was not elected leader")
 		case <-time.After(time.Millisecond):
 		}
 	}

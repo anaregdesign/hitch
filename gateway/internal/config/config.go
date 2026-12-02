@@ -20,7 +20,7 @@ const (
 	defaultRequestTimeout = 10 * time.Second
 )
 
-type Seed struct {
+type SeedStore struct {
 	StoreID uint64
 	Origin  string
 }
@@ -30,7 +30,7 @@ type Config struct {
 	ListenAddr     string
 	ReadinessAddr  string
 	RequestTimeout time.Duration
-	Seeds          []Seed
+	SeedStores     []SeedStore
 	TLS            identity.Files
 }
 
@@ -64,9 +64,9 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		*item.value = value
 	}
 
-	seedList, _ := lookup("HITCH_STORE_SEEDS")
+	seedStoreList, _ := lookup("HITCH_STORE_SEEDS")
 	var err error
-	if cfg.Seeds, err = parseSeeds(seedList); err != nil {
+	if cfg.SeedStores, err = parseSeedStores(seedStoreList); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
 	}
 	if address, ok := lookup("HITCH_GATEWAY_LISTEN_ADDR"); ok {
@@ -95,32 +95,32 @@ func validListenAddr(address string) bool {
 	return err == nil && portErr == nil && !strings.ContainsAny(host, " \t\r\n/")
 }
 
-func parseSeeds(value string) ([]Seed, error) {
+func parseSeedStores(value string) ([]SeedStore, error) {
 	items := strings.Split(value, ",")
 	if len(items) != 3 {
 		return nil, errors.New("expected three comma-separated Store ID=HTTPS origin entries")
 	}
-	seeds := make([]Seed, 0, len(items))
+	seedStores := make([]SeedStore, 0, len(items))
 	ids := make(map[uint64]bool, len(items))
 	origins := make(map[string]bool, len(items))
 	for _, item := range items {
 		decimalID, address, ok := strings.Cut(item, "=")
 		id, err := strconv.ParseUint(decimalID, 10, 64)
 		if !ok || err != nil || id == 0 || decimalID != strconv.FormatUint(id, 10) {
-			return nil, errors.New("each seed requires a canonical nonzero decimal Store ID")
+			return nil, errors.New("each seed Store requires a canonical nonzero decimal Store ID")
 		}
 		origin, err := parseOrigin(address)
 		if err != nil {
 			return nil, err
 		}
 		if ids[id] || origins[origin] {
-			return nil, errors.New("each seed requires a distinct Store ID and origin")
+			return nil, errors.New("each seed Store requires a distinct Store ID and origin")
 		}
 		ids[id] = true
 		origins[origin] = true
-		seeds = append(seeds, Seed{StoreID: id, Origin: origin})
+		seedStores = append(seedStores, SeedStore{StoreID: id, Origin: origin})
 	}
-	return seeds, nil
+	return seedStores, nil
 }
 
 func parseOrigin(address string) (string, error) {
@@ -142,7 +142,7 @@ func parseOrigin(address string) (string, error) {
 	if port := origin.Port(); port != "" {
 		number, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || number == 0 {
-			return "", errors.New("expected a numeric seed port in 1..65535")
+			return "", errors.New("expected a numeric seed Store port in 1..65535")
 		}
 		if number != 443 {
 			return "https://" + net.JoinHostPort(hostname, strconv.FormatUint(number, 10)), nil

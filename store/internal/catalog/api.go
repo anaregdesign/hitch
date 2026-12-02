@@ -20,7 +20,7 @@ var topologyErrors = []error{
 
 // BootstrapTopology installs the provisioned data map before any metadata Raft
 // operation. Reopening an existing incarnation retains its applied map.
-func (c *Clock) BootstrapTopology(incarnation []byte, routes []*cluster.ShardRoute, stores []*cluster.StoreEndpoint) error {
+func (c *Machine) BootstrapTopology(incarnation []byte, routes []*cluster.ShardRoute, stores []*cluster.StoreEndpoint) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(incarnation) == 0 || len(incarnation) > 128 {
@@ -57,11 +57,11 @@ func (c *Clock) BootstrapTopology(incarnation []byte, routes []*cluster.ShardRou
 	if err := t.validate(); err != nil {
 		return err
 	}
-	return c.persist(c.applied, c.value, c.command, c.outcome, t, false)
+	return c.persist(c.applied, c.timestampHighWater, c.command, c.outcome, t, false)
 }
 
 // Lookup returns the active shard covering this physical position.
-func (c *Clock) Lookup(physical []byte) *cluster.ShardRoute {
+func (c *Machine) Lookup(physical []byte) *cluster.ShardRoute {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lookup(physical)
@@ -69,7 +69,7 @@ func (c *Clock) Lookup(physical []byte) *cluster.ShardRoute {
 
 // TryLookup reads a local applied route without waiting for catalog apply.
 // The result is a routing hint and can lag the current catalog.
-func (c *Clock) TryLookup(physical []byte) *cluster.ShardRoute {
+func (c *Machine) TryLookup(physical []byte) *cluster.ShardRoute {
 	if !c.mu.TryLock() {
 		return nil
 	}
@@ -77,14 +77,14 @@ func (c *Clock) TryLookup(physical []byte) *cluster.ShardRoute {
 	return c.lookup(physical)
 }
 
-func (c *Clock) lookup(physical []byte) *cluster.ShardRoute {
+func (c *Machine) lookup(physical []byte) *cluster.ShardRoute {
 	if c.topology == nil || !validPhysicalKey(physical) {
 		return nil
 	}
 	return proto.CloneOf(c.topology.lookup(physical))
 }
 
-func (c *Clock) Route(shardID uint64) *cluster.ShardRoute {
+func (c *Machine) Route(shardID uint64) *cluster.ShardRoute {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.topology == nil {
@@ -93,7 +93,7 @@ func (c *Clock) Route(shardID uint64) *cluster.ShardRoute {
 	return proto.CloneOf(c.topology.routes[shardID])
 }
 
-func (c *Clock) Routes() []*cluster.ShardRoute {
+func (c *Machine) Routes() []*cluster.ShardRoute {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.topology == nil {
@@ -106,7 +106,7 @@ func (c *Clock) Routes() []*cluster.ShardRoute {
 	return routes
 }
 
-func (c *Clock) Store(storeID uint64) *cluster.StoreEndpoint {
+func (c *Machine) Store(storeID uint64) *cluster.StoreEndpoint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.topology == nil {
@@ -115,7 +115,7 @@ func (c *Clock) Store(storeID uint64) *cluster.StoreEndpoint {
 	return proto.CloneOf(c.topology.stores[storeID])
 }
 
-func (c *Clock) Stores() []*cluster.StoreEndpoint {
+func (c *Machine) Stores() []*cluster.StoreEndpoint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.topology == nil {
@@ -128,7 +128,7 @@ func (c *Clock) Stores() []*cluster.StoreEndpoint {
 	return stores
 }
 
-func (c *Clock) Operation(id *cluster.TopologyChangeId) (*cluster.TopologyChange, error) {
+func (c *Machine) Operation(id *cluster.TopologyChangeId) (*cluster.TopologyChange, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	op, err := c.operation(id)
@@ -139,7 +139,7 @@ func (c *Clock) Operation(id *cluster.TopologyChangeId) (*cluster.TopologyChange
 }
 
 // Step reports the stored phase even when a split has already been published.
-func (c *Clock) Step(id *cluster.TopologyChangeId) (*cluster.TopologyStep, error) {
+func (c *Machine) Step(id *cluster.TopologyChangeId) (*cluster.TopologyStep, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	op, err := c.operation(id)
@@ -150,7 +150,7 @@ func (c *Clock) Step(id *cluster.TopologyChangeId) (*cluster.TopologyStep, error
 }
 
 // SeedRetained reports if any live child replica still needs a split seed.
-func (c *Clock) SeedRetained(id *cluster.TopologyChangeId) (bool, error) {
+func (c *Machine) SeedRetained(id *cluster.TopologyChangeId) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	op, err := c.operation(id)
@@ -160,7 +160,7 @@ func (c *Clock) SeedRetained(id *cluster.TopologyChangeId) (bool, error) {
 	return op.step != nil && (op.step.Id.Kind == fenceParent || op.outstanding()), nil
 }
 
-func (c *Clock) operation(id *cluster.TopologyChangeId) (*operation, error) {
+func (c *Machine) operation(id *cluster.TopologyChangeId) (*operation, error) {
 	if c.topology == nil {
 		return nil, ErrNotFound
 	}
@@ -174,7 +174,7 @@ func (c *Clock) operation(id *cluster.TopologyChangeId) (*operation, error) {
 	return nil, ErrNotFound
 }
 
-func (c *Clock) Assigned(storeID uint64) (*cluster.TopologyStep, error) {
+func (c *Machine) Assigned(storeID uint64) (*cluster.TopologyStep, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.topology == nil || c.topology.stores[storeID] == nil {

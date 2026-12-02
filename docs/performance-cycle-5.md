@@ -45,7 +45,7 @@ commit or a data mismatch. The first overlap window had a higher 2PC p95
 on the scoped build, at 1.69 seconds versus 1.23 seconds. It also attempted
 420 operations versus 257 on the old build at the same offered rate.
 
-Store tests exercise a missing record with a lock, an unresolved delete,
-Keyspace separation, the exclusive cursor and range end, and a lock applied
-after snapshot capture. A guarded read with unrelated shard intents still
-uses the existing fence path and rejects an uncertifiable view.
+Store tests exercise an intent on a missing record, an unresolved delete,
+Keyspace separation, the exclusive continuation position and range end, and an
+intent applied after snapshot capture. A guarded read with unrelated shard
+intents still uses the read fence and rejects an uncertifiable read view.

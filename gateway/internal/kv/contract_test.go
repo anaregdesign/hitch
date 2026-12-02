@@ -23,14 +23,14 @@ func (s scanStore) Scan(_ context.Context, request *connect.Request[cluster.Scan
 
 type testRouter struct {
 	routes
-	placement []*cluster.ShardRoute
-	store     clusterv1connect.StoreKVServiceClient
+	shardRoutes []*cluster.ShardRoute
+	store       clusterv1connect.StoreKVServiceClient
 }
 
 func (r testRouter) Lookup(_ context.Context, key []byte) (*cluster.ShardRoute, error) {
-	for _, shard := range r.placement {
-		if contains(shard.Range, key) {
-			return shard, nil
+	for _, route := range r.shardRoutes {
+		if contains(route.Range, key) {
+			return route, nil
 		}
 	}
 	return nil, status(connect.CodeUnavailable, "no fixture shard")
@@ -40,11 +40,11 @@ func (r testRouter) Refresh(ctx context.Context, key []byte) (*cluster.ShardRout
 	return r.Lookup(ctx, key)
 }
 
-func (r testRouter) KV(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error) {
+func (r testRouter) StoreKVClient(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error) {
 	return r.store, nil
 }
 
-func (testRouter) ObserveLeader(*cluster.ShardRoute, uint64) {}
+func (testRouter) ObserveLeaderHint(*cluster.ShardRoute, uint64) {}
 
 func makeRoute(id uint64, start, end []byte) *cluster.ShardRoute {
 	return &cluster.ShardRoute{
@@ -57,19 +57,19 @@ func makeRoute(id uint64, start, end []byte) *cluster.ShardRoute {
 
 func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 	before := makeRoute(2, nil, nil)
-	initial := &Handler{routes: testRouter{placement: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
+	initial := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
 		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("a")}}, HasMore: true}
 	}}}}
 	first, err := initial.Scan(t.Context(), connect.NewRequest(&pb.ScanRequest{KeyspaceId: 1, Limit: 1}))
 	if err != nil || len(first.Msg.NextPageToken) == 0 {
 		t.Fatalf("first page = %v, %v", first, err)
 	}
-	boundary := physical(1, []byte("m"))
+	boundary := physicalPosition(1, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	left.Target.RangeEpoch++
-	fresh := &Handler{routes: testRouter{placement: []*cluster.ShardRoute{left, right}, store: scanStore{scan: func(req *cluster.ScanRequest) *cluster.ScanResponse {
+	fresh := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}, store: scanStore{scan: func(req *cluster.ScanRequest) *cluster.ScanResponse {
 		if req.Target.ShardId == 2 {
-			if !bytes.Equal(req.PhysicalAfterKey, physical(1, []byte("a"))) {
+			if !bytes.Equal(req.PhysicalAfterKey, physicalPosition(1, []byte("a"))) {
 				t.Errorf("exclusive resume was %x", req.PhysicalAfterKey)
 			}
 			return new(cluster.ScanResponse)
@@ -103,24 +103,24 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 
 func TestScanBudgetsCompleteResponse(t *testing.T) {
 	route := makeRoute(2, nil, nil)
-	start, end := physical(1, nil), physical(2, nil)
+	start, end := physicalPosition(1, nil), physicalPosition(2, nil)
 	rangeWithin := &cluster.PhysicalKeyRange{Start: start, End: end}
 	data := &cluster.ScanResponse{}
 	for i := range 8 {
 		data.Records = append(data.Records, &pb.Record{Key: []byte{byte(i)}, Value: make([]byte, maxValueBytes)})
 	}
-	page, err := scanPage(1, start, end, position{key: start}, route, rangeWithin, data)
+	page, err := scanPage(1, start, end, scanCursor{position: start}, route, rangeWithin, data)
 	if err != nil || len(page.Records) != 7 || proto.Size(page) > MaxMessageBytes {
 		t.Fatalf("oversized supplied page was not truncated safely: %v", err)
 	}
-	next, err := parseCursor(page.NextPageToken, 1, start, end)
-	if err != nil || !next.exclusive || !bytes.Equal(next.key, physical(1, page.Records[len(page.Records)-1].Key)) {
+	next, err := parseScanCursor(page.NextPageToken, 1, start, end)
+	if err != nil || !next.exclusive || !bytes.Equal(next.position, physicalPosition(1, page.Records[len(page.Records)-1].Key)) {
 		t.Fatalf("cursor did not preserve the last delivered position: %+v, %v", next, err)
 	}
 }
 
 func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
-	shard := makeRoute(2, nil, physical(1, []byte("m")))
+	route := makeRoute(2, nil, physicalPosition(1, []byte("m")))
 	input := &pb.ApplyRequest{
 		KeyspaceId: 1,
 		Checks: []*pb.Check{
@@ -129,7 +129,7 @@ func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
 		},
 		Mutations: []*pb.Mutation{{Key: []byte("b"), Operation: &pb.Mutation_PutValue{}}},
 	}
-	h := &Handler{routes: testRouter{placement: []*cluster.ShardRoute{shard}}, distributed: func(_ context.Context, received *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+	h := &Handler{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}}, applyTwoPhase: func(_ context.Context, received *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 		if !proto.Equal(received, input) {
 			t.Fatalf("request changed during routing: %v", received)
 		}
@@ -181,7 +181,7 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 	fresh.Target.ClusterIncarnation = []byte("restored")
 	dispatches := 0
 	h := &Handler{routes: &restoredRouter{
-		restored: fresh, testRouter: testRouter{placement: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
+		restored: fresh, testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 			dispatches++
 			if !bytes.Equal(req.Transaction.ClusterIncarnation, fresh.Target.ClusterIncarnation) {
 				t.Fatal("Apply dispatched with a stale transaction incarnation")
@@ -207,7 +207,7 @@ func (r onePhaseFixtureRouter) AllocateOnePhaseTimestamps(context.Context, []byt
 	return r.reserve()
 }
 
-func (r onePhaseFixtureRouter) Transactions(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
+func (r onePhaseFixtureRouter) TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
 	return transactionStore{status: r.status}, nil
 }
 
@@ -221,7 +221,7 @@ func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
 			var reservations, dispatches, lookups int
 			var dispatched *cluster.TxnRef
 			r := onePhaseFixtureRouter{
-				testRouter: testRouter{placement: []*cluster.ShardRoute{makeRoute(2, nil, nil)}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
+				testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, nil)}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 					dispatches++
 					dispatched = proto.CloneOf(req.Transaction)
 					if req.ProposedCommitTs != req.Transaction.StartTs+1 {
@@ -250,7 +250,7 @@ func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
 					return decision, nil
 				},
 			}
-			h := &Handler{routes: r, coordinator: "gateway"}
+			h := &Handler{routes: r, coordinatorID: "gateway"}
 			response, err := h.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
 				KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 			}))

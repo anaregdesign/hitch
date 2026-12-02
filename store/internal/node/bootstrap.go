@@ -73,7 +73,7 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 	if restored != nil {
 		splits, cutDigest = restored.Splits, restored.Digest[:]
 	}
-	digest := bootstrapDigest(cfg.Incarnation, cfg.Seeds, splits, cutDigest)
+	digest := bootstrapDigest(cfg.Incarnation, cfg.SeedStores, splits, cutDigest)
 	if prior == nil {
 		prior, err = pinBootstrapLayout(path, bootstrapLayout{
 			Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,

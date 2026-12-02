@@ -2,6 +2,8 @@
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
+See the [glossary](glossary.md) for the terms used in this specification and in the implementation.
+
 ## First integration
 
 The first planned integration is Flashlight, the document database used by Flint. Flashlight currently runs as a single-node service backed directly by Tarp. The planned Flashlight query engine will use Hitch through its Go SDK. Flint will continue to use the Flashlight service and SDK. [Flashlight](https://github.com/anaregdesign/flashlight) · [Flint backend contract](https://github.com/anaregdesign/flint/issues/1)
@@ -20,9 +22,9 @@ Define the domain model and RPC contracts in Protobuf before implementing the se
 
 A Keyspace is a logical namespace identified by a nonzero `uint32`. Each public request selects exactly one Keyspace. Applications choose an ID out of band and can use it immediately. Two applications that choose the same ID share the same records. Any client authorized for the public KV service over mTLS can select any ID. v0.1 has no per-Keyspace ACL.
 
-Hitch routes a key using its four-byte big-endian Keyspace ID followed by the caller's original key bytes. For example, Keyspaces 1 and 2 can both store `job/42` with independent values, locks and revisions. This prefix preserves unsigned byte order within the namespace. A full scan of Keyspace 1 starts at `00 00 00 01` and stops before `00 00 00 02`. For the maximum ID, the upper endpoint is unbounded in the user address space. The 16 KiB key limit applies to the caller's bytes. [TiKV API V2 key encoding](https://github.com/tikv/rfcs/blob/master/text/0069-api-v2.md#key-encoding)
+Hitch routes a physical key consisting of the four-byte big-endian Keyspace ID followed by the caller's logical key. For example, Keyspaces 1 and 2 can both store `job/42` with independent values, intents and revisions. This prefix preserves unsigned byte order within the namespace. A full scan of Keyspace 1 starts at `00 00 00 01` and stops before `00 00 00 02`. For the maximum ID, the upper endpoint is unbounded in the physical key domain. The 16 KiB key limit applies to the logical key. [TiKV API V2 key encoding](https://github.com/tikv/rfcs/blob/master/text/0069-api-v2.md#key-encoding)
 
-Shard boundaries partition these addresses. A shard can hold multiple Keyspaces, and one Keyspace can span several shards. An SDK handle can bind the selector once. Scan continuations and read views bind it on every use. Each Apply, including its receipt, primary, checked keys and mutations, belongs to one Keyspace.
+Shard boundaries partition the physical key domain. A shard can hold multiple Keyspaces, and one Keyspace can span several shards. An SDK handle can bind the selector once. Scan continuations and read views bind it on every use. Each Apply, including its receipt, primary key, checked keys and mutations, belongs to one Keyspace.
 
 ### Operations
 
@@ -32,27 +34,27 @@ Shard boundaries partition these addresses. A shard can hold multiple Keyspaces,
 | `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or Gateway restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use one Raft command for 1PC when the shard still owns all keys and can enforce timestamp ordering at apply time. For Percolator 2PC, persist locks and provisional writes in each participant's Raft group before committing the decision at the logical primary key. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. An SDK that loses an `Apply` response after dispatch reports an unknown outcome. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use one Raft command for 1PC when the shard still owns all keys and can enforce timestamp ordering at apply time. For Percolator 2PC, persist locks and provisional writes in each participating shard's Raft group before committing the decision at the logical primary key. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. An SDK that loses an `Apply` response after dispatch reports an unknown outcome. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
-- Order routing addresses lexicographically. A shard owns a contiguous half-open range `[start, end)`. Support splitting those ranges on a running cluster as data volume or load changes.
-- Give each shard an independent Raft group and an elected leader. Stores have equal roles. A single Store can lead some shards and host follower replicas for others. Distribute replicas and leaders across Stores. [TiKV Multi-Raft](https://tikv.org/deep-dive/scalability/multi-raft/)
-- Keep Gateway stateless. It may cache shard routes and leader hints in memory and can recover routing information after a restart. The SDK calls the Gateway API. Gateway resolves the target range and routes requests to the shard leader, refreshing stale routes after a leader election or range change.
+- Order physical positions lexicographically. A shard owns a contiguous half-open range `[start, end)`. Support splitting those ranges on a running cluster as data volume or load changes.
+- Give each shard an independent Raft group and an elected leader. A single Store can host leader replicas for some shard Raft groups and follower replicas for others. Distribute replicas and leaders across Stores. [TiKV Multi-Raft](https://tikv.org/deep-dive/scalability/multi-raft/)
+- Keep the Gateway stateless. It may cache shard routes and leader hints in memory and can recover routing information after a restart. The SDK calls the Gateway API. The Gateway resolves the target range and routes requests to the Store hosting the shard leader, refreshing stale routes after a leader election or range change.
 - Persist Raft state and the KV state machine using Tarp. A 1PC write is acknowledged after quorum commit and durable local apply. For 2PC, all participants must durably prewrite and the primary decision must durably commit before acknowledgement. A single Store failure must preserve acknowledged writes.
-- Use spare CPU and disk I/O for background physical key ordering in Tarp. Prioritize foreground reads and writes and Raft replication when resources are contested. Shard boundaries follow logical byte-key order so that routing and split decisions work independently of physical sort progress.
+- Use spare CPU and disk I/O for background physical key ordering in Tarp. Prioritize foreground reads and writes and Raft replication when resources are contested. Shard boundaries follow physical key order independently of Tarp's physical sort progress.
 
 ### Bootstrap, placement, and scale-out
 
-Run a dedicated metadata Raft group on the three bootstrap Stores. Its replicated state includes the cluster incarnation, Store identities and endpoints, shard ranges and replica membership, topology operations, per-Store assignments and the timestamp allocation high-water mark. Gateways start with seed Store addresses and obtain authoritative routes from this group. A restarted Store recovers its persisted identity and group state. A joining Store obtains membership from the existing cluster.
+Run the catalog Raft group on the three bootstrap Stores. Its replicated state includes the cluster incarnation, Store identities and endpoints, shard ranges and replica membership, topology operations, per-Store assignments and the timestamp allocation high-water mark. Gateways start with seed Store addresses and obtain authoritative routes from the catalog. A restarted Store recovers its persisted identity and local replica state. A joining Store obtains membership from the existing cluster.
 
-Provision the same fresh incarnation input, canonical seed voter IDs and origins, and ordered initial split boundaries on all bootstrap Stores. Derive the effective incarnation from their common layout. Each Store checks its configured Store ID and the agreed layout against its durable startup marker before opening its existing data. A Store with different bootstrap inputs cannot contribute a vote to the catalog or data groups of the agreed cluster. Discover the effective incarnation through placement.
+Provision the same fresh incarnation input, canonical seed Store IDs and origins, and ordered initial split boundaries on all bootstrap Stores. Derive the effective incarnation from their common layout. Each Store checks its configured Store ID and the agreed layout against its durable startup marker before opening its existing data. A Store with different bootstrap inputs cannot contribute a vote to the catalog Raft group or any shard Raft group of the agreed cluster. Discover the effective incarnation through placement.
 
-The catalog publishes a nonoverlapping partition of the key space. Before serving, a Store checks the cluster incarnation, shard ID, range epoch, membership version and key ownership against applied state. A stale Gateway refreshes through the catalog within the caller's deadline. Timestamp allocation for transactions and timestamped reads uses the metadata quorum. Current point reads and individual Scan pages use the data shard's quorum. They can read an applied snapshot with no unresolved intents without allocating a timestamp. Unresolved intents in the shard select the timestamped path.
+The catalog publishes a nonoverlapping partition of the physical key domain. Before serving, a Store checks the cluster incarnation, shard ID, range epoch, membership version and key ownership against applied state. A Gateway with stale routing information refreshes through the catalog within the caller's deadline. Timestamp allocation for transactions and timestamped reads relies on a quorum of the catalog Raft group. Current point reads and individual Scan pages use a Raft read barrier in the shard Raft group. An unguarded read can use its MVCC read snapshot without allocating a timestamp when no unresolved intent overlaps the request. A request carrying a read view requires a shard-wide intent check. See the [RPC contract](rpc-contract.md#point-and-batch-reads).
 
 The operator can submit and inspect a split or replica move through the catalog. Repeating an operation with its original identity after a timeout returns the recorded operation. The catalog persists progress across elections.
 
-- To split `[a,z)` at `m`, commit a fence on the parent, keep `[a,m)` there, and initialize the child with `[m,z)` from that cut, including intents, primary records and read fences. Publish both ranges together after the child has a serving quorum. Keep the seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover its seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
+- To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Initialize the child from that seed. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
 - To move a replica, register the destination Store, catch up a learner, promote it through Raft and transfer leadership when moving the leader. Retire the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
 
 ### Timestamp ordering
@@ -60,8 +62,8 @@ The operator can submit and inspect a split or replica move through the catalog.
 The replicated oracle provides one scalar order across all groups. This allows
 a reader to compare its read timestamp with an intent's commit timestamp and
 lets the coordinator choose a commit timestamp above every prewrite bound.
-Transaction expiry uses a separate monotonic interval measured by the current
-primary leader.
+The current leader of the primary shard measures transaction expiry using a
+separate monotonic interval.
 
 Vector clocks describe causal order and can leave concurrent events
 incomparable. A hybrid logical clock combines causality with a physical time
@@ -76,7 +78,7 @@ release qualification before evaluating a change to the allocation scheme.
 
 Hitch uses Tarp through its public Go API. Tarp owns the local database files and their recovery, ordered byte-key reads, durable atomic write batches, point-in-time read snapshots, physical compaction, and local backup and restore primitives. [Tarp storage contract](https://github.com/anaregdesign/tarp#readme)
 
-Hitch owns its KV semantics and record encoding, Raft log and state-machine semantics, shard ownership and routing, and replication across Stores. Hitch coordinates shard snapshot transfer and installation, cluster backup cutoffs and restore, and the resource budget and scheduling for background key ordering. It translates local storage outcomes into Hitch recovery behavior and RPC results.
+Hitch owns its KV semantics and record encoding, Raft log and state-machine semantics, shard ownership and routing, and replication across Stores. Hitch coordinates Raft snapshot transfer and installation, cluster backup and restore, and the resource budget and scheduling for background key ordering. It translates local storage outcomes into Hitch recovery behavior and RPC results.
 
 For split seed export, Hitch pins the local Tarp snapshot under the same lock
 that protects the frozen checkpoint. It releases the lock before scanning the
@@ -103,7 +105,7 @@ File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/
 
 Each shard has three voters on separate Stores by default. The quorum is two. Place voting replicas on separate hosts. Place the two high-availability Gateways on separate hosts and route requests automatically to a healthy Gateway through client failover or a redundant endpoint. Shard elections can briefly interrupt requests to the affected shards.
 
-At three Stores, every Store holds a replica of every shard and of the catalog. A minority partition cannot acknowledge a write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
+At three Stores, every Store hosts a replica of the catalog Raft group and of every shard Raft group. A minority partition cannot acknowledge a write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
 
 Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure the SDK with the Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
 
@@ -125,7 +127,7 @@ Maintain a single configuration reference at `docs/configuration.md` covering ev
 
 ## Transport and identity
 
-Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. A Store uses its instance credential for the shard replicas it hosts. Authenticate Store peers by binding the certificate identity to the registered Store ID and checking the corresponding shard membership.
+Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. A Store uses its instance credential for the replicas it hosts. Authenticate the sending Store in Raft transport by binding the certificate identity to the registered Store ID and checking the sending replica's Raft group membership.
 
 Manage issuance policy by component. If a private key is exposed, isolate the affected instance or revoke its credential, then rotate that credential independently. [etcd transport security](https://etcd.io/docs/v3.6/op-guide/security/)
 
@@ -153,7 +155,7 @@ v0.1 uses an operator-controlled maintenance procedure for a quiesced backup. Us
 
 Publish a versioned manifest last. Include the source incarnation, catalog state, timestamp high-water mark, full set of active shard ranges and replica configurations, each group's applied index and term, and the size and digest of each immutable image. The manifest identifies the last complete backup after an interruption. A collection of independently timed live Store backups cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
 
-Verify all images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed fresh catalog and data Raft groups in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and cursors. Issue revisions under the new incarnation while preserving the stored version timestamps. Compare a digest over ordered (Keyspace ID, logical key, value) tuples with length-delimited byte fields against the backup cut before admitting clients. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
+Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source backup cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Compare a digest over ordered (Keyspace ID, logical key, value) tuples with length-delimited byte fields against the backup cut before admitting clients. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 
 Bind the effective restore incarnation to the verified backup manifest, the operator's new incarnation input, and the new bootstrap voter origins and range layout. A Store initialized from a different cut, configuration, or ordinary bootstrap cannot participate in the restored quorum. Persist the effective incarnation so the restored Store can reopen without the backup directory.
 
@@ -165,7 +167,7 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 | --- | --- |
 | `pb/` | Authoritative Protobuf definitions and generated Go Protobuf and Connect RPC code. |
 | `gateway/` | Stateless public KV endpoint and request routing. |
-| `store/` | Raft shard execution, local persistence, and Store RPCs. |
+| `store/` | Hosts replicas of the catalog and shard Raft groups, manages local persistence, and serves internal RPCs. |
 | `sdk/` | Go client for the public Gateway API, used by Flashlight. |
 
 `gateway/`, `store/`, and `sdk/` depend on the released `pb` module at their RPC boundaries. Keep external dependencies to a minimum and prefer the Go standard library where it meets the requirements. Official implementations of public protocols, including Protobuf, Connect RPC, and Prometheus tooling, are acceptable as needed. Select the Raft library during implementation design.

@@ -21,10 +21,10 @@ import (
 
 func TestRaftPeerSalvagesValidGroupAfterRetirement(t *testing.T) {
 	const source, target, replacement = 1, 2, 3
-	const valid, retired = catalogID + 1, catalogID + 2
+	const valid, retired = catalogGroupID + 1, catalogGroupID + 2
 	incarnation := []byte{1}
 	group, err := consensus.Open(consensus.Config{
-		ID: target, Peers: []uint64{source, target}, Dir: t.TempDir(), Tick: time.Hour,
+		ID: target, InitialVoters: []uint64{source, target}, Dir: t.TempDir(), Tick: time.Hour,
 		Apply: func(uint64, []byte) ([]byte, error) { return nil, nil },
 	})
 	if err != nil {
@@ -32,17 +32,17 @@ func TestRaftPeerSalvagesValidGroupAfterRetirement(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = group.Close() })
 	receiver := &Node{
-		cfg:   config.Config{StoreID: target, Incarnation: incarnation},
-		peers: map[uint64]*peer{source: {id: source}},
-		groups: map[uint64]*shard{
-			valid:   {replicaID: target, group: group, stores: map[uint64]uint64{source: source}},
+		cfg:        config.Config{StoreID: target, Incarnation: incarnation},
+		storePeers: map[uint64]*storePeer{source: {storeID: source}},
+		replicas: map[uint64]*raftReplica{
+			valid:   {replicaID: target, raft: group, replicaStores: map[uint64]uint64{source: source}},
 			retired: {replicaID: replacement},
 		},
 	}
 	_, handler := clusterv1connect.NewRaftTransportServiceHandler(receiver)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		// The Store HTTP wrapper normally supplies this identity after mTLS.
-		ctx := context.WithValue(req.Context(), peerKey{}, identity.Store(source))
+		ctx := context.WithValue(req.Context(), callerIdentityKey{}, identity.Store(source))
 		handler.ServeHTTP(w, req.WithContext(ctx))
 	}))
 	t.Cleanup(server.Close)
@@ -71,7 +71,7 @@ func TestRaftPeerSalvagesValidGroupAfterRetirement(t *testing.T) {
 		return &cluster.RaftMessage{ShardId: group, SourceReplicaId: source, TargetReplicaId: target, Payload: payload}
 	}
 	sender := &Node{ctx: t.Context()}
-	sender.deliverBatch(&peer{raft: client}, &cluster.SendMessagesRequest{
+	sender.deliverBatch(&storePeer{raft: client}, &cluster.SendMessagesRequest{
 		SourceStoreId: source, TargetStoreId: target, ClusterIncarnation: incarnation,
 		Messages: []*cluster.RaftMessage{message(valid), message(retired), message(valid)},
 	})
@@ -97,7 +97,7 @@ func (s deniedPeerService) SendMessages(context.Context, *connect.Request[cluste
 }
 
 func TestRaftPeerDoesNotSalvageOtherFailures(t *testing.T) {
-	const first, second = catalogID + 1, catalogID + 2
+	const first, second = catalogGroupID + 1, catalogGroupID + 2
 	for _, test := range []struct {
 		name   string
 		groups []uint64
@@ -107,7 +107,7 @@ func TestRaftPeerDoesNotSalvageOtherFailures(t *testing.T) {
 		{name: "role denied", groups: []uint64{first, second}, err: connect.NewError(connect.CodePermissionDenied, errors.New("role denied"))},
 		{name: "unavailable", groups: []uint64{first, second}, err: connect.NewError(connect.CodeUnavailable, errors.New("unavailable"))},
 		{name: "one group", groups: []uint64{first, first}, err: raftMembershipError("retired")},
-		{name: "catalog group", groups: []uint64{catalogID, first}, err: raftMembershipError("retired")},
+		{name: "catalog Raft group", groups: []uint64{catalogGroupID, first}, err: raftMembershipError("retired")},
 		{name: "local error", groups: []uint64{first, second}, err: raftMembershipError("local failure"), local: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -129,7 +129,7 @@ func TestRaftPeerDoesNotSalvageOtherFailures(t *testing.T) {
 			for _, group := range test.groups {
 				batch.Messages = append(batch.Messages, &cluster.RaftMessage{ShardId: group})
 			}
-			(&Node{ctx: t.Context()}).deliverBatch(&peer{raft: client}, batch)
+			(&Node{ctx: t.Context()}).deliverBatch(&storePeer{raft: client}, batch)
 			if attempts != 1 {
 				t.Fatalf("attempts = %d, want 1", attempts)
 			}

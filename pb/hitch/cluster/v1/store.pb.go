@@ -218,13 +218,13 @@ type ScanRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	Target     *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
 	KeyspaceId uint32                 `protobuf:"varint,2,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
-	// Intersect the physical public range with the applied shard bounds.
+	// Intersect the public range in physical key order with the applied shard bounds.
 	// A prefix-only endpoint can denote a Keyspace boundary.
 	PhysicalRange *PhysicalKeyRange `protobuf:"bytes,3,opt,name=physical_range,json=physicalRange,proto3" json:"physical_range,omitempty"`
 	Limit         uint32            `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
-	// Resume strictly after this complete physical record key.
+	// Resume strictly after this physical key.
 	PhysicalAfterKey []byte `protobuf:"bytes,5,opt,name=physical_after_key,json=physicalAfterKey,proto3,oneof" json:"physical_after_key,omitempty"`
-	// Optional optimistic read-view check for this Keyspace and shard.
+	// Optional read view requiring the observed state of this Keyspace and shard.
 	ReadView      []byte `protobuf:"bytes,6,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -84,8 +84,8 @@ func TestCurrentScanTestsExactLockIntervalOfItsSnapshot(t *testing.T) {
 		Mutations: []*kv.Mutation{put([]byte("b"), []byte("other Keyspace"))},
 	})
 	query := &cluster.ScanRequest{Target: machine.Target(), KeyspaceId: keyspace,
-		PhysicalRange:    &cluster.PhysicalKeyRange{Start: Address(keyspace, []byte("a")), End: Address(keyspace, []byte("c"))},
-		PhysicalAfterKey: Address(keyspace, []byte("a")),
+		PhysicalRange:    &cluster.PhysicalKeyRange{Start: PhysicalPosition(keyspace, []byte("a")), End: PhysicalPosition(keyspace, []byte("c"))},
+		PhysicalAfterKey: PhysicalPosition(keyspace, []byte("a")),
 	}
 	pin, err := machine.PinCurrentRead(t.Context(), query)
 	requireNoError(t, err)

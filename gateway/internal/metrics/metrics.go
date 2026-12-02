@@ -138,7 +138,7 @@ func storeOperation(request connect.AnyRequest) string {
 	return ""
 }
 
-// ObserveCatalog records one logical placement call, including seed retries.
+// ObserveCatalog records one logical catalog call, including retries across seed Stores.
 func (m *Metrics) ObserveCatalog(operation string, duration time.Duration, result string) {
 	switch operation {
 	case "lookup_shard", "allocate_timestamp", "allocate_one_phase_timestamps":
@@ -146,7 +146,7 @@ func (m *Metrics) ObserveCatalog(operation string, duration time.Duration, resul
 	}
 }
 
-// ObservePhase records one logical distributed Apply step, including internal retries.
+// ObservePhase records one logical 2PC phase, including internal retries.
 func (m *Metrics) ObservePhase(phase string, duration time.Duration, result string, err error) {
 	switch phase {
 	case "begin", "prewrite_primary", "prewrite_secondary", "allocate_commit_ts", "commit_primary", "rollback_primary", "primary_status":

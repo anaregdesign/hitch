@@ -33,41 +33,42 @@ const (
 
 type delivery struct {
 	group    uint64
-	local    *shard
+	local    *raftReplica
 	msg      *raftpb.Message
 	size     int
 	queuedAt time.Time
 }
 
-type peer struct {
-	id        uint64
+// storePeer holds the connection and RPC clients for a remote Store.
+type storePeer struct {
+	storeID   uint64
 	origin    string
 	transport *http.Transport
 	raft      clusterv1connect.RaftTransportServiceClient
-	catalog   clusterv1connect.PlacementServiceClient
+	placement clusterv1connect.PlacementServiceClient
 	txn       clusterv1connect.TransactionServiceClient
 	outbound  *raftPeerQueue
 	snapshots chan delivery
 }
 
-func newPeer(credentials *identity.Credentials, id uint64, origin string) *peer {
-	transport := credentials.ClientTransport(identity.Store(id))
+func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string) *storePeer {
+	transport := credentials.ClientTransport(identity.Store(storeID))
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
-	return &peer{
-		id: id, origin: origin, transport: transport,
+	return &storePeer{
+		storeID: storeID, origin: origin, transport: transport,
 		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
-		catalog:   clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
+		placement: clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
 		txn:       clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
 		snapshots: make(chan delivery, 4),
 	}
 }
 
-func (n *Node) enqueue(group uint64, messages []*raftpb.Message) {
-	local := n.Group(group)
+func (n *Node) enqueue(groupID uint64, messages []*raftpb.Message) {
+	local := n.localReplica(groupID)
 	if n.ctx.Err() != nil || local == nil {
 		return
 	}
@@ -75,23 +76,23 @@ func (n *Node) enqueue(group uint64, messages []*raftpb.Message) {
 		if msg.GetFrom() != local.replicaID {
 			continue
 		}
-		peer := n.Peer(local.storeFor(msg.GetTo()))
+		peer := n.storePeer(local.storeForReplica(msg.GetTo()))
 		if peer == nil {
 			continue
 		}
-		entry := delivery{group: group, local: local, msg: msg}
+		entry := delivery{group: groupID, local: local, msg: msg}
 		if msg.GetType() == raftpb.MessageType_MsgSnap {
 			select {
 			case peer.snapshots <- entry:
 			case <-n.ctx.Done():
 			default:
-				local.group.ReportSnapshot(msg.GetTo(), false)
+				local.raft.ReportSnapshot(msg.GetTo(), false)
 			}
 			continue
 		}
 		entry.size = raftEnvelopeSize(entry)
 		if result := peer.outbound.offer(entry); result == peerOfferByteLimit || result == peerOfferMessageLimit {
-			n.raftTransport.reject(raftRole(group), result)
+			n.raftTransport.reject(raftRole(groupID), result)
 		}
 	}
 }
@@ -106,10 +107,10 @@ func raftEnvelopeSize(entry delivery) int {
 	return protowire.SizeTag(3) + protowire.SizeBytes(size)
 }
 
-func (n *Node) startPeer(p *peer) {
+func (n *Node) startStorePeer(p *storePeer) {
 	p.outbound = newRaftPeerQueue(maxInternal - proto.Size(n.newRaftBatch(p)))
 	n.worker.Go(func() { n.dispatchPeer(p, peerCatalogLane) })
-	n.worker.Go(func() { n.dispatchPeer(p, peerDataLane) })
+	n.worker.Go(func() { n.dispatchPeer(p, peerShardLane) })
 	n.worker.Go(func() { n.dispatchPeer(p, peerStandbyLane) })
 	n.worker.Go(func() {
 		defer p.transport.CloseIdleConnections()
@@ -119,13 +120,13 @@ func (n *Node) startPeer(p *peer) {
 				return
 			case entry := <-p.snapshots:
 				err := n.sendSnapshot(p, entry)
-				entry.local.group.ReportSnapshot(entry.msg.GetTo(), err == nil)
+				entry.local.raft.ReportSnapshot(entry.msg.GetTo(), err == nil)
 			}
 		}
 	})
 }
 
-func (n *Node) dispatchPeer(p *peer, lane peerDispatchLane) {
+func (n *Node) dispatchPeer(p *storePeer, lane peerDispatchLane) {
 	defer p.transport.CloseIdleConnections()
 	defer p.outbound.close()
 	var storage [maxRaftBatch]delivery
@@ -142,17 +143,17 @@ func (n *Node) dispatchPeer(p *peer, lane peerDispatchLane) {
 	}
 }
 
-func (n *Node) newRaftBatch(p *peer) *cluster.SendMessagesRequest {
+func (n *Node) newRaftBatch(p *storePeer) *cluster.SendMessagesRequest {
 	return &cluster.SendMessagesRequest{
-		SourceStoreId: n.cfg.StoreID, TargetStoreId: p.id, ClusterIncarnation: n.cfg.Incarnation,
+		SourceStoreId: n.cfg.StoreID, TargetStoreId: p.storeID, ClusterIncarnation: n.cfg.Incarnation,
 	}
 }
 
-func (n *Node) sendBatch(p *peer, lane peerDispatchLane, entries []delivery) {
+func (n *Node) sendBatch(p *storePeer, lane peerDispatchLane, entries []delivery) {
 	batch := n.newRaftBatch(p)
 	batch.Messages = make([]*cluster.RaftMessage, 0, len(entries))
 	for _, item := range entries {
-		if n.Group(item.group) != item.local {
+		if n.localReplica(item.group) != item.local {
 			continue
 		}
 		wire, err := proto.Marshal(item.msg)
@@ -167,7 +168,7 @@ func (n *Node) sendBatch(p *peer, lane peerDispatchLane, entries []delivery) {
 		return
 	}
 	switch lane {
-	case peerDataLane:
+	case peerShardLane:
 		p.outbound.startPrimarySend()
 	case peerStandbyLane:
 		n.raftTransport.standbyBatches.Add(1)
@@ -175,7 +176,7 @@ func (n *Node) sendBatch(p *peer, lane peerDispatchLane, entries []delivery) {
 	n.deliverBatch(p, batch)
 }
 
-func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
+func (n *Node) deliverBatch(p *storePeer, batch *cluster.SendMessagesRequest) {
 	if len(batch.Messages) == 0 {
 		return
 	}
@@ -186,7 +187,7 @@ func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
 		return
 	}
 	if raftMembershipRejected(err) {
-		if groups := splitDataGroups(batch.Messages); len(groups) > 1 {
+		if groups := splitShardGroups(batch.Messages); len(groups) > 1 {
 			// A receiver may have stepped some messages before rejecting
 			// membership in another group. Raft accepts duplicate messages.
 			// These retries share the original deadline and have no nested retry.
@@ -205,7 +206,7 @@ func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
 	n.reportPeerUnreachable(batch.Messages)
 }
 
-func (n *Node) sendPeerBatch(ctx context.Context, p *peer, batch *cluster.SendMessagesRequest) error {
+func (n *Node) sendPeerBatch(ctx context.Context, p *storePeer, batch *cluster.SendMessagesRequest) error {
 	start := time.Now()
 	_, err := p.raft.SendMessages(ctx, connect.NewRequest(batch))
 	elapsed := time.Since(start)
@@ -215,18 +216,18 @@ func (n *Node) sendPeerBatch(ctx context.Context, p *peer, batch *cluster.SendMe
 
 func (n *Node) reportPeerUnreachable(messages []*cluster.RaftMessage) {
 	for _, entry := range messages {
-		if local := n.Group(entry.ShardId); local != nil && local.replicaID == entry.SourceReplicaId {
-			local.group.ReportUnreachable(entry.TargetReplicaId)
+		if local := n.localReplica(entry.ShardId); local != nil && local.replicaID == entry.SourceReplicaId {
+			local.raft.ReportUnreachable(entry.TargetReplicaId)
 		}
 	}
 }
 
-func splitDataGroups(messages []*cluster.RaftMessage) [][]*cluster.RaftMessage {
+func splitShardGroups(messages []*cluster.RaftMessage) [][]*cluster.RaftMessage {
 	var groups [][]*cluster.RaftMessage
 	byGroup := make(map[uint64]int)
 	for _, message := range messages {
 		id := message.GetShardId()
-		if id <= catalogID {
+		if id <= catalogGroupID {
 			return nil
 		}
 		index, exists := byGroup[id]
@@ -263,7 +264,7 @@ func (n *Node) SendMessages(ctx context.Context, req *connect.Request[cluster.Se
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid Raft batch size")
 	}
 	messages := make([]*raftpb.Message, len(req.Msg.Messages))
-	recipients := make([]*shard, len(req.Msg.Messages))
+	recipients := make([]*raftReplica, len(req.Msg.Messages))
 	for i, entry := range req.Msg.Messages {
 		if entry == nil {
 			return nil, rpcError(connect.CodeInvalidArgument, "nil Raft message envelope")
@@ -288,7 +289,7 @@ func (n *Node) SendMessages(ctx context.Context, req *connect.Request[cluster.Se
 			end++
 		}
 		began := time.Now()
-		err := local.group.StepVerifiedBatch(ctx, messages[start:end], local.joining)
+		err := local.raft.StepVerifiedBatch(ctx, messages[start:end], local.joining)
 		if err != nil {
 			err = peerStepError(err)
 		}
@@ -302,23 +303,23 @@ func (n *Node) SendMessages(ctx context.Context, req *connect.Request[cluster.Se
 }
 
 func (n *Node) authorizeRaft(ctx context.Context, source, target uint64, incarnation []byte) error {
-	peer, err := permit(ctx, "store")
+	caller, err := permit(ctx, identity.StoreRole)
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(incarnation, n.cfg.Incarnation) {
 		return rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
 	}
-	if source == target || peer != identity.Store(source) || n.Peer(source) == nil || target != n.cfg.StoreID {
+	if source == target || caller != identity.Store(source) || n.storePeer(source) == nil || target != n.cfg.StoreID {
 		return rpcError(connect.CodePermissionDenied, "Raft transport identity does not match the envelope")
 	}
 	return nil
 }
 
-func (n *Node) assignedReplica(groupID, sourceStore, sourceReplica, targetReplica uint64) (*shard, error) {
-	local := n.Group(groupID)
-	if local == nil || local.replicaID != targetReplica || local.storeFor(sourceReplica) != sourceStore {
-		return nil, raftMembershipError("Raft peer is not assigned to the shard")
+func (n *Node) assignedReplica(groupID, sourceStore, sourceReplica, targetReplica uint64) (*raftReplica, error) {
+	local := n.localReplica(groupID)
+	if local == nil || local.replicaID != targetReplica || local.storeForReplica(sourceReplica) != sourceStore {
+		return nil, raftMembershipError("Raft peer is not assigned to the group")
 	}
 	return local, nil
 }
@@ -341,8 +342,8 @@ func raftMembershipError(message string) error {
 	return err
 }
 
-func (n *Node) sendSnapshot(p *peer, entry delivery) error {
-	if n.Group(entry.group) != entry.local {
+func (n *Node) sendSnapshot(p *storePeer, entry delivery) error {
+	if n.localReplica(entry.group) != entry.local {
 		return errors.New("snapshot sender was retired")
 	}
 	message := proto.CloneOf(entry.msg)
@@ -352,7 +353,7 @@ func (n *Node) sendSnapshot(p *peer, entry delivery) error {
 		return errors.New("snapshot payload is outside the supported bounds")
 	}
 	target := entry.local.route.Load().Target
-	if entry.local.data != nil {
+	if entry.local.shardState != nil {
 		route, err := mvcc.SnapshotRoute(payload)
 		if err != nil {
 			return err
@@ -372,7 +373,7 @@ func (n *Node) sendSnapshot(p *peer, entry delivery) error {
 	header := &cluster.SnapshotHeader{
 		Shard:             target,
 		Source:            &cluster.RaftPeer{StoreId: n.cfg.StoreID, ReplicaId: entry.msg.GetFrom()},
-		Target:            &cluster.RaftPeer{StoreId: p.id, ReplicaId: entry.msg.GetTo()},
+		Target:            &cluster.RaftPeer{StoreId: p.storeID, ReplicaId: entry.msg.GetTo()},
 		LastIncludedIndex: metadata.GetIndex(), LastIncludedTerm: metadata.GetTerm(),
 		RaftMessage: raftWire, SizeBytes: uint64(len(payload)), PayloadSha256: digest[:], FormatVersion: snapshotFormat,
 	}
@@ -409,7 +410,7 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	if err != nil {
 		return nil, err
 	}
-	if err := current.group.CheckPeer(ctx, header.Source.ReplicaId, raftpb.MsgSnap, current.joining); err != nil {
+	if err := current.raft.CheckPeer(ctx, header.Source.ReplicaId, raftpb.MsgSnap, current.joining); err != nil {
 		return nil, peerStepError(err)
 	}
 	if header.FormatVersion != snapshotFormat || header.SizeBytes == 0 || header.SizeBytes > maxSnapshot ||
@@ -466,7 +467,7 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	if err != nil {
 		return nil, proposalError(err)
 	}
-	if current.data != nil {
+	if current.shardState != nil {
 		route, err := mvcc.SnapshotRoute(payload)
 		if err != nil || !proto.Equal(route.Target, header.Shard) {
 			return nil, rpcError(connect.CodeInvalidArgument, "snapshot application target does not match the header")
@@ -482,7 +483,7 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 		return nil, rpcError(connect.CodePermissionDenied, "the snapshot recipient was retired")
 	}
 	message.GetSnapshot().Data = payload
-	if err := current.group.InstallVerified(ctx, message, current.joining); err != nil {
+	if err := current.raft.InstallVerified(ctx, message, current.joining); err != nil {
 		if errors.Is(err, consensus.ErrSnapshotStale) {
 			return nil, rpcError(connect.CodeFailedPrecondition, "snapshot was superseded")
 		}

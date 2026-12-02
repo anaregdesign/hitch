@@ -14,7 +14,7 @@ import (
 const (
 	primaryLease         = 5 * time.Second
 	recoveryInterval     = 150 * time.Millisecond
-	recoveryGroupBudget  = 1200 * time.Millisecond
+	recoveryShardBudget  = 1200 * time.Millisecond
 	recoveryBatch        = 8
 	recoveryWorkers      = 4
 	recoveryQueueLimit   = 64
@@ -23,7 +23,7 @@ const (
 )
 
 type leaseKey struct {
-	group   *shard
+	replica *raftReplica
 	startTs uint64
 }
 
@@ -39,8 +39,8 @@ type recoveryState struct {
 	queue          []recoveryTask
 	wake           chan struct{}
 	active         map[leaseKey]struct{}
-	outstanding    map[*shard]int
-	running        map[*shard]int
+	outstanding    map[*raftReplica]int
+	running        map[*raftReplica]int
 	queued         [recoverySources][recoveryAdmissions]uint64
 	latency        [recoverySources][recoveryStages]durationMetric
 	statusTerminal atomic.Uint64
@@ -66,8 +66,8 @@ func (n *Node) RecoveryStats() RecoveryStats {
 	}
 }
 
-func (r *recoveryState) expired(group *shard, target *cluster.ShardTarget, txn *cluster.TxnRef, term uint64) bool {
-	key := leaseKey{group: group, startTs: txn.StartTs}
+func (r *recoveryState) expired(replica *raftReplica, target *cluster.ShardTarget, txn *cluster.TxnRef, term uint64) bool {
+	key := leaseKey{replica: replica, startTs: txn.StartTs}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -82,17 +82,17 @@ func (r *recoveryState) expired(group *shard, target *cluster.ShardTarget, txn *
 	return !now.Before(observation.expiresAt)
 }
 
-func (r *recoveryState) forget(group *shard, txn *cluster.TxnRef) {
+func (r *recoveryState) forget(replica *raftReplica, txn *cluster.TxnRef) {
 	r.mu.Lock()
-	delete(r.observed, leaseKey{group: group, startTs: txn.GetStartTs()})
+	delete(r.observed, leaseKey{replica: replica, startTs: txn.GetStartTs()})
 	r.mu.Unlock()
 }
 
-func (r *recoveryState) prune(live map[*shard]struct{}) {
+func (r *recoveryState) prune(live map[*raftReplica]struct{}) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for key := range r.observed {
-		if _, found := live[key.group]; !found || !key.group.group.IsLeader() {
+		if _, found := live[key.replica]; !found || !key.replica.raft.IsLeader() {
 			delete(r.observed, key)
 		}
 	}
@@ -129,7 +129,7 @@ const (
 )
 
 type recoveryTask struct {
-	group      *shard
+	replica    *raftReplica
 	txn        *cluster.TxnRef
 	source     recoverySource
 	queuedAt   time.Time
@@ -153,7 +153,7 @@ func (p *recoveryProgress) bind(term uint64, target *cluster.ShardTarget) {
 func (r *recoveryState) schedule(task recoveryTask) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	key := leaseKey{group: task.group, startTs: task.txn.StartTs}
+	key := leaseKey{replica: task.replica, startTs: task.txn.StartTs}
 	if _, found := r.active[key]; found {
 		r.queued[task.source][recoveryDuplicate]++
 		return
@@ -164,13 +164,13 @@ func (r *recoveryState) schedule(task recoveryTask) {
 		storeLimit -= recoveryWorkers
 		shardLimit--
 	}
-	if r.wake == nil || len(r.active) >= storeLimit || r.outstanding[task.group] >= shardLimit {
+	if r.wake == nil || len(r.active) >= storeLimit || r.outstanding[task.replica] >= shardLimit {
 		r.queued[task.source][recoveryFull]++
 		return
 	}
 	r.queue = append(r.queue, task)
 	r.active[key] = struct{}{}
-	r.outstanding[task.group]++
+	r.outstanding[task.replica]++
 	r.queued[task.source][recoveryQueued]++
 	r.signal()
 }
@@ -190,7 +190,7 @@ func (r *recoveryState) next(ctx context.Context) (recoveryTask, bool) {
 		now := time.Now()
 		var nextRetry time.Time
 		for i, task := range r.queue {
-			if r.running[task.group] >= recoveryShardWorkers {
+			if r.running[task.replica] >= recoveryShardWorkers {
 				continue
 			}
 			if task.retryAfter.After(now) {
@@ -202,7 +202,7 @@ func (r *recoveryState) next(ctx context.Context) (recoveryTask, bool) {
 			copy(r.queue[i:], r.queue[i+1:])
 			r.queue[len(r.queue)-1] = recoveryTask{}
 			r.queue = r.queue[:len(r.queue)-1]
-			r.running[task.group]++
+			r.running[task.replica]++
 			if len(r.queue) != 0 {
 				r.signal()
 			}
@@ -243,13 +243,13 @@ func (r *recoveryState) finishTurn(task recoveryTask, more bool, err error) {
 	if more {
 		r.queue = append(r.queue, task)
 	} else {
-		delete(r.active, leaseKey{group: task.group, startTs: task.txn.StartTs})
-		if r.outstanding[task.group]--; r.outstanding[task.group] == 0 {
-			delete(r.outstanding, task.group)
+		delete(r.active, leaseKey{replica: task.replica, startTs: task.txn.StartTs})
+		if r.outstanding[task.replica]--; r.outstanding[task.replica] == 0 {
+			delete(r.outstanding, task.replica)
 		}
 	}
-	if r.running[task.group]--; r.running[task.group] == 0 {
-		delete(r.running, task.group)
+	if r.running[task.replica]--; r.running[task.replica] == 0 {
+		delete(r.running, task.replica)
 	}
 	if len(r.queue) != 0 {
 		r.signal()
@@ -263,16 +263,16 @@ func (r *recoveryState) observe(task recoveryTask, stage recoveryStage) {
 	r.latency[task.source][stage].add(elapsed)
 }
 
-func (n *Node) notifyRecovery(current *shard, txn *cluster.TxnRef) {
-	n.txnRecovery.schedule(recoveryTask{group: current, txn: proto.CloneOf(txn), source: recoveryDecision, queuedAt: time.Now()})
+func (n *Node) notifyRecovery(current *raftReplica, txn *cluster.TxnRef) {
+	n.txnRecovery.schedule(recoveryTask{replica: current, txn: proto.CloneOf(txn), source: recoveryDecision, queuedAt: time.Now()})
 }
 
 func (r *recoveryState) prepare() {
 	r.queue = make([]recoveryTask, 0, recoveryQueueLimit)
 	r.wake = make(chan struct{}, 1)
 	r.active = make(map[leaseKey]struct{})
-	r.outstanding = make(map[*shard]int)
-	r.running = make(map[*shard]int)
+	r.outstanding = make(map[*raftReplica]int)
+	r.running = make(map[*raftReplica]int)
 }
 
 func (n *Node) startRecovery() {
@@ -293,7 +293,7 @@ func (n *Node) startRecovery() {
 	n.worker.Go(func() {
 		timer := time.NewTicker(recoveryInterval)
 		defer timer.Stop()
-		cursors := make(map[*shard]*recoveryCursor)
+		cursors := make(map[*raftReplica]*recoveryCursor)
 		first := 0
 		for {
 			select {
@@ -301,11 +301,11 @@ func (n *Node) startRecovery() {
 				return
 			case <-timer.C:
 			}
-			live := make(map[*shard]struct{})
-			groups := n.LocalGroups()
-			for i := range groups {
-				current := groups[(first+i)%len(groups)]
-				if current.data == nil || !current.group.IsLeader() || n.ctx.Err() != nil {
+			live := make(map[*raftReplica]struct{})
+			replicas := n.localReplicas()
+			for i := range replicas {
+				current := replicas[(first+i)%len(replicas)]
+				if current.shardState == nil || !current.raft.IsLeader() || n.ctx.Err() != nil {
 					continue
 				}
 				live[current] = struct{}{}
@@ -314,12 +314,12 @@ func (n *Node) startRecovery() {
 					cursor = new(recoveryCursor)
 					cursors[current] = cursor
 				}
-				ctx, cancel := context.WithTimeout(n.ctx, recoveryGroupBudget)
+				ctx, cancel := context.WithTimeout(n.ctx, recoveryShardBudget)
 				n.scanRecovery(ctx, current, cursor)
 				cancel()
 			}
-			if len(groups) != 0 {
-				first = (first + 1) % len(groups)
+			if len(replicas) != 0 {
+				first = (first + 1) % len(replicas)
 			}
 			for current := range cursors {
 				if _, found := live[current]; !found {
@@ -331,33 +331,33 @@ func (n *Node) startRecovery() {
 	})
 }
 
-func (n *Node) scanRecovery(ctx context.Context, current *shard, cursor *recoveryCursor) {
-	target := current.data.Target()
+func (n *Node) scanRecovery(ctx context.Context, current *raftReplica, cursor *recoveryCursor) {
+	target := current.shardState.Target()
 	if !proto.Equal(target, cursor.target) {
 		*cursor = recoveryCursor{target: target}
 	}
-	work, next, err := current.data.RecoveryWork(ctx, cursor.after, recoveryBatch)
+	work, next, err := current.shardState.RecoveryWork(ctx, cursor.after, recoveryBatch)
 	if err != nil {
 		n.txnRecovery.retries.Add(1)
 		return
 	}
 	cursor.after = next
 	for _, item := range work {
-		n.txnRecovery.schedule(recoveryTask{group: current, txn: item.Transaction, source: recoveryScan, queuedAt: time.Now()})
+		n.txnRecovery.schedule(recoveryTask{replica: current, txn: item.Transaction, source: recoveryScan, queuedAt: time.Now()})
 	}
 }
 
 func (n *Node) recoverTransaction(task *recoveryTask) (more bool, err error) {
-	current := task.group
-	ctx, cancel := context.WithTimeout(n.ctx, recoveryGroupBudget)
+	current := task.replica
+	ctx, cancel := context.WithTimeout(n.ctx, recoveryShardBudget)
 	defer cancel()
-	state, err := current.group.Status(ctx)
+	state, err := current.raft.Status(ctx)
 	if err != nil || state.Lead != current.replicaID {
 		return false, err
 	}
-	target := current.data.Target()
+	target := current.shardState.Target()
 	task.progress.bind(state.GetTerm(), target)
-	item, err := current.data.FindRecoveryWork(ctx, target, task.txn)
+	item, err := current.shardState.FindRecoveryWork(ctx, target, task.txn)
 	if err != nil || item == nil {
 		return false, err
 	}
@@ -397,7 +397,7 @@ func (n *Node) recoverTransaction(task *recoveryTask) (more bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	result, err := current.group.ProposeIfTerm(ctx, state.GetTerm(), command)
+	result, err := current.raft.ProposeIfTerm(ctx, state.GetTerm(), command)
 	if err != nil {
 		return progress.resolved != 0, err
 	}

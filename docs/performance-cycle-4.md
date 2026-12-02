@@ -1,22 +1,23 @@
 # Raft peer dispatch under mixed load
 
-Each destination now has reserved capacity and a dedicated sender for catalog
-Raft traffic. The primary data sender continues to batch ready groups without
-waiting to fill a request. A standby data sender can take another ready group
-when the primary RPC has been in flight for at least the default heartbeat
-interval of 100 ms. Groups already in that RPC wait for its completion.
-Queue admission charges pending and in-flight work against the same limits.
+Each destination Store now has reserved capacity and a dedicated sender for
+catalog Raft messages. The primary shard dispatcher continues to batch ready
+messages across shard Raft groups without waiting to fill a request. A standby
+dispatcher can send messages from another group when the primary RPC has been
+in flight for at least the default heartbeat interval of 100 ms. Groups already
+in that RPC wait for its completion. Queue admission charges pending and
+in-flight work against the same limits.
 
-The slow-peer test holds one data group open over Connect while the catalog
-progresses independently. An unrelated data group starts through the standby
-sender after the heartbeat interval. A later message within the stalled group
-waits its turn. A separate HTTPS test verifies that a verified membership
-rejection allows a valid co-batched group to proceed, using the original send
-deadline and still applying receiver authentication and membership checks.
+The slow-peer test holds one shard Raft group's RPC open while the catalog
+Raft group progresses independently. An unrelated shard Raft group sends
+through the standby dispatcher after the heartbeat interval. A later message
+within the stalled group waits its turn. A separate HTTPS test checks that a
+typed membership rejection lets another group in the batch proceed within the
+original send deadline and subject to receiver authentication and membership checks.
 
 ## Earlier transport experiments
 
-An earlier sender separated the catalog and data roles and sent each Raft
+An earlier sender separated catalog and shard Raft traffic and sent each Raft
 group individually. This experiment and its shared-sender baseline included
 the 1PC timestamp pair and local recovery hints from the previous rounds.
 
@@ -26,11 +27,11 @@ the 1PC timestamp pair and local recovery hints from the previous rounds.
 | Mixed-index successful operations/s | 57.9–64.4 | 44.0–49.7 |
 | Write-heavy successful operations/s | 45.7–49.9 | 34.0–41.3 |
 
-The individual-group variant sent more data RPCs in every mixed-index and
+The individual-group variant sent more shard Raft RPCs in every mixed-index and
 write-heavy repetition. Several windows also recorded higher journal sync
 time across the Stores. This measures the cost of more requests and leaves
 the share of the throughput difference attributable to storage unresolved.
-The standby implementation retains normal data batching.
+The standby implementation retains normal batching across shard Raft groups.
 
 ## Matched mixed workloads
 
@@ -55,15 +56,15 @@ commit, a queue capacity rejection, or a failed peer send in these windows.
 
 Every pure index and hydration window completed all 576 offered queries. The
 standby counter increased by nine in one write-heavy window and stayed flat
-in all others. Most of the measured dispatch change therefore came from role
-separation and data grouping. Mixed-index windows had similar successful
-throughput, with a wider SDK tail in the first standby repetition. Those
-windows had catalog journal append sync of 1.03–1.12 ms on standby versus
+in all others. Most of the measured dispatch change therefore came from
+separating catalog and shard traffic and batching across shards. Mixed-index
+windows had similar successful throughput, with a wider SDK tail in the first
+standby repetition. Those windows had catalog journal append sync of 1.03–1.12 ms on standby versus
 0.72–0.81 ms on the shared sender. The shared run colocated all three
 leaders on Store 2. The standby run placed one leader on each Store, with
-the catalog still on Store 2. In the standby mixed-index windows the data
-leaders forwarded 251 and 260 read timestamp requests over the network.
-In the shared windows the data leaders requested their timestamps locally.
+the catalog leader still on Store 2. In the standby mixed-index windows the
+shard leaders forwarded 251 and 260 read timestamp requests over the network.
+In the shared windows the shard leaders requested their timestamps locally.
 Leader placement and storage variation limit attribution of the catalog
 delay to the sender. Follow-up [#42](https://github.com/anaregdesign/hitch/issues/42)
 tests whether reads can avoid those catalog requests when their keys do not
@@ -73,7 +74,7 @@ overlap a transaction lock.
 
 A separate closed-loop staircase used the shared sender at `a6e30d1` and the
 standby sender at `2b4e303`. Prometheus validated eight six-second windows per
-build. The fixtures used existing 1 KiB values, two seed Gateways, and no
+build. The fixtures used existing 1 KiB values, two Gateways, and no
 background workload other than normal replica work.
 
 | Operation | Shared p95 | Standby p50 | Standby p95 | Standby p99 |

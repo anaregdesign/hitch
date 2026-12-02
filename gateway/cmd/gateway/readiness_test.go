@@ -55,7 +55,7 @@ func TestGatewayReadinessFollowsFreshCatalogWhileRPCStaysUp(t *testing.T) {
 			return listener, err
 		}
 		done <- serveGateway(ctx, public, bind, probe, func(ctx context.Context) error {
-			return refreshCatalog(ctx, router)
+			return checkCatalog(ctx, router)
 		})
 	}()
 	waitForReadiness(t, ctx, probeURL, http.StatusServiceUnavailable)

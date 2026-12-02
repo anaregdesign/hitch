@@ -8,12 +8,12 @@ import (
 )
 
 const (
-	peerQueueBytes        = 32 << 20
-	peerQueueMessages     = 256
-	peerRoleReservedBytes = maxInternal
-	peerRoleReservedItems = 32
-	peerDataGroupBytes    = peerQueueBytes / 2
-	peerDataGroupMessages = peerQueueMessages / 2
+	peerQueueBytes         = 32 << 20
+	peerQueueMessages      = 256
+	peerRoleReservedBytes  = maxInternal
+	peerRoleReservedItems  = 32
+	peerShardGroupBytes    = peerQueueBytes / 2
+	peerShardGroupMessages = peerQueueMessages / 2
 	// The default Raft heartbeat interval is two 50 ms ticks.
 	peerStandbyAfter = 100 * time.Millisecond
 )
@@ -22,7 +22,7 @@ type peerDispatchLane uint8
 
 const (
 	peerCatalogLane peerDispatchLane = iota
-	peerDataLane
+	peerShardLane
 	peerStandbyLane
 )
 
@@ -30,7 +30,7 @@ func (lane peerDispatchLane) role() raftGroupRole {
 	if lane == peerCatalogLane {
 		return raftCatalog
 	}
-	return raftData
+	return raftShard
 }
 
 type peerOfferResult int
@@ -53,10 +53,10 @@ type peerGroupQueue struct {
 }
 
 // raftPeerQueue shares a destination's budget across ready and in-flight
-// work. A data worker may take multiple ready groups in one turn, with no
-// wait to fill the batch. Each selected group remains in flight until the
-// shared RPC returns. A separate worker serves the catalog. A standby data
-// worker only takes work while the primary data RPC has exceeded a heartbeat.
+// work. A shard worker may take multiple ready shard Raft groups without
+// waiting to fill the batch. Each group remains in flight until the shared
+// RPC returns. A separate worker serves the catalog Raft group. The standby
+// shard worker takes work when the primary shard RPC exceeds one heartbeat.
 type raftPeerQueue struct {
 	mu            sync.Mutex
 	maxBatchBytes int
@@ -102,14 +102,14 @@ func (q *raftPeerQueue) offer(item delivery) peerOfferResult {
 			group = nil
 		}
 	}
-	if item.size > q.maxBatchBytes || item.size > peerQueueBytes-q.bytes[raftCatalog]-q.bytes[raftData] ||
+	if item.size > q.maxBatchBytes || item.size > peerQueueBytes-q.bytes[raftCatalog]-q.bytes[raftShard] ||
 		item.size > peerQueueBytes-peerRoleReservedBytes-q.bytes[role] ||
-		(role == raftData && group != nil && item.size > peerDataGroupBytes-group.bytes) {
+		(role == raftShard && group != nil && item.size > peerShardGroupBytes-group.bytes) {
 		return peerOfferByteLimit
 	}
-	if q.items[raftCatalog]+q.items[raftData] >= peerQueueMessages ||
+	if q.items[raftCatalog]+q.items[raftShard] >= peerQueueMessages ||
 		q.items[role] >= peerQueueMessages-peerRoleReservedItems ||
-		(role == raftData && group != nil && group.items >= peerDataGroupMessages) {
+		(role == raftShard && group != nil && group.items >= peerShardGroupMessages) {
 		return peerOfferMessageLimit
 	}
 	if group == nil {
@@ -184,7 +184,7 @@ func (q *raftPeerQueue) takeStandby(ctx context.Context, batch []delivery) int {
 			q.mu.Unlock()
 			return 0
 		}
-		if len(q.ready[raftData]) == 0 || q.primarySince.IsZero() {
+		if len(q.ready[raftShard]) == 0 || q.primarySince.IsZero() {
 			q.mu.Unlock()
 			select {
 			case <-ctx.Done():
@@ -194,7 +194,7 @@ func (q *raftPeerQueue) takeStandby(ctx context.Context, batch []delivery) int {
 		}
 		remaining := time.Until(q.primarySince.Add(peerStandbyAfter))
 		if remaining <= 0 {
-			count := q.takeReady(raftData, batch)
+			count := q.takeReady(raftShard, batch)
 			q.mu.Unlock()
 			return count
 		}
@@ -249,7 +249,7 @@ func (q *raftPeerQueue) startPrimarySend() {
 		return
 	}
 	q.primarySince = time.Now()
-	if len(q.ready[raftData]) != 0 {
+	if len(q.ready[raftShard]) != 0 {
 		q.signalStandby()
 	}
 }
@@ -261,7 +261,7 @@ func (q *raftPeerQueue) complete(lane peerDispatchLane, batch []delivery) {
 	if q.closed {
 		return
 	}
-	if lane == peerDataLane {
+	if lane == peerShardLane {
 		q.primarySince = time.Time{}
 	}
 	for start := 0; start < len(batch); {
@@ -294,7 +294,7 @@ func (q *raftPeerQueue) signal(role raftGroupRole) {
 	case q.notify[role] <- struct{}{}:
 	default:
 	}
-	if role == raftData && !q.primarySince.IsZero() {
+	if role == raftShard && !q.primarySince.IsZero() {
 		q.signalStandby()
 	}
 }

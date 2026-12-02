@@ -23,7 +23,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	dir := t.TempDir()
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: []byte("point read fixture")}, groups: make(map[uint64]*shard)}
+	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: []byte("point read fixture")}, replicas: make(map[uint64]*raftReplica)}
 	instance.operations = instance.StartMaintenance(MaintenanceOptions{Interval: -1})
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: instance.cfg.Incarnation}
 	data, err := mvcc.Open(filepath.Join(dir, "state"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
@@ -32,7 +32,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	}
 	defer data.Close()
 	group, err := consensus.Open(consensus.Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
 		Apply: data.Apply, RecoverApplied: func() (uint64, error) { return data.Applied(), nil },
 	})
 	if err != nil {
@@ -40,8 +40,8 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	}
 	defer group.Close()
 	campaignForMetricsTest(t, ctx, group)
-	current := &shard{data: data, group: group, replicaID: 1}
-	instance.groups[target.ShardId] = current
+	current := &raftReplica{shardState: data, raft: group, replicaID: 1}
+	instance.replicas[target.ShardId] = current
 	key := []byte("key")
 	put := &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}}
 	command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
@@ -65,7 +65,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		}
 	}
 	propose(command)
-	auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
 	applied := group.Applied()
 	latest, err := instance.Get(auth, connect.NewRequest(get))
@@ -85,7 +85,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		t.Fatalf("point reads changed the durable index or returned incorrect records: %v", answer.Msg)
 	}
 	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(1, nil), End: mvcc.Address(2, nil)},
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)},
 		ReadView:      latest.Msg.GetResponse().GetReadView(),
 	}
 	page, err := instance.Scan(auth, connect.NewRequest(scan))
@@ -139,7 +139,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 			t.Errorf("%s with a positive intent hint attempted a read barrier", operation)
 		}
 	}
-	delete(instance.groups, target.ShardId)
+	delete(instance.replicas, target.ShardId)
 	if pin, err := instance.pinCurrentRead(auth, current, target, get); pin != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("removed replica was eligible for snapshot capture: %v, %v", pin, err)
 	}
@@ -151,7 +151,7 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	peers := []uint64{1, 2, 3}
 	incarnation := []byte("quorum fixture")
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
-	groups := make(map[uint64]*consensus.Group)
+	groups := make(map[uint64]*consensus.Replica)
 	var data *mvcc.Machine
 	queue := make(chan *raftpb.Message, 64)
 	var isolated atomic.Bool
@@ -167,7 +167,7 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 			}
 		})
 		group, err := consensus.Open(consensus.Config{
-			ID: id, Peers: peers, Dir: filepath.Join(dir, "raft"), ElectionTicks: 40,
+			ID: id, InitialVoters: peers, Dir: filepath.Join(dir, "raft"), ElectionTicks: 40,
 			Apply: machine.Apply, RecoverApplied: func() (uint64, error) { return machine.Applied(), nil },
 			Send: func(messages []*raftpb.Message) {
 				for _, message := range messages {
@@ -216,10 +216,10 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	}()
 	leader := groups[1]
 	campaignForMetricsTest(t, ctx, leader)
-	instance := &Node{cfg: config.Config{StoreID: 1, Incarnation: incarnation}, groups: map[uint64]*shard{
-		target.ShardId: {data: data, group: leader, replicaID: 1},
+	instance := &Node{cfg: config.Config{StoreID: 1, Incarnation: incarnation}, replicas: map[uint64]*raftReplica{
+		target.ShardId: {shardState: data, raft: leader, replicaID: 1},
 	}}
-	auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
 	key := []byte("absent")
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
 	if _, err := instance.Get(auth, connect.NewRequest(get)); err != nil {
@@ -235,7 +235,7 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	scanCtx, stopScan := context.WithTimeout(auth, 80*time.Millisecond)
 	defer stopScan()
 	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(1, nil), End: mvcc.Address(2, nil)},
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)},
 	}
 	if answer, err := instance.Scan(scanCtx, connect.NewRequest(scan)); answer != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
 		t.Fatalf("quorumless leader served a fresh Scan: %v, %v", answer, err)

@@ -11,11 +11,11 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
-func (n *Node) seedRestoredReplica(index int, record *replicaAssignment) error {
+func (n *Node) stageRestoreSeed(index int, record *replicaAssignment) error {
 	if n.restoring == nil {
 		return nil
 	}
-	seed, err := mvcc.BackupSeed(n.restoring.Images[index], record.Initial, n.restoring.Manifest.Timestamp)
+	seed, err := mvcc.RestoreSeed(n.restoring.Images[index], record.Initial, n.restoring.Manifest.Timestamp)
 	if err != nil {
 		return err
 	}
@@ -30,7 +30,7 @@ func (n *Node) sealBackup() error {
 	}
 	seal := backup.Seal{
 		CutID: n.cfg.BackupCutID, StoreID: n.cfg.StoreID,
-		Incarnation: n.cfg.Incarnation, Catalog: n.clock != nil,
+		Incarnation: n.cfg.Incarnation, Catalog: n.catalog != nil,
 	}
 	for item, err := range n.assignments.ScanPrefix(context.Background(), replicaAssignmentPrefix) {
 		if err != nil {

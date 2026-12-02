@@ -96,12 +96,12 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 			}
 			return nil, nil, nil, errors.New("Raft journal metadata is missing from a nonempty database")
 		}
-		storage.conf.Voters = cfg.Peers
+		storage.conf.Voters = cfg.InitialVoters
 		conf, err := proto.Marshal(storage.conf)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := j.write(&tarp.WriteBatch{}, diskState{ID: cfg.ID, ConfState: conf, EverMember: len(cfg.Peers) != 0}); err != nil {
+		if err := j.write(&tarp.WriteBatch{}, diskState{ID: cfg.ID, ConfState: conf, EverMember: len(cfg.InitialVoters) != 0}); err != nil {
 			return nil, nil, nil, err
 		}
 		return j, storage, nil, nil

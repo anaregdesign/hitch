@@ -35,17 +35,17 @@ func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-func boundedCatalogCheck(ctx context.Context, refresh func(context.Context) error) error {
+func boundedCatalogCheck(ctx context.Context, checkCatalog func(context.Context) error) error {
 	query, cancel := context.WithTimeout(ctx, catalogCheckTimeout)
 	defer cancel()
-	return refresh(query)
+	return checkCatalog(query)
 }
 
-func awaitCatalog(ctx context.Context, refresh func(context.Context) error) error {
+func awaitCatalog(ctx context.Context, checkCatalog func(context.Context) error) error {
 	ticker := time.NewTicker(catalogStartupRetry)
 	defer ticker.Stop()
 	for {
-		if err := boundedCatalogCheck(ctx, refresh); err == nil {
+		if err := boundedCatalogCheck(ctx, checkCatalog); err == nil {
 			return nil
 		}
 		select {
@@ -56,7 +56,7 @@ func awaitCatalog(ctx context.Context, refresh func(context.Context) error) erro
 	}
 }
 
-func (r *readiness) monitor(refresh func(context.Context) error) {
+func (r *readiness) monitor(checkCatalog func(context.Context) error) {
 	ticker := time.NewTicker(catalogCheckEvery)
 	defer ticker.Stop()
 	for {
@@ -64,13 +64,13 @@ func (r *readiness) monitor(refresh func(context.Context) error) {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			r.ready.Store(boundedCatalogCheck(r.ctx, refresh) == nil)
+			r.ready.Store(boundedCatalogCheck(r.ctx, checkCatalog) == nil)
 		}
 	}
 }
 
 func serveGateway(parent context.Context, public *http.Server, bindPublic func() (net.Listener, error),
-	probeListener net.Listener, refresh func(context.Context) error,
+	probeListener net.Listener, checkCatalog func(context.Context) error,
 ) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
@@ -88,7 +88,7 @@ func serveGateway(parent context.Context, public *http.Server, bindPublic func()
 			}
 		}()
 	}
-	if err := awaitCatalog(ctx, refresh); err != nil {
+	if err := awaitCatalog(ctx, checkCatalog); err != nil {
 		return gatewayStopError(err)
 	}
 	if ctx.Err() != nil {
@@ -109,7 +109,7 @@ func serveGateway(parent context.Context, public *http.Server, bindPublic func()
 		monitored := make(chan struct{})
 		go func() {
 			defer close(monitored)
-			probe.monitor(refresh)
+			probe.monitor(checkCatalog)
 		}()
 		defer func() { <-monitored }()
 	}

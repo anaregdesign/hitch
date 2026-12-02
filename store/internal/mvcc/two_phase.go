@@ -129,7 +129,7 @@ func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cl
 			return nil, ErrTxnConflict
 		}
 	}
-	minimum := max(next.fence, txn.StartTs)
+	minimum := max(next.readFence, txn.StartTs)
 	if minimum == math.MaxUint64 {
 		return nil, ErrTxnConflict
 	}
@@ -368,7 +368,7 @@ func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, tx
 			return errCorrupt
 		}
 		next.intents--
-		batch.Delete(addressKey(lockFamily, txn.KeyspaceId, key))
+		batch.Delete(addressKey(intentFamily, txn.KeyspaceId, key))
 	}
 	var minimum uint64
 	var hash [32]byte

@@ -36,7 +36,7 @@ var txnRouteHintBudgets = [txnRouteOperations]time.Duration{
 }
 
 func (n *Node) storeCaller(ctx context.Context) context.Context {
-	return context.WithValue(ctx, peerKey{}, identity.Store(n.cfg.StoreID))
+	return context.WithValue(ctx, callerIdentityKey{}, identity.Store(n.cfg.StoreID))
 }
 
 func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
@@ -44,7 +44,7 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 		return nil, err
 	}
 	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey,
-		func(ctx context.Context, route *cluster.ShardRoute, remote *peer) (*cluster.PrimaryStatus, error) {
+		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
 			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: txn})
 			var response *connect.Response[cluster.GetPrimaryStatusResponse]
 			var err error
@@ -64,7 +64,7 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 }
 
 func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
-	if _, err := permit(ctx, "store"); err != nil {
+	if _, err := permit(ctx, identity.StoreRole); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
@@ -92,7 +92,7 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.Propose(ctx, command)
+	result, err := current.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -107,7 +107,7 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 // the first unresolved key again, so split ranges can reduce the batch.
 func (n *Node) resolveSecondaryBatch(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) (int, error) {
 	return callTxnOwner(ctx, n, txnResolveLocks, txn.KeyspaceId, keys[0],
-		func(ctx context.Context, route *cluster.ShardRoute, remote *peer) (int, error) {
+		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (int, error) {
 			batch, _ := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
 			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
 			var err error
@@ -124,7 +124,7 @@ func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [
 	// Manifests are stored in key order. A contiguous prefix permits recovery
 	// to retain only an offset between activations rather than a copy of keys.
 	for i, key := range keys {
-		if !mvcc.Contains(bounds, mvcc.Address(keyspace, key)) {
+		if !mvcc.Contains(bounds, mvcc.PhysicalPosition(keyspace, key)) {
 			return keys[:i], keys[i:]
 		}
 	}
@@ -133,7 +133,7 @@ func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [
 
 func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
 	if txn.GetStartTs() == 0 || txn.GetKeyspaceId() == 0 || len(txn.GetPrimaryKey()) == 0 ||
-		len(txn.GetPrimaryKey()) > maxKey || len(txn.GetCoordinatorId()) == 0 || len(txn.GetCoordinatorId()) > 256 {
+		len(txn.GetPrimaryKey()) > mvcc.MaxKeyBytes || len(txn.GetCoordinatorId()) == 0 || len(txn.GetCoordinatorId()) > 256 {
 		return rpcError(connect.CodeInvalidArgument, "invalid transaction reference")
 	}
 	if !bytes.Equal(txn.ClusterIncarnation, n.cfg.Incarnation) {
@@ -143,18 +143,18 @@ func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
 }
 
 func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperation, keyspace uint32, key []byte,
-	invoke func(context.Context, *cluster.ShardRoute, *peer) (T, error),
+	invoke func(context.Context, *cluster.ShardRoute, *storePeer) (T, error),
 ) (T, error) {
 	var result T
 	var failure error
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
 	defer cancel()
-	address := mvcc.Address(keyspace, key)
-	if keyspace == 0 || len(key) == 0 || !validAddress(address) {
+	physicalKey := mvcc.PhysicalPosition(keyspace, key)
+	if keyspace == 0 || len(key) == 0 || !mvcc.ValidPhysicalPosition(physicalKey) {
 		return result, rpcError(connect.CodeInvalidArgument, "invalid transaction key")
 	}
 	if ctx.Err() == nil {
-		if route, remote := n.txnRouteHint(address); route != nil && ctx.Err() == nil {
+		if route, remote := n.txnRouteHint(physicalKey); route != nil && ctx.Err() == nil {
 			hop, cancel := context.WithTimeout(ctx, txnRouteHintBudgets[operation])
 			got, err := invoke(hop, route, remote)
 			cancel()
@@ -172,7 +172,7 @@ func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperati
 	}
 	const routeTries = 3
 	for attempt := 0; attempt < routeTries && ctx.Err() == nil; attempt++ {
-		route, err := n.lookupTxnRoute(ctx, address)
+		route, err := n.lookupTxnRoute(ctx, physicalKey)
 		if err != nil {
 			failure = err
 			continue
@@ -216,13 +216,13 @@ func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperati
 	return result, rpcError(connect.CodeUnavailable, "transaction shard leader is unavailable")
 }
 
-func (n *Node) txnRouteHint(address []byte) (*cluster.ShardRoute, *peer) {
-	if n.clock == nil {
+func (n *Node) txnRouteHint(physicalKey []byte) (*cluster.ShardRoute, *storePeer) {
+	if n.catalog == nil {
 		return nil, nil
 	}
-	route := n.clock.TryLookup(address)
-	if route.GetTarget().GetShardId() <= catalogID || route.GetRange() == nil ||
-		!bytes.Equal(route.Target.ClusterIncarnation, n.cfg.Incarnation) || !mvcc.Contains(route.Range, address) {
+	route := n.catalog.TryLookup(physicalKey)
+	if route.GetTarget().GetShardId() <= catalogGroupID || route.GetRange() == nil ||
+		!bytes.Equal(route.Target.ClusterIncarnation, n.cfg.Incarnation) || !mvcc.Contains(route.Range, physicalKey) {
 		return nil, nil
 	}
 	// An applied route may be stale during a move or split. Use only known
@@ -235,45 +235,45 @@ func (n *Node) txnRouteHint(address []byte) (*cluster.ShardRoute, *peer) {
 	return nil, nil
 }
 
-func (n *Node) txnPeer(replica *cluster.ShardReplica) (*peer, bool) {
+func (n *Node) txnPeer(replica *cluster.ShardReplica) (*storePeer, bool) {
 	id := replica.Store.StoreId
 	if id == n.cfg.StoreID {
 		return nil, true
 	}
-	remote := n.Peer(id)
+	remote := n.storePeer(id)
 	return remote, remote != nil
 }
 
-func (n *Node) lookupTxnRoute(ctx context.Context, address []byte) (*cluster.ShardRoute, error) {
-	request := &cluster.LookupShardRequest{PhysicalKey: address}
-	if current := n.Group(catalogID); current != nil && current.group.IsLeader() {
+func (n *Node) lookupTxnRoute(ctx context.Context, physicalKey []byte) (*cluster.ShardRoute, error) {
+	request := &cluster.LookupShardRequest{PhysicalKey: physicalKey}
+	if current := n.localReplica(catalogGroupID); current != nil && current.raft.IsLeader() {
 		query, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 		response, err := n.LookupShard(n.storeCaller(query), connect.NewRequest(request))
 		cancel()
 		if err == nil {
-			return n.acceptTxnRoute(address, response.Msg.GetRoute())
+			return n.acceptTxnRoute(physicalKey, response.Msg.GetRoute())
 		}
 	}
-	for _, current := range n.CatalogPeers() {
+	for _, current := range n.catalogSeedStores() {
 		if ctx.Err() != nil {
 			break
 		}
 		query, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		response, err := current.catalog.LookupShard(query, connect.NewRequest(request))
+		response, err := current.placement.LookupShard(query, connect.NewRequest(request))
 		cancel()
 		if err == nil {
-			return n.acceptTxnRoute(address, response.Msg.GetRoute())
+			return n.acceptTxnRoute(physicalKey, response.Msg.GetRoute())
 		}
 	}
 	return nil, rpcError(connect.CodeUnavailable, "catalog is unavailable for transaction recovery")
 }
 
-func (n *Node) acceptTxnRoute(address []byte, route *cluster.ShardRoute) (*cluster.ShardRoute, error) {
+func (n *Node) acceptTxnRoute(physicalKey []byte, route *cluster.ShardRoute) (*cluster.ShardRoute, error) {
 	bounds := route.GetRange()
-	if route.GetTarget().GetShardId() <= catalogID || bounds == nil || !mvcc.Contains(bounds, address) {
+	if route.GetTarget().GetShardId() <= catalogGroupID || bounds == nil || !mvcc.Contains(bounds, physicalKey) {
 		return nil, rpcError(connect.CodeDataLoss, "catalog returned an invalid transaction route")
 	}
-	if err := n.UpdatePeers(route); err != nil {
+	if err := n.updateRoutePeers(route); err != nil {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	}
 	return route, nil
@@ -281,8 +281,8 @@ func (n *Node) acceptTxnRoute(address []byte, route *cluster.ShardRoute) (*clust
 
 func (n *Node) txnReplicas(route *cluster.ShardRoute) []*cluster.ShardReplica {
 	preferred := route.LeaderReplicaId
-	if local := n.Group(route.GetTarget().GetShardId()); local != nil && local.group.Leader() != 0 {
-		preferred = local.group.Leader()
+	if local := n.localReplica(route.GetTarget().GetShardId()); local != nil && local.raft.Leader() != 0 {
+		preferred = local.raft.Leader()
 	}
 	replicas := make([]*cluster.ShardReplica, 0, len(route.Replicas))
 	for _, replica := range route.Replicas {
@@ -306,7 +306,7 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 	if err != nil {
 		return nil, err
 	}
-	state, err := current.group.Status(ctx)
+	state, err := current.raft.Status(ctx)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -333,7 +333,7 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 	return connect.NewResponse(response), nil
 }
 
-func (n *Node) expirePending(ctx context.Context, current *shard, request *cluster.FinishPrimaryRequest, term uint64) (*cluster.FinishPrimaryResponse, error) {
+func (n *Node) expirePending(ctx context.Context, current *raftReplica, request *cluster.FinishPrimaryRequest, term uint64) (*cluster.FinishPrimaryResponse, error) {
 	if !n.txnRecovery.expired(current, request.Target, request.Transaction, term) {
 		return &cluster.FinishPrimaryResponse{Status: &cluster.PrimaryStatus{
 			State: &cluster.PrimaryStatus_Pending{Pending: new(cluster.Pending)},
@@ -343,7 +343,7 @@ func (n *Node) expirePending(ctx context.Context, current *shard, request *clust
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.ProposeIfTerm(ctx, term, command)
+	result, err := current.raft.ProposeIfTerm(ctx, term, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}

@@ -107,7 +107,8 @@ func clearUnknown(message protoreflect.Message) {
 	})
 }
 
-func FenceCommand(ts uint64, request proto.Message) ([]byte, error) {
+// ReadFenceCommand encodes a replicated read fence for the given timestamp and request.
+func ReadFenceCommand(ts uint64, request proto.Message) ([]byte, error) {
 	if ts == 0 {
 		return nil, ErrInvalid
 	}

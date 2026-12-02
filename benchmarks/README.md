@@ -66,8 +66,8 @@ capture could not confirm that all Stores drained before the next write
 profile or the end of the run.
 
 The runner checks operator access and verifies that client and anonymous
-requests cannot scrape the endpoints. Prometheus then scrapes all five nodes
-over mTLS every second. It preserves the raw sample matrix in
+requests cannot scrape the endpoints. Prometheus then scrapes all Stores and
+Gateways over mTLS every second. It preserves the raw sample matrix in
 `prometheus-samples.json.gz` and writes aligned counter deltas and gauge
 summaries to `windows.json`. The collector checks scrape health, histogram
 counts, and Gateway request accounting against the SDK. `workloads.log`

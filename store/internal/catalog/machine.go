@@ -33,19 +33,19 @@ var (
 	ErrExhausted = errors.New("timestamp space exhausted")
 )
 
-// Clock records the applied index, timestamp and last command in one batch.
-type Clock struct {
-	mu        sync.Mutex
-	db        *tarp.DB
-	dbMetrics telemetry.TarpDatabase
-	applied   uint64
-	value     uint64
-	command   byte
-	outcome   []byte
-	topology  *topology
+// Machine applies and persists the catalog Raft group's timestamp and topology commands.
+type Machine struct {
+	mu                 sync.Mutex
+	db                 *tarp.DB
+	dbMetrics          telemetry.TarpDatabase
+	applied            uint64
+	timestampHighWater uint64
+	command            byte
+	outcome            []byte
+	topology           *topology
 }
 
-func Open(dir string, bootstrapIdentity []byte, requireExisting bool, dbMetrics telemetry.TarpDatabase) (*Clock, error) {
+func Open(dir string, bootstrapIdentity []byte, requireExisting bool, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
 	var db *tarp.DB
 	var err error
 	options := dbMetrics.Options(tarp.Options{})
@@ -58,14 +58,14 @@ func Open(dir string, bootstrapIdentity []byte, requireExisting bool, dbMetrics 
 		return nil, err
 	}
 	dbMetrics.Track(db)
-	clock := &Clock{db: db, dbMetrics: dbMetrics}
-	if err := clock.load(bootstrapIdentity, requireExisting); err != nil {
-		return nil, errors.Join(err, clock.Close())
+	machine := &Machine{db: db, dbMetrics: dbMetrics}
+	if err := machine.load(bootstrapIdentity, requireExisting); err != nil {
+		return nil, errors.Join(err, machine.Close())
 	}
-	return clock, nil
+	return machine, nil
 }
 
-func (c *Clock) load(identity []byte, requireExisting bool) error {
+func (c *Machine) load(identity []byte, requireExisting bool) error {
 	expected := append(bytes.Clone(format), identity...)
 	stored, err := c.db.Get(formatKey)
 	switch {
@@ -90,7 +90,7 @@ func (c *Clock) load(identity []byte, requireExisting bool) error {
 		if err != nil {
 			return err
 		}
-		c.applied, c.value, c.command = index, value, command
+		c.applied, c.timestampHighWater, c.command = index, value, command
 	case !errors.Is(err, tarp.ErrNotFound):
 		return err
 	}
@@ -115,13 +115,13 @@ func (c *Clock) load(identity []byte, requireExisting bool) error {
 	return nil
 }
 
-func (c *Clock) Applied() (uint64, error) {
+func (c *Machine) Applied() (uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.applied, nil
 }
 
-func (c *Clock) Apply(index uint64, data []byte) ([]byte, error) {
+func (c *Machine) Apply(index uint64, data []byte) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var command byte
@@ -134,13 +134,13 @@ func (c *Clock) Apply(index uint64, data []byte) ([]byte, error) {
 	if index == c.applied {
 		return bytes.Clone(c.outcome), nil
 	}
-	nextValue := c.value
+	nextValue := c.timestampHighWater
 	nextTopology := c.topology
 	var outcome []byte
 	switch command {
 	case 0, BarrierCommand, AllocateCommand, AllocateOnePhaseCommand:
 		if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
-			return nil, errors.New("invalid catalog clock command")
+			return nil, errors.New("invalid catalog timestamp command")
 		}
 		switch command {
 		case AllocateCommand:
@@ -188,7 +188,7 @@ func OnePhaseTimestamps(result []byte) (start, commit uint64, err error) {
 	return binary.BigEndian.Uint64(result[:8]), binary.BigEndian.Uint64(result[8:]), nil
 }
 
-func (c *Clock) Snapshot(index uint64) ([]byte, error) {
+func (c *Machine) Snapshot(index uint64) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if index < c.applied {
@@ -197,7 +197,7 @@ func (c *Clock) Snapshot(index uint64) ([]byte, error) {
 	if index != c.applied {
 		return nil, fmt.Errorf("catalog snapshot index %d differs from state index %d", index, c.applied)
 	}
-	raw := append(bytes.Clone(format), encodeState(index, c.value, c.command)...)
+	raw := append(bytes.Clone(format), encodeState(index, c.timestampHighWater, c.command)...)
 	raw = appendField(raw, c.outcome)
 	rows, err := topologyRows(c.topology, nil)
 	if err != nil {
@@ -209,7 +209,7 @@ func (c *Clock) Snapshot(index uint64) ([]byte, error) {
 	return raw, nil
 }
 
-func (c *Clock) Restore(index uint64, data []byte) error {
+func (c *Machine) Restore(index uint64, data []byte) error {
 	if !bytes.HasPrefix(data, format) {
 		return errors.New("unsupported catalog snapshot format")
 	}
@@ -244,7 +244,7 @@ func (c *Clock) Restore(index uint64, data []byte) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if index < c.applied || value < c.value {
+	if index < c.applied || value < c.timestampHighWater {
 		return errors.New("catalog snapshot would regress state")
 	}
 	if c.topology != nil && (topology == nil || !bytes.Equal(topology.incarnation, c.topology.incarnation)) {
@@ -253,7 +253,7 @@ func (c *Clock) Restore(index uint64, data []byte) error {
 	return c.persist(index, value, command, outcome, topology, true)
 }
 
-func (c *Clock) persist(index, value uint64, command byte, outcome []byte, next *topology, replacing bool) error {
+func (c *Machine) persist(index, value uint64, command byte, outcome []byte, next *topology, replacing bool) error {
 	batch := &tarp.WriteBatch{}
 	batch.Put(stateKey, encodeState(index, value, command))
 	if len(outcome) != 0 {
@@ -282,7 +282,7 @@ func (c *Clock) persist(index, value uint64, command byte, outcome []byte, next 
 	} else if err := c.db.Apply(batch); err != nil {
 		return err
 	}
-	c.applied, c.value, c.command = index, value, command
+	c.applied, c.timestampHighWater, c.command = index, value, command
 	c.outcome, c.topology = bytes.Clone(outcome), next
 	return nil
 }
@@ -315,7 +315,7 @@ func readField(raw []byte) (value, rest []byte, err error) {
 	return raw[4 : 4+size], raw[4+size:], nil
 }
 
-func (c *Clock) applyTopology(command byte, data []byte) (*topology, []byte, error) {
+func (c *Machine) applyTopology(command byte, data []byte) (*topology, []byte, error) {
 	if c.topology == nil {
 		return nil, nil, errors.New("catalog topology is uninitialized")
 	}
@@ -343,11 +343,11 @@ func (c *Clock) applyTopology(command byte, data []byte) (*topology, []byte, err
 	return t, outcome, err
 }
 
-func (c *Clock) Close() error {
+func (c *Machine) Close() error {
 	return c.dbMetrics.Close(c.db)
 }
 
-func (c *Clock) Bootstrapped() (bool, error) {
+func (c *Machine) Bootstrapped() (bool, error) {
 	_, err := c.db.Get(readyKey)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return false, nil
@@ -355,6 +355,6 @@ func (c *Clock) Bootstrapped() (bool, error) {
 	return err == nil, err
 }
 
-func (c *Clock) MarkBootstrapped() error {
+func (c *Machine) MarkBootstrapped() error {
 	return c.db.Put(readyKey, []byte{1})
 }

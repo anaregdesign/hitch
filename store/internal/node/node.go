@@ -34,47 +34,48 @@ import (
 )
 
 const (
-	catalogID        = 1
-	maxKey           = 16 * 1024
+	catalogGroupID   = 1
 	maxPublic        = 4 * 1024 * 1024
 	maxInternal      = 8 * 1024 * 1024
 	assignmentFormat = 1
 )
 
-type shard struct {
-	group     *consensus.Group
-	data      *mvcc.Machine
-	replicaID uint64
-	joining   bool
-	route     atomic.Pointer[cluster.ShardRoute]
+// raftReplica is a local member of a Raft group. Only shard replicas have MVCC state.
+type raftReplica struct {
+	raft       *consensus.Replica
+	shardState *mvcc.Machine
+	replicaID  uint64
+	joining    bool
+	route      atomic.Pointer[cluster.ShardRoute]
 
-	peersMu sync.RWMutex
-	stores  map[uint64]uint64 // Raft replica ID to Store ID.
+	replicaStoresMu sync.RWMutex
+	replicaStores   map[uint64]uint64 // Raft replica ID to Store ID.
 }
 
-func (s *shard) Route() *cluster.ShardRoute {
-	route := proto.CloneOf(s.route.Load())
-	if s.data != nil {
-		applied := s.data.Route()
+func (r *raftReplica) Route() *cluster.ShardRoute {
+	route := proto.CloneOf(r.route.Load())
+	if r.shardState != nil {
+		applied := r.shardState.Route()
 		route.Target = applied.Target
 		route.Range = applied.Range
 	}
-	route.LeaderReplicaId = s.group.Leader()
+	route.LeaderReplicaId = r.raft.Leader()
 	return route
 }
 
-func (s *shard) storeFor(replica uint64) uint64 {
-	s.peersMu.RLock()
-	defer s.peersMu.RUnlock()
-	return s.stores[replica]
+func (r *raftReplica) storeForReplica(replica uint64) uint64 {
+	r.replicaStoresMu.RLock()
+	defer r.replicaStoresMu.RUnlock()
+	return r.replicaStores[replica]
 }
 
+// Node runs a Store and serves its internal RPCs.
 type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
 	cfg            config.Config
-	clock          *catalog.Clock
+	catalog        *catalog.Machine
 	credentials    *identity.Credentials
 	txnRecovery    recoveryState
 	ctx            context.Context
@@ -89,11 +90,11 @@ type Node struct {
 	restoring      *backup.Verified
 	backupReady    bool
 
-	mu     sync.RWMutex
-	groups map[uint64]*shard
-	peers  map[uint64]*peer
-	seeds  []*peer
-	closed bool
+	mu         sync.RWMutex
+	replicas   map[uint64]*raftReplica
+	storePeers map[uint64]*storePeer
+	seedStores []*storePeer
+	closed     bool
 
 	lifecycle   sync.Mutex
 	assignments *tarp.DB
@@ -111,7 +112,7 @@ type replicaAssignment struct {
 	ReplicaID uint64
 	Initial   *cluster.ShardRoute
 	Observed  *cluster.ShardRoute
-	Seed      []byte // SHA-256 of staged child state.
+	Seed      []byte // SHA-256 of the staged split seed or restore seed.
 	Bootstrap bool   // True for replicas provisioned at cluster creation.
 	Joining   bool
 	Ready     bool
@@ -136,7 +137,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &Node{
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
-		groups: make(map[uint64]*shard), peers: make(map[uint64]*peer), snapSlots: make(chan struct{}, 2),
+		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
 		restoring: restore,
 	}
 	defer func() {
@@ -144,12 +145,12 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 			err = errors.Join(err, node.Close())
 		}
 	}()
-	for _, id := range sortedIDs(cfg.Seeds) {
-		if err := node.RegisterPeer(&cluster.StoreEndpoint{StoreId: id, Origin: cfg.Seeds[id]}); err != nil {
+	for _, id := range sortedIDs(cfg.SeedStores) {
+		if err := node.registerStorePeer(&cluster.StoreEndpoint{StoreId: id, Origin: cfg.SeedStores[id]}); err != nil {
 			return nil, err
 		}
-		if peer := node.Peer(id); peer != nil {
-			node.seeds = append(node.seeds, peer)
+		if peer := node.storePeer(id); peer != nil {
+			node.seedStores = append(node.seedStores, peer)
 		}
 	}
 	node.assignments, err = tarp.Open(filepath.Join(cfg.DataDir, "assignments"), tarp.Options{})
@@ -176,8 +177,8 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 		if err != nil {
 			return nil, err
 		}
-		if !record.Retired && node.Group(record.Initial.Target.ShardId) == nil {
-			if _, err := node.openReplica(record); err != nil {
+		if !record.Retired && node.localReplica(record.Initial.Target.ShardId) == nil {
+			if _, err := node.openShardReplica(record); err != nil {
 				return nil, err
 			}
 		}
@@ -238,9 +239,9 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 }
 
 func (n *Node) discoverIncarnation(ctx context.Context) ([]byte, error) {
-	for _, peer := range n.seeds {
+	for _, peer := range n.seedStores {
 		query, cancel := context.WithTimeout(ctx, 2*time.Second)
-		resp, err := peer.catalog.LookupShard(query, connect.NewRequest(&cluster.LookupShardRequest{
+		resp, err := peer.placement.LookupShard(query, connect.NewRequest(&cluster.LookupShardRequest{
 			PhysicalKey: []byte{0, 0, 0, 1},
 		}))
 		cancel()
@@ -266,26 +267,26 @@ func (n *Node) bootstrap() error {
 		Incarnation []byte
 		Seeds       map[uint64]string
 		Splits      [][]byte
-	}{n.cfg.StoreID, n.cfg.Incarnation, n.cfg.Seeds, n.cfg.InitialSplits})
+	}{n.cfg.StoreID, n.cfg.Incarnation, n.cfg.SeedStores, n.cfg.InitialSplits})
 	if err != nil {
 		return err
 	}
-	n.clock, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
+	n.catalog, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
 	if err != nil {
 		return fmt.Errorf("open catalog: %w", err)
 	}
-	reopening, err := n.clock.Bootstrapped()
+	reopening, err := n.catalog.Bootstrapped()
 	if err != nil {
 		return err
 	}
 	if marked && !reopening {
 		return errors.New("initialized Store has no catalog bootstrap marker")
 	}
-	voters := sortedIDs(n.cfg.Seeds)
+	voters := sortedIDs(n.cfg.SeedStores)
 	endpoints := make([]*cluster.StoreEndpoint, 0, len(voters))
 	replicas := make([]*cluster.ShardReplica, 0, len(voters))
 	for _, id := range voters {
-		endpoint := &cluster.StoreEndpoint{StoreId: id, Origin: n.cfg.Seeds[id]}
+		endpoint := &cluster.StoreEndpoint{StoreId: id, Origin: n.cfg.SeedStores[id]}
 		endpoints = append(endpoints, endpoint)
 		replicas = append(replicas, &cluster.ShardReplica{ReplicaId: id, Store: endpoint})
 	}
@@ -300,34 +301,34 @@ func (n *Node) bootstrap() error {
 		}
 		routes = append(routes, n.initialRoute(uint64(i+2), bounds, replicas))
 	}
-	if err := n.clock.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
+	if err := n.catalog.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
 		return err
 	}
 	if n.restoring != nil && !reopening {
-		if err := n.clock.BootstrapTimestamp(n.restoring.Manifest.Timestamp); err != nil {
+		if err := n.catalog.BootstrapTimestamp(n.restoring.Manifest.Timestamp); err != nil {
 			return err
 		}
 	}
 
-	catalogRoute := n.initialRoute(catalogID, nil, replicas)
-	local := &shard{replicaID: n.cfg.StoreID, stores: make(map[uint64]uint64)}
+	catalogRoute := n.initialRoute(catalogGroupID, nil, replicas)
+	local := &raftReplica{replicaID: n.cfg.StoreID, replicaStores: make(map[uint64]uint64)}
 	local.route.Store(catalogRoute)
-	if err := n.updateShardPeers(local, catalogRoute); err != nil {
+	if err := n.updateReplicaStores(local, catalogRoute); err != nil {
 		return err
 	}
-	local.group, err = consensus.Open(consensus.Config{
-		ID: n.cfg.StoreID, Peers: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
-		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogID, messages) },
-		Apply: n.clock.Apply, Snapshot: n.clock.Snapshot, Restore: n.clock.Restore, RecoverApplied: n.clock.Applied,
+	local.raft, err = consensus.Open(consensus.Config{
+		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
+		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
+		Apply: n.catalog.Apply, Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
 		ProposalTiming:   n.raftMetrics.observer(raftCatalog),
 		CheckpointTiming: n.raftCheckpoint.observer(raftCatalog),
 		JournalMetrics:   n.tarpMetrics.Database("catalog", "journal"),
 	})
 	if err != nil {
-		return fmt.Errorf("open catalog Raft: %w", err)
+		return fmt.Errorf("open catalog Raft replica: %w", err)
 	}
 	n.mu.Lock()
-	n.groups[catalogID] = local
+	n.replicas[catalogGroupID] = local
 	n.mu.Unlock()
 	for index, route := range routes {
 		id := route.Target.ShardId
@@ -340,7 +341,7 @@ func (n *Node) bootstrap() error {
 				Format: assignmentFormat, ReplicaID: n.cfg.StoreID,
 				Initial: route, Observed: route, Bootstrap: true, Ready: reopening,
 			}
-			if err := n.seedRestoredReplica(index, record); err != nil {
+			if err := n.stageRestoreSeed(index, record); err != nil {
 				return fmt.Errorf("seed restored shard %d: %w", id, err)
 			}
 			if err := n.saveAssignment(record); err != nil {
@@ -348,13 +349,13 @@ func (n *Node) bootstrap() error {
 			}
 		}
 		if !record.Retired {
-			if _, err := n.openReplica(record); err != nil {
+			if _, err := n.openShardReplica(record); err != nil {
 				return err
 			}
 		}
 	}
 	if !reopening {
-		if err := n.clock.MarkBootstrapped(); err != nil {
+		if err := n.catalog.MarkBootstrapped(); err != nil {
 			return err
 		}
 	}
@@ -382,33 +383,33 @@ func sortedIDs[V any](values map[uint64]V) []uint64 {
 	return ids
 }
 
-func (n *Node) Group(id uint64) *shard {
+func (n *Node) localReplica(groupID uint64) *raftReplica {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.groups[id]
+	return n.replicas[groupID]
 }
 
-func (n *Node) LocalGroups() []*shard {
+func (n *Node) localReplicas() []*raftReplica {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	groups := make([]*shard, 0, len(n.groups))
-	for _, id := range sortedIDs(n.groups) {
-		groups = append(groups, n.groups[id])
+	replicas := make([]*raftReplica, 0, len(n.replicas))
+	for _, id := range sortedIDs(n.replicas) {
+		replicas = append(replicas, n.replicas[id])
 	}
-	return groups
+	return replicas
 }
 
-func (n *Node) Peer(id uint64) *peer {
+func (n *Node) storePeer(storeID uint64) *storePeer {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.peers[id]
+	return n.storePeers[storeID]
 }
 
-func (n *Node) CatalogPeers() []*peer {
-	return slices.Clone(n.seeds)
+func (n *Node) catalogSeedStores() []*storePeer {
+	return slices.Clone(n.seedStores)
 }
 
-func (n *Node) RegisterPeer(endpoint *cluster.StoreEndpoint) error {
+func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 	if endpoint.GetStoreId() == 0 {
 		return errors.New("nonzero Store endpoint ID is required")
 	}
@@ -424,29 +425,29 @@ func (n *Node) RegisterPeer(endpoint *cluster.StoreEndpoint) error {
 	if n.closed {
 		return consensus.ErrClosed
 	}
-	if existing := n.peers[endpoint.StoreId]; existing != nil {
+	if existing := n.storePeers[endpoint.StoreId]; existing != nil {
 		if existing.origin != origin {
 			return fmt.Errorf("Store %d already has a different origin", endpoint.StoreId)
 		}
 		return nil
 	}
-	peer := newPeer(n.credentials, endpoint.StoreId, origin)
-	n.peers[endpoint.StoreId] = peer
-	n.startPeer(peer)
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin)
+	n.storePeers[endpoint.StoreId] = peer
+	n.startStorePeer(peer)
 	return nil
 }
 
-func (n *Node) UpdatePeers(route *cluster.ShardRoute) error {
+func (n *Node) updateRoutePeers(route *cluster.ShardRoute) error {
 	if err := n.validateRoute(route); err != nil {
 		return err
 	}
 	for _, replica := range route.Replicas {
-		if err := n.RegisterPeer(replica.Store); err != nil {
+		if err := n.registerStorePeer(replica.Store); err != nil {
 			return err
 		}
 	}
-	if local := n.Group(route.Target.ShardId); local != nil {
-		return n.updateShardPeers(local, route)
+	if local := n.localReplica(route.Target.ShardId); local != nil {
+		return n.updateReplicaStores(local, route)
 	}
 	return nil
 }
@@ -455,12 +456,12 @@ func (n *Node) validateRoute(route *cluster.ShardRoute) error {
 	target := route.GetTarget()
 	if target.GetShardId() == 0 || target.GetRangeEpoch() == 0 || target.GetMembershipVersion() == 0 ||
 		!bytes.Equal(target.GetClusterIncarnation(), n.cfg.Incarnation) || len(route.GetReplicas()) == 0 {
-		return errors.New("invalid local group assignment")
+		return errors.New("invalid local Raft replica assignment")
 	}
-	if target.ShardId != catalogID {
+	if target.ShardId != catalogGroupID {
 		bounds := route.GetRange()
-		if bounds == nil || (bounds.Start != nil && !validAddress(bounds.Start)) ||
-			(bounds.End != nil && !validAddress(bounds.End)) ||
+		if bounds == nil || (bounds.Start != nil && !mvcc.ValidPhysicalPosition(bounds.Start)) ||
+			(bounds.End != nil && !mvcc.ValidPhysicalPosition(bounds.End)) ||
 			(bounds.Start != nil && bounds.End != nil && bytes.Compare(bounds.Start, bounds.End) >= 0) {
 			return errors.New("invalid shard range assignment")
 		}
@@ -476,22 +477,22 @@ func (n *Node) validateRoute(route *cluster.ShardRoute) error {
 	return nil
 }
 
-func (n *Node) updateShardPeers(local *shard, route *cluster.ShardRoute) error {
-	local.peersMu.Lock()
-	defer local.peersMu.Unlock()
+func (n *Node) updateReplicaStores(local *raftReplica, route *cluster.ShardRoute) error {
+	local.replicaStoresMu.Lock()
+	defer local.replicaStoresMu.Unlock()
 	for _, replica := range route.Replicas {
-		old := local.stores[replica.ReplicaId]
+		old := local.replicaStores[replica.ReplicaId]
 		if old != 0 && old != replica.Store.StoreId {
 			return fmt.Errorf("replica %d cannot change its assigned Store", replica.ReplicaId)
 		}
 	}
 	for _, replica := range route.Replicas {
-		local.stores[replica.ReplicaId] = replica.Store.StoreId
+		local.replicaStores[replica.ReplicaId] = replica.Store.StoreId
 	}
 	return nil
 }
 
-func localReplica(route *cluster.ShardRoute, storeID uint64) *cluster.ShardReplica {
+func findReplicaAssignment(route *cluster.ShardRoute, storeID uint64) *cluster.ShardReplica {
 	for _, replica := range route.GetReplicas() {
 		if replica.GetStore().GetStoreId() == storeID {
 			return replica
@@ -500,25 +501,25 @@ func localReplica(route *cluster.ShardRoute, storeID uint64) *cluster.ShardRepli
 	return nil
 }
 
-func (n *Node) OpenDataReplica(route *cluster.ShardRoute, seeded []byte, joining bool) (*shard, error) {
+func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, joining bool) (*raftReplica, error) {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
-	if err := n.UpdatePeers(route); err != nil {
+	if err := n.updateRoutePeers(route); err != nil {
 		return nil, err
 	}
 	id := route.Target.ShardId
-	replica := localReplica(route, n.cfg.StoreID)
-	if id == catalogID || replica == nil || joining != replica.Learner ||
+	replica := findReplicaAssignment(route, n.cfg.StoreID)
+	if id == catalogGroupID || replica == nil || joining != replica.Learner ||
 		(joining && len(seeded) != 0) || (!joining && len(seeded) == 0) {
 		return nil, errors.New("replica is not assigned as a joining learner or seeded child")
 	}
 	if !joining {
 		if len(seeded) > maxSnapshot {
-			return nil, errors.New("child seed exceeds the snapshot limit")
+			return nil, errors.New("split seed exceeds the snapshot limit")
 		}
 		seedRoute, err := mvcc.SnapshotRoute(seeded)
 		if err != nil || !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {
-			return nil, errors.New("child seed does not match the assigned range")
+			return nil, errors.New("split seed does not match the assigned range")
 		}
 	}
 	digest := sha256.Sum256(seeded)
@@ -534,10 +535,10 @@ func (n *Node) OpenDataReplica(route *cluster.ShardRoute, seeded []byte, joining
 			(!joining && !bytes.Equal(record.Seed, digest[:])) {
 			return nil, errors.New("replica has a different durable assignment")
 		}
-		if live := n.Group(id); live != nil {
+		if live := n.localReplica(id); live != nil {
 			return live, nil
 		}
-		return n.openReplica(record)
+		return n.openShardReplica(record)
 	default:
 		record = &replicaAssignment{
 			Format: assignmentFormat, ReplicaID: replica.ReplicaId,
@@ -552,20 +553,20 @@ func (n *Node) OpenDataReplica(route *cluster.ShardRoute, seeded []byte, joining
 		if err := n.saveAssignment(record); err != nil {
 			return nil, err
 		}
-		return n.openReplica(record)
+		return n.openShardReplica(record)
 	}
 }
 
-func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
+func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err error) {
 	route := record.Initial
 	id := route.Target.ShardId
-	if err := n.UpdatePeers(route); err != nil {
+	if err := n.updateRoutePeers(route); err != nil {
 		return nil, err
 	}
-	if err := n.UpdatePeers(record.Observed); err != nil {
+	if err := n.updateRoutePeers(record.Observed); err != nil {
 		return nil, err
 	}
-	assigned := localReplica(route, n.cfg.StoreID)
+	assigned := findReplicaAssignment(route, n.cfg.StoreID)
 	if assigned == nil || assigned.ReplicaId != record.ReplicaID {
 		return nil, errors.New("replica assignment does not belong to the local Store")
 	}
@@ -595,10 +596,10 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 		}
 		sum := sha256.Sum256(seed)
 		if !bytes.Equal(sum[:], record.Seed) {
-			return nil, errors.New("bootstrap seed does not match the durable child assignment")
+			return nil, errors.New("staged shard seed does not match the durable replica assignment")
 		}
 		if err := data.Restore(0, seed); err != nil {
-			return nil, fmt.Errorf("restore child shard seed: %w", err)
+			return nil, fmt.Errorf("restore staged shard seed: %w", err)
 		}
 	}
 
@@ -608,30 +609,30 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 			voters = append(voters, replica.ReplicaId)
 		}
 	}
-	local := &shard{data: data, replicaID: record.ReplicaID, joining: record.Joining, stores: make(map[uint64]uint64)}
+	local := &raftReplica{shardState: data, replicaID: record.ReplicaID, joining: record.Joining, replicaStores: make(map[uint64]uint64)}
 	local.route.Store(proto.CloneOf(record.Observed))
-	if err := n.updateShardPeers(local, route); err != nil {
+	if err := n.updateReplicaStores(local, route); err != nil {
 		return nil, err
 	}
-	if err := n.updateShardPeers(local, record.Observed); err != nil {
+	if err := n.updateReplicaStores(local, record.Observed); err != nil {
 		return nil, err
 	}
-	local.group, err = consensus.Open(consensus.Config{
-		ID: record.ReplicaID, Peers: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
+	local.raft, err = consensus.Open(consensus.Config{
+		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
 		Apply: data.Apply, Snapshot: data.Snapshot, Restore: data.Restore,
 		RecoverApplied:   func() (uint64, error) { return data.Applied(), nil },
-		ProposalTiming:   n.raftMetrics.observer(raftData),
-		CheckpointTiming: n.raftCheckpoint.observer(raftData),
+		ProposalTiming:   n.raftMetrics.observer(raftShard),
+		CheckpointTiming: n.raftCheckpoint.observer(raftShard),
 		JournalMetrics:   n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("open Raft group %d: %w", id, err)
+		return nil, fmt.Errorf("open Raft replica for shard %d: %w", id, err)
 	}
 	if !record.Ready {
 		record.Ready = true
 		if err := n.saveAssignment(record); err != nil {
-			return nil, errors.Join(err, local.group.Close())
+			return nil, errors.Join(err, local.raft.Close())
 		}
 	}
 	if len(record.Seed) != 0 {
@@ -639,7 +640,7 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 		_ = os.Remove(n.seedPath(record))
 	}
 	n.mu.Lock()
-	n.groups[id] = local
+	n.replicas[id] = local
 	n.mu.Unlock()
 	return local, nil
 }
@@ -647,12 +648,12 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 func (n *Node) ObserveRoute(route *cluster.ShardRoute) error {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
-	if err := n.UpdatePeers(route); err != nil {
+	if err := n.updateRoutePeers(route); err != nil {
 		return err
 	}
 	id := route.Target.ShardId
-	current := n.Group(id)
-	if id == catalogID || current == nil {
+	current := n.localReplica(id)
+	if id == catalogGroupID || current == nil {
 		return nil
 	}
 	record, err := n.loadAssignment(id)
@@ -663,7 +664,7 @@ func (n *Node) ObserveRoute(route *cluster.ShardRoute) error {
 	if route.Target.RangeEpoch < prior.RangeEpoch || route.Target.MembershipVersion < prior.MembershipVersion {
 		return nil
 	}
-	replica := localReplica(route, n.cfg.StoreID)
+	replica := findReplicaAssignment(route, n.cfg.StoreID)
 	if replica == nil || replica.ReplicaId != current.replicaID {
 		// A catalog read from before learner addition omits the joining replica.
 		if route.Target.MembershipVersion <= prior.MembershipVersion {
@@ -695,7 +696,7 @@ func (n *Node) RetireReplica(id, replicaID uint64) error {
 }
 
 func (n *Node) retireReplica(id, replicaID uint64, record *replicaAssignment) error {
-	if id == catalogID || record.ReplicaID != replicaID || record.Retired {
+	if id == catalogGroupID || record.ReplicaID != replicaID || record.Retired {
 		return nil
 	}
 	record.Retired = true
@@ -703,11 +704,11 @@ func (n *Node) retireReplica(id, replicaID uint64, record *replicaAssignment) er
 		return err
 	}
 	n.mu.Lock()
-	local := n.groups[id]
-	delete(n.groups, id)
+	local := n.replicas[id]
+	delete(n.replicas, id)
 	n.mu.Unlock()
 	if local != nil {
-		return errors.Join(local.group.Close(), local.data.Close())
+		return errors.Join(local.raft.Close(), local.shardState.Close())
 	}
 	return nil
 }
@@ -742,7 +743,7 @@ func decodeAssignment(data []byte) (*replicaAssignment, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, err
 	}
-	if record.Format != assignmentFormat || record.ReplicaID == 0 || record.Initial.GetTarget().GetShardId() <= catalogID ||
+	if record.Format != assignmentFormat || record.ReplicaID == 0 || record.Initial.GetTarget().GetShardId() <= catalogGroupID ||
 		record.Observed.GetTarget().GetShardId() != record.Initial.Target.ShardId || (len(record.Seed) != 0 && len(record.Seed) != sha256.Size) {
 		return nil, errors.New("invalid replica assignment record")
 	}
@@ -816,20 +817,20 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer, err := identity.Peer(r.TLS)
+		caller, err := identity.Peer(r.TLS)
 		if err != nil {
 			http.Error(w, "authenticated Hitch identity required", http.StatusUnauthorized)
 			return
 		}
-		if r.URL.Path == "/metrics" && peer.Role != identity.OperatorRole {
+		if r.URL.Path == "/metrics" && caller.Role != identity.OperatorRole {
 			http.Error(w, "operator role required", http.StatusForbidden)
 			return
 		}
-		if n.blocksBackupRPC(peer.Role, r.URL.Path) {
+		if n.blocksBackupRPC(caller.Role, r.URL.Path) {
 			_ = errorWriter.Write(w, r, rpcError(connect.CodeUnavailable, "Store is quiescing a cluster backup"))
 			return
 		}
-		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), peerKey{}, peer)))
+		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerIdentityKey{}, caller)))
 	})
 }
 
@@ -842,16 +843,16 @@ func (n *Node) Close() error {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
 	var failures []error
-	for _, shard := range n.LocalGroups() {
-		if shard.group != nil {
-			failures = append(failures, shard.group.Close())
+	for _, replica := range n.localReplicas() {
+		if replica.raft != nil {
+			failures = append(failures, replica.raft.Close())
 		}
-		if shard.data != nil {
-			failures = append(failures, shard.data.Close())
+		if replica.shardState != nil {
+			failures = append(failures, replica.shardState.Close())
 		}
 	}
-	if n.clock != nil {
-		failures = append(failures, n.clock.Close())
+	if n.catalog != nil {
+		failures = append(failures, n.catalog.Close())
 	}
 	if n.assignments != nil {
 		if errors.Join(failures...) == nil {
@@ -862,14 +863,14 @@ func (n *Node) Close() error {
 	return errors.Join(failures...)
 }
 
-type peerKey struct{}
+type callerIdentityKey struct{}
 
-func permit(ctx context.Context, roles ...string) (identity.Identity, error) {
-	peer, ok := ctx.Value(peerKey{}).(identity.Identity)
-	if !ok || !slices.Contains(roles, string(peer.Role)) {
+func permit(ctx context.Context, roles ...identity.Role) (identity.Identity, error) {
+	caller, ok := ctx.Value(callerIdentityKey{}).(identity.Identity)
+	if !ok || !slices.Contains(roles, caller.Role) {
 		return identity.Identity{}, connect.NewError(connect.CodePermissionDenied, errors.New("caller role is not permitted"))
 	}
-	return peer, nil
+	return caller, nil
 }
 
 func rpcError(code connect.Code, message string) error {
@@ -887,33 +888,29 @@ func proposalError(err error) error {
 	}
 }
 
-func routeFor(local *shard) *cluster.ShardRoute {
+func routeFor(local *raftReplica) *cluster.ShardRoute {
 	return local.Route()
 }
 
-func validAddress(key []byte) bool {
-	return len(key) >= 4 && len(key) <= 4+maxKey && binary.BigEndian.Uint32(key) != 0
-}
-
 func (n *Node) allocate(ctx context.Context) (uint64, error) {
-	local := n.Group(catalogID)
-	var leaderStore uint64
+	local := n.localReplica(catalogGroupID)
+	var leaderStoreID uint64
 	if local != nil {
-		if local.group.IsLeader() {
+		if local.raft.IsLeader() {
 			return n.allocateLocal(ctx)
 		}
-		leaderStore = local.storeFor(local.group.Leader())
+		leaderStoreID = local.storeForReplica(local.raft.Leader())
 	}
 	var failure error
-	if peer := n.Peer(leaderStore); peer != nil {
+	if peer := n.storePeer(leaderStoreID); peer != nil {
 		ts, err := n.allocatePeer(ctx, peer)
 		if err == nil {
 			return ts, nil
 		}
 		failure = err
 	}
-	for _, peer := range n.CatalogPeers() {
-		if peer.id == leaderStore {
+	for _, peer := range n.catalogSeedStores() {
+		if peer.storeID == leaderStoreID {
 			continue
 		}
 		ts, err := n.allocatePeer(ctx, peer)
@@ -928,10 +925,10 @@ func (n *Node) allocate(ctx context.Context) (uint64, error) {
 	return 0, proposalError(failure)
 }
 
-func (n *Node) allocatePeer(ctx context.Context, peer *peer) (_ uint64, err error) {
+func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err error) {
 	finish := n.operations.startTimestampRequest("peer")
 	defer func() { finish(err) }()
-	resp, err := peer.catalog.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
+	resp, err := peer.placement.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
 	if err != nil {
 		return 0, err
 	}
@@ -956,11 +953,11 @@ func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
 }
 
 func (n *Node) proposeTimestamp(ctx context.Context, command byte) ([]byte, error) {
-	current := n.Group(catalogID)
+	current := n.localReplica(catalogGroupID)
 	if current == nil {
 		return nil, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")
 	}
-	result, err := current.group.Propose(ctx, []byte{command})
+	result, err := current.raft.Propose(ctx, []byte{command})
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -968,7 +965,7 @@ func (n *Node) proposeTimestamp(ctx context.Context, command byte) ([]byte, erro
 }
 
 func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
-	if _, err := permit(ctx, "gateway", "store"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole, identity.StoreRole); err != nil {
 		return nil, err
 	}
 	ts, err := n.allocateLocal(ctx)
@@ -981,7 +978,7 @@ func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster
 }
 
 func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (_ *connect.Response[cluster.AllocateOnePhaseTimestampsResponse], err error) {
-	if _, err := permit(ctx, "gateway"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole); err != nil {
 		return nil, err
 	}
 	finish := n.operations.startTimestampRequest("local")

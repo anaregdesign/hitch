@@ -11,6 +11,7 @@ message StoreEndpoint {
   string origin = 2;
 }
 
+// ShardReplica describes a member of a shard's Raft group and its host Store.
 message ShardReplica {
   uint64 replica_id = 1;
   StoreEndpoint store = 2;
@@ -23,7 +24,7 @@ message ShardTarget {
   uint64 shard_id = 1;
   // Changes when the shard's range changes.
   uint64 range_epoch = 2;
-  // Changes when the shard's Raft membership changes.
+  // Changes when membership in the shard's Raft group changes.
   uint64 membership_version = 3;
   // Restoring a cluster starts a new incarnation, even if IDs and versions
   // in the restored catalog equal those in a former route.
@@ -40,11 +41,13 @@ message PhysicalKeyRange {
   optional bytes end = 2;
 }
 
+// ShardRoute describes a shard's physical range and how to reach its replicas.
 message ShardRoute {
   ShardTarget target = 1;
   PhysicalKeyRange range = 2;
   repeated ShardReplica replicas = 3;
-  // A routing hint. Zero means no leader is known.
+  // A hint for the leader replica of the shard's Raft group. Zero means no
+  // leader is known.
   uint64 leader_replica_id = 4;
 }
 

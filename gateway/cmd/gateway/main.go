@@ -42,11 +42,11 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.Seeds))
-	for _, seed := range cfg.Seeds {
-		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
+	seedStores := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
+	for _, seedStore := range cfg.SeedStores {
+		seedStores = append(seedStores, &cluster.StoreEndpoint{StoreId: seedStore.StoreID, Origin: seedStore.Origin})
 	}
-	router, err := routing.New(seeds, credentials.StoreClient)
+	router, err := routing.New(seedStores, credentials.StoreClient)
 	if err != nil {
 		return err
 	}
@@ -93,13 +93,13 @@ func run(ctx context.Context) error {
 		}
 		return listener, err
 	}
-	slog.Info("Gateway discovering catalog", "gateway_id", cfg.GatewayID)
+	slog.Info("Gateway checking catalog availability", "gateway_id", cfg.GatewayID)
 	return serveGateway(ctx, server, bindPublic, probeListener, func(ctx context.Context) error {
-		return refreshCatalog(ctx, router)
+		return checkCatalog(ctx, router)
 	})
 }
 
-func refreshCatalog(ctx context.Context, router *routing.Router) error {
+func checkCatalog(ctx context.Context, router *routing.Router) error {
 	_, err := router.Refresh(ctx, []byte{0, 0, 0, 1})
 	return err
 }

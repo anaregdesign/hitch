@@ -28,8 +28,8 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 		t.Fatalf("invalid bootstrap config: %+v", cfg)
 	}
 	wantOrigins := map[uint64]string{1: "https://store-1:8443", 2: "https://store-2", 3: "https://[::1]:8443"}
-	if !maps.Equal(cfg.Seeds, wantOrigins) {
-		t.Fatalf("seeds = %v, want %v", cfg.Seeds, wantOrigins)
+	if !maps.Equal(cfg.SeedStores, wantOrigins) {
+		t.Fatalf("seeds = %v, want %v", cfg.SeedStores, wantOrigins)
 	}
 	if len(cfg.InitialSplits) != 1 || !bytes.Equal(cfg.InitialSplits[0], []byte{0, 0, 0, 1, 128}) {
 		t.Fatalf("unexpected default split: %x", cfg.InitialSplits)

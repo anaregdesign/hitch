@@ -22,18 +22,19 @@ const (
 const (
 	versionFamily = byte('v')
 	indexFamily   = byte('i')
-	lockFamily    = byte('l')
+	intentFamily  = byte('l') // Persisted prefix for transaction intents.
 	primaryFamily = byte('p')
 	decidedFamily = byte('d')
 )
 
 func validLogicalKey(key []byte) bool { return len(key) > 0 && len(key) <= MaxKeyBytes }
 
-func ValidPosition(key []byte) bool {
-	return len(key) >= 4 && len(key) <= 4+MaxKeyBytes && binary.BigEndian.Uint32(key) != 0
+func ValidPhysicalPosition(position []byte) bool {
+	return len(position) >= 4 && len(position) <= 4+MaxKeyBytes && binary.BigEndian.Uint32(position) != 0
 }
 
-func Address(keyspace uint32, key []byte) []byte {
+// PhysicalPosition encodes a physical position. An empty key yields the Keyspace prefix.
+func PhysicalPosition(keyspace uint32, key []byte) []byte {
 	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(key)), keyspace), key...)
 }
 
@@ -65,7 +66,7 @@ func keyedTimestamp(family byte, keyspace uint32, key []byte, timestamp uint64) 
 }
 
 func addressKey(family byte, keyspace uint32, key []byte) []byte {
-	return append([]byte{family}, Address(keyspace, key)...)
+	return append([]byte{family}, PhysicalPosition(keyspace, key)...)
 }
 
 func Revision(incarnation []byte, commit uint64) []byte {
@@ -81,8 +82,8 @@ func validateTarget(target *cluster.ShardTarget) error {
 }
 
 func validateRange(bounds *cluster.PhysicalKeyRange) error {
-	if bounds == nil || (bounds.Start != nil && !ValidPosition(bounds.Start)) ||
-		(bounds.End != nil && !ValidPosition(bounds.End)) ||
+	if bounds == nil || (bounds.Start != nil && !ValidPhysicalPosition(bounds.Start)) ||
+		(bounds.End != nil && !ValidPhysicalPosition(bounds.End)) ||
 		(bounds.Start != nil && bounds.End != nil && bytes.Compare(bounds.Start, bounds.End) >= 0) {
 		return ErrInvalid
 	}
@@ -112,7 +113,7 @@ func (m *Machine) owns(keyspace uint32, key []byte) error {
 	if keyspace == 0 || !validLogicalKey(key) {
 		return ErrInvalid
 	}
-	if !Contains(m.bounds, Address(keyspace, key)) {
+	if !Contains(m.bounds, PhysicalPosition(keyspace, key)) {
 		return ErrWrongShard
 	}
 	return nil
@@ -132,11 +133,11 @@ func (m *Machine) scanRange(request *cluster.ScanRequest) error {
 		return ErrInvalid
 	}
 	if keyspace < math.MaxUint32 {
-		if bounds.End == nil || bytes.Compare(bounds.End, Address(keyspace+1, nil)) > 0 {
+		if bounds.End == nil || bytes.Compare(bounds.End, PhysicalPosition(keyspace+1, nil)) > 0 {
 			return ErrInvalid
 		}
 	}
-	if request.PhysicalAfterKey != nil && (!ValidPosition(request.PhysicalAfterKey) ||
+	if request.PhysicalAfterKey != nil && (!ValidPhysicalPosition(request.PhysicalAfterKey) ||
 		len(request.PhysicalAfterKey) < 5 || !Contains(bounds, request.PhysicalAfterKey)) {
 		return ErrInvalid
 	}

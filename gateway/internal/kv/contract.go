@@ -17,14 +17,14 @@ import (
 )
 
 const (
-	MaxMessageBytes = 4 << 20
-	maxKeyBytes     = 16 << 10
-	maxValueBytes   = 512 << 10
-	maxOperations   = 128
-	maxReadView     = 512
-	maxAttempts     = 4
-	callDeadline    = 10 * time.Second
-	replicaDeadline = time.Second
+	MaxMessageBytes  = 4 << 20
+	maxKeyBytes      = 16 << 10
+	maxValueBytes    = 512 << 10
+	maxOperations    = 128
+	maxReadViewBytes = 512
+	maxAttempts      = 4
+	callDeadline     = 10 * time.Second
+	replicaDeadline  = time.Second
 )
 
 type routes interface {
@@ -32,21 +32,21 @@ type routes interface {
 	Refresh(context.Context, []byte) (*cluster.ShardRoute, error)
 	AllocateTimestamp(context.Context, []byte) (uint64, error)
 	AllocateOnePhaseTimestamps(context.Context, []byte) (start, commit uint64, err error)
-	KV(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error)
-	Transactions(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error)
-	ObserveLeader(*cluster.ShardRoute, uint64)
-	ObserveHint(*cluster.ShardRoute)
+	StoreKVClient(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error)
+	TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error)
+	ObserveLeaderHint(*cluster.ShardRoute, uint64)
+	ObserveRouteHint(*cluster.ShardRoute)
 }
 
-// DistributedApply coordinates the existing public request across its current shards.
-type DistributedApply func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
+// twoPhaseApply coordinates two-phase commit for a public Apply request.
+type twoPhaseApply func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
 
 type Handler struct {
-	routes       routes
-	coordinator  string
-	distributed  DistributedApply
-	observeApply func(string, time.Duration, *pb.ApplyResponse, error)
-	observePhase func(string, time.Duration, string, error)
+	routes        routes
+	coordinatorID string
+	applyTwoPhase twoPhaseApply
+	observeApply  func(string, time.Duration, *pb.ApplyResponse, error)
+	observePhase  func(string, time.Duration, string, error)
 }
 
 func (h *Handler) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {
@@ -58,9 +58,9 @@ func (h *Handler) SetPhaseObserver(observe func(phase string, duration time.Dura
 	h.observePhase = observe
 }
 
-func New(router *routing.Router, coordinator string) *Handler {
-	handler := &Handler{routes: router, coordinator: coordinator}
-	handler.distributed = handler.distributedApply
+func New(router *routing.Router, coordinatorID string) *Handler {
+	handler := &Handler{routes: router, coordinatorID: coordinatorID}
+	handler.applyTwoPhase = handler.coordinateTwoPhaseApply
 	return handler
 }
 
@@ -88,18 +88,19 @@ func validateRequest(id uint32, message proto.Message) error {
 
 func validKey(key []byte) bool { return len(key) != 0 && len(key) <= maxKeyBytes }
 
-func validateView(view []byte) error {
-	if len(view) > maxReadView {
+func validateReadView(view []byte) error {
+	if len(view) > maxReadViewBytes {
 		return detail(connect.CodeAborted, pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, "read view is invalid")
 	}
 	return nil
 }
 
-func physical(id uint32, key []byte) []byte {
+// physicalPosition encodes a logical key or a bare Keyspace prefix.
+func physicalPosition(id uint32, key []byte) []byte {
 	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(key)), id), key...)
 }
 
-func rangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err error) {
+func physicalRangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err error) {
 	var lower, upper []byte
 	if bounds != nil {
 		lower, upper = bounds.Start, bounds.End
@@ -108,17 +109,17 @@ func rangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err error) 
 		(lower != nil && upper != nil && bytes.Compare(lower, upper) >= 0) {
 		return nil, nil, status(connect.CodeInvalidArgument, "invalid half-open range")
 	}
-	start = physical(id, lower)
+	start = physicalPosition(id, lower)
 	if upper != nil {
-		end = physical(id, upper)
+		end = physicalPosition(id, upper)
 	} else if id != math.MaxUint32 {
-		end = physical(id+1, nil)
+		end = physicalPosition(id+1, nil)
 	}
 	return start, end, nil
 }
 
-func contains(bounds *cluster.PhysicalKeyRange, key []byte) bool {
-	return bytes.Compare(key, bounds.Start) >= 0 && (bounds.End == nil || bytes.Compare(key, bounds.End) < 0)
+func contains(bounds *cluster.PhysicalKeyRange, position []byte) bool {
+	return bytes.Compare(position, bounds.Start) >= 0 && (bounds.End == nil || bytes.Compare(position, bounds.End) < 0)
 }
 
 func routeFailure(err error) *cluster.RoutingFailure {

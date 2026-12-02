@@ -1,16 +1,17 @@
 # Kubernetes reference deployment
 
-The reference runs three Store replicas and two Gateway replicas. Each Store is
-a one-replica StatefulSet with its own persistent volume and TLS Secret. A
-shared headless Service advertises peer DNS before readiness so catalog voters
-can form a quorum during startup. Two one-replica Gateway Deployments each mount
-a distinct TLS Secret and provide ready endpoints behind one TCP Service.
+The reference runs three Store instances and two Gateway instances. Each Store
+runs in its own StatefulSet with one Pod, a persistent volume and a TLS Secret.
+A shared headless Service advertises Store DNS names for Raft transport before
+readiness so the catalog Raft group can form a quorum during startup. Each of
+the two Gateway Deployments runs one Pod, mounts a distinct TLS Secret and
+provides a ready endpoint behind one shared TCP Service.
 Their certificates share the public Service DNS name and each carries a
 different Hitch Gateway URI SAN.
 
 The Deployments set `HITCH_GATEWAY_READINESS_ADDR=:8080` and kubelet polls
 `GET /readyz` every two seconds. The probe reports whether the Gateway made
-authenticated contact with the Store catalog. A failed check removes that
+an authenticated catalog lookup. A failed check removes that
 Gateway from the ready endpoints, and a successful check restores it while
 the Gateway process and its RPC listener keep running. The Service exposes
 only the mTLS RPC port, `8443`. See [Gateway readiness](../../docs/operations.md#gateway-readiness).
@@ -53,8 +54,9 @@ its deployment settings.
 
 `HITCH_KUBE_STORE_IMAGE` and `HITCH_KUBE_GATEWAY_IMAGE` override the default
 GHCR release image references. Use pinned digests to deploy the same artifacts
-across clusters. For host fault tolerance, run the replicas on separate nodes
-with durable volumes. The manifests prefer separate hosts when available.
+across clusters. For host fault tolerance, place Store Pods on separate nodes
+with durable volumes and spread Gateway Pods across nodes. The manifests prefer
+separate hosts when available.
 
 ## Run the isolated kind smoke test
 

@@ -33,7 +33,7 @@ type Config struct {
 	DataDir               string
 	Bootstrap             bool
 	Incarnation           []byte
-	Seeds                 map[uint64]string
+	SeedStores            map[uint64]string
 	InitialSplits         [][]byte
 	InitialSplitsExplicit bool
 	TLS                   identity.Files
@@ -91,7 +91,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("HITCH_STORE_LISTEN_ADDR: %w", err)
 	}
 	seedList, _ := lookup("HITCH_STORE_SEEDS")
-	if cfg.Seeds, err = parseSeeds(seedList); err != nil {
+	if cfg.SeedStores, err = parseSeedStores(seedList); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
 	}
 
@@ -112,7 +112,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		if hasIncarnation || hasSplits {
 			return Config{}, errors.New("HITCH_CLUSTER_INCARNATION and HITCH_STORE_SPLITS require HITCH_STORE_BOOTSTRAP=true")
 		}
-		if _, seed := cfg.Seeds[cfg.StoreID]; seed {
+		if _, seed := cfg.SeedStores[cfg.StoreID]; seed {
 			return Config{}, errors.New("a catalog voter must use HITCH_STORE_BOOTSTRAP=true")
 		}
 		return cfg, nil
@@ -120,7 +120,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	if cfg.RestoreBackupDir != "" && hasSplits {
 		return Config{}, errors.New("a restore derives shard boundaries from the backup manifest")
 	}
-	if _, ok := cfg.Seeds[cfg.StoreID]; !ok {
+	if _, ok := cfg.SeedStores[cfg.StoreID]; !ok {
 		return Config{}, errors.New("HITCH_STORE_SEEDS must include the local Store when bootstrapping")
 	}
 	cfg.Incarnation, err = hex.DecodeString(incarnationText)
@@ -160,7 +160,7 @@ func validateListenAddress(value string) error {
 	return nil
 }
 
-func parseSeeds(value string) (map[uint64]string, error) {
+func parseSeedStores(value string) (map[uint64]string, error) {
 	items := strings.Split(value, ",")
 	if len(items) != seedCount {
 		return nil, errors.New("expected three comma-separated Store ID=HTTPS origin entries")

@@ -33,7 +33,7 @@ const (
 )
 
 var (
-	ErrClosed         = errors.New("Raft group is closed")
+	ErrClosed         = errors.New("Raft replica is closed")
 	ErrNotLeader      = errors.New("local Raft replica is not the leader")
 	ErrOutcomeUnknown = errors.New("Raft proposal outcome is unknown")
 	ErrSnapshotStale  = errors.New("Raft snapshot was superseded or rejected")
@@ -57,7 +57,7 @@ const (
 // RecoverApplied, both callbacks must accept replay at the same index.
 type Config struct {
 	ID              uint64
-	Peers           []uint64 // Initial voters. Omit for a fresh joining replica.
+	InitialVoters   []uint64 // Initial voters. Omit for a fresh joining replica.
 	Dir             string
 	RequireExisting bool // Reject an initialized replica that lost its journal.
 	Tick            time.Duration
@@ -77,8 +77,8 @@ type Config struct {
 	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
 }
 
-// Group exposes durable Raft operations. Exactly one goroutine owns RawNode.
-type Group struct {
+// Replica runs one member of a Raft group. Exactly one goroutine owns its RawNode.
+type Replica struct {
 	cfg       Config
 	journal   *journal
 	storage   *logStorage
@@ -136,20 +136,20 @@ type transportReport struct {
 }
 
 // Open recovers a replica or initializes its explicitly supplied membership.
-func Open(cfg Config) (_ *Group, err error) {
+func Open(cfg Config) (_ *Replica, err error) {
 	if cfg.ID == 0 || cfg.Dir == "" || cfg.Apply == nil {
 		return nil, errors.New("Raft replica ID, directory, and apply callback are required")
 	}
 	if (cfg.Snapshot == nil) != (cfg.Restore == nil) {
 		return nil, errors.New("Raft snapshot and restore callbacks must be supplied together")
 	}
-	cfg.Peers = slices.Clone(cfg.Peers)
-	slices.Sort(cfg.Peers)
-	if len(cfg.Peers) != 0 && (cfg.Peers[0] == 0 || !slices.Contains(cfg.Peers, cfg.ID)) {
+	cfg.InitialVoters = slices.Clone(cfg.InitialVoters)
+	slices.Sort(cfg.InitialVoters)
+	if len(cfg.InitialVoters) != 0 && (cfg.InitialVoters[0] == 0 || !slices.Contains(cfg.InitialVoters, cfg.ID)) {
 		return nil, errors.New("initial Raft membership must contain the local nonzero replica ID")
 	}
-	for i := 1; i < len(cfg.Peers); i++ {
-		if cfg.Peers[i] == cfg.Peers[i-1] {
+	for i := 1; i < len(cfg.InitialVoters); i++ {
+		if cfg.InitialVoters[i] == cfg.InitialVoters[i-1] {
 			return nil, errors.New("initial Raft membership has duplicated replica IDs")
 		}
 	}
@@ -178,7 +178,7 @@ func Open(cfg Config) (_ *Group, err error) {
 			err = errors.Join(err, cfg.JournalMetrics.Close(j.db))
 		}
 	}()
-	g := &Group{
+	g := &Replica{
 		cfg: cfg, journal: j, storage: storage,
 		requests: make(chan func(), 128),
 		notify:   make(chan struct{}, 1),
@@ -236,39 +236,39 @@ func Open(cfg Config) (_ *Group, err error) {
 	return g, nil
 }
 
-func (g *Group) Leader() uint64 { return g.leader.Load() }
+func (g *Replica) Leader() uint64 { return g.leader.Load() }
 
-func (g *Group) Applied() uint64 { return g.applied.Load() }
+func (g *Replica) Applied() uint64 { return g.applied.Load() }
 
-func (g *Group) IsLeader() bool { return g.Leader() == g.cfg.ID }
+func (g *Replica) IsLeader() bool { return g.Leader() == g.cfg.ID }
 
-func (g *Group) Err() error {
+func (g *Replica) Err() error {
 	if failure := g.failure.Load(); failure != nil {
 		return failure.err
 	}
 	return nil
 }
 
-func (g *Group) Close() error {
+func (g *Replica) Close() error {
 	g.closeOnce.Do(func() { close(g.stop) })
 	<-g.done
 	return g.Err()
 }
 
-func (g *Group) Propose(ctx context.Context, value []byte) ([]byte, error) {
+func (g *Replica) Propose(ctx context.Context, value []byte) ([]byte, error) {
 	return g.proposeCommand(ctx, 0, value)
 }
 
 // ProposeIfTerm submits a command only under the leadership term that
 // authorized it. The term is checked on the RawNode thread.
-func (g *Group) ProposeIfTerm(ctx context.Context, term uint64, value []byte) ([]byte, error) {
+func (g *Replica) ProposeIfTerm(ctx context.Context, term uint64, value []byte) ([]byte, error) {
 	if term == 0 {
 		return nil, ErrNotLeader
 	}
 	return g.proposeCommand(ctx, term, value)
 }
 
-func (g *Group) proposeCommand(ctx context.Context, term uint64, value []byte) ([]byte, error) {
+func (g *Replica) proposeCommand(ctx context.Context, term uint64, value []byte) ([]byte, error) {
 	if len(value) > MaxCommandBytes {
 		return nil, ErrCommandSize
 	}
@@ -276,9 +276,9 @@ func (g *Group) proposeCommand(ctx context.Context, term uint64, value []byte) (
 	return g.propose(ctx, id, term, g.cfg.ProposalTiming != nil, func() error { return g.raw.Propose(data) })
 }
 
-// ReadBarrier waits for Raft's quorum-confirmed read index to be applied
+// QuorumReadBarrier waits for Raft's quorum-confirmed read index to be applied
 // durably on this replica. A follower forwards the request to its known leader.
-func (g *Group) ReadBarrier(ctx context.Context) error {
+func (g *Replica) QuorumReadBarrier(ctx context.Context) error {
 	var id proposalID
 	rand.Read(id[:])
 	reply := make(chan error, 1)
@@ -312,10 +312,10 @@ func (g *Group) ReadBarrier(ctx context.Context) error {
 
 // ForceSnapshot checkpoints the current durable apply point and its Raft
 // membership. Retrying at the same index keeps the existing snapshot.
-func (g *Group) ForceSnapshot(ctx context.Context) error {
+func (g *Replica) ForceSnapshot(ctx context.Context) error {
 	return g.call(ctx, func() error {
 		if g.cfg.Snapshot == nil || g.Applied() == 0 {
-			return errors.New("Raft group has no checkpointable application state")
+			return errors.New("Raft replica has no checkpointable application state")
 		}
 		if err := g.checkpoint(true); err != nil {
 			g.fail(err)
@@ -327,7 +327,7 @@ func (g *Group) ForceSnapshot(ctx context.Context) error {
 
 // Change proposes a learner, promotion or removal through Raft's configuration
 // protocol. The caller serializes topology operations for this group.
-func (g *Group) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
+func (g *Replica) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
 	if change == nil {
 		return errors.New("Raft configuration change is required")
 	}
@@ -341,7 +341,7 @@ func (g *Group) Change(ctx context.Context, change *raftpb.ConfChangeV2) error {
 	return err
 }
 
-func (g *Group) propose(ctx context.Context, id proposalID, term uint64, measure bool, submit func() error) ([]byte, error) {
+func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, measure bool, submit func() error) ([]byte, error) {
 	reply := make(chan proposalResult, 1)
 	var queued time.Time
 	if measure {
@@ -402,21 +402,21 @@ func decodeProposal(data []byte) (proposalID, []byte, error) {
 	return id, data[1+len(id):], nil
 }
 
-func (g *Group) Step(ctx context.Context, message *raftpb.Message) error {
+func (g *Replica) Step(ctx context.Context, message *raftpb.Message) error {
 	return g.step(ctx, message, nil)
 }
 
 // StepVerified admits authenticated peer traffic only under the membership
 // checked on the RawNode thread. Bootstrap permits an assigned inbound learner
 // to consume its first catch-up traffic before it appears in the config.
-func (g *Group) StepVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
+func (g *Replica) StepVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
 	return g.step(ctx, message, g.peerCheck(bootstrap))
 }
 
 // StepVerifiedBatch admits a group's peer messages in order using bounded
 // turns on the RawNode goroutine. Durability and membership application still
 // occur between steps. Incoming protocol batches remain larger than one turn.
-func (g *Group) StepVerifiedBatch(ctx context.Context, messages []*raftpb.Message, bootstrap bool) error {
+func (g *Replica) StepVerifiedBatch(ctx context.Context, messages []*raftpb.Message, bootstrap bool) error {
 	if len(messages) == 1 {
 		return g.StepVerified(ctx, messages[0], bootstrap)
 	}
@@ -453,7 +453,7 @@ func (g *Group) StepVerifiedBatch(ctx context.Context, messages []*raftpb.Messag
 	return nil
 }
 
-func (g *Group) step(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
+func (g *Replica) step(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
 	owned, err := g.copyStep(message)
 	if err != nil {
 		return err
@@ -461,7 +461,7 @@ func (g *Group) step(ctx context.Context, message *raftpb.Message, admit func(*r
 	return g.call(ctx, func() error { return g.applyStep(owned, admit) })
 }
 
-func (g *Group) copyStep(message *raftpb.Message) (*raftpb.Message, error) {
+func (g *Replica) copyStep(message *raftpb.Message) (*raftpb.Message, error) {
 	if message == nil || message.GetTo() != g.cfg.ID || message.GetFrom() == 0 {
 		return nil, errors.New("invalid Raft peer message identity")
 	}
@@ -471,7 +471,7 @@ func (g *Group) copyStep(message *raftpb.Message) (*raftpb.Message, error) {
 	return proto.CloneOf(message), nil
 }
 
-func (g *Group) applyStep(message *raftpb.Message, admit func(*raftpb.Message) error) error {
+func (g *Replica) applyStep(message *raftpb.Message, admit func(*raftpb.Message) error) error {
 	if admit != nil {
 		if err := admit(message); err != nil {
 			return err
@@ -483,7 +483,7 @@ func (g *Group) applyStep(message *raftpb.Message, admit func(*raftpb.Message) e
 	return g.raw.Step(message)
 }
 
-func (g *Group) probeBeforeSnapshot(message *raftpb.Message) bool {
+func (g *Replica) probeBeforeSnapshot(message *raftpb.Message) bool {
 	var response raftpb.Message
 	switch message.GetType() {
 	case raftpb.MsgApp:
@@ -512,17 +512,17 @@ func (g *Group) probeBeforeSnapshot(message *raftpb.Message) bool {
 	return true
 }
 
-func (g *Group) Install(ctx context.Context, message *raftpb.Message) error {
+func (g *Replica) Install(ctx context.Context, message *raftpb.Message) error {
 	return g.install(ctx, message, nil)
 }
 
 // InstallVerified checks current membership again before accepting a staged
 // snapshot, including when the sender's retry would otherwise be idempotent.
-func (g *Group) InstallVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
+func (g *Replica) InstallVerified(ctx context.Context, message *raftpb.Message, bootstrap bool) error {
 	return g.install(ctx, message, g.peerCheck(bootstrap))
 }
 
-func (g *Group) install(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
+func (g *Replica) install(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
 	if message == nil || message.GetType() != raftpb.MsgSnap || message.GetTo() != g.cfg.ID ||
 		message.GetFrom() == 0 || raft.IsEmptySnap(message.GetSnapshot()) {
 		return errors.New("invalid Raft snapshot message")
@@ -565,17 +565,17 @@ func (g *Group) install(ctx context.Context, message *raftpb.Message, admit func
 	})
 }
 
-func (g *Group) CheckPeer(ctx context.Context, source uint64, kind raftpb.MessageType, bootstrap bool) error {
+func (g *Replica) CheckPeer(ctx context.Context, source uint64, kind raftpb.MessageType, bootstrap bool) error {
 	return g.call(ctx, func() error { return g.verifyPeer(source, kind, bootstrap) })
 }
 
-func (g *Group) peerCheck(bootstrap bool) func(*raftpb.Message) error {
+func (g *Replica) peerCheck(bootstrap bool) func(*raftpb.Message) error {
 	return func(message *raftpb.Message) error {
 		return g.verifyPeer(message.GetFrom(), message.GetType(), bootstrap)
 	}
 }
 
-func (g *Group) verifyPeer(source uint64, kind raftpb.MessageType, bootstrap bool) error {
+func (g *Replica) verifyPeer(source uint64, kind raftpb.MessageType, bootstrap bool) error {
 	membership := g.raw.Status().Config
 	assigned := func(replica uint64) bool {
 		_, voter := membership.Voters[0][replica]
@@ -596,11 +596,11 @@ func (g *Group) verifyPeer(source uint64, kind raftpb.MessageType, bootstrap boo
 	return ErrPeerNotMember
 }
 
-func (g *Group) Campaign(ctx context.Context) error {
+func (g *Replica) Campaign(ctx context.Context) error {
 	return g.call(ctx, g.raw.Campaign)
 }
 
-func (g *Group) TransferLeader(ctx context.Context, replica uint64) error {
+func (g *Replica) TransferLeader(ctx context.Context, replica uint64) error {
 	return g.call(ctx, func() error {
 		if !g.IsLeader() {
 			return ErrNotLeader
@@ -613,7 +613,7 @@ func (g *Group) TransferLeader(ctx context.Context, replica uint64) error {
 	})
 }
 
-func (g *Group) Status(ctx context.Context) (raft.Status, error) {
+func (g *Replica) Status(ctx context.Context) (raft.Status, error) {
 	var status raft.Status
 	reply := make(chan raft.Status, 1)
 	err := g.enqueue(ctx, func() { reply <- g.raw.Status() })
@@ -630,15 +630,15 @@ func (g *Group) Status(ctx context.Context) (raft.Status, error) {
 	}
 }
 
-func (g *Group) ReportUnreachable(replica uint64) {
+func (g *Replica) ReportUnreachable(replica uint64) {
 	g.report(replica, func(r *transportReport) { r.unreachable = true })
 }
 
-func (g *Group) ReportSnapshot(replica uint64, success bool) {
+func (g *Replica) ReportSnapshot(replica uint64, success bool) {
 	g.report(replica, func(r *transportReport) { r.snapshot = &success })
 }
 
-func (g *Group) report(replica uint64, update func(*transportReport)) {
+func (g *Replica) report(replica uint64, update func(*transportReport)) {
 	g.reportMu.Lock()
 	report := g.reports[replica]
 	update(&report)
@@ -650,7 +650,7 @@ func (g *Group) report(replica uint64, update func(*transportReport)) {
 	}
 }
 
-func (g *Group) processReports() {
+func (g *Replica) processReports() {
 	g.reportMu.Lock()
 	reports := g.reports
 	g.reports = make(map[uint64]transportReport)
@@ -669,7 +669,7 @@ func (g *Group) processReports() {
 	}
 }
 
-func (g *Group) enqueue(ctx context.Context, work func()) error {
+func (g *Replica) enqueue(ctx context.Context, work func()) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -680,7 +680,7 @@ func (g *Group) enqueue(ctx context.Context, work func()) error {
 	}
 }
 
-func (g *Group) call(ctx context.Context, work func() error) error {
+func (g *Replica) call(ctx context.Context, work func() error) error {
 	reply := make(chan error, 1)
 	if err := g.enqueue(ctx, func() {
 		if err := ctx.Err(); err != nil {
@@ -701,7 +701,7 @@ func (g *Group) call(ctx context.Context, work func() error) error {
 	}
 }
 
-func (g *Group) run() {
+func (g *Replica) run() {
 	ticker := time.NewTicker(g.cfg.Tick)
 	defer ticker.Stop()
 	defer close(g.done)
@@ -734,11 +734,11 @@ func (g *Group) run() {
 	}
 }
 
-func (g *Group) fail(err error) {
+func (g *Replica) fail(err error) {
 	g.failure.CompareAndSwap(nil, &groupFailure{err: err})
 }
 
-func (g *Group) clearPending() {
+func (g *Replica) clearPending() {
 	for id, proposal := range g.pending {
 		if !g.IsLeader() {
 			proposal.reply <- proposalResult{err: ErrOutcomeUnknown}
@@ -749,7 +749,7 @@ func (g *Group) clearPending() {
 	}
 }
 
-func (g *Group) acceptReadStates(states []raft.ReadState) {
+func (g *Replica) acceptReadStates(states []raft.ReadState) {
 	for _, state := range states {
 		if len(state.RequestCtx) != len(proposalID{}) || state.Index == 0 {
 			continue
@@ -762,7 +762,7 @@ func (g *Group) acceptReadStates(states []raft.ReadState) {
 	}
 }
 
-func (g *Group) finishReads() {
+func (g *Replica) finishReads() {
 	for id, waiter := range g.reads {
 		if waiter.context.Err() != nil {
 			delete(g.reads, id)
@@ -773,7 +773,7 @@ func (g *Group) finishReads() {
 	}
 }
 
-func (g *Group) processReady() error {
+func (g *Replica) processReady() error {
 	for g.raw.HasReady() {
 		ready := g.raw.Ready()
 		var snapshot *raftpb.Snapshot
@@ -839,7 +839,7 @@ func (g *Group) processReady() error {
 	return nil
 }
 
-func (g *Group) observeReplication() {
+func (g *Replica) observeReplication() {
 	var lag uint64
 	var snapshotting bool
 	if g.IsLeader() {
@@ -858,7 +858,7 @@ func (g *Group) observeReplication() {
 	g.snapshotting.Store(snapshotting)
 }
 
-func (g *Group) restore(snapshot *raftpb.Snapshot) error {
+func (g *Replica) restore(snapshot *raftpb.Snapshot) error {
 	metadata := snapshot.GetMetadata()
 	index := metadata.GetIndex()
 	if g.cfg.Restore == nil {
@@ -877,7 +877,7 @@ func (g *Group) restore(snapshot *raftpb.Snapshot) error {
 	return nil
 }
 
-func (g *Group) apply(entry *raftpb.Entry, durable time.Time) error {
+func (g *Replica) apply(entry *raftpb.Entry, durable time.Time) error {
 	index := entry.GetIndex()
 	if index != g.Applied()+1 {
 		return fmt.Errorf("noncontiguous Raft applied index %d after %d", index, g.Applied())
@@ -936,7 +936,7 @@ func (g *Group) apply(entry *raftpb.Entry, durable time.Time) error {
 	return nil
 }
 
-func (g *Group) checkpoint(force bool) (err error) {
+func (g *Replica) checkpoint(force bool) (err error) {
 	index := g.Applied()
 	if g.cfg.Snapshot == nil || index <= g.snapshotAt ||
 		(!force && index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {

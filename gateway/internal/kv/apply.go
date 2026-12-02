@@ -34,10 +34,10 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 	if err != nil {
 		return nil, err
 	}
-	address := physical(input.KeyspaceId, keys[0])
+	primaryPhysicalKey := physicalPosition(input.KeyspaceId, keys[0])
 	lookup := h.routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := lookup(ctx, address)
+		route, err := lookup(ctx, primaryPhysicalKey)
 		lookup = h.routes.Refresh
 		if err != nil {
 			if pause(ctx, attempt) != nil {
@@ -45,31 +45,31 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 			}
 			continue
 		}
-		if !contains(route.Range, physical(input.KeyspaceId, keys[len(keys)-1])) {
+		if !contains(route.Range, physicalPosition(input.KeyspaceId, keys[len(keys)-1])) {
 			mode = "2pc"
-			if h.distributed == nil {
+			if h.applyTwoPhase == nil {
 				return nil, status(connect.CodeUnavailable, "distributed transaction coordination is unavailable")
 			}
-			result, err := h.distributed(ctx, input)
+			result, err := h.applyTwoPhase(ctx, input)
 			if err != nil {
 				return nil, err
 			}
 			return connect.NewResponse(result), nil
 		}
 		mode = "1pc"
-		inc := route.Target.ClusterIncarnation
-		start, commit, err := h.routes.AllocateOnePhaseTimestamps(ctx, inc)
+		incarnation := route.Target.ClusterIncarnation
+		start, commit, err := h.routes.AllocateOnePhaseTimestamps(ctx, incarnation)
 		if err != nil {
 			continue
 		}
 		ref := &cluster.TxnRef{
 			KeyspaceId: input.KeyspaceId, StartTs: start, PrimaryKey: keys[0],
-			ClusterIncarnation: inc, CoordinatorId: h.coordinator,
+			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 		}
-		result, retry, err := h.onePhase(ctx, route, keys, &cluster.ApplyRequest{
+		result, retryWithNewAttempt, err := h.applyOnePhase(ctx, route, keys, &cluster.ApplyRequest{
 			Transaction: ref, Request: input, ProposedCommitTs: commit,
 		})
-		if retry {
+		if retryWithNewAttempt {
 			continue
 		}
 		if err != nil {
@@ -80,26 +80,26 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 	return nil, unavailable(ctx)
 }
 
-// onePhase carries the original identity while changing only the internal route.
-// The outer caller allocates a new identity only after a proved no-effect outcome.
-func (h *Handler) onePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest) (*pb.ApplyResponse, bool, error) {
+// applyOnePhase keeps the transaction identity when it refreshes the shard route.
+// A retry from this method means the transaction attempt cannot publish mutations.
+func (h *Handler) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest) (*pb.ApplyResponse, bool, error) {
 	ref := request.Transaction
-	first := physical(ref.KeyspaceId, keys[0])
-	last := physical(ref.KeyspaceId, keys[len(keys)-1])
+	primaryPhysicalKey := physicalPosition(ref.KeyspaceId, keys[0])
+	lastPhysicalKey := physicalPosition(ref.KeyspaceId, keys[len(keys)-1])
 	for refresh := 0; refresh < maxAttempts && ctx.Err() == nil; refresh++ {
 		if refresh != 0 {
 			var err error
-			route, err = h.routes.Refresh(ctx, first)
+			route, err = h.routes.Refresh(ctx, primaryPhysicalKey)
 			if err != nil {
 				continue
 			}
-			if !bytes.Equal(route.Target.ClusterIncarnation, ref.ClusterIncarnation) || !contains(route.Range, last) {
+			if !bytes.Equal(route.Target.ClusterIncarnation, ref.ClusterIncarnation) || !contains(route.Range, lastPhysicalKey) {
 				return nil, true, nil
 			}
 		}
 		request.Target = route.Target
-		for _, replica := range routing.Candidates(route) {
-			client, err := h.routes.KV(replica)
+		for _, replica := range routing.CandidateReplicas(route) {
+			client, err := h.routes.StoreKVClient(replica)
 			if err != nil {
 				continue
 			}
@@ -107,17 +107,17 @@ func (h *Handler) onePhase(ctx context.Context, route *cluster.ShardRoute, keys 
 			resp, err := client.Apply(hop, connect.NewRequest(request))
 			cancel()
 			if err == nil {
-				h.routes.ObserveLeader(route, replica.ReplicaId)
+				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 				if result := resp.Msg.GetResponse(); result != nil && result.Result != nil {
 					return result, false, nil
 				}
 				if resp.Msg.GetRetry() != nil {
 					return nil, true, nil
 				}
-				return h.resolveOnePhase(ctx, first, ref)
+				return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref)
 			}
 			if failure := routeFailure(err); failure != nil {
-				h.routes.ObserveHint(failure.RouteHint)
+				h.routes.ObserveRouteHint(failure.RouteHint)
 				if failure.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 					continue
 				}
@@ -126,7 +126,7 @@ func (h *Handler) onePhase(ctx context.Context, route *cluster.ShardRoute, keys 
 			if effectFreeApplyError(err) {
 				return nil, false, err
 			}
-			return h.resolveOnePhase(ctx, first, ref)
+			return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref)
 		}
 		if pause(ctx, refresh) != nil {
 			break
@@ -149,17 +149,17 @@ func effectFreeApplyError(err error) bool {
 	}
 }
 
-func (h *Handler) resolveOnePhase(ctx context.Context, address []byte, ref *cluster.TxnRef) (*pb.ApplyResponse, bool, error) {
+func (h *Handler) resolveOnePhaseOutcome(ctx context.Context, primaryPhysicalKey []byte, ref *cluster.TxnRef) (*pb.ApplyResponse, bool, error) {
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := h.routes.Refresh(ctx, address)
+		route, err := h.routes.Refresh(ctx, primaryPhysicalKey)
 		if err != nil {
 			continue
 		}
 		if !bytes.Equal(route.Target.ClusterIncarnation, ref.ClusterIncarnation) {
 			break
 		}
-		for _, replica := range routing.Candidates(route) {
-			client, err := h.routes.Transactions(replica)
+		for _, replica := range routing.CandidateReplicas(route) {
+			client, err := h.routes.TransactionClient(replica)
 			if err != nil {
 				continue
 			}

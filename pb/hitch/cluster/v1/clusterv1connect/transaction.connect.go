@@ -49,7 +49,7 @@ const (
 
 // TransactionServiceClient is a client for the hitch.cluster.v1.TransactionService service.
 type TransactionServiceClient interface {
-	// Persist the participant's locks and provisional writes through Raft.
+	// Persist transaction intents through the participating shard's Raft group.
 	Prewrite(context.Context, *connect.Request[v1.PrewriteRequest]) (*connect.Response[v1.PrewriteResponse], error)
 	// Finalize the transaction at the current owner of its primary key.
 	FinishPrimary(context.Context, *connect.Request[v1.FinishPrimaryRequest]) (*connect.Response[v1.FinishPrimaryResponse], error)
@@ -128,7 +128,7 @@ func (c *transactionServiceClient) ResolveLocks(ctx context.Context, req *connec
 // TransactionServiceHandler is an implementation of the hitch.cluster.v1.TransactionService
 // service.
 type TransactionServiceHandler interface {
-	// Persist the participant's locks and provisional writes through Raft.
+	// Persist transaction intents through the participating shard's Raft group.
 	Prewrite(context.Context, *connect.Request[v1.PrewriteRequest]) (*connect.Response[v1.PrewriteResponse], error)
 	// Finalize the transaction at the current owner of its primary key.
 	FinishPrimary(context.Context, *connect.Request[v1.FinishPrimaryRequest]) (*connect.Response[v1.FinishPrimaryResponse], error)
