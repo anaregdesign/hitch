@@ -127,17 +127,17 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		defer group.Close()
 		campaignForMetricsTest(t, ctx, group)
 		instance.groups[target.ShardId] = &shard{data: data, group: group, replicaID: 1}
-		// A shard intent keeps Scan on the fenced path. Place it in a
-		// separate Keyspace so the page needs no primary-status lookup.
+		// An overlapping check-only intent keeps Scan on the fenced
+		// path without requiring a primary-status lookup.
 		pending := []byte("pending")
 		command, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
 			Target: target,
 			Transaction: &cluster.TxnRef{
-				KeyspaceId: 2, PrimaryKey: []byte("primary"), StartTs: 1,
+				KeyspaceId: 1, PrimaryKey: []byte("primary"), StartTs: 1,
 				ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
 			},
-			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{
-				{Key: pending, Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}},
+			WriteSet: &cluster.TxnWriteSet{Checks: []*cluster.IndexedCheck{
+				{Check: &kv.Check{Key: pending, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
 			}},
 		})
 		if err != nil {
@@ -151,35 +151,40 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Fatal(err)
 		}
 		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
-		scan := func(keyspace uint32) error {
+		scan := func(keyspace uint32, view []byte) error {
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
-				Target: target, KeyspaceId: keyspace,
+				Target: target, KeyspaceId: keyspace, ReadView: view,
 				PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(keyspace, nil), End: mvcc.Address(2, nil)},
 			}))
 			return err
 		}
-		for _, keyspace := range []uint32{1, 0} {
-			err := scan(keyspace)
-			if (keyspace == 1 && err != nil) || (keyspace == 0 && connect.CodeOf(err) != connect.CodeInvalidArgument) {
-				t.Fatalf("scan in keyspace %d: %v", keyspace, err)
-			}
+		if err := scan(1, nil); err != nil {
+			t.Fatalf("scan with an overlapping check-only intent: %v", err)
+		}
+		if err := scan(0, []byte{1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("malformed guarded scan: %v", err)
+		}
+		if err := scan(1, []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
+			t.Fatalf("guarded scan on a shard with unresolved intents: %v", err)
 		}
 		catalog := instance.groups[catalogID]
 		delete(instance.groups, catalogID)
-		err = scan(1)
+		err = scan(1, nil)
 		instance.groups[catalogID] = catalog
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("scan without a catalog: %v", err)
 		}
 		body := string(ops.renderMetrics())
 		for _, expected := range []string{
-			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 3`,
-			`hitch_store_read_fallbacks_total{operation="scan",reason="applied_intents"} 3`,
-			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="ok"} 2`,
+			`hitch_store_raft_proposal_duration_seconds_count{group="data",phase="apply"} 4`,
+			`hitch_store_read_fallbacks_total{operation="scan",reason="applied_intents"} 2`,
+			`hitch_store_read_fallbacks_total{operation="scan",reason="overlapping_intents"} 2`,
+			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="ok"} 3`,
 			`hitch_store_read_timestamp_duration_seconds_count{operation="scan",outcome="unavailable"} 1`,
-			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="ok"} 1`,
+			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="ok"} 2`,
 			`hitch_store_read_fence_duration_seconds_count{operation="scan",outcome="invalid_argument"} 1`,
 			`hitch_store_read_snapshot_duration_seconds_count{operation="scan",outcome="ok"} 1`,
+			`hitch_store_read_snapshot_duration_seconds_count{operation="scan",outcome="read_view_changed"} 1`,
 		} {
 			if !strings.Contains(body, expected+"\n") {
 				t.Errorf("missing metric %q", expected)

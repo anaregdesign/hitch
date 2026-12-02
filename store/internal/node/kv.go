@@ -79,23 +79,31 @@ func stateError(err error, current *shard) error {
 }
 
 func (n *Node) readCurrentOrFenced(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
-	if current.data.AppliedIntents() != 0 {
+	if current.data.AppliedIntents() != 0 && mvcc.RequestsReadView(req) {
 		n.operations.recordReadFallback(operation, "applied_intents")
 		return n.read(ctx, current, req, operation)
 	}
 	start := time.Now()
 	pin, err := n.pinCurrentRead(ctx, current, target, req)
+	outcome := rpcOutcome(nil, err)
+	var fallback string
+	switch {
+	case errors.Is(err, mvcc.ErrReadIntentOverlap):
+		outcome = "overlapping_intents"
+		fallback = outcome
+	case pin == nil && err == nil:
+		outcome = "intents"
+		fallback = "snapshot_intents"
+	case pin != nil && pin.HasUnrelatedIntents():
+		outcome = "ok_scoped"
+	}
 	if o := n.operations; o != nil {
-		outcome := rpcOutcome(nil, err)
-		if pin == nil && err == nil {
-			outcome = "intents"
-		}
 		o.recordDuration(o.readBarrier, operation, outcome, time.Since(start))
 	}
-	if pin != nil || err != nil {
+	if fallback == "" {
 		return pin, err
 	}
-	n.operations.recordReadFallback(operation, "snapshot_intents")
+	n.operations.recordReadFallback(operation, fallback)
 	return n.read(ctx, current, req, operation)
 }
 
@@ -103,16 +111,36 @@ func (n *Node) pinCurrentRead(ctx context.Context, current *shard, target *clust
 	if err := current.group.ReadBarrier(ctx); err != nil {
 		return nil, proposalError(err)
 	}
+	if err := n.validateCurrentReadReplica(current, target); err != nil {
+		return nil, err
+	}
+	pin, err := current.data.PinCurrentRead(ctx, req)
+	if errors.Is(err, mvcc.ErrReadIntentOverlap) {
+		return nil, err
+	}
+	if pin == nil || err != nil {
+		return nil, stateError(err, current)
+	}
+	// The scope check can do storage reads outside both locks. A replica
+	// can retire while that check runs, so recheck the published owner.
+	if err := n.validateCurrentReadReplica(current, target); err != nil {
+		pin.Close()
+		return nil, err
+	}
+	return pin, nil
+}
+
+func (n *Node) validateCurrentReadReplica(current *shard, target *cluster.ShardTarget) error {
 	n.mu.RLock()
-	defer n.mu.RUnlock()
-	if n.closed || n.groups[target.ShardId] != current {
-		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
+	registered := !n.closed && n.groups[target.ShardId] == current
+	n.mu.RUnlock()
+	if !registered {
+		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
 	}
 	if !current.group.IsLeader() {
-		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
+		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
-	pin, err := current.data.PinCurrentRead(req)
-	return pin, stateError(err, current)
+	return nil
 }
 
 func (n *Node) read(ctx context.Context, current *shard, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {

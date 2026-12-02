@@ -103,6 +103,11 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	propose(intent)
+	disjoint := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("unrelated")}}
+	if answer, err := instance.Get(auth, connect.NewRequest(disjoint)); err != nil ||
+		answer.Msg.GetResponse().GetRecord() != nil || len(answer.Msg.GetResponse().GetReadView()) != 0 {
+		t.Fatalf("Get outside an intent-bearing scope could not read without the catalog: %v, %v", answer, err)
+	}
 	if answer, err := instance.Get(auth, connect.NewRequest(get)); answer != nil || connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("Get returned local state with an unresolved intent and no timestamp oracle: %v, %v", answer, err)
 	}
@@ -117,7 +122,9 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="ok"} 1`,
 		`hitch_store_read_barrier_duration_seconds_count{operation="batch_get",outcome="ok"} 1`,
 		`hitch_store_read_barrier_duration_seconds_count{operation="scan",outcome="ok"} 1`,
-		`hitch_store_read_fallbacks_total{operation="get",reason="applied_intents"} 1`,
+		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="ok_scoped"} 1`,
+		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="overlapping_intents"} 1`,
+		`hitch_store_read_fallbacks_total{operation="get",reason="overlapping_intents"} 1`,
 		`hitch_store_read_fallbacks_total{operation="batch_get",reason="applied_intents"} 1`,
 		`hitch_store_read_fallbacks_total{operation="scan",reason="applied_intents"} 1`,
 		`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="unavailable"} 1`,

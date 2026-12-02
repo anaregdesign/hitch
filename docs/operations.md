@@ -104,11 +104,14 @@ one secondary prewrite observation per participant group. These histograms
 include overlapping elapsed time. Cache lookups count only requests that can
 use a cached route.
 
-For Get, BatchGet, and Scan, the read barrier histogram covers the quorum check and
-snapshot eligibility. The `applied_intents` fallback reason counts reads that
-chose the existing fence before issuing a barrier. The `snapshot_intents`
-reason counts reads whose exact snapshot failed the intent check after the
-barrier. The timestamp histogram covers the complete allocation, including
+For Get, BatchGet, and Scan, the read barrier histogram covers the quorum check
+and snapshot eligibility. The `ok_scoped` outcome counts unguarded reads that
+used the current snapshot while unrelated intents were present. The
+`overlapping_intents` fallback reason counts reads with a lock in the requested
+keys or remaining Scan interval. The `applied_intents` and `snapshot_intents`
+reasons count guarded reads that took the fence path due to shard-wide
+intents, respectively before and after the barrier. The timestamp histogram
+covers the complete allocation, including
 any forwarding and retries, by read operation. The next phase includes the
 Raft fence and snapshot capture. The snapshot phase includes MVCC processing
 and any primary resolution needed by a visible intent. Raft proposal phases
