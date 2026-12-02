@@ -55,6 +55,7 @@ closed-loop workload every attempted operation counts as offered.
 | `mixed-uniform`, `mixed-skew` | 70% point reads, 15% batches, 10% same-shard reservations and 5% cross-shard reservations. The skewed profile draws 90% of its starting keys from 16 hot records. |
 | `write-heavy-skew` | Sixteen workers with skewed keys and 30% point reads, 10% batches, 25% same-shard reservations, and 35% cross-shard reservations. |
 | `mixed-index-skew` | Sixteen workers interleaving two-page ordered index reads, point reads, batches and both commit paths on hot tenants. |
+| `mixed-index-overlap` | The same operation mix, with cross-shard reservations also updating the requested document and its index entry. |
 
 Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
 reads after a transaction burst. The collector reports observed time from the
@@ -79,8 +80,10 @@ affected windows in `invalid-windows.json`. Use `summarize --allow-partial`
 to inspect the validated windows separately before rerunning the affected
 profiles.
 
-Use matching profiles and deployment settings when comparing revisions. Keep
-the SDK outcomes and throughput alongside the latency figures. The SDK counts
+Use matching profiles and deployment settings when comparing revisions. For
+write mixes, compare the per-Store `hitch_store_raft_local_leaders` gauges and
+local versus forwarded timestamp counts before attributing latency changes
+to code. Keep the SDK outcomes and throughput alongside latency. The SDK counts
 logical value bytes. Prometheus stage histograms can describe nested work, and
 background Raft or recovery work can appear inside a workload window. The
 data-rules and scope for each signal are in the [operations guide](../docs/operations.md#metrics-and-physical-ordering).
