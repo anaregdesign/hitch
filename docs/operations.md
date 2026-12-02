@@ -99,10 +99,11 @@ the local path.
 
 The Gateway Store RPC histogram counts each Connect attempt. The catalog
 histogram records one logical call across seed attempts and includes route
-refreshes for readiness. The 2PC histogram records each logical phase, with
-one secondary prewrite observation per participant group. These histograms
-include overlapping elapsed time. Cache lookups count only requests that can
-use a cached route.
+refreshes for readiness. The 2PC histogram records each logical phase. The
+primary prewrite covers the primary shard's keys and manifest. The secondary
+phase records one prewrite observation per remaining participant group. These
+histograms include overlapping elapsed time. Cache lookups count only requests
+that can use a cached route.
 
 For Get, BatchGet, and Scan, the read barrier histogram covers the quorum check
 and snapshot eligibility. The `ok_scoped` outcome counts unguarded reads that

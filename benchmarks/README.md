@@ -52,6 +52,7 @@ closed-loop workload every attempted operation counts as offered.
 | `index-list`, `index-hydrate` | Two ordered index pages per query, with a guarded document BatchGet for each page in the hydration case |
 | `put-1` | One worker overwrites one existing 1 KiB document per Apply, with one mutation and no condition |
 | `reservation-1pc`, `reservation-2pc` | Two existence checks and two writes to a stock key and a receipt key, routed to one or two ranges |
+| `reservation-2pc-primary-group` | A cross-shard reservation that also writes a document and index entry on the primary shard |
 | `mixed-uniform`, `mixed-skew` | 70% point reads, 15% batches, 10% same-shard reservations and 5% cross-shard reservations. The skewed profile draws 90% of its starting keys from 16 hot records. |
 | `write-heavy-skew` | Sixteen workers with skewed keys and 30% point reads, 10% batches, 25% same-shard reservations, and 35% cross-shard reservations. |
 | `mixed-index-skew` | Sixteen workers interleaving two-page ordered index reads, point reads, batches and both commit paths on hot tenants. |
