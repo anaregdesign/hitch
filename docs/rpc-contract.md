@@ -31,7 +31,9 @@ An intent with start timestamp at or above `r` can only commit after `r`. For an
 
 ## Range scans and read views
 
-`Scan` returns records in ascending key order. Each page uses a fresh read timestamp and an applied Raft read fence. Each page reads at most one active shard at a linearizable point. A scan that crosses several shards uses separate pages and therefore separate read points. An empty page can have a continuation if the scanned portion of a shard has no matching keys. A shorter page can have a continuation when the response budget is reached. Continue until the continuation is absent.
+`Scan` returns records in ascending key order. Each page reads at most one active shard at a linearizable point. The Store can use the same applied quorum barrier and intent-free snapshot as a current point read. It validates the target, ownership of the entire physical interval, and the continuation position under the lock that pins the snapshot. If the shard has unresolved intents, the Store uses a fresh timestamp and an applied Raft read fence.
+
+A scan that crosses several shards uses separate pages and therefore separate read points. An empty page can have a continuation if the scanned portion of a shard has no matching keys. A shorter page can have a continuation when the response budget is reached. Continue until the continuation is absent.
 
 A continuation binds the Keyspace ID, original logical range and cluster incarnation. It resumes strictly after the last delivered key when a page stops within a shard, or inclusively at the end of the exhausted shard when that boundary falls inside the original range. This distinction preserves a record whose key equals the split boundary. Every Gateway in that incarnation can resume the scan after a split or a Gateway restart. Malformed tokens, Keyspace or range mismatches, and pre-restore tokens receive the invalid-cursor error. A continuation gives no authority to access data. Clients treat the token as opaque. Writes between pages can change what a later page observes. Scan examines locks as well as committed versions, including locks on keys with no committed value.
 

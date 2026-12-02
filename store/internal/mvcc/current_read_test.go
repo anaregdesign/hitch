@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestCurrentPointReadUsesOneSnapshotAndPreservesReadView(t *testing.T) {
@@ -15,7 +17,7 @@ func TestCurrentPointReadUsesOneSnapshotAndPreservesReadView(t *testing.T) {
 	key := []byte("record")
 	applyTestPut(t, machine, 1, 1, key, []byte("before"), 1)
 	get := getRequest(machine, 1, key)
-	first, err := machine.PinCurrentPointRead(get)
+	first, err := machine.PinCurrentRead(get)
 	requireNoError(t, err)
 	defer first.Close()
 	initial, err := first.Get(t.Context(), get)
@@ -26,7 +28,7 @@ func TestCurrentPointReadUsesOneSnapshotAndPreservesReadView(t *testing.T) {
 	batch := &cluster.BatchGetRequest{Target: machine.Target(), Request: &kv.BatchGetRequest{
 		KeyspaceId: 1, Keys: [][]byte{key, []byte("missing"), key}, ReadView: initial.GetResponse().GetReadView(),
 	}}
-	pin, err := machine.PinCurrentPointRead(batch)
+	pin, err := machine.PinCurrentRead(batch)
 	requireNoError(t, err)
 	defer pin.Close()
 	// A one-phase write ordered after capture is free to commit. The current
@@ -43,7 +45,7 @@ func TestCurrentPointReadUsesOneSnapshotAndPreservesReadView(t *testing.T) {
 		!bytes.Equal(guarded.GetResponse().GetReadView(), batch.Request.ReadView) {
 		t.Fatalf("current BatchGet changed its snapshot or result order: %v", guarded)
 	}
-	next, err := machine.PinCurrentPointRead(batch)
+	next, err := machine.PinCurrentRead(batch)
 	requireNoError(t, err)
 	defer next.Close()
 	if _, err := next.BatchGet(t.Context(), batch); !errors.Is(err, ErrReadView) {
@@ -60,7 +62,7 @@ func TestCurrentPointReadRejectsBatchOverResponseBudget(t *testing.T) {
 		keys[i] = key
 	}
 	request := &cluster.BatchGetRequest{Target: machine.Target(), Request: &kv.BatchGetRequest{KeyspaceId: 1, Keys: keys}}
-	pin, err := machine.PinCurrentPointRead(request)
+	pin, err := machine.PinCurrentRead(request)
 	requireNoError(t, err)
 	defer pin.Close()
 	if got, err := pin.BatchGet(t.Context(), request); got != nil || !errors.Is(err, ErrTooLarge) {
@@ -68,12 +70,102 @@ func TestCurrentPointReadRejectsBatchOverResponseBudget(t *testing.T) {
 	}
 }
 
-func TestCurrentPointReadRejectsOldTargetAndMovedKey(t *testing.T) {
+func TestCurrentScanUsesPinnedPageAndReadView(t *testing.T) {
+	machine := openTestMachine(t, t.TempDir())
+	const keyspace = math.MaxUint32
+	keys := [][]byte{{'a'}, {'a', 0}, {'a', 0xff}, {0xff}}
+	for i, key := range keys {
+		applyTestPut(t, machine, uint64(i+1), keyspace, key, key, uint64(2*i+1))
+	}
+	applyTestPut(t, machine, 5, 1, keys[0], []byte("other Keyspace"), 9)
+	request := &cluster.ScanRequest{
+		Target: machine.Target(), KeyspaceId: keyspace, Limit: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(keyspace, nil)},
+	}
+	pin, err := machine.PinCurrentRead(request)
+	requireNoError(t, err)
+	defer pin.Close()
+	first, err := pin.Scan(t.Context(), request)
+	requireNoError(t, err)
+	if len(first.GetRecords()) != 1 || !bytes.Equal(first.GetRecords()[0].GetKey(), keys[0]) ||
+		!first.GetHasMore() || len(first.GetReadView()) == 0 {
+		t.Fatalf("first current page = %v", first)
+	}
+	resume := proto.CloneOf(request)
+	resume.PhysicalRange.Start = Address(keyspace, keys[0])
+	resume.PhysicalAfterKey = resume.PhysicalRange.Start
+	resume.ReadView = first.GetReadView()
+	resume.Limit = uint32(len(keys) - 1)
+	continuation, err := machine.PinCurrentRead(resume)
+	requireNoError(t, err)
+	defer continuation.Close()
+	applyTestPut(t, machine, 6, keyspace, keys[1], []byte("new value"), 11)
+	next, err := continuation.Scan(t.Context(), resume)
+	requireNoError(t, err)
+	if next.GetHasMore() || !bytes.Equal(next.GetReadView(), first.GetReadView()) || len(next.GetRecords()) != len(keys)-1 {
+		t.Fatalf("current continuation changed its pinned page: %v", next)
+	}
+	for i, record := range next.GetRecords() {
+		if !bytes.Equal(record.GetKey(), keys[i+1]) || !bytes.Equal(record.GetValue(), keys[i+1]) {
+			t.Fatalf("continuation lost an ordered binary key or observed a later write: %v", next)
+		}
+	}
+	stale, err := machine.PinCurrentRead(resume)
+	requireNoError(t, err)
+	defer stale.Close()
+	if _, err := stale.Scan(t.Context(), resume); !errors.Is(err, ErrReadView) {
+		t.Fatalf("new current page accepted the invalidated view: %v", err)
+	}
+	wrongAfter := proto.CloneOf(resume)
+	wrongAfter.PhysicalAfterKey = Address(1, keys[0])
+	if pin, err := machine.PinCurrentRead(wrongAfter); pin != nil || !errors.Is(err, ErrInvalid) {
+		t.Fatalf("current page accepted a resume position outside its Keyspace: %v, %v", pin, err)
+	}
+}
+
+func TestCurrentScanRetainsResponseBudgetAndContinuation(t *testing.T) {
+	machine := openTestMachine(t, t.TempDir())
+	value := make([]byte, MaxValueBytes)
+	for i := range MaxPublicBytes / MaxValueBytes {
+		applyTestPut(t, machine, uint64(i+1), 1, []byte{byte(i + 1)}, value, uint64(2*i+1))
+	}
+	request := &cluster.ScanRequest{
+		Target: machine.Target(), KeyspaceId: 1, PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(1, nil), End: Address(2, nil)},
+	}
+	pin, err := machine.PinCurrentRead(request)
+	requireNoError(t, err)
+	defer pin.Close()
+	page, err := pin.Scan(t.Context(), request)
+	requireNoError(t, err)
+	if len(page.GetRecords()) != 7 || !page.GetHasMore() || proto.Size(page) > MaxPublicBytes {
+		t.Fatalf("current page exceeded the encoded budget or lost its continuation: records=%d hasMore=%t bytes=%d",
+			len(page.GetRecords()), page.GetHasMore(), proto.Size(page))
+	}
+	resume := proto.CloneOf(request)
+	resume.PhysicalRange.Start = Address(1, page.GetRecords()[6].GetKey())
+	resume.PhysicalAfterKey = resume.PhysicalRange.Start
+	lastPin, err := machine.PinCurrentRead(resume)
+	requireNoError(t, err)
+	defer lastPin.Close()
+	last, err := lastPin.Scan(t.Context(), resume)
+	requireNoError(t, err)
+	if len(last.GetRecords()) != 1 || !bytes.Equal(last.GetRecords()[0].GetKey(), []byte{8}) || last.GetHasMore() {
+		t.Fatal("encoded budget continuation did not return the last record exactly once")
+	}
+}
+
+func TestCurrentReadRejectsOldTargetAndMovedRange(t *testing.T) {
 	machine := openTestMachine(t, t.TempDir())
 	moved := []byte("moved")
 	applyTestPut(t, machine, 1, 1, moved, []byte("before split"), 1)
 	oldRequest := getRequest(machine, 1, moved)
 	source := machine.Route()
+	oldScan := &cluster.ScanRequest{Target: source.Target, KeyspaceId: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(1, nil), End: Address(2, nil)},
+	}
+	beforeCut, err := machine.PinCurrentRead(oldScan)
+	requireNoError(t, err)
+	defer beforeCut.Close()
 	step := &cluster.TopologyStep{
 		Id: topologyID(machine, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT), Source: source,
 		Assignment: &cluster.TopologyStep_Child{Child: &cluster.ShardRoute{
@@ -84,11 +176,23 @@ func TestCurrentPointReadRejectsOldTargetAndMovedKey(t *testing.T) {
 	command, err := FenceSplitCommand(step)
 	requireNoError(t, err)
 	applyTopologyTest(t, machine, 2, command)
-	if pin, err := machine.PinCurrentPointRead(oldRequest); pin != nil || !errors.Is(err, ErrStaleTarget) {
+	if pin, err := machine.PinCurrentRead(oldRequest); pin != nil || !errors.Is(err, ErrStaleTarget) {
 		t.Fatalf("parent accepted the pre-split target: %v, %v", pin, err)
 	}
-	if pin, err := machine.PinCurrentPointRead(getRequest(machine, 1, moved)); pin != nil || !errors.Is(err, ErrWrongShard) {
+	if pin, err := machine.PinCurrentRead(getRequest(machine, 1, moved)); pin != nil || !errors.Is(err, ErrWrongShard) {
 		t.Fatalf("current parent target accepted the moved key: %v, %v", pin, err)
+	}
+	page, err := beforeCut.Scan(t.Context(), oldScan)
+	requireNoError(t, err)
+	if len(page.GetRecords()) != 1 || !bytes.Equal(page.GetRecords()[0].GetKey(), moved) {
+		t.Fatalf("page pinned before the split lost its boundary record: %v", page)
+	}
+	if pin, err := machine.PinCurrentRead(oldScan); pin != nil || !errors.Is(err, ErrStaleTarget) {
+		t.Fatalf("parent accepted a scan against the pre-split target: %v, %v", pin, err)
+	}
+	oldScan.Target = machine.Target()
+	if pin, err := machine.PinCurrentRead(oldScan); pin != nil || !errors.Is(err, ErrWrongShard) {
+		t.Fatalf("parent accepted a scan whose end covers the new child: %v, %v", pin, err)
 	}
 }
 
@@ -113,7 +217,7 @@ func TestCurrentPointReadFallsBackForAcknowledgedSecondary(t *testing.T) {
 	// A read may start just before an applied intent is published to the hint.
 	// Its exact snapshot check still sees the durable secondary intent.
 	secondary.appliedIntents.Store(0)
-	if pin, err := secondary.PinCurrentPointRead(request); pin != nil || err != nil {
+	if pin, err := secondary.PinCurrentRead(request); pin != nil || err != nil {
 		t.Fatalf("unresolved secondary was eligible for a current point read: %v, %v", pin, err)
 	}
 	primaryQuery := &cluster.GetPrimaryStatusRequest{Target: primary.Target(), Transaction: txn}
@@ -126,6 +230,18 @@ func TestCurrentPointReadFallsBackForAcknowledgedSecondary(t *testing.T) {
 	requireNoError(t, err)
 	if string(read.GetResponse().GetRecord().GetValue()) != "committed secondary" || len(read.GetResponse().GetReadView()) != 0 {
 		t.Fatalf("timestamped fallback read the wrong committed state: %v", read)
+	}
+	scan := &cluster.ScanRequest{Target: secondary.Target(), KeyspaceId: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(1, nil), End: Address(2, nil)},
+	}
+	if pin, err := secondary.PinCurrentRead(scan); pin != nil || err != nil {
+		t.Fatalf("current page could skip the intent-only key: %v, %v", pin, err)
+	}
+	page, err := pinTestRead(t, secondary, 3, 7, scan).Scan(ctx, scan)
+	requireNoError(t, err)
+	if len(page.GetRecords()) != 1 || !bytes.Equal(page.GetRecords()[0].GetKey(), key) ||
+		string(page.GetRecords()[0].GetValue()) != "committed secondary" || page.GetHasMore() || len(page.GetReadView()) != 0 {
+		t.Fatalf("timestamped Scan skipped or misreported an acknowledged secondary-only key: %v", page)
 	}
 }
 

@@ -78,13 +78,13 @@ func stateError(err error, current *shard) error {
 	}
 }
 
-func (n *Node) readPoint(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+func (n *Node) readCurrentOrFenced(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
 	if current.data.AppliedIntents() != 0 {
-		n.operations.recordPointReadFallback(operation, "applied_intents")
+		n.operations.recordReadFallback(operation, "applied_intents")
 		return n.read(ctx, current, req, operation)
 	}
 	start := time.Now()
-	pin, err := n.pinCurrentPointRead(ctx, current, target, req)
+	pin, err := n.pinCurrentRead(ctx, current, target, req)
 	if o := n.operations; o != nil {
 		outcome := rpcOutcome(nil, err)
 		if pin == nil && err == nil {
@@ -95,11 +95,11 @@ func (n *Node) readPoint(ctx context.Context, current *shard, target *cluster.Sh
 	if pin != nil || err != nil {
 		return pin, err
 	}
-	n.operations.recordPointReadFallback(operation, "snapshot_intents")
+	n.operations.recordReadFallback(operation, "snapshot_intents")
 	return n.read(ctx, current, req, operation)
 }
 
-func (n *Node) pinCurrentPointRead(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message) (*mvcc.ReadPin, error) {
+func (n *Node) pinCurrentRead(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message) (*mvcc.ReadPin, error) {
 	if err := current.group.ReadBarrier(ctx); err != nil {
 		return nil, proposalError(err)
 	}
@@ -111,7 +111,7 @@ func (n *Node) pinCurrentPointRead(ctx context.Context, current *shard, target *
 	if !current.group.IsLeader() {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
-	pin, err := current.data.PinCurrentPointRead(req)
+	pin, err := current.data.PinCurrentRead(req)
 	return pin, stateError(err, current)
 }
 
@@ -160,7 +160,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "get"
-	pin, err := n.readPoint(ctx, current, req.Msg.Target, req.Msg, operation)
+	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +187,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "batch_get"
-	pin, err := n.readPoint(ctx, current, req.Msg.Target, req.Msg, operation)
+	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +211,7 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 		return nil, err
 	}
 	const operation = "scan"
-	pin, err := n.read(ctx, current, req.Msg, operation)
+	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}

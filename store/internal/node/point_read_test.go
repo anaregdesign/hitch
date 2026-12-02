@@ -84,6 +84,15 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		string(records[2].GetRecord().GetValue()) != "value" || group.Applied() != applied {
 		t.Fatalf("point reads changed the durable index or returned incorrect records: %v", answer.Msg)
 	}
+	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(1, nil), End: mvcc.Address(2, nil)},
+		ReadView:      latest.Msg.GetResponse().GetReadView(),
+	}
+	page, err := instance.Scan(auth, connect.NewRequest(scan))
+	if err != nil || len(page.Msg.GetRecords()) != 1 || string(page.Msg.GetRecords()[0].GetValue()) != "value" ||
+		group.Applied() != applied {
+		t.Fatalf("Scan used a durable fence or failed to read the committed page without the catalog: %v, %v", page, err)
+	}
 	intent, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
 		Target: target, Transaction: &cluster.TxnRef{
 			StartTs: 3, KeyspaceId: 1, PrimaryKey: []byte("other shard"), ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
@@ -100,12 +109,17 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	if answer, err := instance.BatchGet(auth, connect.NewRequest(batch)); answer != nil || connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("BatchGet returned local state with an unresolved intent and no timestamp oracle: %v, %v", answer, err)
 	}
+	if answer, err := instance.Scan(auth, connect.NewRequest(scan)); answer != nil || connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("Scan returned local state with an unresolved intent and no timestamp oracle: %v, %v", answer, err)
+	}
 	metrics := string(instance.operations.renderMetrics())
 	for _, series := range []string{
 		`hitch_store_read_barrier_duration_seconds_count{operation="get",outcome="ok"} 1`,
 		`hitch_store_read_barrier_duration_seconds_count{operation="batch_get",outcome="ok"} 1`,
-		`hitch_store_point_read_fallbacks_total{operation="get",reason="applied_intents"} 1`,
-		`hitch_store_point_read_fallbacks_total{operation="batch_get",reason="applied_intents"} 1`,
+		`hitch_store_read_barrier_duration_seconds_count{operation="scan",outcome="ok"} 1`,
+		`hitch_store_read_fallbacks_total{operation="get",reason="applied_intents"} 1`,
+		`hitch_store_read_fallbacks_total{operation="batch_get",reason="applied_intents"} 1`,
+		`hitch_store_read_fallbacks_total{operation="scan",reason="applied_intents"} 1`,
 		`hitch_store_read_timestamp_duration_seconds_count{operation="get",outcome="unavailable"} 1`,
 		`hitch_store_read_timestamp_duration_seconds_count{operation="batch_get",outcome="unavailable"} 1`,
 	} {
@@ -113,13 +127,13 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 			t.Errorf("missing path metric %q", series)
 		}
 	}
-	for _, operation := range []string{"get", "batch_get"} {
+	for _, operation := range []string{"get", "batch_get", "scan"} {
 		if strings.Contains(metrics, `hitch_store_read_barrier_duration_seconds_count{operation="`+operation+`",outcome="intents"}`) {
 			t.Errorf("%s with a positive intent hint attempted a read barrier", operation)
 		}
 	}
 	delete(instance.groups, target.ShardId)
-	if pin, err := instance.pinCurrentPointRead(auth, current, target, get); pin != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if pin, err := instance.pinCurrentRead(auth, current, target, get); pin != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("removed replica was eligible for snapshot capture: %v, %v", pin, err)
 	}
 }
@@ -210,5 +224,13 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	batch := &cluster.BatchGetRequest{Target: target, Request: &kv.BatchGetRequest{KeyspaceId: 1, Keys: [][]byte{key}}}
 	if answer, err := instance.BatchGet(minority, connect.NewRequest(batch)); answer != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
 		t.Fatalf("quorumless leader served a fresh BatchGet: %v, %v", answer, err)
+	}
+	scanCtx, stopScan := context.WithTimeout(auth, 80*time.Millisecond)
+	defer stopScan()
+	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.Address(1, nil), End: mvcc.Address(2, nil)},
+	}
+	if answer, err := instance.Scan(scanCtx, connect.NewRequest(scan)); answer != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
+		t.Fatalf("quorumless leader served a fresh Scan: %v, %v", answer, err)
 	}
 }

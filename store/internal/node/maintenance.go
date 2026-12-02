@@ -53,7 +53,7 @@ type Operations struct {
 	rpc                map[rpcMetricKey]*durationMetric
 	timestamp          map[rpcMetricKey]*durationMetric
 	readBarrier        map[rpcMetricKey]*durationMetric
-	pointReadFallbacks map[rpcMetricKey]uint64
+	localReadFallbacks map[rpcMetricKey]uint64
 	readTimestamp      map[rpcMetricKey]*durationMetric
 	readFence          map[rpcMetricKey]*durationMetric
 	readSnapshot       map[rpcMetricKey]*durationMetric
@@ -78,7 +78,7 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 		node: n, options: options, started: time.Now(), rpc: make(map[rpcMetricKey]*durationMetric),
 		timestamp:          make(map[rpcMetricKey]*durationMetric),
 		readBarrier:        make(map[rpcMetricKey]*durationMetric),
-		pointReadFallbacks: make(map[rpcMetricKey]uint64),
+		localReadFallbacks: make(map[rpcMetricKey]uint64),
 		readTimestamp:      make(map[rpcMetricKey]*durationMetric),
 		readFence:          make(map[rpcMetricKey]*durationMetric), readSnapshot: make(map[rpcMetricKey]*durationMetric),
 		sort: make(map[string]*durationMetric), deferrals: make(map[string]uint64),

@@ -22,9 +22,28 @@ network CIDR.
 
 The SDK seeds two key ranges with 16 tenants, document values, smaller
 summary values, ordered index entries and reservation stock. Workers use the
-public Connect API over mTLS and start the next operation when the previous one
-finishes. The reported rates include in-flight completions after each offer
-window. The run alternates profile order between repetitions.
+public Connect API over mTLS. By default each idle worker immediately starts
+another operation. Per-operation rates use the drained window, which includes
+in-flight completions after the end of the offer interval. The run alternates
+the default profile order between repetitions.
+
+Set `HITCH_WORKLOAD_OFFER_RATE` to a positive integer to cap the number of
+logical operations offered per second across all workers. For example, compare
+index workloads at the same offered load with:
+
+```sh
+HITCH_WORKLOAD_PROFILES=index-list,index-hydrate HITCH_WORKLOAD_OFFER_RATE=20 \
+  HITCH_WORKLOAD_DURATION=10s ./benchmarks/run.sh /tmp/hitch-paced-index
+```
+
+The offer schedule spaces slots evenly over the window. Each slot can start
+one operation on an idle worker, including multi-RPC operations such as index
+hydration. A busy slot is counted and discarded. Delayed or expired slots
+never accumulate in a request queue. Each window reports its offered count,
+actual attempts, and aggregate `attempted_per_sec` over the offer interval.
+The `skipped_busy`, `skipped_late`, and `skipped_limited` counts distinguish
+worker saturation, elapsed slots, and the per-worker write cap. In the default
+closed-loop workload every attempted operation counts as offered.
 
 | Profiles | Workload |
 | --- | --- |
