@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
@@ -51,6 +52,45 @@ func (m *raftProposalMetrics) write(output *bytes.Buffer) {
 			if metric.count != 0 {
 				labels := fmt.Sprintf("group=%q,phase=%q", groupName, phaseName)
 				writeHistogram(output, name, labels, metric)
+			}
+		}
+	}
+}
+
+var raftCheckpointPhases = [...]string{consensus.CheckpointCapture: "capture", consensus.CheckpointPersist: "persist"}
+var raftCheckpointOutcomes = [...]string{"ok", "error"}
+
+type raftCheckpointMetrics struct {
+	mu     sync.Mutex
+	phases [raftGroupRoles][len(raftCheckpointPhases)][len(raftCheckpointOutcomes)]durationMetric
+}
+
+func (m *raftCheckpointMetrics) observer(group raftGroupRole) func(consensus.CheckpointPhase, time.Duration, bool) {
+	return func(phase consensus.CheckpointPhase, elapsed time.Duration, ok bool) {
+		outcome := 0
+		if !ok {
+			outcome = 1
+		}
+		m.mu.Lock()
+		m.phases[group][phase][outcome].add(elapsed)
+		m.mu.Unlock()
+	}
+}
+
+func (m *raftCheckpointMetrics) write(output *bytes.Buffer) {
+	const name = "hitch_store_raft_checkpoint_duration_seconds"
+	m.mu.Lock()
+	phases := m.phases
+	m.mu.Unlock()
+	writeType(output, name, "histogram")
+	for group, groupName := range raftGroups {
+		for phase, phaseName := range raftCheckpointPhases {
+			for outcome, outcomeName := range raftCheckpointOutcomes {
+				metric := &phases[group][phase][outcome]
+				if metric.count != 0 {
+					labels := fmt.Sprintf("group=%q,phase=%q,outcome=%q", groupName, phaseName, outcomeName)
+					writeHistogram(output, name, labels, metric)
+				}
 			}
 		}
 	}

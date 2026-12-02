@@ -108,8 +108,9 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 	}
 	old, oldName := m.db, m.generation
 	m.dbMetrics.Track(staged)
-	m.db, m.generation, m.state = staged, newName, next
+	m.db, m.generation = staged, newName
 	m.target, m.bounds = route.Target, route.Range
+	m.publishState(next)
 	if err := m.dbMetrics.Close(old); err != nil {
 		return err
 	}

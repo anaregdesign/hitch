@@ -17,27 +17,29 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
 const (
-	workloadTenants          = 16
-	workloadTenantDocs       = 96
-	workloadDocumentLen      = 1024
-	workloadSummaryLen       = 64
-	workloadPageSize         = 16
-	workloadPages            = 2
-	workloadReservationLimit = 4096
+	workloadTenants     = 16
+	workloadTenantDocs  = 96
+	workloadDocumentLen = 1024
+	workloadSummaryLen  = 64
+	workloadPageSize    = 16
+	workloadPages       = 2
+	workloadWriteLimit  = 4096
 )
 
 type workloadProfile struct {
-	name     string
-	workers  int
-	batch    int
-	readKind byte
-	skew     bool
-	mix      []workloadShare
+	name            string
+	workers         int
+	batch           int
+	readKind        byte
+	skew            bool
+	crossShardBatch bool
+	mix             []workloadShare
 }
 
 type workloadShare struct {
@@ -50,6 +52,7 @@ const (
 	workloadBatch      = "batch_get"
 	workloadList       = "index_list"
 	workloadHydrate    = "index_hydrate"
+	workloadPut        = "put_1pc"
 	workloadReserve    = "reservation_1pc"
 	workloadReserve2PC = "reservation_2pc"
 	workloadBadFixture = "fixture_mismatch"
@@ -63,12 +66,15 @@ func workloadProfiles() []workloadProfile {
 		{name: "batch-8", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32", workers: 8, batch: 32, readKind: 'd', mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "batch-32-projection", workers: 8, batch: 32, readKind: 's', mix: []workloadShare{{workloadBatch, 100}}},
+		{name: "batch-32-cross-shard", workers: 8, batch: 32, readKind: 'd', crossShardBatch: true, mix: []workloadShare{{workloadBatch, 100}}},
 		{name: "index-list", workers: 8, mix: []workloadShare{{workloadList, 100}}},
 		{name: "index-hydrate", workers: 8, mix: []workloadShare{{workloadHydrate, 100}}},
+		{name: "put-1", workers: 1, mix: []workloadShare{{workloadPut, 100}}},
 		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
 		{name: "reservation-2pc", workers: 8, mix: []workloadShare{{workloadReserve2PC, 100}}},
 		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
+		{name: "write-heavy-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 30}, {workloadBatch, 10}, {workloadReserve, 25}, {workloadReserve2PC, 35}}},
 	}
 }
 
@@ -88,16 +94,18 @@ func TestComposeWorkloads(t *testing.T) {
 		repeats = value
 	}
 	profiles := workloadProfiles()
-	if raw := os.Getenv("HITCH_WORKLOAD_PROFILES"); raw != "" {
-		selected := make(map[string]bool)
-		for name := range strings.SplitSeq(raw, ",") {
+	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
+	if sequence != "" {
+		var selected []workloadProfile
+		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
-			if !slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.name == name }) {
+			index := slices.IndexFunc(profiles, func(profile workloadProfile) bool { return profile.name == name })
+			if index < 0 {
 				t.Fatalf("unknown workload profile %q", name)
 			}
-			selected[name] = true
+			selected = append(selected, profiles[index])
 		}
-		profiles = slices.DeleteFunc(profiles, func(profile workloadProfile) bool { return !selected[profile.name] })
+		profiles = selected
 	}
 	var nonce [8]byte
 	cryptorand.Read(nonce[:])
@@ -119,14 +127,14 @@ func TestComposeWorkloads(t *testing.T) {
 		"keyspace": 1, "gateways": []string{first, second}, "tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
 		"index_records_per_page": workloadPageSize, "duration_ms": duration.Milliseconds(), "quiet_ms": pause.Milliseconds(),
-		"repetitions": repeats, "reservation_limit_per_worker": workloadReservationLimit, "operation_timeout_ms": 6000,
+		"repetitions": repeats, "write_limit_per_worker": workloadWriteLimit, "operation_timeout_ms": 6000,
 	})
 	window := 0
-	// Rotate the profile order on alternating repetitions to reduce sequence bias.
+	// Alternate the default order. An explicit sequence can exercise carryover.
 	for repeat := range repeats {
 		for offset := range profiles {
 			index := offset
-			if repeat%2 != 0 {
+			if sequence == "" && repeat%2 != 0 {
 				index = len(profiles) - 1 - offset
 			}
 			profile := profiles[index]
@@ -187,11 +195,8 @@ func seedWorkload(t *testing.T, space *sdk.Keyspace) {
 		for start := 0; start < workloadTenantDocs; start += 24 {
 			request := &kv.ApplyRequest{}
 			for document := start; document < start+24; document++ {
-				value := make([]byte, workloadDocumentLen)
 				rng := rand.New(rand.NewPCG(uint64(tenant+1), uint64(document+1)))
-				for offset := 0; offset < len(value); offset += 8 {
-					binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
-				}
+				value := workloadDocumentValue(rng)
 				key := workloadDocumentKey(tenant, 'd', document)
 				request.Mutations = append(request.Mutations,
 					baselinePut(key, value),
@@ -206,6 +211,14 @@ func seedWorkload(t *testing.T, space *sdk.Keyspace) {
 			}
 		}
 	}
+}
+
+func workloadDocumentValue(rng *rand.Rand) []byte {
+	value := make([]byte, workloadDocumentLen)
+	for offset := 0; offset < len(value); offset += 8 {
+		binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
+	}
+	return value
 }
 
 type workloadCall struct {
@@ -224,13 +237,15 @@ type workloadWorker struct {
 	rpcs                []workloadCall
 	nonce               [8]byte
 	window, id, attempt int
-	reservations        int
+	writes              int
 }
 
 func (w *workloadWorker) noteRPC(operation string, started time.Time, err error) string {
 	outcome := baselineOutcome(err)
 	if errors.Is(err, sdk.ErrReadViewChanged) {
 		outcome = "read_view_changed"
+	} else if errors.Is(err, sdk.ErrCrossShard) {
+		outcome = "cross_shard"
 	}
 	w.rpcs = append(w.rpcs, workloadCall{operation: operation, latency: time.Since(started), outcome: outcome})
 	return outcome
@@ -261,21 +276,32 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 			}
 		}
 	case workloadBatch:
-		// Preserve a chosen hot starting key and keep the batch in one tenant.
+		// The cross-shard control alternates across the fixture split.
 		start := document % (workloadTenantDocs - profile.batch + 1)
 		keys := make([][]byte, profile.batch)
 		for i := range keys {
-			keys[i] = workloadDocumentKey(tenant, profile.readKind, start+i)
+			keyTenant := tenant
+			if profile.crossShardBatch {
+				keyTenant ^= i % 2
+			}
+			keys[i] = workloadDocumentKey(keyTenant, profile.readKind, start+i)
 		}
 		width := workloadDocumentLen
 		if profile.readKind == 's' {
 			width = workloadSummaryLen
 		}
-		sample = w.batchGet(ctx, keys, width, nil)
+		if profile.crossShardBatch {
+			sample = w.rejectCrossShardBatch(ctx, keys)
+		} else {
+			sample = w.batchGet(ctx, keys, width, nil)
+		}
 	case workloadList, workloadHydrate:
 		sample = w.index(ctx, tenant, operation == workloadHydrate)
+	case workloadPut:
+		w.writes++
+		sample = w.put(ctx, workloadDocumentKey(tenant, 'd', document))
 	case workloadReserve, workloadReserve2PC:
-		w.reservations++
+		w.writes++
 		if len(profile.mix) == 1 {
 			// Disjoint stock keys isolate the protocol difference in the paired control.
 			document = (document/profile.workers)*profile.workers + w.id
@@ -286,6 +312,20 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 	w.operations = append(w.operations, sample)
 }
 
+func (w *workloadWorker) put(ctx context.Context, key []byte) workloadCall {
+	value := workloadDocumentValue(w.rng)
+	started := time.Now()
+	response, err := w.space.Apply(ctx, &kv.ApplyRequest{Mutations: []*kv.Mutation{baselinePut(key, value)}})
+	outcome := w.noteRPC("Apply", started, err)
+	if err != nil {
+		return workloadCall{outcome: outcome}
+	}
+	if len(response.GetApplied().GetRevision()) == 0 {
+		return workloadCall{outcome: workloadBadFixture}
+	}
+	return workloadCall{outcome: outcome, records: 1, bytes: len(value)}
+}
+
 func workloadSelect(draw int, mix []workloadShare) string {
 	for _, share := range mix {
 		if draw < share.Percent {
@@ -294,6 +334,20 @@ func workloadSelect(draw int, mix []workloadShare) string {
 		draw -= share.Percent
 	}
 	panic("workload operation mix does not sum to 100 percent")
+}
+
+func (w *workloadWorker) rejectCrossShardBatch(ctx context.Context, keys [][]byte) workloadCall {
+	started := time.Now()
+	_, err := w.space.BatchGet(ctx, &kv.BatchGetRequest{Keys: keys})
+	outcome := w.noteRPC("BatchGet", started, err)
+	switch {
+	case errors.Is(err, sdk.ErrCrossShard):
+		return workloadCall{outcome: "ok"}
+	case err == nil, connect.CodeOf(err) == connect.CodeFailedPrecondition:
+		return workloadCall{outcome: workloadBadFixture}
+	default:
+		return workloadCall{outcome: outcome}
+	}
 }
 
 func (w *workloadWorker) batchGet(ctx context.Context, keys [][]byte, valueLen int, readView []byte) workloadCall {
@@ -419,6 +473,7 @@ type workloadTiming struct {
 	Workers            int             `json:"workers"`
 	BatchSize          int             `json:"batch_size,omitempty"`
 	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
+	CrossShardBatch    bool            `json:"cross_shard_batch,omitempty"`
 	Skewed             bool            `json:"skewed"`
 	Mix                []workloadShare `json:"mix_percent"`
 	DurationMS         int64           `json:"requested_duration_ms"`
@@ -506,7 +561,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 	started := time.Now()
 	offeredUntil := started.Add(duration)
 	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
-		Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		CrossShardBatch: profile.crossShardBatch, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
 		StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
@@ -523,7 +578,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 			nonce: nonce, window: window, id: id,
 		}
 		go func() {
-			for worker.reservations < workloadReservationLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
+			for worker.writes < workloadWriteLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
 				worker.invoke(ctx, profile)
 				worker.attempt++
 			}
@@ -536,7 +591,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 		worker := <-completed
 		operations = append(operations, worker.operations...)
 		rpcs = append(rpcs, worker.rpcs...)
-		if worker.reservations == workloadReservationLimit {
+		if worker.writes == workloadWriteLimit {
 			limited++
 		}
 	}

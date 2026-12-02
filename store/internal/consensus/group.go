@@ -25,10 +25,11 @@ import (
 
 const (
 	// MaxCommandBytes leaves room for framing in the 8 MiB peer RPC.
-	MaxCommandBytes = 7 << 20
-	proposalVersion = 1
-	maxLogBytes     = 64 << 20
-	maxReadBarriers = 1024
+	MaxCommandBytes     = 7 << 20
+	proposalVersion     = 1
+	maxLogBytes         = 64 << 20
+	maxReadBarriers     = 1024
+	maxPeerStepsPerTurn = 8
 )
 
 var (
@@ -39,6 +40,13 @@ var (
 	ErrCommandSize    = errors.New("Raft command exceeds the maximum size")
 	ErrPeerNotMember  = errors.New("Raft peer is outside the applied membership")
 	ErrReadBusy       = errors.New("too many pending Raft read barriers")
+)
+
+type CheckpointPhase uint8
+
+const (
+	CheckpointCapture CheckpointPhase = iota
+	CheckpointPersist
 )
 
 // Config binds a Raft replica to its durable application state. Apply receives
@@ -65,6 +73,8 @@ type Config struct {
 	// ProposalTiming receives queue, durable commit, and application durations
 	// for a successfully applied command submitted by this replica.
 	ProposalTiming func(queue, commit, apply time.Duration)
+	// CheckpointTiming observes each attempted phase of a local checkpoint.
+	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
 }
 
 // Group exposes durable Raft operations. Exactly one goroutine owns RawNode.
@@ -403,25 +413,74 @@ func (g *Group) StepVerified(ctx context.Context, message *raftpb.Message, boots
 	return g.step(ctx, message, g.peerCheck(bootstrap))
 }
 
-func (g *Group) step(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
-	if message == nil || message.GetTo() != g.cfg.ID || message.GetFrom() == 0 {
-		return errors.New("invalid Raft peer message identity")
+// StepVerifiedBatch admits a group's peer messages in order using bounded
+// turns on the RawNode goroutine. Durability and membership application still
+// occur between steps. Incoming protocol batches remain larger than one turn.
+func (g *Group) StepVerifiedBatch(ctx context.Context, messages []*raftpb.Message, bootstrap bool) error {
+	if len(messages) == 1 {
+		return g.StepVerified(ctx, messages[0], bootstrap)
 	}
-	if message.GetType() == raftpb.MsgSnap {
-		return errors.New("Raft snapshots require Install")
-	}
-	owned := proto.CloneOf(message)
-	return g.call(ctx, func() error {
-		if admit != nil {
-			if err := admit(owned); err != nil {
+	admit := g.peerCheck(bootstrap)
+	for turn := range slices.Chunk(messages, maxPeerStepsPerTurn) {
+		owned := make([]*raftpb.Message, 0, len(turn))
+		for _, message := range turn {
+			copy, err := g.copyStep(message)
+			if err != nil {
 				return err
 			}
+			owned = append(owned, copy)
 		}
-		if !g.journal.state.EverMember && g.probeBeforeSnapshot(owned) {
+		if err := g.call(ctx, func() error {
+			for i, message := range owned {
+				if i != 0 {
+					if err := g.processReady(); err != nil {
+						g.fail(err)
+						return err
+					}
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := g.applyStep(message, admit); err != nil {
+					return err
+				}
+			}
 			return nil
+		}); err != nil {
+			return err
 		}
-		return g.raw.Step(owned)
-	})
+	}
+	return nil
+}
+
+func (g *Group) step(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
+	owned, err := g.copyStep(message)
+	if err != nil {
+		return err
+	}
+	return g.call(ctx, func() error { return g.applyStep(owned, admit) })
+}
+
+func (g *Group) copyStep(message *raftpb.Message) (*raftpb.Message, error) {
+	if message == nil || message.GetTo() != g.cfg.ID || message.GetFrom() == 0 {
+		return nil, errors.New("invalid Raft peer message identity")
+	}
+	if message.GetType() == raftpb.MsgSnap {
+		return nil, errors.New("Raft snapshots require Install")
+	}
+	return proto.CloneOf(message), nil
+}
+
+func (g *Group) applyStep(message *raftpb.Message, admit func(*raftpb.Message) error) error {
+	if admit != nil {
+		if err := admit(message); err != nil {
+			return err
+		}
+	}
+	if !g.journal.state.EverMember && g.probeBeforeSnapshot(message) {
+		return nil
+	}
+	return g.raw.Step(message)
 }
 
 func (g *Group) probeBeforeSnapshot(message *raftpb.Message) bool {
@@ -877,15 +936,27 @@ func (g *Group) apply(entry *raftpb.Entry, durable time.Time) error {
 	return nil
 }
 
-func (g *Group) checkpoint(force bool) error {
+func (g *Group) checkpoint(force bool) (err error) {
 	index := g.Applied()
 	if g.cfg.Snapshot == nil || index <= g.snapshotAt ||
 		(!force && index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
 		return nil
 	}
+	observe := g.cfg.CheckpointTiming
+	var started time.Time
+	if observe != nil {
+		started = time.Now()
+	}
 	data, err := g.cfg.Snapshot(index)
+	if observe != nil {
+		observe(CheckpointCapture, time.Since(started), err == nil)
+	}
 	if err != nil {
 		return fmt.Errorf("create application checkpoint at Raft index %d: %w", index, err)
+	}
+	if observe != nil {
+		started = time.Now()
+		defer func() { observe(CheckpointPersist, time.Since(started), err == nil) }()
 	}
 	snapshot, err := g.storage.CreateSnapshot(index, g.storage.conf, data)
 	if err != nil {

@@ -203,7 +203,7 @@ func (n *Node) deliverBatch(p *peer, batch *cluster.SendMessagesRequest) {
 	start := time.Now()
 	_, err := p.raft.SendMessages(ctx, connect.NewRequest(batch))
 	elapsed := time.Since(start)
-	n.raftTransport.observeSend(batchGroup(batch.Messages), rpcOutcome(nil, err), elapsed)
+	n.raftTransport.observeSend(batch.Messages, rpcOutcome(nil, err), elapsed)
 	if err != nil {
 		for _, entry := range batch.Messages {
 			if local := n.Group(entry.ShardId); local != nil && local.replicaID == entry.SourceReplicaId {
@@ -239,10 +239,22 @@ func (n *Node) SendMessages(ctx context.Context, req *connect.Request[cluster.Se
 		}
 		recipients[i] = local
 	}
-	for i, message := range messages {
-		if err := recipients[i].group.StepVerified(ctx, message, recipients[i].joining); err != nil {
-			return nil, peerStepError(err)
+	for start := 0; start < len(messages); {
+		local := recipients[start]
+		end := start + 1
+		for end < len(messages) && recipients[end] == local {
+			end++
 		}
+		began := time.Now()
+		err := local.group.StepVerifiedBatch(ctx, messages[start:end], local.joining)
+		if err != nil {
+			err = peerStepError(err)
+		}
+		n.raftTransport.observeAdmission(raftRole(req.Msg.Messages[start].ShardId), rpcOutcome(nil, err), time.Since(began))
+		if err != nil {
+			return nil, err
+		}
+		start = end
 	}
 	return connect.NewResponse(new(cluster.SendMessagesResponse)), nil
 }

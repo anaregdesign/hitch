@@ -73,20 +73,21 @@ type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
-	cfg           config.Config
-	clock         *catalog.Clock
-	credentials   *identity.Credentials
-	txnRecovery   recoveryState
-	ctx           context.Context
-	cancel        context.CancelFunc
-	worker        sync.WaitGroup
-	snapSlots     chan struct{}
-	operations    *Operations
-	raftMetrics   raftProposalMetrics
-	raftTransport raftTransportMetrics
-	tarpMetrics   telemetry.Tarp
-	restoring     *backup.Verified
-	backupReady   bool
+	cfg            config.Config
+	clock          *catalog.Clock
+	credentials    *identity.Credentials
+	txnRecovery    recoveryState
+	ctx            context.Context
+	cancel         context.CancelFunc
+	worker         sync.WaitGroup
+	snapSlots      chan struct{}
+	operations     *Operations
+	raftMetrics    raftProposalMetrics
+	raftCheckpoint raftCheckpointMetrics
+	raftTransport  raftTransportMetrics
+	tarpMetrics    telemetry.Tarp
+	restoring      *backup.Verified
+	backupReady    bool
 
 	mu     sync.RWMutex
 	groups map[uint64]*shard
@@ -318,8 +319,9 @@ func (n *Node) bootstrap() error {
 		ID: n.cfg.StoreID, Peers: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
 		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogID, messages) },
 		Apply: n.clock.Apply, Snapshot: n.clock.Snapshot, Restore: n.clock.Restore, RecoverApplied: n.clock.Applied,
-		ProposalTiming: n.raftMetrics.observer(raftCatalog),
-		JournalMetrics: n.tarpMetrics.Database("catalog", "journal"),
+		ProposalTiming:   n.raftMetrics.observer(raftCatalog),
+		CheckpointTiming: n.raftCheckpoint.observer(raftCatalog),
+		JournalMetrics:   n.tarpMetrics.Database("catalog", "journal"),
 	})
 	if err != nil {
 		return fmt.Errorf("open catalog Raft: %w", err)
@@ -618,9 +620,10 @@ func (n *Node) openReplica(record *replicaAssignment) (_ *shard, err error) {
 		ID: record.ReplicaID, Peers: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
 		Apply: data.Apply, Snapshot: data.Snapshot, Restore: data.Restore,
-		RecoverApplied: func() (uint64, error) { return data.Applied(), nil },
-		ProposalTiming: n.raftMetrics.observer(raftData),
-		JournalMetrics: n.tarpMetrics.Database("data", "journal"),
+		RecoverApplied:   func() (uint64, error) { return data.Applied(), nil },
+		ProposalTiming:   n.raftMetrics.observer(raftData),
+		CheckpointTiming: n.raftCheckpoint.observer(raftData),
+		JournalMetrics:   n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open Raft group %d: %w", id, err)

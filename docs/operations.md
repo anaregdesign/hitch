@@ -81,12 +81,12 @@ be correlated with a change in its series.
 | Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for execution on the catalog Store, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
-| Store read timestamp, fence and snapshot processing | `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
-| Locally submitted Raft proposals | `hitch_store_raft_proposal_duration_seconds` |
-| Outbound Raft peer transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds` |
+| Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_point_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
+| Locally submitted Raft proposals and checkpoints | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds` |
+| Raft peer transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
-| Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
+| Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
 
 Track condition failures (`condition_failed`) as definite rejections. A transaction
@@ -104,7 +104,11 @@ one secondary prewrite observation per participant group. These histograms
 include overlapping elapsed time. Cache lookups count only requests that can
 use a cached route.
 
-The Store read timestamp histogram covers the complete allocation, including
+For Get and BatchGet, the read barrier histogram covers the quorum check and
+snapshot eligibility. The `applied_intents` fallback reason counts reads that
+chose the existing fence before issuing a barrier. The `snapshot_intents`
+reason counts reads whose exact snapshot failed the intent check after the
+barrier. The timestamp histogram covers the complete allocation, including
 any forwarding and retries, by read operation. The next phase includes the
 Raft fence and snapshot capture. The snapshot phase includes MVCC processing
 and any primary resolution needed by a visible intent. Raft proposal phases
@@ -112,13 +116,25 @@ cover queueing until admission, waiting until the committed entry is durably
 recorded, and applying it to the state machine and recording applied progress.
 The histogram records completed local proposals. Compare the commit phase
 with outbound peer queue residence by message, capacity rejections, and
-the elapsed `SendMessages` RPC by batch. The RPC includes peer processing.
+the elapsed `SendMessages` RPC by batch. The RPC includes peer processing,
+and receiver admission records each contiguous group of messages accepted
+for processing. The attempted-message counter includes successful and failed batches.
 These peer metrics cover regular Raft messages and exclude snapshot transfer.
-Tarp commit timings are
-reported by `group`, `database`, `phase`, `path`, and `outcome`. They include
-replica work on leaders and followers. Some Tarp phases overlap, including
+Checkpoint timings cover application snapshot capture and persistence.
+Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
+`outcome`. They include replica work on leaders and followers. Some Tarp phases overlap, including
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
+
+Recovery duration includes queue time and uses the source of the admitted
+work. A `decision` sample starts when the Store observes a local durable
+terminal reply. A `scan` sample starts when the Store discovers work through
+the periodic scan, including work rediscovered after failover or restart.
+Compare these durations with the intent gauge to measure the overall drain.
+Primary status metrics count Store lookups on the immutable `terminal` path
+and on the `fenced` path. Recovery route metrics count validated successes
+using local placement hints, failed hint attempts and authoritative catalog
+fallbacks. Each successful hint avoids a catalog route lookup.
 
 Each Store checks for physical key-order work every 30 seconds and visits one
 eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk

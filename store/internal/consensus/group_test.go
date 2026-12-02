@@ -304,6 +304,116 @@ func TestAuthenticatedPeerCannotStepAfterRemoval(t *testing.T) {
 	}
 }
 
+func TestVerifiedBatchRechecksAppliedMembershipBetweenSteps(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	group, err := Open(Config{
+		ID: 1, Peers: []uint64{1, 2}, Dir: filepath.Join(root, "raft"), Tick: time.Hour,
+		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.CheckPeer(ctx, 2, raftpb.MsgApp, false); err != nil {
+		t.Fatal(err)
+	}
+	status, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	term := status.GetTerm() + 1
+	applied := group.Applied()
+	remove, err := proto.Marshal(&raftpb.ConfChangeV2{Changes: []*raftpb.ConfChangeSingle{
+		{Type: raftpb.ConfChangeRemoveNode.Enum(), NodeId: proto.Uint64(2)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []*raftpb.Message{
+		{Type: raftpb.MsgApp.Enum(), From: proto.Uint64(2), To: proto.Uint64(1), Term: proto.Uint64(term),
+			Index: proto.Uint64(applied), LogTerm: proto.Uint64(status.GetTerm()), Commit: proto.Uint64(applied + 1),
+			Entries: []*raftpb.Entry{{Type: raftpb.EntryConfChangeV2.Enum(), Term: proto.Uint64(term), Index: proto.Uint64(applied + 1), Data: remove}}},
+		{Type: raftpb.MsgVote.Enum(), From: proto.Uint64(2), To: proto.Uint64(1), Term: proto.Uint64(term + 1)},
+	}
+	if err := group.StepVerifiedBatch(ctx, batch, false); !errors.Is(err, ErrPeerNotMember) {
+		t.Fatalf("second message from removed voter returned %v", err)
+	}
+	status, err = group.Status(ctx)
+	if err != nil || status.GetTerm() != term || group.Applied() != applied+1 {
+		t.Fatalf("durable removal or rejected voter's term changed: %v, index %d, err %v", status, group.Applied(), err)
+	}
+}
+
+func TestCheckpointTimingObservesOnlyAttemptedPhases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
+	type sample struct {
+		phase CheckpointPhase
+		ok    bool
+	}
+	samples := make(chan sample, 5)
+	var failCapture atomic.Bool
+	captureError := errors.New("snapshot capture failed")
+	group, err := Open(Config{
+		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"), SnapshotEvery: 1000,
+		Apply: app.apply, Restore: app.restore, RecoverApplied: app.applied,
+		Snapshot: func(index uint64) ([]byte, error) {
+			if failCapture.Load() {
+				return nil, captureError
+			}
+			return app.snapshot(index)
+		},
+		CheckpointTiming: func(phase CheckpointPhase, _ time.Duration, ok bool) {
+			samples <- sample{phase, ok}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "leader for checkpoint", group.IsLeader)
+	if _, err := group.Propose(ctx, []byte("initial checkpoint value")); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.ForceSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := group.ForceSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := group.Propose(ctx, []byte("next checkpoint value")); err != nil {
+		t.Fatal(err)
+	}
+	failCapture.Store(true)
+	if err := group.ForceSnapshot(ctx); !errors.Is(err, captureError) {
+		t.Fatalf("failed checkpoint error = %v", err)
+	}
+	var seen []sample
+	for len(samples) != 0 {
+		seen = append(seen, <-samples)
+	}
+	want := []sample{{CheckpointCapture, true}, {CheckpointPersist, true}, {CheckpointCapture, false}}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("checkpoint observations = %v, want %v", seen, want)
+	}
+}
+
 func TestPristineLearnerStartsFromSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

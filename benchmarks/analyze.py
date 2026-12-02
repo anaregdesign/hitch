@@ -19,6 +19,7 @@ EXPECTED_TARGETS = {
     *(('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)),
     *(('hitch-store', f'store-{i}:8443') for i in (1, 2, 3)),
 }
+STORE_TARGETS = sorted(target for target in EXPECTED_TARGETS if target[0] == 'hitch-store')
 WINDOW_MARKER = 'HITCH_WORKLOAD_WINDOW '
 COUNTER_SUFFIXES = ('_total', '_bucket', '_count', '_sum')
 
@@ -208,12 +209,47 @@ def check_commit_paths(window, deltas):
             outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
     for mode in ('1pc', '2pc'):
         successful = window['operations'].get(f'reservation_{mode}', {}).get('successful', 0)
+        if mode == '1pc':
+            successful += window['operations'].get('put_1pc', {}).get('successful', 0)
         observed = paths.get(mode, {}).get('ok', 0)
         if successful != observed:
             raise ValueError(f'{mode} SDK/Gateway successful count differs: {window["profile"]}')
     if window['profile'] in ('reservation-1pc', 'reservation-2pc') and len(paths) != 1:
         raise ValueError(f'reservation control used unexpected commit paths: {window["profile"]}')
     return paths
+
+
+def offers_writes(window):
+    return any(offer['operation'].endswith(('_1pc', '_2pc')) for offer in window['mix_percent'])
+
+
+def summarize_intent_drain(end, cutoff, intents, health, scrape_durations):
+    # A scrape can see a follower before its local cleanup applies. Confirm
+    # zero on all replicas with two successive observations per instance.
+    confirmed, observed_until = [], []
+    for target in STORE_TARGETS:
+        stamps, values = intents[target]
+        _, health_stamps, health_values = health[target]
+        up = dict(zip(health_stamps, health_values))
+        durations = scrape_durations[target]
+        samples = [(stamp, value) for stamp, value in zip(stamps, values)
+                   if stamp > end + 0.05 and up.get(stamp) == 1
+                   and stamp + durations[stamp] < cutoff - 0.05]
+        settled, previous = None, None
+        for stamp, value in samples:
+            if value != 0 or (previous is not None and stamp - previous > 1.75):
+                settled, previous = None, None
+            if value == 0:
+                if previous is not None and settled is None:
+                    settled = previous
+                previous = stamp
+        confirmed.append(settled)
+        observed_until.append(samples[-1][0] if samples else end)
+    return {
+        'confirmed_zero_seconds': (round(max(confirmed) - end, 3)
+                                   if all(stamp is not None for stamp in confirmed) else None),
+        'observed_after_workload_seconds': round(min(observed_until) - end, 3),
+    }
 
 
 def collect(base, results):
@@ -231,7 +267,7 @@ def collect(base, results):
     summarize(results, windows, data, rtt, offset)
 
 
-def summarize(results, windows, data, rtt, offset):
+def summarize(results, windows, data, rtt, offset, allow_partial=False):
     if rtt >= 0.05:
         raise ValueError(f'Prometheus clock alignment query took {rtt:.3f} seconds')
     indexed = [index(series) for series in data['result'] if series['values']]
@@ -241,10 +277,31 @@ def summarize(results, windows, data, rtt, offset):
                  if labels['__name__'] == 'scrape_duration_seconds'}
     if not EXPECTED_TARGETS <= health.keys() & durations.keys():
         raise ValueError('Prometheus did not record scrape health and duration for all five targets')
-    measured = [summarize_window(window, windows[i + 1] if i + 1 < len(windows) else None,
-                                 offset, indexed, health, durations) for i, window in enumerate(windows)]
-    write_json(results / 'windows.json', measured)
-    print(f'Verified {len(measured)} workload windows with five live Prometheus targets.')
+    measured, invalid = {}, []
+    for i, window in enumerate(windows):
+        following = windows[i + 1] if i + 1 < len(windows) else None
+        try:
+            measured[i] = summarize_window(window, following, offset, indexed, health, durations)
+        except ValueError as error:
+            invalid.append({'window': i + 1, 'profile': window['profile'],
+                            'repetition': window['repetition'], 'error': str(error)})
+    intents = {target_of(labels): (stamps, values) for labels, stamps, values in indexed
+               if labels['__name__'] == 'hitch_store_unresolved_intents'}
+    if not all(target in intents for target in STORE_TARGETS):
+        raise ValueError('Prometheus did not record the unresolved intent gauge on every Store')
+    next_write = math.inf
+    for i, window in reversed(list(enumerate(windows))):
+        if offers_writes(window):
+            if i in measured and any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
+                end = window['ended_unix_ms'] / 1000 + offset
+                measured[i]['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations)
+            next_write = window['started_unix_ms'] / 1000 + offset
+    write_json(results / 'windows.json', list(measured.values()))
+    write_json(results / 'invalid-windows.json', invalid)
+    print(f'Verified {len(measured)} of {len(windows)} workload windows with five live Prometheus targets.')
+    if invalid and (not allow_partial or not measured):
+        profiles = ', '.join(f'{window["profile"]}#{window["repetition"]}' for window in invalid)
+        raise ValueError(f'Invalid Prometheus windows: {profiles}. See invalid-windows.json.')
 
 
 def main():
@@ -254,6 +311,8 @@ def main():
         command = commands.add_parser(action)
         if action != 'summarize':
             command.add_argument('prometheus')
+        else:
+            command.add_argument('--allow-partial', action='store_true')
         command.add_argument('results', type=Path)
     args = parser.parse_args()
     if args.action == 'ready':
@@ -264,7 +323,7 @@ def main():
         with gzip.open(args.results / 'prometheus-samples.json.gz', 'rt') as file:
             captured = json.load(file)
         summarize(args.results, read_windows(args.results / 'workloads.log'), captured['data'],
-                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'])
+                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'], args.allow_partial)
 
 
 if __name__ == '__main__':
