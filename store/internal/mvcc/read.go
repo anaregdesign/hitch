@@ -18,6 +18,10 @@ import (
 
 const maxReadPins = 1024
 
+// ErrReadIntentOverlap selects a timestamped fence for a current read whose
+// pinned snapshot contains an intent on a requested key or within its range.
+var ErrReadIntentOverlap = errors.New("an intent overlaps the current read")
+
 type PendingIntentError struct {
 	Transaction *cluster.TxnRef
 	Key         []byte
@@ -74,11 +78,13 @@ func readPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStat
 // ReadPin owns an immutable local snapshot captured after a quorum barrier or
 // when the corresponding read fence applies. Close releases the pin.
 type ReadPin struct {
-	m         *Machine
-	timestamp uint64
-	hash      [32]byte
-	snapshot  *tarp.Snapshot
-	err       error
+	m            *Machine
+	timestamp    uint64
+	hash         [32]byte
+	snapshot     *tarp.Snapshot
+	err          error
+	current      bool
+	shardIntents bool
 }
 
 func (m *Machine) PinRead(timestamp uint64) (*ReadPin, error) {
@@ -101,10 +107,51 @@ func (m *Machine) PinRead(timestamp uint64) (*ReadPin, error) {
 	return pin, nil
 }
 
-// PinCurrentRead is called after the routed Raft group's read barrier.
-// Ownership, intent eligibility, and snapshot capture share the apply lock.
-// A nil pin with no error requests the timestamped path for primary resolution.
-func (m *Machine) PinCurrentRead(request proto.Message) (*ReadPin, error) {
+// RequestsReadView reports if a routed public read carries a read-view token.
+func RequestsReadView(request proto.Message) bool {
+	switch request := request.(type) {
+	case *cluster.GetRequest:
+		return len(request.GetRequest().GetReadView()) != 0
+	case *cluster.BatchGetRequest:
+		return len(request.GetRequest().GetReadView()) != 0
+	case *cluster.ScanRequest:
+		return len(request.GetReadView()) != 0
+	default:
+		return false
+	}
+}
+
+// PinCurrentRead is called after the routed Raft group's read barrier. It
+// captures target and ownership under the apply lock. If the captured shard
+// has intents, the exact unguarded read scope is checked on the immutable
+// snapshot after releasing the lock. A guarded read with shard-wide intents
+// returns a nil pin for the timestamped path.
+func (m *Machine) PinCurrentRead(ctx context.Context, request proto.Message) (*ReadPin, error) {
+	pin, err := m.captureCurrentRead(request)
+	if pin == nil || err != nil || !pin.shardIntents {
+		return pin, err
+	}
+	snapshot, err := pin.readSnapshot(request)
+	if err != nil {
+		pin.Close()
+		return nil, err
+	}
+	overlaps, err := readIntentOverlap(ctx, snapshot, request)
+	if overlaps {
+		err = ErrReadIntentOverlap
+	}
+	if err != nil {
+		pin.Close()
+		return nil, err
+	}
+	return pin, nil
+}
+
+// HasUnrelatedIntents reports whether a certified current read was scoped
+// against an intent-bearing shard snapshot.
+func (pin *ReadPin) HasUnrelatedIntents() bool { return pin.shardIntents }
+
+func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.db == nil {
@@ -124,7 +171,8 @@ func (m *Machine) PinCurrentRead(request proto.Message) (*ReadPin, error) {
 	if err != nil {
 		return nil, err
 	}
-	if m.state.intents != 0 {
+	shardIntents := m.state.intents != 0
+	if shardIntents && RequestsReadView(request) {
 		return nil, nil
 	}
 	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
@@ -140,12 +188,46 @@ func (m *Machine) PinCurrentRead(request proto.Message) (*ReadPin, error) {
 	if err != nil {
 		return nil, err
 	}
-	pin := &ReadPin{m: m, timestamp: math.MaxUint64, hash: sha256.Sum256(command), snapshot: snapshot}
+	pin := &ReadPin{
+		m: m, timestamp: math.MaxUint64, hash: sha256.Sum256(command), snapshot: snapshot,
+		current: true, shardIntents: shardIntents,
+	}
 	if m.currentPins == nil {
 		m.currentPins = make(map[*ReadPin]struct{})
 	}
 	m.currentPins[pin] = struct{}{}
 	return pin, nil
+}
+
+func readIntentOverlap(ctx context.Context, snapshot *tarp.Snapshot, request proto.Message) (bool, error) {
+	point := func(keyspace uint32, key []byte) (bool, error) {
+		_, err := snapshot.GetContext(ctx, addressKey(lockFamily, keyspace, key))
+		if errors.Is(err, tarp.ErrNotFound) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	switch request := request.(type) {
+	case *cluster.GetRequest:
+		input := request.GetRequest()
+		return point(input.GetKeyspaceId(), input.GetKey())
+	case *cluster.BatchGetRequest:
+		input := request.GetRequest()
+		for _, key := range input.GetKeys() {
+			present, err := point(input.GetKeyspaceId(), key)
+			if present || err != nil {
+				return present, err
+			}
+		}
+	case *cluster.ScanRequest:
+		lower, upper := scanKeyRange(lockFamily, request)
+		for _, err := range snapshot.KeysRange(ctx, lower, upper) {
+			return err == nil, err
+		}
+	default:
+		return false, ErrInvalid
+	}
+	return false, nil
 }
 
 func (m *Machine) captureRead(timestamp uint64, raw []byte) {
@@ -340,17 +422,7 @@ func (pin *ReadPin) Scan(ctx context.Context, request *cluster.ScanRequest) (*cl
 	if err != nil {
 		return nil, err
 	}
-	bounds := request.GetPhysicalRange()
-	lower := append([]byte{indexFamily}, bounds.Start...)
-	var upper []byte
-	if bounds.End == nil {
-		upper = prefixEnd(append([]byte{indexFamily}, Address(request.KeyspaceId, nil)...))
-	} else {
-		upper = append([]byte{indexFamily}, bounds.End...)
-	}
-	if request.PhysicalAfterKey != nil {
-		lower = append(append([]byte{indexFamily}, request.PhysicalAfterKey...), 0)
-	}
+	lower, upper := scanKeyRange(indexFamily, request)
 	limit := request.GetLimit()
 	if limit == 0 {
 		limit = 64
@@ -379,6 +451,20 @@ func (pin *ReadPin) Scan(ctx context.Context, request *cluster.ScanRequest) (*cl
 		response.Records = append(response.Records, record)
 	}
 	return response, nil
+}
+
+func scanKeyRange(family byte, request *cluster.ScanRequest) (lower, upper []byte) {
+	bounds := request.GetPhysicalRange()
+	lower = append([]byte{family}, bounds.Start...)
+	if request.PhysicalAfterKey != nil {
+		lower = append(append([]byte{family}, request.PhysicalAfterKey...), 0)
+	}
+	if bounds.End == nil {
+		upper = prefixEnd(addressKey(family, request.KeyspaceId, nil))
+	} else {
+		upper = append([]byte{family}, bounds.End...)
+	}
+	return lower, upper
 }
 
 func (pin *ReadPin) PrimaryStatus(ctx context.Context, request *cluster.GetPrimaryStatusRequest) (*cluster.GetPrimaryStatusResponse, error) {
@@ -448,9 +534,13 @@ func visibleVersion(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint3
 }
 
 func (pin *ReadPin) readRecord(ctx context.Context, snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace uint32, key []byte) (*kv.Record, error) {
-	intent, err := loadIntent(ctx, snapshot, keyspace, key)
-	if err != nil {
-		return nil, err
+	var intent *intentRecord
+	if !pin.current {
+		var err error
+		intent, err = loadIntent(ctx, snapshot, keyspace, key)
+		if err != nil {
+			return nil, err
+		}
 	}
 	record, err := visibleVersion(ctx, snapshot, keyspace, key, pin.timestamp)
 	if err != nil {
