@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -20,8 +21,9 @@ import (
 
 type catalogFixture struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
-	lookup   func(context.Context, []byte) (*cluster.ShardRoute, error)
-	allocate func() *cluster.AllocateTimestampResponse
+	lookup       func(context.Context, []byte) (*cluster.ShardRoute, error)
+	allocate     func() *cluster.AllocateTimestampResponse
+	allocatePair func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error)
 }
 
 func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
@@ -34,6 +36,14 @@ func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[c
 
 func (f *catalogFixture) AllocateTimestamp(context.Context, *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
 	return connect.NewResponse(f.allocate()), nil
+}
+
+func (f *catalogFixture) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (*connect.Response[cluster.AllocateOnePhaseTimestampsResponse], error) {
+	value, err := f.allocatePair(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(value), nil
 }
 
 func serveCatalog(t *testing.T, fixture *catalogFixture) *httptest.Server {
@@ -147,6 +157,33 @@ func TestCatalogDeadlinePreservesOpportunityToTryAlternateSeed(t *testing.T) {
 	cancelClosed()
 	if _, err := router.Lookup(closed, position('m')); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled request read cached route: %v", err)
+	}
+}
+
+func TestOnePhaseTimestampsSkipTimedOutAndInvalidSeedReplies(t *testing.T) {
+	incarnation := []byte("current")
+	first := serveCatalog(t, &catalogFixture{allocatePair: func(ctx context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}})
+	second := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		return &cluster.AllocateOnePhaseTimestampsResponse{
+			StartTimestamp: math.MaxUint64 - 1, CommitTimestamp: math.MaxUint64, ClusterIncarnation: incarnation,
+		}, nil
+	}})
+	third := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		return &cluster.AllocateOnePhaseTimestampsResponse{StartTimestamp: 27, CommitTimestamp: 28, ClusterIncarnation: incarnation}, nil
+	}})
+	router := newFixtureRouter(t, first, second, third)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	firstTS, lastTS, err := router.AllocateOnePhaseTimestamps(ctx, incarnation)
+	if err != nil || firstTS != 27 || lastTS != 28 || router.preferredSeed.Load() != 2 {
+		t.Fatalf("allocation did not wait for the first valid pair: (%d,%d), %v", firstTS, lastTS, err)
+	}
+	firstTS, lastTS, err = router.AllocateOnePhaseTimestamps(ctx, []byte("old"))
+	if !errors.Is(err, ErrIncarnation) || firstTS != 0 || lastTS != 0 {
+		t.Fatalf("allocation accepted a different incarnation: (%d,%d), %v", firstTS, lastTS, err)
 	}
 }
 

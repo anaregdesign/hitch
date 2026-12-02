@@ -75,6 +75,7 @@ func workloadProfiles() []workloadProfile {
 		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "write-heavy-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 30}, {workloadBatch, 10}, {workloadReserve, 25}, {workloadReserve2PC, 35}}},
+		{name: "mixed-index-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 25}, {workloadBatch, 15}, {workloadList, 20}, {workloadReserve, 20}, {workloadReserve2PC, 20}}},
 	}
 }
 

@@ -88,6 +88,25 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Errorf("missing real Tarp phase metric %q", want)
 		}
 	}
+	t.Run("one-phase pair uses one proposal and requires Gateway admission", func(t *testing.T) {
+		request := &cluster.AllocateOnePhaseTimestampsRequest{}
+		before := group.Applied()
+		for _, role := range []identity.Role{identity.StoreRole, identity.OperatorRole, identity.ClientRole} {
+			auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: role})
+			if _, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodePermissionDenied {
+				t.Fatalf("role %s was allowed to reserve a 1PC pair: %v", role, err)
+			}
+		}
+		auth := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+		pair, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request))
+		if err != nil || pair.Msg.StartTimestamp != 2 || pair.Msg.CommitTimestamp != 3 || group.Applied() != before+1 {
+			t.Fatalf("pair resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", pair, err, group.Applied(), before)
+		}
+		backup := &Node{cfg: config.Config{BackupCutID: "test cut"}}
+		if !backup.blocksBackupRPC(identity.GatewayRole, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure) {
+			t.Fatal("a quiesced backup cut admitted a Gateway timestamp reservation")
+		}
+	})
 	t.Run("store reads distinguish timestamp, fence and snapshot", func(t *testing.T) {
 		target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: instance.cfg.Incarnation}
 		data, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, instance.tarpMetrics.Database("data", "state"))

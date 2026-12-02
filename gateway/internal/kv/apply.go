@@ -58,12 +58,8 @@ func (h *Handler) Apply(ctx context.Context, req *connect.Request[pb.ApplyReques
 		}
 		mode = "1pc"
 		inc := route.Target.ClusterIncarnation
-		start, err := h.routes.AllocateTimestamp(ctx, inc)
+		start, commit, err := h.routes.AllocateOnePhaseTimestamps(ctx, inc)
 		if err != nil {
-			continue
-		}
-		commit, err := h.routes.AllocateTimestamp(ctx, inc)
-		if err != nil || commit <= start {
 			continue
 		}
 		ref := &cluster.TxnRef{

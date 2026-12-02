@@ -31,6 +31,7 @@ type routes interface {
 	Lookup(context.Context, []byte) (*cluster.ShardRoute, error)
 	Refresh(context.Context, []byte) (*cluster.ShardRoute, error)
 	AllocateTimestamp(context.Context, []byte) (uint64, error)
+	AllocateOnePhaseTimestamps(context.Context, []byte) (start, commit uint64, err error)
 	KV(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error)
 	Transactions(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error)
 	ObserveLeader(*cluster.ShardRoute, uint64)

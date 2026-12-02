@@ -98,7 +98,7 @@ func (o *Operations) startRequest(operation string) (time.Time, func()) {
 		// Routine heartbeats and topology polling should leave an idle
 		// Store eligible for occasional checkpointing.
 		return start, func() {}
-	case "allocate_timestamp":
+	case "allocate_timestamp", "allocate_one_phase_timestamps":
 		// The allocation itself tracks foreground work, including calls
 		// from a co-located shard that bypass this interceptor.
 		return start, func() {}
@@ -135,6 +135,8 @@ func metricOperation(procedure string) string {
 		return "lookup_shard"
 	case "AllocateTimestamp":
 		return "allocate_timestamp"
+	case "AllocateOnePhaseTimestamps":
+		return "allocate_one_phase_timestamps"
 	case "Prewrite":
 		return "prewrite"
 	case "FinishPrimary":

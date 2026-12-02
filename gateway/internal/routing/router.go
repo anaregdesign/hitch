@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -247,16 +248,45 @@ func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []by
 		if err != nil {
 			return err
 		}
-		if reply.Msg.GetTimestamp() == 0 || !validIncarnation(reply.Msg.GetClusterIncarnation()) {
+		if reply.Msg.GetTimestamp() == 0 {
 			return ErrInvalidRoute
 		}
-		if len(expectedIncarnation) != 0 && !bytes.Equal(expectedIncarnation, reply.Msg.ClusterIncarnation) {
-			return ErrIncarnation
+		if err := validateClockIncarnation(expectedIncarnation, reply.Msg.GetClusterIncarnation()); err != nil {
+			return err
 		}
 		value = reply.Msg.Timestamp
 		return nil
 	})
 	return value, err
+}
+
+func (r *Router) AllocateOnePhaseTimestamps(ctx context.Context, expectedIncarnation []byte) (start, commit uint64, err error) {
+	err = r.callCatalog(ctx, "allocate_one_phase_timestamps", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
+		reply, err := client.AllocateOnePhaseTimestamps(attempt, connect.NewRequest(&cluster.AllocateOnePhaseTimestampsRequest{}))
+		if err != nil {
+			return err
+		}
+		first, last := reply.Msg.GetStartTimestamp(), reply.Msg.GetCommitTimestamp()
+		if first == 0 || last <= first || last-first != 1 || last == math.MaxUint64 {
+			return ErrInvalidRoute
+		}
+		if err := validateClockIncarnation(expectedIncarnation, reply.Msg.GetClusterIncarnation()); err != nil {
+			return err
+		}
+		start, commit = first, last
+		return nil
+	})
+	return start, commit, err
+}
+
+func validateClockIncarnation(expected, received []byte) error {
+	if !validIncarnation(received) {
+		return ErrInvalidRoute
+	}
+	if len(expected) != 0 && !bytes.Equal(expected, received) {
+		return ErrIncarnation
+	}
+	return nil
 }
 
 func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) (err error) {

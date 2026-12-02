@@ -151,21 +151,23 @@ func (r restoredRouter) Refresh(context.Context, []byte) (*cluster.ShardRoute, e
 	return r.restored, nil
 }
 
-func (r *restoredRouter) AllocateTimestamp(_ context.Context, expected []byte) (uint64, error) {
+func (r *restoredRouter) AllocateOnePhaseTimestamps(_ context.Context, expected []byte) (uint64, uint64, error) {
 	if !bytes.Equal(expected, r.restored.Target.ClusterIncarnation) {
-		return 0, status(connect.CodeFailedPrecondition, "old incarnation")
+		return 0, 0, status(connect.CodeFailedPrecondition, "old incarnation")
 	}
-	r.clock++
-	return r.clock, nil
+	r.clock += 2
+	return r.clock - 1, r.clock, nil
 }
 
 type applyStore struct {
 	clusterv1connect.UnimplementedStoreKVServiceHandler
-	apply func(*cluster.ApplyRequest)
+	apply func(*cluster.ApplyRequest) error
 }
 
 func (s applyStore) Apply(_ context.Context, request *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
-	s.apply(request.Msg)
+	if err := s.apply(request.Msg); err != nil {
+		return nil, err
+	}
 	return connect.NewResponse(&cluster.ApplyResponse{
 		Result: &cluster.ApplyResponse_Response{Response: &pb.ApplyResponse{
 			Result: &pb.ApplyResponse_Applied{Applied: &pb.Applied{}},
@@ -179,11 +181,12 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 	fresh.Target.ClusterIncarnation = []byte("restored")
 	dispatches := 0
 	h := &Handler{routes: &restoredRouter{
-		restored: fresh, testRouter: testRouter{placement: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) {
+		restored: fresh, testRouter: testRouter{placement: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 			dispatches++
 			if !bytes.Equal(req.Transaction.ClusterIncarnation, fresh.Target.ClusterIncarnation) {
 				t.Fatal("Apply dispatched with a stale transaction incarnation")
 			}
+			return nil
 		}}},
 	}}
 	reply, err := h.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
@@ -191,5 +194,75 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 	}))
 	if err != nil || reply.Msg.GetApplied() == nil || dispatches != 1 {
 		t.Fatalf("first Apply after restore = %v, %v, dispatches %d", reply, err, dispatches)
+	}
+}
+
+type onePhaseFixtureRouter struct {
+	testRouter
+	reserve func() (uint64, uint64, error)
+	status  func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
+}
+
+func (r onePhaseFixtureRouter) AllocateOnePhaseTimestamps(context.Context, []byte) (uint64, uint64, error) {
+	return r.reserve()
+}
+
+func (r onePhaseFixtureRouter) Transactions(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
+	return transactionStore{status: r.status}, nil
+}
+
+func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
+	for _, afterDispatch := range []bool{false, true} {
+		name := "lost allocation response"
+		if afterDispatch {
+			name = "lost mutation response"
+		}
+		t.Run(name, func(t *testing.T) {
+			var reservations, dispatches, lookups int
+			var dispatched *cluster.TxnRef
+			r := onePhaseFixtureRouter{
+				testRouter: testRouter{placement: []*cluster.ShardRoute{makeRoute(2, nil, nil)}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
+					dispatches++
+					dispatched = proto.CloneOf(req.Transaction)
+					if req.ProposedCommitTs != req.Transaction.StartTs+1 {
+						t.Fatalf("dispatch did not preserve the adjacent allocation: %v", req)
+					}
+					if afterDispatch {
+						return context.DeadlineExceeded
+					}
+					return nil
+				}}},
+				reserve: func() (uint64, uint64, error) {
+					reservations++
+					if reservations == 1 && !afterDispatch {
+						return 0, 0, context.DeadlineExceeded
+					}
+					start := 2*uint64(reservations) - 1
+					return start, start + 1, nil
+				},
+				status: func(req *cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+					lookups++
+					if !proto.Equal(req.Transaction, dispatched) {
+						t.Fatalf("reconciliation used a different transaction: %v, want %v", req.Transaction, dispatched)
+					}
+					decision := committed(dispatched.StartTs + 1)
+					decision.OnePhaseResult = &pb.ApplyResponse{Result: &pb.ApplyResponse_Applied{Applied: new(pb.Applied)}}
+					return decision, nil
+				},
+			}
+			h := &Handler{routes: r, coordinator: "gateway"}
+			response, err := h.Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+				KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
+			}))
+			if err != nil || response.Msg.GetApplied() == nil || dispatches != 1 {
+				t.Fatalf("Apply returned %v, %v after %d dispatches", response, err, dispatches)
+			}
+			if afterDispatch && (reservations != 1 || lookups != 1 || dispatched.StartTs != 1) {
+				t.Fatalf("lost mutation response changed the dispatched identity: reservations=%d lookups=%d start=%d", reservations, lookups, dispatched.StartTs)
+			}
+			if !afterDispatch && (reservations != 2 || lookups != 0 || dispatched.StartTs != 3) {
+				t.Fatalf("lost allocation response crossed the mutation boundary: reservations=%d lookups=%d start=%d", reservations, lookups, dispatched.StartTs)
+			}
+		})
 	}
 }

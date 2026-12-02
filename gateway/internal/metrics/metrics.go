@@ -106,6 +106,8 @@ func storeOperation(request connect.AnyRequest) string {
 		return "lookup_shard"
 	case clusterv1connect.PlacementServiceAllocateTimestampProcedure:
 		return "allocate_timestamp"
+	case clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure:
+		return "allocate_one_phase_timestamps"
 	case clusterv1connect.StoreKVServiceGetProcedure:
 		return "get"
 	case clusterv1connect.StoreKVServiceBatchGetProcedure:
@@ -139,7 +141,7 @@ func storeOperation(request connect.AnyRequest) string {
 // ObserveCatalog records one logical placement call, including seed retries.
 func (m *Metrics) ObserveCatalog(operation string, duration time.Duration, result string) {
 	switch operation {
-	case "lookup_shard", "allocate_timestamp":
+	case "lookup_shard", "allocate_timestamp", "allocate_one_phase_timestamps":
 		m.record(m.catalog, labels{operation, result}, duration)
 	}
 }
