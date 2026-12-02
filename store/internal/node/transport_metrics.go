@@ -4,9 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 )
 
 func raftRole(group uint64) raftGroupRole {
@@ -17,18 +16,22 @@ func raftRole(group uint64) raftGroupRole {
 }
 
 type raftTransportMetrics struct {
-	mu       sync.Mutex
-	queued   [raftGroupRoles]durationMetric
-	rejected [raftGroupRoles][peerOfferResults]uint64
-	messages [raftGroupRoles]uint64
-	sent     map[rpcMetricKey]durationMetric
-	admitted map[rpcMetricKey]durationMetric
+	standbyBatches atomic.Uint64
+	mu             sync.Mutex
+	queued         [raftGroupRoles]durationMetric
+	rejected       [raftGroupRoles][peerOfferResults]uint64
+	messages       [raftGroupRoles]uint64
+	sent           map[rpcMetricKey]durationMetric
+	admitted       map[rpcMetricKey]durationMetric
 }
 
-func (m *raftTransportMetrics) observeQueue(role raftGroupRole, elapsed time.Duration) {
+func (m *raftTransportMetrics) observeQueue(role raftGroupRole, entries []delivery) {
+	dequeued := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.queued[role].add(elapsed)
+	for _, entry := range entries {
+		m.queued[role].add(dequeued.Sub(entry.queuedAt))
+	}
 }
 
 func (m *raftTransportMetrics) reject(role raftGroupRole, reason peerOfferResult) {
@@ -37,26 +40,14 @@ func (m *raftTransportMetrics) reject(role raftGroupRole, reason peerOfferResult
 	m.rejected[role][reason]++
 }
 
-func (m *raftTransportMetrics) observeSend(batch []*cluster.RaftMessage, outcome string, elapsed time.Duration) {
-	var messages [raftGroupRoles]uint64
-	for _, message := range batch {
-		messages[raftRole(message.ShardId)]++
-	}
-	group := "mixed"
-	if messages[raftCatalog] == 0 {
-		group = raftGroups[raftData]
-	} else if messages[raftData] == 0 {
-		group = raftGroups[raftCatalog]
-	}
+func (m *raftTransportMetrics) observeSend(role raftGroupRole, outcome string, elapsed time.Duration, messages int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.sent == nil {
 		m.sent = make(map[rpcMetricKey]durationMetric)
 	}
-	for role, count := range messages {
-		m.messages[role] += count
-	}
-	key := rpcMetricKey{group, outcome}
+	m.messages[role] += uint64(messages)
+	key := rpcMetricKey{raftGroups[role], outcome}
 	metric := m.sent[key]
 	metric.add(elapsed)
 	m.sent[key] = metric
@@ -106,4 +97,5 @@ func (m *raftTransportMetrics) write(output *bytes.Buffer) {
 	}
 	writeRequestMetrics(output, sent, "", "hitch_store_raft_peer_send_duration_seconds", "group")
 	writeRequestMetrics(output, admitted, "", "hitch_store_raft_peer_admission_duration_seconds", "group")
+	writeScalar(output, "hitch_store_raft_peer_standby_batches_total", "counter", m.standbyBatches.Load())
 }

@@ -94,5 +94,9 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
 sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
 ```
 
-The [benchmark report](../docs/workload-benchmark.md) records the first
-measurements and follow-up Issues.
+The [benchmark report](../docs/workload-benchmark.md) records the initial
+measurements and follow-up Issues. Follow-up reports cover
+[point reads and transaction recovery](../docs/performance-cycle-1.md),
+[1PC timestamp reservation](../docs/performance-cycle-2.md),
+[ordered Scan](../docs/performance-cycle-3.md), and
+[Raft peer dispatch](../docs/performance-cycle-4.md).
