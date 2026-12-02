@@ -214,7 +214,7 @@ def check_commit_paths(window, deltas):
         observed = paths.get(mode, {}).get('ok', 0)
         if successful != observed:
             raise ValueError(f'{mode} SDK/Gateway successful count differs: {window["profile"]}')
-    if window['profile'] in ('reservation-1pc', 'reservation-2pc') and len(paths) != 1:
+    if window['profile'] in ('reservation-1pc', 'reservation-2pc', 'reservation-2pc-primary-group') and len(paths) != 1:
         raise ValueError(f'reservation control used unexpected commit paths: {window["profile"]}')
     return paths
 

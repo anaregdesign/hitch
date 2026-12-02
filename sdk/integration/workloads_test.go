@@ -74,6 +74,7 @@ func workloadProfiles() []workloadProfile {
 		{name: "put-1", workers: 1, mix: []workloadShare{{workloadPut, 100}}},
 		{name: "reservation-1pc", workers: 8, mix: []workloadShare{{workloadReserve, 100}}},
 		{name: "reservation-2pc", workers: 8, mix: []workloadShare{{workloadReserve2PC, 100}}},
+		{name: "reservation-2pc-primary-group", workers: 8, updateReadKeys: true, mix: []workloadShare{{workloadReserve2PC, 100}}},
 		{name: "mixed-uniform", workers: 8, batch: 8, readKind: 'd', mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "write-heavy-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 30}, {workloadBatch, 10}, {workloadReserve, 25}, {workloadReserve2PC, 35}}},
@@ -324,6 +325,10 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 		if len(profile.mix) == 1 {
 			// Disjoint stock keys isolate the protocol difference in the paired control.
 			document = (document/profile.workers)*profile.workers + w.id
+			if profile.updateReadKeys {
+				// Keep the stock, document, and index on the primary side.
+				tenant &^= 1
+			}
 		}
 		sample = w.reserve(ctx, tenant, document, operation == workloadReserve2PC, profile.updateReadKeys)
 	}

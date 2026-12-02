@@ -89,6 +89,140 @@ func absent(key string) *pb.Check {
 	return &pb.Check{Key: []byte(key), Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}
 }
 
+func TestDistributedApplyGroupsPrimaryRange(t *testing.T) {
+	const keyspace = 22
+	boundary := physical(keyspace, []byte("m"))
+	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
+	split := physical(keyspace, []byte("g"))
+	newLeft, child := makeRoute(2, nil, split), makeRoute(4, split, boundary)
+	newLeft.Target.RangeEpoch++
+	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("d"), []byte("g"), []byte("z")}}
+	type prewrite struct {
+		target  *cluster.ShardTarget
+		keys    []string
+		primary bool
+		minimum uint64
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []prewrite
+	}{
+		{
+			name: "one prewrite per range",
+			steps: []prewrite{
+				{left.Target, []string{"a", "d", "g"}, true, 40},
+				{right.Target, []string{"z"}, false, 12},
+			},
+		},
+		{
+			name: "ambiguous reply followed by split",
+			steps: []prewrite{
+				{left.Target, []string{"a", "d", "g"}, true, 0},
+				{newLeft.Target, []string{"a", "d"}, true, 40},
+				{child.Target, []string{"g"}, false, 40},
+				{right.Target, []string{"z"}, false, 12},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{left, right}}}
+			timestamps := []uint64{10, 20, 40}
+			allocations := 0
+			router.allocate = func() uint64 {
+				if allocations >= len(timestamps) {
+					t.Fatal("unexpected timestamp allocation")
+				}
+				timestamp := timestamps[allocations]
+				allocations++
+				return timestamp
+			}
+			calls := 0
+			var ref *cluster.TxnRef
+			router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				if calls >= len(tc.steps) || allocations != 1 {
+					t.Fatalf("unexpected prewrite %d with %d timestamp allocations: %v", calls, allocations, req)
+				}
+				step := tc.steps[calls]
+				calls++
+				if ref == nil {
+					ref = proto.CloneOf(req.Transaction)
+				}
+				var keys []string
+				for _, mutation := range req.WriteSet.Mutations {
+					keys = append(keys, string(mutation.Key))
+				}
+				if !proto.Equal(req.Target, step.target) || !proto.Equal(req.Transaction, ref) ||
+					!slices.Equal(keys, step.keys) || (req.Primary != nil) != step.primary ||
+					(step.primary && !proto.Equal(req.Primary, manifest)) {
+					t.Fatalf("prewrite %d did not preserve routing, coverage, identity or manifest: %v", calls, req)
+				}
+				if step.minimum == 0 {
+					// The original write set and manifest may already be durable.
+					router.placement = []*cluster.ShardRoute{newLeft, child, right}
+					return nil, io.ErrUnexpectedEOF
+				}
+				return prepared(step.minimum), nil
+			}
+			router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				owner := router.placement[0].Target
+				if calls != len(tc.steps) || !proto.Equal(req.Target, owner) ||
+					!proto.Equal(req.Transaction, ref) || req.GetCommit().GetCommitTs() != 40 {
+					t.Fatalf("commit did not follow all acknowledged groups and their minimum: %v", req)
+				}
+				return committed(40), nil
+			}
+			input := &pb.ApplyRequest{KeyspaceId: keyspace}
+			for _, key := range []string{"z", "g", "a", "d"} {
+				input.Mutations = append(input.Mutations, &pb.Mutation{Key: []byte(key), Operation: &pb.Mutation_PutValue{}})
+			}
+			reply, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(input))
+			if err != nil || reply.Msg.GetApplied() == nil || calls != len(tc.steps) || allocations != 3 {
+				t.Fatalf("Apply = %v, %v after %d prewrites and %d allocations", reply, err, calls, allocations)
+			}
+		})
+	}
+}
+
+func TestDistributedApplyRejectsConditionInPrimaryGroup(t *testing.T) {
+	const keyspace = 22
+	boundary := physical(keyspace, []byte("m"))
+	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
+	router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{left, right}}}
+	allocations, prewrites, rollbacks := 0, 0, 0
+	router.allocate = func() uint64 {
+		allocations++
+		return 10
+	}
+	var ref *cluster.TxnRef
+	router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+		prewrites++
+		checks := req.WriteSet.GetChecks()
+		if prewrites != 1 || !proto.Equal(req.Target, left.Target) || req.Primary == nil ||
+			string(req.Transaction.PrimaryKey) != "a" || len(checks) != 2 ||
+			checks[0].RequestIndex != 2 || checks[1].RequestIndex != 1 || string(checks[1].Check.Key) != "d" {
+			t.Fatalf("primary prewrite did not include the failing nonprimary check: %v", req)
+		}
+		ref = proto.CloneOf(req.Transaction)
+		return &cluster.PrewriteResponse{Result: &cluster.PrewriteResponse_ConditionFailed{
+			ConditionFailed: &pb.ConditionFailed{CheckIndex: 1},
+		}}, nil
+	}
+	router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+		rollbacks++
+		if !proto.Equal(req.Target, left.Target) || !proto.Equal(req.Transaction, ref) ||
+			req.GetRollback().GetMode() != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+			t.Fatalf("condition failure did not fence the primary: %v", req)
+		}
+		return rolledBack(), nil
+	}
+	reply, err := transactionHandler(router).Apply(t.Context(), connect.NewRequest(&pb.ApplyRequest{
+		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("d"), absent("a")},
+	}))
+	if err != nil || reply.Msg.GetConditionFailed().GetCheckIndex() != 1 || allocations != 1 || prewrites != 1 || rollbacks != 1 {
+		t.Fatalf("Apply = %v, %v after %d allocations, %d prewrites and %d rollbacks", reply, err, allocations, prewrites, rollbacks)
+	}
+}
+
 func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.T) {
 	const keyspace = 22
 	midpoint := physical(keyspace, []byte("m"))

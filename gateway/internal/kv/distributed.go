@@ -37,13 +37,14 @@ func (h *Handler) distributedApply(ctx context.Context, input *pb.ApplyRequest) 
 	}
 	pending := transactionKeys(input, keys)
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
-	// Seed the durable primary record before dispatching any secondary write.
-	result, err := h.prepare(ctx, ref, pending[:1], manifest)
+	// Record the full manifest alongside the primary shard's writes before
+	// preparing any other shard.
+	result, err := h.prepare(ctx, ref, pending, manifest)
 	if err != nil || result.condition != nil {
 		return h.abortDistributed(ctx, input, ref, result.condition, err)
 	}
 	minimum := result.minimum
-	pending = pending[1:]
+	pending = pending[result.count:]
 	for len(pending) > 0 {
 		result, err = h.prepare(ctx, ref, pending, nil)
 		if err != nil || result.condition != nil {
