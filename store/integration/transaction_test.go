@@ -30,7 +30,7 @@ func TestPercolatorCompose(t *testing.T) {
 	public := topologyGateway(t, env)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	left, right := []byte{0x40, 'a'}, []byte{0xd0, 'a'}
+	left, local, right := []byte{0x40, 'a'}, []byte{0x41, 'a'}, []byte{0xd0, 'a'}
 	f.lookup(txnPhysical(left), 0)
 	for until := time.Now().Add(5 * time.Second); ; {
 		_, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: left}))
@@ -42,12 +42,16 @@ func TestPercolatorCompose(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	winner := concurrentReservation(t, ctx, public, left, right)
+	winner := concurrentReservation(t, ctx, public, left, local, right)
 	leftRecord := transactionGet(t, ctx, public, 1, left)
-	rightRecord := transactionGet(t, ctx, public, 1, right)
-	if leftRecord == nil || rightRecord == nil || string(leftRecord.Value) != winner || string(rightRecord.Value) != winner ||
-		!bytes.Equal(leftRecord.Revision, rightRecord.Revision) {
-		t.Fatalf("different outcomes across the two participants: %v, %v", leftRecord, rightRecord)
+	if leftRecord == nil || string(leftRecord.Value) != winner || len(leftRecord.Revision) == 0 {
+		t.Fatalf("primary record does not match the committed reservation: %v", leftRecord)
+	}
+	for _, key := range [][]byte{local, right} {
+		record := transactionGet(t, ctx, public, 1, key)
+		if record == nil || string(record.Value) != winner || !bytes.Equal(record.Revision, leftRecord.Revision) {
+			t.Fatalf("reservation key %x did not match the primary %v: %v", key, leftRecord, record)
+		}
 	}
 	unwritten := []byte{0x44, 'z'}
 	failed, err := withoutConflict(ctx, public, &kv.ApplyRequest{
@@ -84,7 +88,7 @@ func withoutConflict(ctx context.Context, public kvv1connect.KVServiceClient, re
 	}
 }
 
-func concurrentReservation(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, left, right []byte) string {
+func concurrentReservation(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, keys ...[]byte) string {
 	t.Helper()
 	type outcome struct {
 		value string
@@ -94,7 +98,7 @@ func concurrentReservation(t *testing.T, ctx context.Context, public kvv1connect
 	for _, contender := range []string{"first", "second"} {
 		go func() {
 			request := &kv.ApplyRequest{KeyspaceId: 1}
-			for _, key := range [][]byte{left, right} {
+			for _, key := range keys {
 				request.Checks = append(request.Checks, &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}})
 				request.Mutations = append(request.Mutations, &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte(contender)}})
 			}
