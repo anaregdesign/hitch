@@ -240,12 +240,23 @@ func backupPut(t *testing.T, ctx context.Context, public kvv1connect.KVServiceCl
 
 func verifyBackupRecords(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, namespace uint32, expected map[string]string, logical hash.Hash) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	var previous, cursor []byte
 	seen := 0
 	for {
 		result, err := public.Scan(ctx, connect.NewRequest(&kv.ScanRequest{KeyspaceId: namespace, Limit: 1, PageToken: cursor}))
+		// Each restored shard elects independently. Keep the cursor while
+		// an earlier page is ready and the next shard is still electing.
+		if connect.CodeOf(err) == connect.CodeUnavailable {
+			select {
+			case <-ctx.Done():
+			case <-time.After(50 * time.Millisecond):
+				continue
+			}
+		}
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("scan restored Keyspace %d: %v", namespace, err)
 		}
 		for _, record := range result.Msg.Records {
 			want, present := expected[string(record.Key)]
