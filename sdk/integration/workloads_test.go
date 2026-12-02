@@ -40,6 +40,7 @@ type workloadProfile struct {
 	readKind        byte
 	skew            bool
 	crossShardBatch bool
+	updateReadKeys  bool
 	mix             []workloadShare
 }
 
@@ -77,6 +78,7 @@ func workloadProfiles() []workloadProfile {
 		{name: "mixed-skew", workers: 8, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 70}, {workloadBatch, 15}, {workloadReserve, 10}, {workloadReserve2PC, 5}}},
 		{name: "write-heavy-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 30}, {workloadBatch, 10}, {workloadReserve, 25}, {workloadReserve2PC, 35}}},
 		{name: "mixed-index-skew", workers: 16, batch: 8, readKind: 'd', skew: true, mix: []workloadShare{{workloadGet, 25}, {workloadBatch, 15}, {workloadList, 20}, {workloadReserve, 20}, {workloadReserve2PC, 20}}},
+		{name: "mixed-index-overlap", workers: 16, batch: 8, readKind: 'd', skew: true, updateReadKeys: true, mix: []workloadShare{{workloadGet, 25}, {workloadBatch, 15}, {workloadList, 20}, {workloadReserve, 20}, {workloadReserve2PC, 20}}},
 	}
 }
 
@@ -323,7 +325,7 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 			// Disjoint stock keys isolate the protocol difference in the paired control.
 			document = (document/profile.workers)*profile.workers + w.id
 		}
-		sample = w.reserve(ctx, tenant, document, operation == workloadReserve2PC)
+		sample = w.reserve(ctx, tenant, document, operation == workloadReserve2PC, profile.updateReadKeys)
 	}
 	sample.operation, sample.latency = operation, time.Since(started)
 	w.operations = append(w.operations, sample)
@@ -434,7 +436,7 @@ func (w *workloadWorker) index(ctx context.Context, tenant int, hydrate bool) wo
 	return result
 }
 
-func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, crossShard bool) workloadCall {
+func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, crossShard, updateReadKeys bool) workloadCall {
 	stock := workloadDocumentKey(tenant, 'r', document)
 	partition := stock[0]
 	if crossShard {
@@ -452,6 +454,14 @@ func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, cros
 		},
 		Mutations: []*kv.Mutation{baselinePut(stock, value), baselinePut(receipt, value)},
 	}
+	valueBytes := 2 * len(value)
+	if crossShard && updateReadKeys {
+		key := workloadDocumentKey(tenant, 'd', document)
+		index := workloadIndexKey(tenant, document%2, document/2)
+		updated := workloadDocumentValue(w.rng)
+		request.Mutations = append(request.Mutations, baselinePut(key, updated), baselinePut(index, key))
+		valueBytes += len(updated) + len(key)
+	}
 	started := time.Now()
 	response, err := w.space.Apply(ctx, request)
 	outcome := w.noteRPC("Apply", started, err)
@@ -459,7 +469,7 @@ func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, cros
 	if err == nil {
 		switch {
 		case response.GetApplied() != nil:
-			result.records, result.bytes = 2, 2*len(value)
+			result.records, result.bytes = len(request.Mutations), valueBytes
 		case response.GetConditionFailed() != nil:
 			result.outcome = "condition_failed"
 			w.rpcs[len(w.rpcs)-1].outcome = result.outcome
@@ -491,6 +501,7 @@ type workloadTiming struct {
 	BatchSize          int             `json:"batch_size,omitempty"`
 	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
 	CrossShardBatch    bool            `json:"cross_shard_batch,omitempty"`
+	UpdatesReadKeys    bool            `json:"updates_read_keys,omitempty"`
 	Skewed             bool            `json:"skewed"`
 	Mix                []workloadShare `json:"mix_percent"`
 	DurationMS         int64           `json:"requested_duration_ms"`
@@ -585,7 +596,7 @@ func runWorkload(t *testing.T, spaces []*sdk.Keyspace, profile workloadProfile, 
 	started := time.Now()
 	offeredUntil := started.Add(duration)
 	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
-		CrossShardBatch: profile.crossShardBatch, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		CrossShardBatch: profile.crossShardBatch, UpdatesReadKeys: profile.updateReadKeys, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
 		OfferRate: offerRate, StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
