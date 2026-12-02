@@ -122,13 +122,22 @@ To continue after a delivered record, pass its full physical address in `physica
 
 Raft transport authenticates the Store identities against the sender and recipient replicas. Check the persisted cluster incarnation on every shard target, Raft batch, and snapshot header, including after restore when numeric IDs can match their former values. Within an incarnation, allocate fresh replica IDs for replacement peers and persist their retirement so a delayed message cannot resurrect one. The payload uses the Raft implementation selected for all Stores in the deployment. A Raft message batch has at most 128 messages. Store KV messages and Raft message batches have separate 8 MiB encoded limits to leave space for routing metadata and Raft framing. RPC transport success reports delivery to the local Raft input path. Raft messages and persistent state establish votes, append acknowledgements, and commits. Catch-up and membership changes use the actual Raft replica state so an out-of-date routing cache does not fence a legitimate learner.
 
-For each destination Store, regular outbound batches share a bounded queue
-and retain message order within each Raft group. Snapshot transfer has its own
-lane.
+For each destination Store, catalog dispatch has independent capacity and
+execution. The primary data dispatcher may batch already-ready data groups.
+An eligible group outside an active batch can use the standby dispatcher after
+the primary has been waiting for one default heartbeat interval of 100 ms.
+Retain message order within each group and charge queued and in-flight
+messages to the same destination budget. Snapshot transfer has its own lane.
 
 The receiver queues work for a group in bounded turns and applies Raft Ready
 state before checking membership for the next message. A membership removal
 therefore takes effect during a batch.
+
+If a pooled data RPC reports a typed stale-membership rejection, retry each
+affected Raft group at most once within the original RPC deadline. Retired
+pending messages release queue capacity when a replacement replica begins
+sending, while already-sent messages retain their charge and order until the
+active RPC completes.
 
 An incoming snapshot stream starts with one header followed by nonempty chunks of at most 1 MiB. The header includes the Raft snapshot message (including the sender term and membership state) without the bulk snapshot data. Stage the transfer and verify its declared byte length and digest before installation. Before staging chunks, match the header identities and snapshot index and term to the inner message and verify authorization against the Raft state and local replica lifecycle. Revalidate lifecycle and membership at acceptance. Install the result atomically once Raft accepts it and report success after durable installation of that snapshot. A failed or interrupted stream leaves the current state available for recovery.
 
