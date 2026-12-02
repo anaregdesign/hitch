@@ -53,7 +53,7 @@ func releaseFixtureFor(t *testing.T) *releaseFixture {
 	}
 }
 
-func (f *releaseFixture) namespace(origins ...string) *sdk.Keyspace {
+func (f *releaseFixture) keyspace(origins ...string) *sdk.Keyspace {
 	f.t.Helper()
 	if len(origins) == 0 {
 		origins = f.origins
@@ -74,28 +74,28 @@ func (f *releaseFixture) dockerCompose(ctx context.Context, args ...string) (str
 	return f.command(ctx, "sh", append([]string{"../../deploy/compose/hitch-compose.sh", f.env}, args...)...)
 }
 
-func (f *releaseFixture) leader(ctx context.Context, key []byte) string {
+func (f *releaseFixture) leaderStoreService(ctx context.Context, key []byte) string {
 	f.t.Helper()
-	route := f.route(ctx, key)
+	route := f.shardRoute(ctx, key)
 	for _, replica := range route.GetReplicas() {
 		if replica.ReplicaId == route.LeaderReplicaId {
 			return fmt.Sprintf("store-%d", replica.GetStore().GetStoreId())
 		}
 	}
-	f.t.Fatal("shard leader is absent from the voter list")
+	f.t.Fatal("leader replica is absent from the shard route")
 	return ""
 }
 
-func (f *releaseFixture) route(ctx context.Context, key []byte) *cluster.ShardRoute {
+func (f *releaseFixture) shardRoute(ctx context.Context, key []byte) *cluster.ShardRoute {
 	f.t.Helper()
 	httpClient := f.operatorHTTP()
 	defer httpClient.CloseIdleConnections()
-	physical := append(binary.BigEndian.AppendUint32(nil, 1), key...)
+	physicalKey := append(binary.BigEndian.AppendUint32(nil, 1), key...)
 	for ctx.Err() == nil {
 		for id := 1; id <= 3; id++ {
 			client := clusterv1connect.NewPlacementServiceClient(httpClient, fmt.Sprintf("https://localhost:%d", 18440+id))
 			hop, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
-			reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
+			reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physicalKey}))
 			cancel()
 			if err != nil {
 				continue
@@ -109,7 +109,7 @@ func (f *releaseFixture) route(ctx context.Context, key []byte) *cluster.ShardRo
 		case <-ctx.Done():
 		}
 	}
-	f.t.Fatalf("could not discover a shard leader: %v", ctx.Err())
+	f.t.Fatalf("could not discover a leader replica for the shard: %v", ctx.Err())
 	return nil
 }
 
@@ -142,7 +142,7 @@ func (f *releaseFixture) waitReplicasCaughtUp(ctx context.Context) {
 		case <-wait.Done():
 		}
 	}
-	f.t.Fatalf("fixture Stores did not recover their Raft groups: %v", err)
+	f.t.Fatalf("fixture Stores did not recover their local Raft replicas: %v", err)
 }
 
 func caughtUp(ctx context.Context, client *http.Client, id int) error {
@@ -159,7 +159,7 @@ func caughtUp(ctx context.Context, client *http.Client, id int) error {
 	if err != nil {
 		return err
 	}
-	// This fresh fixture has two shards and one catalog replica per Store.
+	// This fresh fixture has replicas of two shard Raft groups and the catalog Raft group on each Store.
 	for _, metric := range []string{
 		"hitch_store_raft_groups 3",
 		"hitch_store_raft_groups_without_leader 0",
@@ -255,7 +255,7 @@ func classifyOutcome(response *kv.ApplyResponse, err error) string {
 func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected string, fault func() error) {
 	t := f.t
 	t.Helper()
-	space := f.namespace()
+	space := f.keyspace()
 	baseline := f.pair(scenario, 0, true)
 	waitGet(t, ctx, space, baseline.key)
 	reply, err := space.Apply(ctx, baseline.request())
@@ -387,17 +387,17 @@ func TestReleaseFaultHistories(t *testing.T) {
 	fixture := releaseFixtureFor(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
-	space := fixture.namespace()
+	space := fixture.keyspace()
 	waitGet(t, ctx, space, []byte{0x10})
 	fixture.waitReplicasCaughtUp(ctx)
-	if fixture.route(ctx, []byte{0x10}).Target.ShardId == fixture.route(ctx, []byte{0xf0}).Target.ShardId {
+	if fixture.shardRoute(ctx, []byte{0x10}).Target.ShardId == fixture.shardRoute(ctx, []byte{0xf0}).Target.ShardId {
 		t.Fatal("fixture must start with two shards separating keys 10 and f0")
 	}
 
 	t.Run("minority isolation and rejoin", func(t *testing.T) {
 		f := *fixture
 		f.t = t
-		service := f.leader(ctx, []byte{0x10})
+		service := f.leaderStoreService(ctx, []byte{0x10})
 		container, err := f.dockerCompose(ctx, "ps", "-q", service)
 		if err != nil || container == "" {
 			t.Fatalf("locate minority Store: %q, %v", container, err)
@@ -430,7 +430,7 @@ func TestReleaseFaultHistories(t *testing.T) {
 	t.Run("one Store process stops", func(t *testing.T) {
 		f := *fixture
 		f.t = t
-		service := f.leader(ctx, []byte{0x10})
+		service := f.leaderStoreService(ctx, []byte{0x10})
 		var stopped atomic.Bool
 		t.Cleanup(func() {
 			if stopped.Load() {

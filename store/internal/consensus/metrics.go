@@ -12,7 +12,7 @@ type OperationalState struct {
 	SnapshotInProgress bool
 }
 
-func (g *Group) OperationalState() OperationalState {
+func (g *Replica) OperationalState() OperationalState {
 	return OperationalState{
 		Leader: g.Leader(), Committed: g.committed.Load(), Applied: g.Applied(),
 		Elections: g.elections.Load(), LeaderLosses: g.leaderLosses.Load(),

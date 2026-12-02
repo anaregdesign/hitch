@@ -126,12 +126,12 @@ func storeIntent(batch *tarp.WriteBatch, key []byte, intent intentRecord) error 
 	raw = appendField(appendField(raw, encoded), mutation)
 	address := addressKey(indexFamily, intent.txn.KeyspaceId, key)
 	batch.Put(address, []byte{1})
-	batch.Put(addressKey(lockFamily, intent.txn.KeyspaceId, key), raw)
+	batch.Put(addressKey(intentFamily, intent.txn.KeyspaceId, key), raw)
 	return nil
 }
 
 func loadIntent(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint32, key []byte) (*intentRecord, error) {
-	raw, err := lookup(ctx, snapshot, addressKey(lockFamily, keyspace, key))
+	raw, err := lookup(ctx, snapshot, addressKey(intentFamily, keyspace, key))
 	if err != nil || raw == nil {
 		return nil, err
 	}

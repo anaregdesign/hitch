@@ -12,7 +12,7 @@ import (
 )
 
 func (n *Node) RotateCredentials(ctx context.Context, request *connect.Request[admin.RotateCredentialsRequest]) (*connect.Response[admin.RotateCredentialsResponse], error) {
-	if _, err := permit(ctx, "operator"); err != nil {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
 		return nil, err
 	}
 	target := request.Msg.GetTarget()
@@ -35,8 +35,8 @@ func (n *Node) RotateCredentials(ctx context.Context, request *connect.Request[a
 
 func (n *Node) drainPeerConnections() {
 	n.mu.RLock()
-	transports := make([]*http.Transport, 0, len(n.peers))
-	for _, peer := range n.peers {
+	transports := make([]*http.Transport, 0, len(n.storePeers))
+	for _, peer := range n.storePeers {
 		transports = append(transports, peer.transport)
 	}
 	n.mu.RUnlock()

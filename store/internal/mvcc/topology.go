@@ -90,7 +90,7 @@ func verifySplit(id *cluster.TopologyStepId, source, child *cluster.ShardRoute) 
 	parentRange, childRange := source.GetRange(), child.GetRange()
 	parentStart := parentRange.GetStart()
 	if parentStart == nil {
-		parentStart = Address(1, nil)
+		parentStart = PhysicalPosition(1, nil)
 	}
 	if validateTarget(parentTarget) != nil || validateTarget(childTarget) != nil ||
 		validateRange(parentRange) != nil || validateRange(childRange) != nil ||
@@ -176,8 +176,8 @@ func (s *splitSeed) export(ctx context.Context) ([]byte, error) {
 	result = appendField(appendField(result, targetKey), targetBytes)
 	result = appendField(appendField(result, rangeKey), rangeBytes)
 	result = appendField(appendField(result, stateKey), s.state)
-	// Visit families in encoded-key order to preserve the genesis image bytes.
-	for _, family := range [...]byte{decidedFamily, indexFamily, lockFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
+	// Visit families in encoded-key order to preserve the split seed bytes.
+	for _, family := range [...]byte{decidedFamily, indexFamily, intentFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
 		lower := splitSeedBound(family, family, s.route.Range.Start)
 		upper := splitSeedBound(family, family+1, s.route.Range.End)
 		for entry, err := range s.snapshot.ScanRange(ctx, lower, upper) {
@@ -201,7 +201,7 @@ func splitSeedBound(family, unbounded byte, address []byte) []byte {
 	if address == nil {
 		return []byte{unbounded}
 	}
-	if family == indexFamily || family == lockFamily {
+	if family == indexFamily || family == intentFamily {
 		return append([]byte{family}, address...)
 	}
 	// Omit the delimiter and timestamp so the bound precedes every version
@@ -215,8 +215,8 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		return nil, errCorrupt
 	}
 	switch record[0] {
-	case indexFamily, lockFamily:
-		if ValidPosition(record[1:]) {
+	case indexFamily, intentFamily:
+		if ValidPhysicalPosition(record[1:]) {
 			return record[1:], nil
 		}
 	case versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily:
@@ -236,7 +236,7 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 			}
 			address = append(address, current)
 		}
-		if ValidPosition(address) && len(address) > 4 {
+		if ValidPhysicalPosition(address) && len(address) > 4 {
 			return address, nil
 		}
 	}
@@ -347,10 +347,10 @@ func putRoute(batch *tarp.WriteBatch, route *cluster.ShardRoute) error {
 
 func (m *Machine) freezeUpper(batch *tarp.WriteBatch, next *state, child *cluster.ShardRoute) error {
 	ctx := context.Background()
-	lower := append([]byte{lockFamily}, child.Range.Start...)
-	upper := []byte{lockFamily + 1}
+	lower := append([]byte{intentFamily}, child.Range.Start...)
+	upper := []byte{intentFamily + 1}
 	if child.Range.End != nil {
-		upper = append([]byte{lockFamily}, child.Range.End...)
+		upper = append([]byte{intentFamily}, child.Range.End...)
 	}
 	var count uint64
 	for _, err := range m.db.KeysRange(ctx, lower, upper) {

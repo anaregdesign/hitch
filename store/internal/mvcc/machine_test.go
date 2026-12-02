@@ -74,7 +74,7 @@ func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 	applyTestPut(t, machine, 4, 1, []byte{'a', 0}, []byte("other namespace"), 7)
 	query := &cluster.ScanRequest{
 		Target: machine.target, KeyspaceId: math.MaxUint32,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: Address(math.MaxUint32, nil)},
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: PhysicalPosition(math.MaxUint32, nil)},
 		Limit:         1,
 	}
 	pin := pinTestRead(t, machine, 5, 10, query)
@@ -84,7 +84,7 @@ func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 		t.Fatalf("unexpected first page: %v", page)
 	}
 	resume := proto.CloneOf(query)
-	resume.PhysicalAfterKey = Address(math.MaxUint32, page.Records[0].Key)
+	resume.PhysicalAfterKey = PhysicalPosition(math.MaxUint32, page.Records[0].Key)
 	resume.ReadView = page.ReadView
 	resume.Limit = 2
 	pin = pinTestRead(t, machine, 6, 11, resume)
@@ -258,10 +258,10 @@ func applyTestPut(t *testing.T, machine *Machine, index uint64, keyspace uint32,
 
 func pinTestRead(t *testing.T, machine *Machine, index, timestamp uint64, request proto.Message) *ReadPin {
 	t.Helper()
-	pin, err := machine.PinRead(timestamp)
+	pin, err := machine.PinFencedRead(timestamp)
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, pin.Close()) })
-	command, err := FenceCommand(timestamp, request)
+	command, err := ReadFenceCommand(timestamp, request)
 	requireNoError(t, err)
 	out, err := machine.Apply(index, command)
 	requireNoError(t, err)

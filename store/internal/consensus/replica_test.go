@@ -89,7 +89,7 @@ func (app *testApp) value() string {
 }
 
 type testReplica struct {
-	group *Group
+	group *Replica
 	app   *testApp
 }
 
@@ -204,7 +204,7 @@ func TestTermFencedProposalCannotApplyInLaterLeadership(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.db.Close() })
 	group, err := Open(Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"),
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(root, "raft"),
 		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
 	})
 	if err != nil {
@@ -257,7 +257,7 @@ func TestAuthenticatedPeerCannotStepAfterRemoval(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.db.Close() })
 	group, err := Open(Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"),
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(root, "raft"),
 		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
 	})
 	if err != nil {
@@ -314,7 +314,7 @@ func TestVerifiedBatchRechecksAppliedMembershipBetweenSteps(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = app.db.Close() })
 	group, err := Open(Config{
-		ID: 1, Peers: []uint64{1, 2}, Dir: filepath.Join(root, "raft"), Tick: time.Hour,
+		ID: 1, InitialVoters: []uint64{1, 2}, Dir: filepath.Join(root, "raft"), Tick: time.Hour,
 		Apply: app.apply, Restore: app.restore, Snapshot: app.snapshot, RecoverApplied: app.applied,
 	})
 	if err != nil {
@@ -368,7 +368,7 @@ func TestCheckpointTimingObservesOnlyAttemptedPhases(t *testing.T) {
 	var failCapture atomic.Bool
 	captureError := errors.New("snapshot capture failed")
 	group, err := Open(Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(root, "raft"), SnapshotEvery: 1000,
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(root, "raft"), SnapshotEvery: 1000,
 		Apply: app.apply, Restore: app.restore, RecoverApplied: app.applied,
 		Snapshot: func(index uint64) ([]byte, error) {
 			if failCapture.Load() {
@@ -531,7 +531,7 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := Config{
-			ID: id, Dir: filepath.Join(root, fmt.Sprintf("replica-%d", id)), Peers: peers, Tick: 20 * time.Millisecond,
+			ID: id, Dir: filepath.Join(root, fmt.Sprintf("replica-%d", id)), InitialVoters: peers, Tick: 20 * time.Millisecond,
 			ElectionTicks: 30, HeartbeatTicks: 2, SnapshotEvery: 4, Send: n.send,
 			Apply: app.apply, Snapshot: app.snapshot, Restore: app.restore, RecoverApplied: app.applied,
 		}
@@ -593,7 +593,7 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 	propose("waiting for follower apply")
 	follower := n.nodes[lagging]
 	readDone := make(chan error, 1)
-	go func() { readDone <- follower.group.ReadBarrier(session) }()
+	go func() { readDone <- follower.group.QuorumReadBarrier(session) }()
 	waitForTest(t, session, "follower read index ahead of durable apply", func() bool {
 		var awaiting bool
 		if err := follower.group.call(session, func() error {
@@ -672,7 +672,7 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 	})
 	n.isolate(firstLeader, true)
 	readCtx, stopRead := context.WithTimeout(session, 70*time.Millisecond)
-	readErr := n.nodes[firstLeader].group.ReadBarrier(readCtx)
+	readErr := n.nodes[firstLeader].group.QuorumReadBarrier(readCtx)
 	stopRead()
 	if !errors.Is(readErr, context.DeadlineExceeded) && !errors.Is(readErr, ErrNotLeader) {
 		t.Fatalf("isolated replica completed a read barrier: %v", readErr)
@@ -730,7 +730,7 @@ func TestRecoverApplicationAroundDurableApply(t *testing.T) {
 			defer app.db.Close()
 			crash := errors.New("injected crash around durable apply")
 			cfg := Config{
-				ID: 1, Dir: filepath.Join(root, "replica"), Peers: []uint64{1}, Tick: 10 * time.Millisecond,
+				ID: 1, Dir: filepath.Join(root, "replica"), InitialVoters: []uint64{1}, Tick: 10 * time.Millisecond,
 				Snapshot: app.snapshot, Restore: app.restore, RecoverApplied: app.applied,
 				Apply: func(index uint64, input []byte) ([]byte, error) {
 					if string(input) != "persistent" {
@@ -783,7 +783,7 @@ func TestUncommittedJournalEntryIsNotAppliedOnRestart(t *testing.T) {
 	}
 	defer app.db.Close()
 	cfg := Config{
-		ID: 1, Dir: filepath.Join(root, "replica"), Peers: []uint64{1, 2, 3}, Tick: 10 * time.Millisecond,
+		ID: 1, Dir: filepath.Join(root, "replica"), InitialVoters: []uint64{1, 2, 3}, Tick: 10 * time.Millisecond,
 		Apply: app.apply, Snapshot: app.snapshot, Restore: app.restore, RecoverApplied: app.applied,
 	}
 	j, _, _, err := openJournal(cfg)
@@ -819,7 +819,7 @@ func TestUncommittedJournalEntryIsNotAppliedOnRestart(t *testing.T) {
 }
 
 func TestRejectUnsupportedJournalBeforeUpdatingRecords(t *testing.T) {
-	cfg := Config{ID: 1, Dir: t.TempDir(), Peers: []uint64{1}}
+	cfg := Config{ID: 1, Dir: t.TempDir(), InitialVoters: []uint64{1}}
 	j, _, _, err := openJournal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -845,7 +845,7 @@ func TestRejectUnsupportedJournalBeforeUpdatingRecords(t *testing.T) {
 
 func TestReopenMissingJournalDoesNotResetReplica(t *testing.T) {
 	cfg := Config{
-		ID: 1, Dir: t.TempDir(), Peers: []uint64{1, 2, 3},
+		ID: 1, Dir: t.TempDir(), InitialVoters: []uint64{1, 2, 3},
 		Apply: func(uint64, []byte) ([]byte, error) { return nil, nil },
 	}
 	first, err := Open(cfg)
@@ -879,7 +879,7 @@ func TestRecoverMembershipNewerThanSnapshot(t *testing.T) {
 	}
 	defer app.db.Close()
 	cfg := Config{
-		ID: 1, Dir: filepath.Join(root, "replica"), Peers: []uint64{1}, Tick: 10 * time.Millisecond,
+		ID: 1, Dir: filepath.Join(root, "replica"), InitialVoters: []uint64{1}, Tick: 10 * time.Millisecond,
 		Apply: app.apply, RecoverApplied: app.applied,
 	}
 	group, err := Open(cfg)

@@ -26,16 +26,16 @@ func (transportMetricsService) SendMessages(_ context.Context, req *connect.Requ
 }
 
 func TestRaftPeerTransportMetrics(t *testing.T) {
-	const dataID = catalogID + 1
+	const shardGroupID = catalogGroupID + 1
 	const peerID = 2
 	_, handler := clusterv1connect.NewRaftTransportServiceHandler(transportMetricsService{})
 	server := httptest.NewServer(handler)
 	defer server.Close()
-	p := &peer{id: peerID, outbound: newRaftPeerQueue(maxInternal - 64),
+	p := &storePeer{storeID: peerID, outbound: newRaftPeerQueue(maxInternal - 64),
 		raft: clusterv1connect.NewRaftTransportServiceClient(server.Client(), server.URL)}
-	instance := &Node{ctx: t.Context(), peers: map[uint64]*peer{peerID: p}, groups: map[uint64]*shard{
-		catalogID: {replicaID: 1, stores: map[uint64]uint64{peerID: peerID}},
-		dataID:    {replicaID: 1, stores: map[uint64]uint64{peerID: peerID}},
+	instance := &Node{ctx: t.Context(), storePeers: map[uint64]*storePeer{peerID: p}, replicas: map[uint64]*raftReplica{
+		catalogGroupID: {replicaID: 1, replicaStores: map[uint64]uint64{peerID: peerID}},
+		shardGroupID:   {replicaID: 1, replicaStores: map[uint64]uint64{peerID: peerID}},
 	}}
 	message := []*raftpb.Message{{From: new(uint64(1)), To: new(uint64(peerID)), Type: raftpb.MsgHeartbeat.Enum()}}
 	drain := func(lane peerDispatchLane) {
@@ -45,25 +45,25 @@ func TestRaftPeerTransportMetrics(t *testing.T) {
 		instance.sendBatch(p, lane, batch)
 		p.outbound.complete(lane, batch)
 	}
-	instance.enqueue(catalogID, message)
-	instance.enqueue(dataID, message)
+	instance.enqueue(catalogGroupID, message)
+	instance.enqueue(shardGroupID, message)
 	drain(peerCatalogLane)
-	drain(peerDataLane)
+	drain(peerShardLane)
 	oversized := []*raftpb.Message{{From: new(uint64(1)), To: new(uint64(peerID)), Type: raftpb.MsgApp.Enum(),
 		Entries: []*raftpb.Entry{{Data: make([]byte, maxInternal)}},
 	}}
-	instance.enqueue(catalogID, oversized)
-	for range peerDataGroupMessages {
-		if result := p.outbound.offer(delivery{group: dataID, msg: message[0], size: 1}); result != peerOfferAccepted {
+	instance.enqueue(catalogGroupID, oversized)
+	for range peerShardGroupMessages {
+		if result := p.outbound.offer(delivery{group: shardGroupID, msg: message[0], size: 1}); result != peerOfferAccepted {
 			t.Fatalf("data setup offer result = %v", result)
 		}
 	}
-	instance.enqueue(dataID, message)
+	instance.enqueue(shardGroupID, message)
 
 	// The fixture has no real local group to report unreachable. The source
 	// IDs in this batch therefore differ from the assigned local replica.
 	instance.deliverBatch(p, &cluster.SendMessagesRequest{Messages: []*cluster.RaftMessage{
-		{ShardId: dataID, SourceReplicaId: 3}, {ShardId: dataID, SourceReplicaId: 3},
+		{ShardId: shardGroupID, SourceReplicaId: 3}, {ShardId: shardGroupID, SourceReplicaId: 3},
 	}})
 	var metrics bytes.Buffer
 	instance.raftTransport.write(&metrics)

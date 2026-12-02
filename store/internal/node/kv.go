@@ -9,31 +9,32 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
 )
 
-func (n *Node) routeTarget(target *cluster.ShardTarget) (*shard, error) {
-	if target == nil || target.ShardId <= catalogID || target.RangeEpoch == 0 || target.MembershipVersion == 0 {
+func (n *Node) routeTarget(target *cluster.ShardTarget) (*raftReplica, error) {
+	if target == nil || target.ShardId <= catalogGroupID || target.RangeEpoch == 0 || target.MembershipVersion == 0 {
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid shard target")
 	}
 	if !bytes.Equal(target.ClusterIncarnation, n.cfg.Incarnation) {
 		return nil, rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
 	}
-	current := n.Group(target.ShardId)
+	current := n.localReplica(target.ShardId)
 	if current == nil {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
 	}
-	if !proto.Equal(target, current.data.Target()) {
+	if !proto.Equal(target, current.shardState.Target()) {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
 	}
-	if current.group.Leader() != current.replicaID {
+	if current.raft.Leader() != current.replicaID {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
 	return current, nil
 }
 
-func routingError(reason cluster.RoutingFailureReason, current *shard) error {
+func routingError(reason cluster.RoutingFailureReason, current *raftReplica) error {
 	data := &cluster.RoutingFailure{Reason: reason}
 	if current != nil {
 		data.RouteHint = routeFor(current)
@@ -55,7 +56,7 @@ func publicDetail(code connect.Code, reason kv.ErrorReason, message string) erro
 	return err
 }
 
-func stateError(err error, current *shard) error {
+func stateError(err error, current *raftReplica) error {
 	switch {
 	case err == nil:
 		return nil
@@ -78,10 +79,10 @@ func stateError(err error, current *shard) error {
 	}
 }
 
-func (n *Node) readCurrentOrFenced(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
-	if current.data.AppliedIntents() != 0 && mvcc.RequestsReadView(req) {
+func (n *Node) readCurrentOrFenced(ctx context.Context, current *raftReplica, target *cluster.ShardTarget, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+	if current.shardState.AppliedIntents() != 0 && mvcc.HasReadViewToken(req) {
 		n.operations.recordReadFallback(operation, "applied_intents")
-		return n.read(ctx, current, req, operation)
+		return n.readWithFence(ctx, current, req, operation)
 	}
 	start := time.Now()
 	pin, err := n.pinCurrentRead(ctx, current, target, req)
@@ -104,17 +105,17 @@ func (n *Node) readCurrentOrFenced(ctx context.Context, current *shard, target *
 		return pin, err
 	}
 	n.operations.recordReadFallback(operation, fallback)
-	return n.read(ctx, current, req, operation)
+	return n.readWithFence(ctx, current, req, operation)
 }
 
-func (n *Node) pinCurrentRead(ctx context.Context, current *shard, target *cluster.ShardTarget, req proto.Message) (*mvcc.ReadPin, error) {
-	if err := current.group.ReadBarrier(ctx); err != nil {
+func (n *Node) pinCurrentRead(ctx context.Context, current *raftReplica, target *cluster.ShardTarget, req proto.Message) (*mvcc.ReadPin, error) {
+	if err := current.raft.QuorumReadBarrier(ctx); err != nil {
 		return nil, proposalError(err)
 	}
 	if err := n.validateCurrentReadReplica(current, target); err != nil {
 		return nil, err
 	}
-	pin, err := current.data.PinCurrentRead(ctx, req)
+	pin, err := current.shardState.PinCurrentRead(ctx, req)
 	if errors.Is(err, mvcc.ErrReadIntentOverlap) {
 		return nil, err
 	}
@@ -130,20 +131,20 @@ func (n *Node) pinCurrentRead(ctx context.Context, current *shard, target *clust
 	return pin, nil
 }
 
-func (n *Node) validateCurrentReadReplica(current *shard, target *cluster.ShardTarget) error {
+func (n *Node) validateCurrentReadReplica(current *raftReplica, target *cluster.ShardTarget) error {
 	n.mu.RLock()
-	registered := !n.closed && n.groups[target.ShardId] == current
+	registered := !n.closed && n.replicas[target.ShardId] == current
 	n.mu.RUnlock()
 	if !registered {
 		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
 	}
-	if !current.group.IsLeader() {
+	if !current.raft.IsLeader() {
 		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
 	return nil
 }
 
-func (n *Node) read(ctx context.Context, current *shard, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
+func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
 	start := time.Now()
 	ts, err := n.allocate(ctx)
 	if o := n.operations; o != nil {
@@ -156,15 +157,15 @@ func (n *Node) read(ctx context.Context, current *shard, req proto.Message, oper
 		start := time.Now()
 		defer func() { o.recordDuration(o.readFence, operation, rpcOutcome(nil, err), time.Since(start)) }()
 	}
-	command, err := mvcc.FenceCommand(ts, req)
+	command, err := mvcc.ReadFenceCommand(ts, req)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	pin, err := current.data.PinRead(ts)
+	pin, err := current.shardState.PinFencedRead(ts)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.Propose(ctx, command)
+	result, err := current.raft.Propose(ctx, command)
 	if err != nil {
 		pin.Close()
 		return nil, proposalError(err)
@@ -177,7 +178,7 @@ func (n *Node) read(ctx context.Context, current *shard, req proto.Message, oper
 }
 
 func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
-	if _, err := permit(ctx, "gateway"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -204,7 +205,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 }
 
 func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchGetRequest]) (*connect.Response[cluster.BatchGetResponse], error) {
-	if _, err := permit(ctx, "gateway"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -231,7 +232,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 }
 
 func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanRequest]) (*connect.Response[cluster.ScanResponse], error) {
-	if _, err := permit(ctx, "gateway"); err != nil {
+	if _, err := permit(ctx, identity.GatewayRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -255,7 +256,7 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 }
 
 func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
-	id, err := permit(ctx, "gateway")
+	id, err := permit(ctx, identity.GatewayRole)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +274,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.Propose(ctx, command)
+	result, err := current.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -285,7 +286,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 }
 
 func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.PrewriteRequest]) (*connect.Response[cluster.PrewriteResponse], error) {
-	id, err := permit(ctx, "gateway")
+	id, err := permit(ctx, identity.GatewayRole)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +301,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.Propose(ctx, command)
+	result, err := current.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -313,12 +314,12 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 
 func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.FinishPrimaryRequest]) (*connect.Response[cluster.FinishPrimaryResponse], error) {
 	if req.Msg.GetRollback().GetMode() == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED {
-		if _, err := permit(ctx, "store"); err != nil {
+		if _, err := permit(ctx, identity.StoreRole); err != nil {
 			return nil, err
 		}
 		return n.finishExpiredPrimary(ctx, req.Msg)
 	} else {
-		id, err := permit(ctx, "gateway")
+		id, err := permit(ctx, identity.GatewayRole)
 		if err != nil {
 			return nil, err
 		}
@@ -334,7 +335,7 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.group.Propose(ctx, command)
+	result, err := current.raft.Propose(ctx, command)
 	if err != nil {
 		return nil, proposalError(err)
 	}
@@ -352,7 +353,7 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 }
 
 func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
-	id, err := permit(ctx, "gateway", "store")
+	id, err := permit(ctx, identity.GatewayRole, identity.StoreRole)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +364,7 @@ func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluste
 	if id.Role == "store" {
 		// An applied terminal outcome for this exact transaction is immutable.
 		// Pending and absent records still need a fresh, durable read fence.
-		status, err := current.data.TerminalPrimary(ctx, req.Msg.Target, req.Msg.Transaction)
+		status, err := current.shardState.TerminalPrimary(ctx, req.Msg.Target, req.Msg.Transaction)
 		if err != nil {
 			return nil, stateError(err, current)
 		}
@@ -374,7 +375,7 @@ func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluste
 		n.txnRecovery.statusFenced.Add(1)
 	}
 	const operation = "get_primary_status"
-	pin, err := n.read(ctx, current, req.Msg, operation)
+	pin, err := n.readWithFence(ctx, current, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}

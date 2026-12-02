@@ -18,7 +18,7 @@ type raftGroupRole int
 
 const (
 	raftCatalog raftGroupRole = iota
-	raftData
+	raftShard
 	raftGroupRoles
 )
 

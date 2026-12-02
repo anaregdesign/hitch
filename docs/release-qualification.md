@@ -9,7 +9,7 @@
 
 ## Functional and fault tests
 
-The one-Gateway Compose profile exercised the fixed-range Store API, maximum-size Apply, binary keys, namespace-qualified values, durability across a Store leader failure, restart, and rejection of prior-incarnation and incomplete snapshots. The two-Gateway profile exercised SDK reads and failover, ordered pagination, empty values, batch ordering, stale views and Keyspace isolation. The Flashlight fixture separately covered one-time grant consumption, unique account reservation, recovery, and a guarded index lookup. The topology tests split a key range under reads, restarted a missed replica, and moved a voter and leadership to a fourth Store. The transaction tests resolved a prepared primary after its range split, exercised a concurrent reservation, and rolled back an abandoned cross-shard transaction.
+The one-Gateway Compose profile exercised `StoreKVService` on fixed ranges, maximum-size Apply, binary keys, namespace-qualified values, durability after a Store hosting a shard leader failed and restarted, and rejection of prior-incarnation and incomplete snapshots. The two-Gateway profile exercised SDK reads and failover, ordered pagination, empty values, batch ordering, stale views and Keyspace isolation. The Flashlight fixture separately covered one-time grant consumption, unique account reservation, recovery, and a guarded index lookup. The topology tests split a key range under reads, restarted a Store that missed replica bootstrap, and moved a voter and leadership to a fourth Store. The transaction tests resolved a prepared primary after its range split, exercised a concurrent reservation, and rolled back an abandoned cross-shard transaction.
 
 The SDK fault suite ran on three Stores and two Gateways. Recovery time starts at fault injection and ends after three consecutive successful cross-shard writes and receipt readbacks. The repetitions below ran in one Compose fixture with independent keys.
 
@@ -30,7 +30,7 @@ On the operations fixture, Store metrics recorded a pending secondary, a leader 
 
 Under foreground traffic the physical ordering worker reported deferral after 420 acknowledged point reads in 30.772 seconds. When idle it unlinked 1,200,632 bytes with zero sampled Raft apply lag. All 256 values remained visible in ascending key order. The focused test also checked repeated ordering and cancellation.
 
-The three-Store, one-Gateway recovery drill began with an outstanding two-phase transaction and a split. The final cut had three shards. The last acknowledged source write was 10.520 seconds old at shutdown. The restored cluster served its first read 1.008 seconds after starting Compose and verified a conditional write and the peer-incarnation fence after 1.178 seconds. The public scans matched the cut's ordered SHA-256 `aba5a698e7ee5d9539fea95c62277b9ef750705ef23a2722f2be7341db3e1865`. The same key bytes retained distinct values in two Keyspaces. Old revisions, read views and cursors were rejected. The restored Stores reopened without the artifact mount.
+The three-Store, one-Gateway recovery drill began with an outstanding two-phase transaction and a shard split. The cluster backup cut had three shards. The last acknowledged source write was 10.520 seconds old at shutdown. The restored cluster served its first read 1.008 seconds after starting Compose and verified a conditional write and the Raft transport incarnation check after 1.178 seconds. The public scans matched the cut's ordered SHA-256 `aba5a698e7ee5d9539fea95c62277b9ef750705ef23a2722f2be7341db3e1865`. The same key bytes retained distinct values in two Keyspaces. Old revisions, read views and scan continuations were rejected. The restored Stores reopened without the artifact mount.
 
 The drill rejected a backup without a quorum and a repeat capture into a completed destination. With separate copies it rejected a manifest declaring format 49 and a catalog image with a changed byte length. The completed source cut remained usable. The Raft storage check verifies that an unsupported format marker is preserved after startup rejects it. See the [operations guide](operations.md) and [Compose recovery drill](../deploy/compose/README.md#operations-and-recovery).
 
@@ -82,7 +82,7 @@ The candidate met the uniform throughput target and the selected 2PC tail thresh
 
 ### Release rerun
 
-The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from co-located data shard leaders. Other units match the initial baseline.
+The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from shard leaders on the same Store as the catalog leader. Other units match the initial baseline.
 
 | Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | Local TSO ops/s / mean ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -99,7 +99,7 @@ The release rerun recorded 3,651 successes and 849 transaction conflicts. It ret
 
 ## Reproduce
 
-Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Store services and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
+Use Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Stores and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
 
 | Suite | Environment variable pointing to the fixture `.env` | Command after `go -C <module> test -count=1 -v ./integration` |
 | --- | --- | --- |

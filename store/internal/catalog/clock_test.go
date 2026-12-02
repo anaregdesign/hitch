@@ -11,25 +11,25 @@ import (
 
 func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
 	identity := []byte("pair replay fixture")
-	open := func(dir string, existing bool) *Clock {
+	open := func(dir string, existing bool) *Machine {
 		t.Helper()
-		clock, err := Open(dir, identity, existing, telemetry.TarpDatabase{})
+		machine, err := Open(dir, identity, existing, telemetry.TarpDatabase{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return clock
+		return machine
 	}
-	apply := func(clock *Clock, index uint64, command byte) []byte {
+	apply := func(machine *Machine, index uint64, command byte) []byte {
 		t.Helper()
-		result, err := clock.Apply(index, []byte{command})
+		result, err := machine.Apply(index, []byte{command})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return result
 	}
-	checkPair := func(clock *Clock, index, first uint64) {
+	checkPair := func(machine *Machine, index, first uint64) {
 		t.Helper()
-		start, commit, err := OnePhaseTimestamps(apply(clock, index, AllocateOnePhaseCommand))
+		start, commit, err := OnePhaseTimestamps(apply(machine, index, AllocateOnePhaseCommand))
 		if err != nil || start != first || commit != first+1 {
 			t.Fatalf("pair at %d was (%d,%d), %v, expected (%d,%d)", index, start, commit, err, first, first+1)
 		}
@@ -44,18 +44,18 @@ func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(t.TempDir(), "pair")
-	clock := open(dir, false)
-	if err := clock.Restore(1, oldSnapshot); err != nil {
+	machine := open(dir, false)
+	if err := machine.Restore(1, oldSnapshot); err != nil {
 		t.Fatal(err)
 	}
-	checkPair(clock, 2, 2)
-	if err := clock.Close(); err != nil {
+	checkPair(machine, 2, 2)
+	if err := machine.Close(); err != nil {
 		t.Fatal(err)
 	}
-	clock = open(dir, true)
-	defer clock.Close()
-	checkPair(clock, 2, 2)
-	pairedSnapshot, err := clock.Snapshot(2)
+	machine = open(dir, true)
+	defer machine.Close()
+	checkPair(machine, 2, 2)
+	pairedSnapshot, err := machine.Snapshot(2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,27 +82,27 @@ func TestOnePhaseTimestampsRejectExhaustionWithoutSpendingLastScalar(t *testing.
 		{"already exhausted", math.MaxUint64, false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			clock, err := Open(filepath.Join(t.TempDir(), "catalog"), []byte("exhaustion fixture"), false, telemetry.TarpDatabase{})
+			machine, err := Open(filepath.Join(t.TempDir(), "catalog"), []byte("exhaustion fixture"), false, telemetry.TarpDatabase{})
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer clock.Close()
-			if err := clock.persist(0, scenario.floor, 0, nil, nil, false); err != nil {
+			defer machine.Close()
+			if err := machine.persist(0, scenario.floor, 0, nil, nil, false); err != nil {
 				t.Fatal(err)
 			}
-			pair, err := clock.Apply(1, []byte{AllocateOnePhaseCommand})
+			pair, err := machine.Apply(1, []byte{AllocateOnePhaseCommand})
 			if err != nil {
 				t.Fatal(err)
 			}
 			start, commit, err := OnePhaseTimestamps(pair)
 			if scenario.fits {
-				if err != nil || start != math.MaxUint64-2 || commit != math.MaxUint64-1 || clock.value != commit {
-					t.Fatalf("last valid pair = (%d,%d), %v, high-water=%d", start, commit, err, clock.value)
+				if err != nil || start != math.MaxUint64-2 || commit != math.MaxUint64-1 || machine.timestampHighWater != commit {
+					t.Fatalf("last valid pair = (%d,%d), %v, high-water=%d", start, commit, err, machine.timestampHighWater)
 				}
-			} else if !errors.Is(err, ErrExhausted) || clock.value != scenario.floor {
-				t.Fatalf("failed reservation changed high-water from %d to %d: %v", scenario.floor, clock.value, err)
+			} else if !errors.Is(err, ErrExhausted) || machine.timestampHighWater != scenario.floor {
+				t.Fatalf("failed reservation changed high-water from %d to %d: %v", scenario.floor, machine.timestampHighWater, err)
 			}
-			single, err := clock.Apply(2, []byte{AllocateCommand})
+			single, err := machine.Apply(2, []byte{AllocateCommand})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,7 +111,7 @@ func TestOnePhaseTimestampsRejectExhaustionWithoutSpendingLastScalar(t *testing.
 				if err != nil || value != math.MaxUint64-1 {
 					t.Fatalf("failed pair spent the last scalar: %d, %v", value, err)
 				}
-			} else if !errors.Is(err, ErrExhausted) || clock.value != math.MaxUint64 {
+			} else if !errors.Is(err, ErrExhausted) || machine.timestampHighWater != math.MaxUint64 {
 				t.Fatalf("scalar allocation wrapped after exhaustion: %d, %v", value, err)
 			}
 		})
@@ -121,13 +121,13 @@ func TestOnePhaseTimestampsRejectExhaustionWithoutSpendingLastScalar(t *testing.
 func TestClockReopenAndSnapshot(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "catalog")
 	identity := []byte("fixed initial membership")
-	clock, err := Open(directory, identity, false, telemetry.TarpDatabase{})
+	machine, err := Open(directory, identity, false, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkAllocation := func(index, expected uint64) {
 		t.Helper()
-		outcome, err := clock.Apply(index, []byte{AllocateCommand})
+		outcome, err := machine.Apply(index, []byte{AllocateCommand})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,33 +136,33 @@ func TestClockReopenAndSnapshot(t *testing.T) {
 		}
 	}
 	checkAllocation(1, 1)
-	if err := clock.MarkBootstrapped(); err != nil {
+	if err := machine.MarkBootstrapped(); err != nil {
 		t.Fatal(err)
 	}
-	if err := clock.Close(); err != nil {
+	if err := machine.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if wrong, err := Open(directory, []byte("different membership"), true, telemetry.TarpDatabase{}); err == nil {
 		wrong.Close()
 		t.Fatal("changed bootstrap identity opened the catalog")
 	}
-	clock, err = Open(directory, identity, true, telemetry.TarpDatabase{})
+	machine, err = Open(directory, identity, true, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer clock.Close()
-	if ready, err := clock.Bootstrapped(); err != nil || !ready {
+	defer machine.Close()
+	if ready, err := machine.Bootstrapped(); err != nil || !ready {
 		t.Fatalf("bootstrap marker = %v, %v", ready, err)
 	}
 	checkAllocation(1, 1)
 	checkAllocation(2, 2)
-	snapshot, err := clock.Snapshot(2)
+	snapshot, err := machine.Snapshot(2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	checkAllocation(3, 3)
-	if err := clock.Restore(2, snapshot); err == nil {
-		t.Fatal("older snapshot replaced newer clock")
+	if err := machine.Restore(2, snapshot); err == nil {
+		t.Fatal("older snapshot replaced newer catalog state")
 	}
 	checkAllocation(4, 4)
 }

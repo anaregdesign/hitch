@@ -22,12 +22,13 @@ const (
 )
 
 type RaftMessage struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	ShardId         uint64                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	SourceReplicaId uint64                 `protobuf:"varint,2,opt,name=source_replica_id,json=sourceReplicaId,proto3" json:"source_replica_id,omitempty"`
-	TargetReplicaId uint64                 `protobuf:"varint,3,opt,name=target_replica_id,json=targetReplicaId,proto3" json:"target_replica_id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Raft group ID. Shard Raft groups use their shard ID. The catalog uses 1.
+	ShardId         uint64 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	SourceReplicaId uint64 `protobuf:"varint,2,opt,name=source_replica_id,json=sourceReplicaId,proto3" json:"source_replica_id,omitempty"`
+	TargetReplicaId uint64 `protobuf:"varint,3,opt,name=target_replica_id,json=targetReplicaId,proto3" json:"target_replica_id,omitempty"`
 	// Serialized Raft message in the selected implementation's transport
-	// format. Its peer IDs must match the envelope.
+	// format. Its replica IDs must match the envelope.
 	Payload       []byte `protobuf:"bytes,4,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -198,6 +199,7 @@ func (*SendMessagesResponse) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{2}
 }
 
+// RaftPeer identifies a replica within the Raft group and the Store hosting it.
 type RaftPeer struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       uint64                 `protobuf:"varint,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
@@ -252,7 +254,8 @@ func (x *RaftPeer) GetReplicaId() uint64 {
 
 type SnapshotHeader struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Shard identity and topology at the snapshot's applied index. Verify the
+	// Raft group target at the snapshot's applied index. The shard_id in the
+	// target is the Raft group ID, including 1 for the catalog. Verify the
 	// incarnation against local durable state before staging or installing it.
 	Shard             *ShardTarget `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
 	Source            *RaftPeer    `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
@@ -262,8 +265,9 @@ type SnapshotHeader struct {
 	LastIncludedTerm uint64 `protobuf:"varint,5,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
 	// Serialized Raft snapshot message with metadata and configuration, with the
 	// bulk data carried separately in this stream. Its sender term governs Raft
-	// processing. Verify its peer IDs, included index, and included term against
-	// the header, and supply it with the verified payload to the Raft group.
+	// processing. Verify its replica IDs, included index, and included term
+	// against the header, and supply it with the verified payload to the local
+	// Raft replica.
 	RaftMessage []byte `protobuf:"bytes,6,opt,name=raft_message,json=raftMessage,proto3" json:"raft_message,omitempty"`
 	// Size and SHA-256 of the concatenated data chunks.
 	SizeBytes     uint64 `protobuf:"varint,7,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`

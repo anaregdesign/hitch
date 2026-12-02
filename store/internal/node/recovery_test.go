@@ -26,12 +26,12 @@ import (
 
 func TestRecoveryBatchesOnlyKeysOwnedByCurrentRange(t *testing.T) {
 	keys := [][]byte{[]byte("b"), []byte("m"), []byte("z")}
-	before := &cluster.PhysicalKeyRange{Start: mvcc.Address(7, []byte("b")), End: mvcc.Address(8, nil)}
+	before := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(7, []byte("b")), End: mvcc.PhysicalPosition(8, nil)}
 	batch, remaining := recoveryRangeKeys(7, before, keys)
 	if !reflect.DeepEqual(batch, keys) || len(remaining) != 0 {
 		t.Fatalf("original range did not group the manifest: %q, %q", batch, remaining)
 	}
-	left := &cluster.PhysicalKeyRange{Start: before.Start, End: mvcc.Address(7, []byte("m"))}
+	left := &cluster.PhysicalKeyRange{Start: before.Start, End: mvcc.PhysicalPosition(7, []byte("m"))}
 	batch, remaining = recoveryRangeKeys(7, left, keys)
 	if !reflect.DeepEqual(batch, keys[:1]) || !reflect.DeepEqual(remaining, keys[1:]) {
 		t.Fatalf("changed bounds did not separate the manifest at its split key: %q, %q", batch, remaining)
@@ -41,28 +41,28 @@ func TestRecoveryBatchesOnlyKeysOwnedByCurrentRange(t *testing.T) {
 func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	var recovery recoveryState
 	recovery.prepare()
-	first, second := new(shard), new(shard)
+	first, second := new(raftReplica), new(raftReplica)
 	for i := 1; i <= recoveryShardLimit; i++ {
-		recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: uint64(i)}, source: recoveryDecision})
+		recovery.schedule(recoveryTask{replica: first, txn: &cluster.TxnRef{StartTs: uint64(i)}, source: recoveryDecision})
 	}
-	recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: 1}, source: recoveryScan})
-	recovery.schedule(recoveryTask{group: first, txn: &cluster.TxnRef{StartTs: recoveryShardLimit}, source: recoveryScan})
-	recovery.schedule(recoveryTask{group: second, txn: &cluster.TxnRef{StartTs: 10}, source: recoveryScan})
+	recovery.schedule(recoveryTask{replica: first, txn: &cluster.TxnRef{StartTs: 1}, source: recoveryScan})
+	recovery.schedule(recoveryTask{replica: first, txn: &cluster.TxnRef{StartTs: recoveryShardLimit}, source: recoveryScan})
+	recovery.schedule(recoveryTask{replica: second, txn: &cluster.TxnRef{StartTs: 10}, source: recoveryScan})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	var running []recoveryTask
-	for i, want := range append(make([]*shard, recoveryShardWorkers), second) {
+	for i, want := range append(make([]*raftReplica, recoveryShardWorkers), second) {
 		if want == nil {
 			want = first
 		}
 		task, ok := recovery.next(ctx)
-		if !ok || task.group != want {
+		if !ok || task.replica != want {
 			t.Fatalf("dispatch %d: got %+v, expected shard %p", i, task, want)
 		}
 		running = append(running, task)
 	}
 	recovery.finishTurn(running[0], false, nil)
-	if task, ok := recovery.next(ctx); !ok || task.group != first || task.txn.StartTs != recoveryShardWorkers+1 {
+	if task, ok := recovery.next(ctx); !ok || task.replica != first || task.txn.StartTs != recoveryShardWorkers+1 {
 		t.Fatalf("first shard did not resume in order: %+v", task)
 	}
 	var published bytes.Buffer
@@ -78,13 +78,13 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 		}
 	}
 	for i := 0; i < recoveryQueueLimit; i++ {
-		recovery.schedule(recoveryTask{group: new(shard), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryDecision})
+		recovery.schedule(recoveryTask{replica: new(raftReplica), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryDecision})
 	}
 	if len(recovery.active) != recoveryQueueLimit-recoveryWorkers {
 		t.Fatalf("prompt notifications did not leave room for a scan: active=%d", len(recovery.active))
 	}
 	for i := 0; i <= recoveryWorkers; i++ {
-		recovery.schedule(recoveryTask{group: new(shard), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryScan})
+		recovery.schedule(recoveryTask{replica: new(raftReplica), txn: &cluster.TxnRef{StartTs: 99}, source: recoveryScan})
 	}
 	if len(recovery.active) != recoveryQueueLimit || len(recovery.queue)+len(running) != recoveryQueueLimit ||
 		recovery.queued[recoveryScan][recoveryFull] == 0 {
@@ -102,8 +102,8 @@ func TestRecoveryYieldsBetweenRangesAndKeepsProgressAcrossRetry(t *testing.T) {
 	for key := byte('b'); key <= 'z'; key++ {
 		keys = append(keys, []byte{key})
 	}
-	prepareRecoveryTestPrimary(t, ctx, primary.group, target, txn, keys)
-	commitRecoveryTestPrimary(t, ctx, primary.group, target, txn)
+	prepareRecoveryTestPrimary(t, ctx, primary.raft, target, txn, keys)
+	commitRecoveryTestPrimary(t, ctx, primary.raft, target, txn)
 	endpoint := &cluster.StoreEndpoint{StoreId: 2, Origin: "https://recovery.test"}
 	remote := &recoveryTestPeer{incarnation: target.ClusterIncarnation, endpoint: endpoint, calls: make(chan byte, 8)}
 	remote.stall.Store(true)
@@ -112,22 +112,22 @@ func TestRecoveryYieldsBetweenRangesAndKeepsProgressAcrossRetry(t *testing.T) {
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(remote))
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	fixturePeer := &peer{id: endpoint.StoreId, origin: endpoint.Origin,
-		catalog: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
-		txn:     clusterv1connect.NewTransactionServiceClient(server.Client(), server.URL)}
-	instance.peers = map[uint64]*peer{endpoint.StoreId: fixturePeer}
-	instance.seeds = []*peer{fixturePeer}
+	fixturePeer := &storePeer{storeID: endpoint.StoreId, origin: endpoint.Origin,
+		placement: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
+		txn:       clusterv1connect.NewTransactionServiceClient(server.Client(), server.URL)}
+	instance.storePeers = map[uint64]*storePeer{endpoint.StoreId: fixturePeer}
+	instance.seedStores = []*storePeer{fixturePeer}
 
 	r := &instance.txnRecovery
 	r.prepare()
-	other := new(shard)
-	schedule := func(group *shard, transaction *cluster.TxnRef) {
-		r.schedule(recoveryTask{group: group, txn: transaction, source: recoveryDecision, queuedAt: time.Now()})
+	other := new(raftReplica)
+	schedule := func(replica *raftReplica, transaction *cluster.TxnRef) {
+		r.schedule(recoveryTask{replica: replica, txn: transaction, source: recoveryDecision, queuedAt: time.Now()})
 	}
-	next := func(want *shard) recoveryTask {
+	next := func(want *raftReplica) recoveryTask {
 		t.Helper()
 		task, ok := r.next(ctx)
-		if !ok || task.group != want {
+		if !ok || task.replica != want {
 			t.Fatalf("got %+v, expected shard %p", task, want)
 		}
 		return task
@@ -204,7 +204,7 @@ func (p *recoveryTestPeer) LookupShard(_ context.Context, req *connect.Request[c
 	key := req.Msg.PhysicalKey[4]
 	route := &cluster.ShardRoute{
 		Target:   &cluster.ShardTarget{ShardId: uint64(key), RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: p.incarnation},
-		Range:    &cluster.PhysicalKeyRange{Start: mvcc.Address(1, []byte{key}), End: mvcc.Address(1, []byte{key + 1})},
+		Range:    &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, []byte{key}), End: mvcc.PhysicalPosition(1, []byte{key + 1})},
 		Replicas: []*cluster.ShardReplica{{ReplicaId: 2, Store: p.endpoint}}, LeaderReplicaId: 2,
 	}
 	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
@@ -227,9 +227,9 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	instance, local, target := openRecoveryTestPrimary(t, ctx)
-	group := local.group
+	group := local.raft
 	store := instance.storeCaller(ctx)
-	gateway := context.WithValue(ctx, peerKey{}, identity.Identity{Role: identity.GatewayRole})
+	gateway := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.GatewayRole})
 	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
 		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
 	request := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn}
@@ -254,7 +254,7 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	}
 }
 
-func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *shard, *cluster.ShardTarget) {
+func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *raftReplica, *cluster.ShardTarget) {
 	t.Helper()
 	dir := t.TempDir()
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test incarnation")}
@@ -264,7 +264,7 @@ func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *shard, 
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	group, err := consensus.Open(consensus.Config{
-		ID: 1, Peers: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
 		Apply: db.Apply, RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
 	})
 	if err != nil {
@@ -272,12 +272,12 @@ func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *shard, 
 	}
 	t.Cleanup(func() { _ = group.Close() })
 	campaignForMetricsTest(t, ctx, group)
-	local := &shard{group: group, data: db, replicaID: 1}
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation}, groups: map[uint64]*shard{2: local}}
+	local := &raftReplica{raft: group, shardState: db, replicaID: 1}
+	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation}, replicas: map[uint64]*raftReplica{2: local}}
 	return instance, local, target
 }
 
-func prepareRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Group,
+func prepareRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Replica,
 	target *cluster.ShardTarget, txn *cluster.TxnRef, keys [][]byte,
 ) {
 	t.Helper()
@@ -300,7 +300,7 @@ func prepareRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consen
 	}
 }
 
-func commitRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Group, target *cluster.ShardTarget, txn *cluster.TxnRef) {
+func commitRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consensus.Replica, target *cluster.ShardTarget, txn *cluster.TxnRef) {
 	t.Helper()
 	commit, err := mvcc.FinishPrimaryCommand(&cluster.FinishPrimaryRequest{Target: target, Transaction: txn,
 		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 2}}}, false)

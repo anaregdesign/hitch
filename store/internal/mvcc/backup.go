@@ -84,7 +84,7 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 		return BackupState{}, errors.New("shard still has outstanding transaction recovery work")
 	}
 	result := BackupState{
-		Index: applied.applied, MaxTimestamp: max(applied.fence, applied.lastCommit), Image: []byte(backupMagic),
+		Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit), Image: []byte(backupMagic),
 	}
 	sum := sha256.New()
 	lower, upper := []byte{indexFamily}, []byte{indexFamily + 1}
@@ -99,7 +99,7 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 			return BackupState{}, err
 		}
 		address := record[1:]
-		if len(address) < 5 || !ValidPosition(address) {
+		if len(address) < 5 || !ValidPhysicalPosition(address) {
 			return BackupState{}, errors.New("invalid index address in shard backup")
 		}
 		version, err := visibleVersion(ctx, snapshot, binary.BigEndian.Uint32(address), address[4:], math.MaxUint64)
@@ -169,9 +169,9 @@ func BackupDigest(raw []byte, bounds *cluster.PhysicalKeyRange, floor uint64, cl
 	return result, err
 }
 
-// BackupSeed translates the logical cut to the bootstrap state of a fresh
-// Raft group. Its new incarnation determines every public revision.
-func BackupSeed(raw []byte, route *cluster.ShardRoute, floor uint64) ([]byte, error) {
+// RestoreSeed converts a shard backup image to the bootstrap state of a fresh
+// shard Raft group. Its new incarnation determines every public revision.
+func RestoreSeed(raw []byte, route *cluster.ShardRoute, floor uint64) ([]byte, error) {
 	if validateTarget(route.GetTarget()) != nil || validateRange(route.GetRange()) != nil {
 		return nil, ErrInvalid
 	}
@@ -185,7 +185,7 @@ func BackupSeed(raw []byte, route *cluster.ShardRoute, floor uint64) ([]byte, er
 	}
 	type row struct{ key, value []byte }
 	rows := []row{{key: targetKey, value: target}, {key: rangeKey, value: bounds}}
-	state := state{fence: floor}
+	state := state{readFence: floor}
 	if err := walkBackup(raw, route.Range, floor, func(address []byte, timestamp uint64, value []byte) {
 		state.mutations++
 		state.lastCommit = max(state.lastCommit, timestamp)
@@ -237,7 +237,7 @@ func walkBackup(raw []byte, bounds *cluster.PhysicalKeyRange, floor uint64, visi
 			return errors.New("invalid logical backup record family")
 		}
 		address, tail, ok := readField(raw[1:])
-		if !ok || len(tail) < 8 || len(address) < 5 || !ValidPosition(address) ||
+		if !ok || len(tail) < 8 || len(address) < 5 || !ValidPhysicalPosition(address) ||
 			!Contains(bounds, address) || bytes.Compare(previous, address) >= 0 {
 			return errors.New("logical backup key is invalid, unordered, or outside its range")
 		}
@@ -259,7 +259,7 @@ func validateDecision(key, value []byte, bounds *cluster.PhysicalKeyRange) (uint
 	}
 	txn := record.txn
 	if txn.KeyspaceId == 0 || txn.StartTs == 0 || !validLogicalKey(txn.PrimaryKey) ||
-		!bytes.Equal(key, primaryKey(txn)) || !Contains(bounds, Address(txn.KeyspaceId, txn.PrimaryKey)) {
+		!bytes.Equal(key, primaryKey(txn)) || !Contains(bounds, PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)) {
 		return 0, errors.New("invalid primary decision identity in backup image")
 	}
 	if commit := record.status.GetCommitted(); commit != nil {

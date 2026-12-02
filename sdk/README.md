@@ -1,6 +1,6 @@
 # Hitch Go SDK
 
-The SDK uses the public Connect service and the tagged Protobuf Go module. Configure one or more Gateway HTTPS origins, a client certificate with a `hitch://client/<id>` URI SAN, and the CA roots that issue Gateway certificates. The SDK verifies the Gateway's hostname and its `hitch://gateway/<id>` role. A shared Gateway DNS name needs to appear on every certificate that serves it.
+The SDK calls the Gateway's public `KVService` over Connect and uses the tagged Protobuf Go module. Configure one or more Gateway HTTPS origins, a client certificate with a `hitch://client/<id>` URI SAN, and the CA roots that issue Gateway certificates. The SDK verifies the Gateway's hostname and its `hitch://gateway/<id>` role. A shared Gateway DNS name needs to appear on every certificate that serves it.
 
 ```go
 client, err := sdk.NewClient(sdk.Config{
@@ -28,7 +28,7 @@ if record.Record != nil {
 
 Import `github.com/anaregdesign/hitch/sdk` as `sdk` and `github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
 
-The Keyspace handle supplies the ID without changing the request. A request can also carry the same ID explicitly. Reuse the original logical range and each returned continuation when scanning. An empty page can continue into a different shard.
+The Keyspace handle supplies the ID without changing the request. A request can also carry the same ID explicitly. Reuse the original logical range and each returned scan continuation when scanning. An empty page can continue into a different shard. Use a returned read view to require the same observed state in a follow-up read within the same Keyspace and shard. See the [Hitch glossary](../docs/glossary.md#reads).
 
 Reads can fail over after a transient error. The SDK tries each configured origin at most once and remembers the last origin that served a read. The caller's context bounds the full operation. `AttemptTimeout` also bounds each attempt and defaults to five seconds.
 

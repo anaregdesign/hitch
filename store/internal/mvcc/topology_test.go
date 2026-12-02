@@ -38,7 +38,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: Address(1, boundary)},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, boundary)},
 	}
 	fence := &cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
@@ -126,7 +126,7 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: Address(1, upper)},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, upper)},
 	}
 	fence, err := FenceSplitCommand(&cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
@@ -221,8 +221,8 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 	addresses := make(map[string][]byte)
 	for _, keyspace := range []uint32{1, 2, math.MaxUint32} {
 		for _, logical := range [][]byte{{0}, {0, 0xff}, {'m'}, {'m', 0}, {'m', 0, 0}, {'m', 0xfe}, {'m', 0xff}, {'m', 0xff, 0}, {0xff}} {
-			address := Address(keyspace, logical)
-			for _, family := range []byte{indexFamily, lockFamily} {
+			address := PhysicalPosition(keyspace, logical)
+			for _, family := range []byte{indexFamily, intentFamily} {
 				key := addressKey(family, keyspace, logical)
 				batch.Put(key, key)
 				addresses[string(key)] = address
@@ -242,9 +242,9 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 	targetBytes, err := deterministic.Marshal(target)
 	requireNoError(t, err)
 	for name, bounds := range map[string]*cluster.PhysicalKeyRange{
-		"binary endpoints":  {Start: Address(1, []byte{'m', 0}), End: Address(1, []byte{'m', 0xff})},
-		"Keyspace prefixes": {Start: Address(2, nil), End: Address(math.MaxUint32, nil)},
-		"unbounded upper":   {Start: Address(math.MaxUint32, []byte{0})},
+		"binary endpoints":  {Start: PhysicalPosition(1, []byte{'m', 0}), End: PhysicalPosition(1, []byte{'m', 0xff})},
+		"Keyspace prefixes": {Start: PhysicalPosition(2, nil), End: PhysicalPosition(math.MaxUint32, nil)},
+		"unbounded upper":   {Start: PhysicalPosition(math.MaxUint32, []byte{0})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rangeBytes, err := deterministic.Marshal(bounds)
@@ -291,7 +291,7 @@ func TestMembershipTargetUpdateIsDurableAndIdempotent(t *testing.T) {
 	}
 	lookup := getRequest(machine, 1, []byte("x"))
 	lookup.Target = old
-	command, err := FenceCommand(1, lookup)
+	command, err := ReadFenceCommand(1, lookup)
 	requireNoError(t, err)
 	result, err := machine.Apply(3, command)
 	requireNoError(t, err)

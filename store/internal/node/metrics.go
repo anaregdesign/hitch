@@ -298,30 +298,30 @@ func (o *Operations) renderMetrics() []byte {
 	defer o.collectMu.Unlock()
 	var output bytes.Buffer
 	type observed struct {
-		group *shard
-		value raftObservation
+		replica *raftReplica
+		value   raftObservation
 	}
-	var observedGroups []observed
+	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
-	for _, group := range o.node.LocalGroups() {
-		if group.group == nil {
+	for _, replica := range o.node.localReplicas() {
+		if replica.raft == nil {
 			continue
 		}
-		stats := group.group.OperationalState()
-		observedGroups = append(observedGroups, observed{group, raftObservation{stats.Elections, stats.LeaderLosses}})
+		stats := replica.raft.OperationalState()
+		observedReplicas = append(observedReplicas, observed{replica, raftObservation{stats.Elections, stats.LeaderLosses}})
 		active++
-		if stats.Leader == 0 || group.group.Err() != nil {
+		if stats.Leader == 0 || replica.raft.Err() != nil {
 			unknown++
 		}
-		if group.group.IsLeader() {
+		if replica.raft.IsLeader() {
 			leaders++
 		}
 		if stats.Committed > stats.Applied {
 			lag = max(lag, stats.Committed-stats.Applied)
 		}
 		replicationLag = max(replicationLag, stats.MaxReplicaLag)
-		if group.data != nil {
-			disk := group.data.MaintenanceStats()
+		if replica.shardState != nil {
+			disk := replica.shardState.MaintenanceStats()
 			intents += disk.Intents
 			live += disk.Storage.LiveRecordBytes
 			selected += disk.Storage.SelectedDataBytes
@@ -330,12 +330,12 @@ func (o *Operations) renderMetrics() []byte {
 		}
 	}
 	o.mu.Lock()
-	seen := make(map[*shard]raftObservation, len(observedGroups))
-	for _, now := range observedGroups {
-		before := o.raftObserved[now.group]
+	seen := make(map[*raftReplica]raftObservation, len(observedReplicas))
+	for _, now := range observedReplicas {
+		before := o.raftObserved[now.replica]
 		o.raftElections += now.value.elections - before.elections
 		o.raftLosses += now.value.losses - before.losses
-		seen[now.group] = now.value
+		seen[now.replica] = now.value
 	}
 	o.raftObserved = seen
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")

@@ -64,7 +64,7 @@ type Operations struct {
 	retained           uint64
 	raftElections      uint64
 	raftLosses         uint64
-	raftObserved       map[*shard]raftObservation
+	raftObserved       map[*raftReplica]raftObservation
 }
 
 func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
@@ -82,7 +82,7 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 		readTimestamp:      make(map[rpcMetricKey]*durationMetric),
 		readFence:          make(map[rpcMetricKey]*durationMetric), readSnapshot: make(map[rpcMetricKey]*durationMetric),
 		sort: make(map[string]*durationMetric), deferrals: make(map[string]uint64),
-		topology: make(map[string]uint64), raftObserved: make(map[*shard]raftObservation),
+		topology: make(map[string]uint64), raftObserved: make(map[*raftReplica]raftObservation),
 	}
 	if options.Interval > 0 {
 		n.worker.Go(ops.runMaintenance)
@@ -124,9 +124,9 @@ func (o *Operations) runMaintenance() {
 		current := takeResourceSample()
 		pressure := resourcePressure(previous, current)
 		previous = current
-		groups := o.node.LocalGroups()
+		replicas := o.node.localReplicas()
 		if pressure == "" {
-			pressure = o.operationalPressure(groups)
+			pressure = o.operationalPressure(replicas)
 		}
 		if pressure != "" {
 			o.recordDeferral(pressure)
@@ -135,10 +135,10 @@ func (o *Operations) runMaintenance() {
 		// At most one shard is compacted per tick and one is active per Store.
 		live := make(map[*mvcc.Machine]bool)
 		var candidates []*mvcc.Machine
-		for _, group := range groups {
-			if group.data != nil {
-				live[group.data] = true
-				candidates = append(candidates, group.data)
+		for _, replica := range replicas {
+			if replica.shardState != nil {
+				live[replica.shardState] = true
+				candidates = append(candidates, replica.shardState)
 			}
 		}
 		for machine := range completed {
@@ -170,19 +170,19 @@ func (o *Operations) runMaintenance() {
 	}
 }
 
-func (o *Operations) operationalPressure(groups []*shard) string {
+func (o *Operations) operationalPressure(replicas []*raftReplica) string {
 	if o.options.Suspended != nil && o.options.Suspended() {
 		return "suspended"
 	}
 	if o.inflight.Load() != 0 || time.Since(o.started)-time.Duration(o.activity.Load()) < maintenanceIdlePeriod {
 		return "foreground"
 	}
-	for _, current := range groups {
-		if current.group == nil {
+	for _, current := range replicas {
+		if current.raft == nil {
 			continue
 		}
-		health := current.group.OperationalState()
-		if health.Leader == 0 || current.group.Err() != nil ||
+		health := current.raft.OperationalState()
+		if health.Leader == 0 || current.raft.Err() != nil ||
 			health.MaxReplicaLag > maxMaintenanceApplyLag || health.SnapshotInProgress ||
 			(health.Committed > health.Applied && health.Committed-health.Applied > maxMaintenanceApplyLag) {
 			return "replication"
@@ -213,7 +213,7 @@ func (o *Operations) sortShard(machine *mvcc.Machine) bool {
 		o.cancel = nil
 		o.cancelMu.Unlock()
 	}()
-	if reason := o.operationalPressure(o.node.LocalGroups()); reason != "" {
+	if reason := o.operationalPressure(o.node.localReplicas()); reason != "" {
 		o.recordDeferral(reason)
 		return false
 	}
@@ -229,7 +229,7 @@ func (o *Operations) sortShard(machine *mvcc.Machine) bool {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				reason := o.operationalPressure(o.node.LocalGroups())
+				reason := o.operationalPressure(o.node.localReplicas())
 				if reason == "" {
 					reason = o.spacePressure(0)
 				}

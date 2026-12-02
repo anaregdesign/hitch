@@ -10,7 +10,7 @@ import (
 
 func TestInspectCutRejectsDurableTrailingEntryWithoutCommitNotification(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "raft")
-	j, _, _, err := openJournal(Config{ID: 1, Dir: dir, Peers: []uint64{1, 2, 3}})
+	j, _, _, err := openJournal(Config{ID: 1, Dir: dir, InitialVoters: []uint64{1, 2, 3}})
 	if err != nil {
 		t.Fatal(err)
 	}

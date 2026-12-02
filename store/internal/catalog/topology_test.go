@@ -15,20 +15,20 @@ import (
 var testIncarnation = []byte("topology-test-incarnation")
 
 type testCatalog struct {
-	t     *testing.T
-	clock *Clock
-	index uint64
+	t       *testing.T
+	machine *Machine
+	index   uint64
 }
 
 func openTestCatalog(t *testing.T) *testCatalog {
 	t.Helper()
 	directory := filepath.Join(t.TempDir(), "catalog")
-	clock, err := Open(directory, []byte("three provisioned seed Stores"), false, telemetry.TarpDatabase{})
+	machine, err := Open(directory, []byte("three provisioned seed Stores"), false, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := clock.Close(); err != nil {
+		if err := machine.Close(); err != nil {
 			t.Error(err)
 		}
 	})
@@ -45,16 +45,16 @@ func openTestCatalog(t *testing.T) *testCatalog {
 		},
 		Range: &cluster.PhysicalKeyRange{}, Replicas: replicas,
 	}
-	if err := clock.BootstrapTopology(testIncarnation, []*cluster.ShardRoute{route}, stores); err != nil {
+	if err := machine.BootstrapTopology(testIncarnation, []*cluster.ShardRoute{route}, stores); err != nil {
 		t.Fatal(err)
 	}
-	return &testCatalog{clock: clock, t: t}
+	return &testCatalog{machine: machine, t: t}
 }
 
 func (f *testCatalog) apply(command []byte) []byte {
 	f.t.Helper()
 	f.index++
-	outcome, err := f.clock.Apply(f.index, command)
+	outcome, err := f.machine.Apply(f.index, command)
 	if err != nil {
 		f.t.Fatalf("apply catalog command at %d: %v", f.index, err)
 	}
@@ -98,14 +98,14 @@ func requestSplit(id byte, target *cluster.ShardTarget, key []byte) *cluster.Sub
 
 func (f *testCatalog) snapshotTo(other *testCatalog) {
 	f.t.Helper()
-	payload, err := f.clock.Snapshot(f.index)
+	payload, err := f.machine.Snapshot(f.index)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := other.clock.Restore(f.index, payload); err != nil {
+	if err := other.machine.Restore(f.index, payload); err != nil {
 		f.t.Fatal(err)
 	}
-	recreated, err := other.clock.Snapshot(f.index)
+	recreated, err := other.machine.Snapshot(f.index)
 	if err != nil || !bytes.Equal(payload, recreated) {
 		f.t.Fatalf("restored catalog image differs: %v", err)
 	}
@@ -115,12 +115,12 @@ func (f *testCatalog) snapshotTo(other *testCatalog) {
 func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.T) {
 	f := openTestCatalog(t)
 	address := []byte{0, 0, 0, 2}
-	split := requestSplit(1, f.clock.Route(2).Target, address)
+	split := requestSplit(1, f.machine.Route(2).Target, address)
 	change, err := f.submit(split)
 	if err != nil || change.GetState() != inProgress {
 		t.Fatalf("submit split: %v (%v)", change, err)
 	}
-	stage, err := f.clock.Assigned(1)
+	stage, err := f.machine.Assigned(1)
 	if err != nil || stage.GetId().GetKind() != fenceParent {
 		t.Fatalf("assign parent fence: %v (%v)", stage, err)
 	}
@@ -138,16 +138,16 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	if _, err := f.report(1, boot); err != nil {
 		t.Fatal(err)
 	}
-	if route := f.clock.Lookup(address); route.GetTarget().GetShardId() != 2 {
+	if route := f.machine.Lookup(address); route.GetTarget().GetShardId() != 2 {
 		t.Fatalf("published without a majority: %v", route)
 	}
 	if _, err := f.report(2, boot); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.clock.Lookup(address); !proto.Equal(got, child) {
+	if got := f.machine.Lookup(address); !proto.Equal(got, child) {
 		t.Fatalf("incorrect child boundary route: %v", got)
 	}
-	if route := f.clock.Lookup([]byte{0, 0, 0, 1, 'z'}); route.GetTarget().GetRangeEpoch() != 2 ||
+	if route := f.machine.Lookup([]byte{0, 0, 0, 1, 'z'}); route.GetTarget().GetRangeEpoch() != 2 ||
 		!bytes.Equal(route.GetRange().GetEnd(), address) {
 		t.Fatalf("incorrect post-split parent: %v", route)
 	}
@@ -167,22 +167,22 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	if _, err := restored.submit(conflictingIntent); !errors.Is(err, ErrAlreadyExists) {
 		t.Fatalf("same ID different intent: %v", err)
 	}
-	if pending, err := restored.clock.Assigned(3); err != nil || !proto.Equal(pending.GetId(), boot) {
+	if pending, err := restored.machine.Assigned(3); err != nil || !proto.Equal(pending.GetId(), boot) {
 		t.Fatalf("missed voter assignment was lost after publication: %v (%v)", pending, err)
 	}
-	if retained, err := restored.clock.SeedRetained(split.Id); err != nil || !retained {
+	if retained, err := restored.machine.SeedRetained(split.Id); err != nil || !retained {
 		t.Fatalf("split seed released early: %v (%v)", retained, err)
 	}
-	if _, err := restored.submit(requestSplit(2, restored.clock.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); !errors.Is(err, ErrBusy) {
+	if _, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); !errors.Is(err, ErrBusy) {
 		t.Fatalf("parent topology changed while seed was required: %v", err)
 	}
 	if _, err := restored.report(3, boot); err != nil {
 		t.Fatal(err)
 	}
-	if retained, err := restored.clock.SeedRetained(split.Id); err != nil || retained {
+	if retained, err := restored.machine.SeedRetained(split.Id); err != nil || retained {
 		t.Fatalf("finished split left an outstanding seed: %v (%v)", retained, err)
 	}
-	if next, err := restored.submit(requestSplit(2, restored.clock.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); err != nil ||
+	if next, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); err != nil ||
 		next.GetState() != inProgress {
 		t.Fatalf("parent no longer in use cannot be split: %v (%v)", next, err)
 	}
@@ -202,13 +202,13 @@ func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
 	move := &cluster.SubmitTopologyChangeRequest{
 		Id: topologyID(2),
 		Change: &cluster.SubmitTopologyChangeRequest_MoveReplica{MoveReplica: &cluster.MoveReplica{
-			Target: f.clock.Route(2).Target, SourceReplicaId: 3, DestinationStoreId: 4,
+			Target: f.machine.Route(2).Target, SourceReplicaId: 3, DestinationStoreId: 4,
 		}},
 	}
 	if got, err := f.submit(move); err != nil || got.GetState() != inProgress {
 		t.Fatalf("submit move: %v (%v)", got, err)
 	}
-	learnerAssignment, err := f.clock.Assigned(4)
+	learnerAssignment, err := f.machine.Assigned(4)
 	if err != nil || learnerAssignment.GetId().GetKind() != addLearner ||
 		!learnerAssignment.GetReplacement().GetIncoming().GetLearner() ||
 		learnerAssignment.GetReplacement().GetIncoming().GetReplicaId() <= 3 {
@@ -221,7 +221,7 @@ func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
 	if _, err := f.report(1, learnerAssignment.Id); err != nil {
 		t.Fatal(err)
 	}
-	if route := f.clock.Route(2); route.Target.MembershipVersion != 2 || !replicaByID(route, learner).GetLearner() {
+	if route := f.machine.Route(2); route.Target.MembershipVersion != 2 || !replicaByID(route, learner).GetLearner() {
 		t.Fatalf("add did not publish learner: %v", route)
 	}
 	restored := openTestCatalog(t)
@@ -230,7 +230,7 @@ func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
 	if _, err := restored.report(4, promotion); err != nil {
 		t.Fatalf("new leader could not report already-committed promotion after restart: %v", err)
 	}
-	if route := restored.clock.Route(2); route.Target.MembershipVersion != 3 ||
+	if route := restored.machine.Route(2); route.Target.MembershipVersion != 3 ||
 		replicaByID(route, learner).GetLearner() || len(route.Replicas) != 4 {
 		t.Fatalf("promoted voter route: %v", route)
 	}
@@ -251,11 +251,11 @@ func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
 	if _, err := restored.report(4, transfer); err != nil {
 		t.Fatalf("delayed transfer report after removal: %v", err)
 	}
-	if route := restored.clock.Route(2); route.Target.MembershipVersion != 4 ||
+	if route := restored.machine.Route(2); route.Target.MembershipVersion != 4 ||
 		replicaByID(route, 3) != nil || len(route.Replicas) != 3 {
 		t.Fatalf("wrong final voter route: %v", route)
 	}
-	if done, err := restored.clock.Operation(move.Id); err != nil || done.GetState() != succeeded {
+	if done, err := restored.machine.Operation(move.Id); err != nil || done.GetState() != succeeded {
 		t.Fatalf("final move status: %v (%v)", done, err)
 	}
 }

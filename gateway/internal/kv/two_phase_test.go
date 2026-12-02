@@ -61,15 +61,15 @@ func (r *transactionRouter) AllocateTimestamp(_ context.Context, _ []byte) (uint
 	return r.allocate(), nil
 }
 
-func (r *transactionRouter) Transactions(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
+func (r *transactionRouter) TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
 	return r.transactions, nil
 }
 
-func (*transactionRouter) ObserveHint(*cluster.ShardRoute) {}
+func (*transactionRouter) ObserveRouteHint(*cluster.ShardRoute) {}
 
 func transactionHandler(r *transactionRouter) *Handler {
-	h := &Handler{routes: r, coordinator: "gateway-a"}
-	h.distributed = h.distributedApply
+	h := &Handler{routes: r, coordinatorID: "gateway-a"}
+	h.applyTwoPhase = h.coordinateTwoPhaseApply
 	return h
 }
 
@@ -89,11 +89,11 @@ func absent(key string) *pb.Check {
 	return &pb.Check{Key: []byte(key), Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}
 }
 
-func TestDistributedApplyGroupsPrimaryRange(t *testing.T) {
+func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 	const keyspace = 22
-	boundary := physical(keyspace, []byte("m"))
+	boundary := physicalPosition(keyspace, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
-	split := physical(keyspace, []byte("g"))
+	split := physicalPosition(keyspace, []byte("g"))
 	newLeft, child := makeRoute(2, nil, split), makeRoute(4, split, boundary)
 	newLeft.Target.RangeEpoch++
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("d"), []byte("g"), []byte("z")}}
@@ -125,7 +125,7 @@ func TestDistributedApplyGroupsPrimaryRange(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{left, right}}}
+			router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}}}
 			timestamps := []uint64{10, 20, 40}
 			allocations := 0
 			router.allocate = func() uint64 {
@@ -158,13 +158,13 @@ func TestDistributedApplyGroupsPrimaryRange(t *testing.T) {
 				}
 				if step.minimum == 0 {
 					// The original write set and manifest may already be durable.
-					router.placement = []*cluster.ShardRoute{newLeft, child, right}
+					router.shardRoutes = []*cluster.ShardRoute{newLeft, child, right}
 					return nil, io.ErrUnexpectedEOF
 				}
 				return prepared(step.minimum), nil
 			}
 			router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
-				owner := router.placement[0].Target
+				owner := router.shardRoutes[0].Target
 				if calls != len(tc.steps) || !proto.Equal(req.Target, owner) ||
 					!proto.Equal(req.Transaction, ref) || req.GetCommit().GetCommitTs() != 40 {
 					t.Fatalf("commit did not follow all acknowledged groups and their minimum: %v", req)
@@ -183,11 +183,11 @@ func TestDistributedApplyGroupsPrimaryRange(t *testing.T) {
 	}
 }
 
-func TestDistributedApplyRejectsConditionInPrimaryGroup(t *testing.T) {
+func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
 	const keyspace = 22
-	boundary := physical(keyspace, []byte("m"))
+	boundary := physicalPosition(keyspace, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
-	router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{left, right}}}
+	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}}}
 	allocations, prewrites, rollbacks := 0, 0, 0
 	router.allocate = func() uint64 {
 		allocations++
@@ -223,12 +223,12 @@ func TestDistributedApplyRejectsConditionInPrimaryGroup(t *testing.T) {
 	}
 }
 
-func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.T) {
+func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.T) {
 	const keyspace = 22
-	midpoint := physical(keyspace, []byte("m"))
+	midpoint := physicalPosition(keyspace, []byte("m"))
 	route2 := makeRoute(2, nil, midpoint)
 	route3 := makeRoute(3, midpoint, nil)
-	router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{route2, route3}}}
+	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{route2, route3}}}
 	calls := 0
 	router.allocate = func() uint64 {
 		calls++
@@ -264,9 +264,9 @@ func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testi
 				len(req.WriteSet.Mutations) != 2 {
 				t.Fatalf("initial participant group was incomplete: %v", req)
 			}
-			primaryBoundary := physical(keyspace, []byte("a"))
-			secondaryBoundary := physical(keyspace, []byte("q"))
-			router.placement = []*cluster.ShardRoute{
+			primaryBoundary := physicalPosition(keyspace, []byte("a"))
+			secondaryBoundary := physicalPosition(keyspace, []byte("q"))
+			router.shardRoutes = []*cluster.ShardRoute{
 				makeRoute(2, nil, primaryBoundary), makeRoute(4, primaryBoundary, midpoint),
 				makeRoute(3, midpoint, secondaryBoundary), makeRoute(5, secondaryBoundary, nil),
 			}
@@ -319,7 +319,7 @@ func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testi
 	want := binary.BigEndian.AppendUint64(bytes.Clone(route2.Target.ClusterIncarnation), 41)
 	if err != nil || !bytes.Equal(reply.Msg.GetApplied().GetRevision(), want) || commits == 0 || reads != 1 ||
 		!slices.Equal(phases, []uint64{2, 3, 3, 5}) {
-		t.Fatalf("distributed Apply result = %v, %v (phases %v, commits %d, reads %d)", reply, err, phases, commits, reads)
+		t.Fatalf("2PC Apply result = %v, %v (phases %v, commits %d, reads %d)", reply, err, phases, commits, reads)
 	}
 	recorder := httptest.NewRecorder()
 	observability.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -340,11 +340,11 @@ func TestDistributedApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testi
 	}
 }
 
-func TestDistributedCheckFailureRequiresDefiniteRollback(t *testing.T) {
+func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 	for _, settle := range []bool{true, false} {
 		t.Run(map[bool]string{true: "durable rollback", false: "unknown rollback"}[settle], func(t *testing.T) {
-			midpoint := physical(1, []byte("m"))
-			router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{
+			midpoint := physicalPosition(1, []byte("m"))
+			router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
 				makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil),
 			}}}
 			allocations := 0
@@ -393,9 +393,9 @@ func TestDistributedCheckFailureRequiresDefiniteRollback(t *testing.T) {
 	}
 }
 
-func TestDistributedRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
-	midpoint := physical(1, []byte("m"))
-	router := &transactionRouter{testRouter: testRouter{placement: []*cluster.ShardRoute{
+func TestTwoPhaseRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
+	midpoint := physicalPosition(1, []byte("m"))
+	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
 		makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil),
 	}}}
 	next := uint64(1)

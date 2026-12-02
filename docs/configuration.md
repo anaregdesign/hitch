@@ -11,10 +11,10 @@ reject command-line arguments. The Go configuration applies the defaults below.
 | `HITCH_STORE_DATA_DIR` | Required | Path to this Store's persistent directory. Each Store requires its own directory. |
 | `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list on every Store. |
 | `HITCH_STORE_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. |
-| `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` for one of the initial three catalog voters. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
+| `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` on each of the three seed Stores hosting voting replicas of the catalog Raft group. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
 | `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte incarnation input encoded as 32 hexadecimal digits. Use the same input across initial voters. Placement advertises the effective incarnation derived from this input and the shared layout. |
 | `HITCH_STORE_SPLITS` | `0000000180` at bootstrap | Comma-separated hexadecimal physical key boundaries in increasing order. A boundary begins with the four-byte Keyspace ID. |
-| `HITCH_STORE_BACKUP_CUT_ID` | Unset | Shared maintenance cut identifier. Use 1 to 128 ASCII letters, digits, dots, dashes or underscores. Fences Gateway work and new topology requests. |
+| `HITCH_STORE_BACKUP_CUT_ID` | Unset | Shared backup cut identifier. Use 1 to 128 ASCII letters, digits, dots, dashes or underscores. Fences Gateway work and new topology requests. |
 | `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |

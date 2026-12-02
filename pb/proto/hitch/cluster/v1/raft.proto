@@ -7,7 +7,7 @@ import "hitch/cluster/v1/routing.proto";
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
 // RaftTransportService accepts authenticated Store peers. Validate the source
-// Store against the TLS identity and authorize both replicas for the shard.
+// Store against the TLS identity and authorize both replicas for their Raft group.
 service RaftTransportService {
   // Success means the receiver admitted the batch. Raft messages carry the
   // protocol's own acknowledgements for votes, persistence, and replication.
@@ -18,11 +18,12 @@ service RaftTransportService {
 }
 
 message RaftMessage {
+  // Raft group ID. Shard Raft groups use their shard ID. The catalog uses 1.
   uint64 shard_id = 1;
   uint64 source_replica_id = 2;
   uint64 target_replica_id = 3;
   // Serialized Raft message in the selected implementation's transport
-  // format. Its peer IDs must match the envelope.
+  // format. Its replica IDs must match the envelope.
   bytes payload = 4;
 }
 
@@ -38,13 +39,15 @@ message SendMessagesRequest {
 
 message SendMessagesResponse {}
 
+// RaftPeer identifies a replica within the Raft group and the Store hosting it.
 message RaftPeer {
   uint64 store_id = 1;
   uint64 replica_id = 2;
 }
 
 message SnapshotHeader {
-  // Shard identity and topology at the snapshot's applied index. Verify the
+  // Raft group target at the snapshot's applied index. The shard_id in the
+  // target is the Raft group ID, including 1 for the catalog. Verify the
   // incarnation against local durable state before staging or installing it.
   ShardTarget shard = 1;
   RaftPeer source = 2;
@@ -54,8 +57,9 @@ message SnapshotHeader {
   uint64 last_included_term = 5;
   // Serialized Raft snapshot message with metadata and configuration, with the
   // bulk data carried separately in this stream. Its sender term governs Raft
-  // processing. Verify its peer IDs, included index, and included term against
-  // the header, and supply it with the verified payload to the Raft group.
+  // processing. Verify its replica IDs, included index, and included term
+  // against the header, and supply it with the verified payload to the local
+  // Raft replica.
   bytes raft_message = 6;
   // Size and SHA-256 of the concatenated data chunks.
   uint64 size_bytes = 7;

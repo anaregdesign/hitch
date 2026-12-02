@@ -2,8 +2,9 @@
 
 ## Online shard placement
 
-Connect with an operator certificate to any of the three catalog Store endpoints.
-Try another configured endpoint on `Unavailable`. Discover a current route with
+Connect with an operator certificate to any of the three seed Store endpoints.
+These Stores host the catalog Raft group. Try another configured endpoint on
+`Unavailable`. Discover a current route with
 `PlacementService.LookupShard`. Pass a physical position consisting of the
 four-byte big-endian Keyspace ID and the logical key bytes.
 
@@ -25,7 +26,7 @@ state after the child has started serving.
 ### Add a Store and relocate a voter
 
 1. Provision a fresh data directory, unique Store ID and mTLS materials. Configure
-   the existing catalog seed origins and start the Store with
+   the existing seed Store origins and start the Store with
    `HITCH_STORE_BOOTSTRAP=false`.
 2. Submit `register_store` with its Store ID and advertised HTTPS origin. Wait for
    success before requesting a move.
@@ -54,18 +55,19 @@ and up to three seed requests. The next successful sample restores readiness.
 Kubernetes removes an unready Gateway from the client Service and adds it back
 when catalog access recovers. Service readiness controls endpoint selection
 for new connections. Clients can use separate Gateway origins for SDK read
-failover. Keep Store peer addresses reachable while their Raft groups form
-quorums.
+failover. Keep Store endpoints for Raft transport reachable while the groups
+form quorums.
 [Kubernetes reference](../deploy/kubernetes/README.md)
 
 ## Transaction recovery
 
-The primary Store leader waits five seconds from its first observation of a
-pending primary before proposing expiry. Election or ownership change starts a
-new wait for that leader. Once the primary reaches a terminal state, the Store
-worker resolves the manifest through the current shard map. Use an
-absence-guarded receipt in a public Apply when the caller needs to reconcile a
-lost response. [Receipt example](../sdk/README.md)
+The leader of the primary shard's Raft group waits five seconds from its first
+observation of a pending primary before proposing expiry. Election or ownership
+change starts a new wait for that leader. Once the primary reaches a terminal
+state, the Store's transaction recovery worker uses the manifest and current
+shard map to resolve secondary intents.
+Use an absence-guarded receipt in a public Apply when the caller needs to
+reconcile a lost response. [Receipt example](../sdk/README.md)
 
 ## Metrics and physical ordering
 
@@ -80,10 +82,10 @@ be correlated with a change in its series.
 | Gateway dependency calls, logical catalog calls and route cache | `hitch_gateway_store_rpc_requests_total`, `hitch_gateway_store_rpc_duration_seconds`, `hitch_gateway_catalog_duration_seconds`, `hitch_gateway_route_cache_lookups_total` |
 | Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
-| Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for execution on the catalog Store, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
+| Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
 | Locally submitted Raft proposals and checkpoints | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds` |
-| Raft peer transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
+| Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
@@ -101,21 +103,21 @@ The Gateway Store RPC histogram counts each Connect attempt. The catalog
 histogram records one logical call across seed attempts and includes route
 refreshes for readiness. The 2PC histogram records each logical phase. The
 primary prewrite covers the primary shard's keys and manifest. The secondary
-phase records one prewrite observation per remaining participant group. These
+phase records one prewrite observation per remaining participating shard. These
 histograms include overlapping elapsed time. Cache lookups count only requests
 that can use a cached route.
 
 For Get, BatchGet, and Scan, the read barrier histogram covers the quorum check
-and snapshot eligibility. The `ok_scoped` outcome counts unguarded reads that
+and MVCC read snapshot eligibility. The `ok_scoped` outcome counts unguarded reads that
 used the current snapshot while unrelated intents were present. The
-`overlapping_intents` fallback reason counts reads with a lock in the requested
+`overlapping_intents` fallback reason counts reads with an intent in the requested
 keys or remaining Scan interval. The `applied_intents` and `snapshot_intents`
 reasons count guarded reads that took the fence path due to shard-wide
 intents, respectively before and after the barrier. The timestamp histogram
 covers the complete allocation, including
 any forwarding and retries, by read operation. The next phase includes the
-Raft fence and snapshot capture. The snapshot phase includes MVCC processing
-and any primary resolution needed by a visible intent. Raft proposal phases
+read fence and MVCC read snapshot capture. The snapshot phase includes MVCC processing
+and any primary status lookup needed by a visible intent. Raft proposal phases
 cover queueing until admission, waiting until the committed entry is durably
 recorded, and applying it to the state machine and recording applied progress.
 The histogram records completed local proposals. Compare the commit phase
@@ -145,7 +147,7 @@ fallbacks. Each successful hint avoids a catalog route lookup.
 Each Store checks for physical key-order work every 30 seconds and visits one
 eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk
 space, healthy and caught-up replication, and an active replica outside a
-maintenance cut. An incoming foreground RPC cancels active sort work. An
+backup cut. An incoming foreground RPC cancels active sort work. An
 unchanged Tarp generation is skipped. Disk I/O counters depend on platform
 support. The maintenance worker records deferrals and the outcome of each
 attempt for comparison with foreground latency and apply lag.
@@ -191,15 +193,15 @@ attempt for comparison with foreground latency and apply lag.
 4. To restore, give all three new seed Stores the same completed backup directory
    and the same new `HITCH_CLUSTER_INCARNATION`. Use fresh Store directories.
    Each Store verifies the manifest, image sizes, digests and range coverage
-   before installing the image. Wait for quorums and verify reads and a new
+   before installing the backup images. Wait for quorums and verify reads and a new
    conditional write before reconnecting clients. Point the clients at the
-   restored Gateways and discard old revisions, read views and cursors.
+   restored Gateways and discard old revisions, read views and scan continuations.
 
 The restored cluster derives the incarnation advertised in placement and used
-by peers from the configured incarnation input, the verified manifest, and the
-shared bootstrap layout. This fences a seed that starts with a different cut,
-seed origin, or ordinary bootstrap settings. Preserve the configured input and
-seed origins when restarting these Stores.
+in Raft transport from the configured incarnation input, the verified manifest,
+and the shared bootstrap layout. This fences a seed Store that starts with a
+different backup cut, seed origin, or ordinary bootstrap settings. Preserve the
+configured input and seed origins when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
 identifies the timestamp and per-group positions covered by the backup. Its

@@ -2,9 +2,10 @@
 
 ## Method
 
-The public Go SDK drove two Gateway replicas and three Stores over ConnectRPC
-with mTLS. Each Store ran the two data groups and the catalog group. Prometheus
-3.5.0 scraped each instance every second using an operator certificate. The
+The public Go SDK drove two Gateway instances and three Store instances over
+Connect RPC with mTLS. Each Store hosted replicas of the two shard Raft groups
+and the catalog Raft group. Prometheus 3.5.0 scraped each instance every second
+using an operator certificate. The
 SDK and Docker CLI ran on an Apple M3 Max with macOS 26.7.3. Docker Desktop ran
 native Linux arm64 containers in a VM with 16 CPUs and 16.7 GB of memory.
 
@@ -153,8 +154,8 @@ processing in live traffic.
 
 The final point-read run sent 4,197 SDK calls. Gateway totals included 27
 additional Get requests in the slower 32-worker window. The peer metrics
-recorded separate catalog, data, and mixed series. In total, the three runs
-verified 42 windows and 24,067 SDK calls. Capacity rejection counters stayed at
+recorded the separate `catalog`, `data`, and `mixed` series. In total, the three
+runs verified 42 windows and 24,067 SDK calls. Capacity rejection counters stayed at
 zero during the live peer follow-up. The focused Go test exercised both
 capacity rejection reasons.
 

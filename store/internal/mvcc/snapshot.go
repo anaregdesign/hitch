@@ -117,8 +117,8 @@ func (m *Machine) Restore(index uint64, raw []byte) error {
 	return os.RemoveAll(filepath.Join(m.dir, oldName))
 }
 
-// SnapshotRoute reads the durable descriptor from the leading snapshot
-// records. Its caller still checks transfer integrity and Raft membership.
+// SnapshotRoute reads the durable descriptor from Raft snapshots, split seeds,
+// and restore seeds. Their shared format begins with the shard route.
 func SnapshotRoute(raw []byte) (*cluster.ShardRoute, error) {
 	if len(raw) < len(snapshotMagic)+8 || !bytes.HasPrefix(raw, []byte(snapshotMagic)) {
 		return nil, fmt.Errorf("%w: invalid snapshot header", errCorrupt)

@@ -63,7 +63,7 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	targetDir := filepath.Join(t.TempDir(), "target")
 	restored, err := Open(targetDir, next.Target, next.Range, telemetry.TarpDatabase{})
 	requireNoError(t, err)
-	seed, err := BackupSeed(cut.Image, next, 6)
+	seed, err := RestoreSeed(cut.Image, next, 6)
 	requireNoError(t, err)
 	requireNoError(t, restored.Restore(0, seed))
 	if restored.Applied() != 0 {
@@ -78,9 +78,9 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	}
 	requireNoError(t, snapshot.Close())
 	old := &cluster.GetPrimaryStatusRequest{Target: next.Target, Transaction: txn}
-	_, err = restored.PinRead(7)
+	_, err = restored.PinFencedRead(7)
 	requireNoError(t, err)
-	command, err := FenceCommand(7, old)
+	command, err := ReadFenceCommand(7, old)
 	requireNoError(t, err)
 	outcome, err = restored.Apply(1, command)
 	requireNoError(t, err)

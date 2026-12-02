@@ -249,7 +249,7 @@ type GetRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
 	Key        []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
-	// When supplied, the read must observe this shard state in this Keyspace.
+	// Optional read view requiring the observed state of this Keyspace and shard.
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -310,8 +310,8 @@ type GetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Absent when the requested key does not exist.
 	Record *Record `protobuf:"bytes,1,opt,name=record,proto3" json:"record,omitempty"`
-	// An opaque token identifying the observed shard state. Omitted when the
-	// Store cannot certify that state for a later read.
+	// An opaque read view for the observed state of this Keyspace and shard.
+	// Omitted when the Store cannot certify that state for a later read.
 	ReadView      []byte `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -365,8 +365,9 @@ type BatchGetRequest struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
 	// Supply 1 to 128 keys belonging to one shard.
-	Keys          [][]byte `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
-	ReadView      []byte   `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	Keys [][]byte `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
+	// Optional read view requiring the observed state of this Keyspace and shard.
+	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -426,7 +427,8 @@ type BatchGetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Results follow the request key order, including duplicates and misses.
 	Results []*BatchGetResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
-	// Omitted when the Store cannot certify the observed state for a later read.
+	// An opaque read view, omitted when the Store cannot certify the observed
+	// state for a later read.
 	ReadView      []byte `protobuf:"bytes,2,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -527,9 +529,10 @@ type ScanRequest struct {
 	Range      *KeyRange              `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	// The maximum number of records in this page, up to 128.
 	Limit uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	// The previous response's continuation token. Reuse the Keyspace and range.
+	// The previous response's scan continuation. Reuse the Keyspace and range.
 	// Any Gateway in the same cluster incarnation can resume the scan.
-	PageToken     []byte `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	PageToken []byte `protobuf:"bytes,4,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
+	// Optional read view requiring the observed state of this Keyspace and shard.
 	ReadView      []byte `protobuf:"bytes,5,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -604,9 +607,11 @@ type ScanResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Each page observes one shard and returns records in ascending key order.
 	Records []*Record `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
-	// A nonempty token means scanning can continue, even after an empty page.
+	// An opaque scan continuation. A nonempty value can resume the scan, even
+	// after an empty page.
 	NextPageToken []byte `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3" json:"next_page_token,omitempty"`
-	// Omitted when the Store cannot certify the observed state for a later read.
+	// An opaque read view, omitted when the Store cannot certify the observed
+	// state for a later read.
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

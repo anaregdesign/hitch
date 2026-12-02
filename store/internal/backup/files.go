@@ -120,7 +120,7 @@ func validateSeal(seal Seal) error {
 		dynamic := fmt.Sprintf("%d-replica-%d", replica.ShardID, replica.ReplicaID)
 		if replica.ShardID <= 1 || replica.ReplicaID == 0 || groups[replica.ShardID] ||
 			(replica.Name != initial && replica.Name != dynamic) {
-			return errors.New("invalid or duplicate data replica in backup seal")
+			return errors.New("invalid or duplicate shard replica in backup seal")
 		}
 		groups[replica.ShardID] = true
 	}

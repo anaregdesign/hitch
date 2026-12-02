@@ -17,7 +17,7 @@ func TestKeyOrderMaintenancePreservesLogicalOrderAndData(t *testing.T) {
 		applyTestPut(t, machine, uint64(i+1), 1, key, bytes.Repeat([]byte{byte(i)}, 4096), uint64(i*2+1))
 	}
 	query := &cluster.ScanRequest{Target: machine.Target(), KeyspaceId: 1, PhysicalRange: &cluster.PhysicalKeyRange{
-		Start: Address(1, nil), End: Address(2, nil),
+		Start: PhysicalPosition(1, nil), End: PhysicalPosition(2, nil),
 	}}
 	before := pinTestRead(t, machine, 4, 7, query)
 	want, err := before.Scan(t.Context(), query)

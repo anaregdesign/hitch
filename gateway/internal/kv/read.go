@@ -23,12 +23,12 @@ func (h *Handler) Get(ctx context.Context, req *connect.Request[pb.GetRequest]) 
 	if !validKey(input.Key) {
 		return nil, status(connect.CodeInvalidArgument, "invalid logical key")
 	}
-	if err := validateView(input.ReadView); err != nil {
+	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	return readReplica(ctx, h.routes, physical(input.KeyspaceId, input.Key),
-		func(ctx context.Context, route *cluster.ShardRoute, store clusterv1connect.StoreKVServiceClient) (*pb.GetResponse, error) {
-			reply, err := store.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: input}))
+	return readReplica(ctx, h.routes, physicalPosition(input.KeyspaceId, input.Key),
+		func(ctx context.Context, route *cluster.ShardRoute, client clusterv1connect.StoreKVServiceClient) (*pb.GetResponse, error) {
+			reply, err := client.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: input}))
 			if err != nil {
 				return nil, err
 			}
@@ -49,24 +49,24 @@ func (h *Handler) BatchGet(ctx context.Context, req *connect.Request[pb.BatchGet
 	if len(input.Keys) == 0 {
 		return nil, status(connect.CodeInvalidArgument, "BatchGet requires one to 128 keys")
 	}
-	addresses := make([][]byte, len(input.Keys))
+	physicalKeys := make([][]byte, len(input.Keys))
 	for i, key := range input.Keys {
 		if !validKey(key) {
 			return nil, status(connect.CodeInvalidArgument, "invalid logical key")
 		}
-		addresses[i] = physical(input.KeyspaceId, key)
+		physicalKeys[i] = physicalPosition(input.KeyspaceId, key)
 	}
-	if err := validateView(input.ReadView); err != nil {
+	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	return readReplica(ctx, h.routes, addresses[0],
-		func(ctx context.Context, route *cluster.ShardRoute, store clusterv1connect.StoreKVServiceClient) (*pb.BatchGetResponse, error) {
-			for _, address := range addresses {
-				if !contains(route.Range, address) {
+	return readReplica(ctx, h.routes, physicalKeys[0],
+		func(ctx context.Context, route *cluster.ShardRoute, client clusterv1connect.StoreKVServiceClient) (*pb.BatchGetResponse, error) {
+			for _, physicalKey := range physicalKeys {
+				if !contains(route.Range, physicalKey) {
 					return nil, detail(connect.CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_CROSS_SHARD, "BatchGet spans shards")
 				}
 			}
-			reply, err := store.BatchGet(ctx, connect.NewRequest(&cluster.BatchGetRequest{Target: route.Target, Request: input}))
+			reply, err := client.BatchGet(ctx, connect.NewRequest(&cluster.BatchGetRequest{Target: route.Target, Request: input}))
 			if err != nil {
 				return nil, err
 			}
@@ -78,21 +78,21 @@ func (h *Handler) BatchGet(ctx context.Context, req *connect.Request[pb.BatchGet
 		})
 }
 
-func readReplica[R any](ctx context.Context, routes routes, physical []byte,
+func readReplica[R any](ctx context.Context, routes routes, position []byte,
 	call func(context.Context, *cluster.ShardRoute, clusterv1connect.StoreKVServiceClient) (*R, error),
 ) (*connect.Response[R], error) {
 	lookup := routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := lookup(ctx, physical)
+		route, err := lookup(ctx, position)
 		lookup = routes.Refresh
 		if err != nil {
 			continue
 		}
-		for _, replica := range routing.Candidates(route) {
+		for _, replica := range routing.CandidateReplicas(route) {
 			if ctx.Err() != nil {
 				return nil, unavailable(ctx)
 			}
-			client, err := routes.KV(replica)
+			client, err := routes.StoreKVClient(replica)
 			if err != nil {
 				continue
 			}
@@ -106,11 +106,11 @@ func readReplica[R any](ctx context.Context, routes routes, physical []byte,
 				if message, ok := any(answer).(proto.Message); ok && proto.Size(message) > MaxMessageBytes {
 					return nil, status(connect.CodeResourceExhausted, "response exceeds the encoded budget")
 				}
-				routes.ObserveLeader(route, replica.ReplicaId)
+				routes.ObserveLeaderHint(route, replica.ReplicaId)
 				return connect.NewResponse(answer), nil
 			}
 			if failure := routeFailure(err); failure != nil {
-				routes.ObserveHint(failure.RouteHint)
+				routes.ObserveRouteHint(failure.RouteHint)
 				if failure.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 					break
 				}

@@ -127,6 +127,7 @@ func (x *StoreEndpoint) GetOrigin() string {
 	return ""
 }
 
+// ShardReplica describes a member of a shard's Raft group and its host Store.
 type ShardReplica struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ReplicaId     uint64                 `protobuf:"varint,1,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
@@ -194,7 +195,7 @@ type ShardTarget struct {
 	ShardId uint64                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	// Changes when the shard's range changes.
 	RangeEpoch uint64 `protobuf:"varint,2,opt,name=range_epoch,json=rangeEpoch,proto3" json:"range_epoch,omitempty"`
-	// Changes when the shard's Raft membership changes.
+	// Changes when membership in the shard's Raft group changes.
 	MembershipVersion uint64 `protobuf:"varint,3,opt,name=membership_version,json=membershipVersion,proto3" json:"membership_version,omitempty"`
 	// Restoring a cluster starts a new incarnation, even if IDs and versions
 	// in the restored catalog equal those in a former route.
@@ -318,12 +319,14 @@ func (x *PhysicalKeyRange) GetEnd() []byte {
 	return nil
 }
 
+// ShardRoute describes a shard's physical range and how to reach its replicas.
 type ShardRoute struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Target   *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
 	Range    *PhysicalKeyRange      `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	Replicas []*ShardReplica        `protobuf:"bytes,3,rep,name=replicas,proto3" json:"replicas,omitempty"`
-	// A routing hint. Zero means no leader is known.
+	// A hint for the leader replica of the shard's Raft group. Zero means no
+	// leader is known.
 	LeaderReplicaId uint64 `protobuf:"varint,4,opt,name=leader_replica_id,json=leaderReplicaId,proto3" json:"leader_replica_id,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache

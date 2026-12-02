@@ -20,54 +20,54 @@ type transactionKey struct {
 	mutation *pb.Mutation
 }
 
-type preparation struct {
-	count     int
-	minimum   uint64
-	condition *pb.ConditionFailed
+type prewriteResult struct {
+	count              int
+	minCommitTimestamp uint64
+	condition          *pb.ConditionFailed
 }
 
-func (h *Handler) distributedApply(ctx context.Context, input *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+func (h *Handler) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 	keys, err := applyKeys(input)
 	if err != nil {
 		return nil, err
 	}
-	ref, err := h.beginDistributed(ctx, input.KeyspaceId, keys[0])
+	ref, err := h.beginTwoPhase(ctx, input.KeyspaceId, keys[0])
 	if err != nil {
 		return nil, err
 	}
-	pending := transactionKeys(input, keys)
+	remainingKeys := transactionKeys(input, keys)
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
-	// Record the full manifest alongside the primary shard's writes before
-	// preparing any other shard.
-	result, err := h.prepare(ctx, ref, pending, manifest)
+	// Record the full manifest with the primary shard's prewrite before
+	// sending prewrites to the other shards.
+	result, err := h.prewriteShard(ctx, ref, remainingKeys, manifest)
 	if err != nil || result.condition != nil {
-		return h.abortDistributed(ctx, input, ref, result.condition, err)
+		return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 	}
-	minimum := result.minimum
-	pending = pending[result.count:]
-	for len(pending) > 0 {
-		result, err = h.prepare(ctx, ref, pending, nil)
+	minCommitTimestamp := result.minCommitTimestamp
+	remainingKeys = remainingKeys[result.count:]
+	for len(remainingKeys) > 0 {
+		result, err = h.prewriteShard(ctx, ref, remainingKeys, nil)
 		if err != nil || result.condition != nil {
-			return h.abortDistributed(ctx, input, ref, result.condition, err)
+			return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 		}
-		minimum = max(minimum, result.minimum)
-		pending = pending[result.count:]
+		minCommitTimestamp = max(minCommitTimestamp, result.minCommitTimestamp)
+		remainingKeys = remainingKeys[result.count:]
 	}
-	commitTimestamp, err := h.commitTimestamp(ctx, ref, minimum)
+	commitTimestamp, err := h.allocateCommitTimestamp(ctx, ref, minCommitTimestamp)
 	if err != nil {
-		return h.abortDistributed(ctx, input, ref, nil, nil)
+		return h.requestTwoPhaseRollback(ctx, input, ref, nil, nil)
 	}
-	decision := h.finishDistributed(ctx, ref, commitTimestamp)
-	if terminal(decision) {
-		return distributedResult(input, ref, decision, nil, nil)
+	decision := h.finishPrimary(ctx, ref, commitTimestamp)
+	if terminalPrimaryDecision(decision) {
+		return twoPhaseResult(input, ref, decision, nil, nil)
 	}
 	decision = h.primaryStatus(ctx, ref)
-	if terminal(decision) {
-		return distributedResult(input, ref, decision, nil, nil)
+	if terminalPrimaryDecision(decision) {
+		return twoPhaseResult(input, ref, decision, nil, nil)
 	}
-	// The primary orders this rollback against any delayed commit and
-	// returns the terminal decision that won.
-	return h.abortDistributed(ctx, input, ref, nil, nil)
+	// The primary shard orders rollback against any delayed commit and returns
+	// the resulting terminal decision.
+	return h.requestTwoPhaseRollback(ctx, input, ref, nil, nil)
 }
 
 func transactionKeys(request *pb.ApplyRequest, keys [][]byte) []transactionKey {
@@ -92,21 +92,21 @@ func (h *Handler) recordPhase(phase string, start time.Time, outcome string, err
 	}
 }
 
-func (h *Handler) beginDistributed(ctx context.Context, keyspace uint32, primary []byte) (_ *cluster.TxnRef, err error) {
+func (h *Handler) beginTwoPhase(ctx context.Context, keyspaceID uint32, primaryKey []byte) (_ *cluster.TxnRef, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("begin", start, "", err) }()
-	address := physical(keyspace, primary)
+	primaryPhysicalKey := physicalPosition(keyspaceID, primaryKey)
 	lookup := h.routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := lookup(ctx, address)
+		route, err := lookup(ctx, primaryPhysicalKey)
 		lookup = h.routes.Refresh
 		if err == nil && len(route.GetTarget().GetClusterIncarnation()) > 0 {
 			incarnation := route.Target.ClusterIncarnation
 			start, err := h.routes.AllocateTimestamp(ctx, incarnation)
 			if err == nil && start != 0 && start < math.MaxUint64 {
 				return &cluster.TxnRef{
-					KeyspaceId: keyspace, PrimaryKey: primary, StartTs: start,
-					ClusterIncarnation: incarnation, CoordinatorId: h.coordinator,
+					KeyspaceId: keyspaceID, PrimaryKey: primaryKey, StartTs: start,
+					ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 				}, nil
 			}
 		}
@@ -117,7 +117,7 @@ func (h *Handler) beginDistributed(ctx context.Context, keyspace uint32, primary
 	return nil, unavailable(ctx)
 }
 
-func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []transactionKey, manifest *cluster.PrimaryPrewrite) (result preparation, err error) {
+func (h *Handler) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey, manifest *cluster.PrimaryPrewrite) (result prewriteResult, err error) {
 	start := time.Now()
 	defer func() {
 		phase := "prewrite_secondary"
@@ -130,18 +130,18 @@ func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []tr
 		}
 		h.recordPhase(phase, start, outcome, err)
 	}()
-	address := physical(ref.KeyspaceId, pending[0].logical)
+	physicalKey := physicalPosition(ref.KeyspaceId, remainingKeys[0].logical)
 	lookup := h.routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := lookup(ctx, address)
+		route, err := lookup(ctx, physicalKey)
 		lookup = h.routes.Refresh
-		if err == nil && validTransactionRoute(route, address, ref) {
-			count, set := writeSetForRoute(pending, route.Range, ref.KeyspaceId)
+		if err == nil && validTransactionRoute(route, physicalKey, ref) {
+			count, set := writeSetForRoute(remainingKeys, route.Range, ref.KeyspaceId)
 			request := &cluster.PrewriteRequest{
 				Target: route.Target, Transaction: ref, WriteSet: set, Primary: manifest,
 			}
-			for _, replica := range routing.Candidates(route) {
-				client, err := h.routes.Transactions(replica)
+			for _, replica := range routing.CandidateReplicas(route) {
+				client, err := h.routes.TransactionClient(replica)
 				if err != nil {
 					continue
 				}
@@ -149,24 +149,24 @@ func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []tr
 				response, err := client.Prewrite(hop, connect.NewRequest(request))
 				cancel()
 				if err == nil {
-					h.routes.ObserveLeader(route, replica.ReplicaId)
+					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 					if minCommit := response.Msg.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
-						return preparation{count: count, minimum: minCommit}, nil
+						return prewriteResult{count: count, minCommitTimestamp: minCommit}, nil
 					}
 					if condition := response.Msg.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
-						return preparation{condition: condition}, nil
+						return prewriteResult{condition: condition}, nil
 					}
 					break
 				}
 				if rejection := routeFailure(err); rejection != nil {
-					h.routes.ObserveHint(rejection.RouteHint)
+					h.routes.ObserveRouteHint(rejection.RouteHint)
 					if rejection.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 						continue
 					}
 					break
 				}
 				if effectFreeApplyError(err) {
-					return preparation{}, err
+					return prewriteResult{}, err
 				}
 				// Repeating the same logical prewrite is safe after an
 				// ambiguous attempt. A new route may split the write set.
@@ -176,18 +176,18 @@ func (h *Handler) prepare(ctx context.Context, ref *cluster.TxnRef, pending []tr
 			break
 		}
 	}
-	return preparation{}, unavailable(ctx)
+	return prewriteResult{}, unavailable(ctx)
 }
 
-func validTransactionRoute(route *cluster.ShardRoute, address []byte, ref *cluster.TxnRef) bool {
-	return route.GetRange() != nil && contains(route.Range, address) &&
+func validTransactionRoute(route *cluster.ShardRoute, physicalKey []byte, ref *cluster.TxnRef) bool {
+	return route.GetRange() != nil && contains(route.Range, physicalKey) &&
 		bytes.Equal(route.GetTarget().GetClusterIncarnation(), ref.ClusterIncarnation)
 }
 
-func writeSetForRoute(pending []transactionKey, bounds *cluster.PhysicalKeyRange, keyspace uint32) (int, *cluster.TxnWriteSet) {
+func writeSetForRoute(remainingKeys []transactionKey, bounds *cluster.PhysicalKeyRange, keyspace uint32) (int, *cluster.TxnWriteSet) {
 	set := new(cluster.TxnWriteSet)
-	for i, operation := range pending {
-		if !contains(bounds, physical(keyspace, operation.logical)) {
+	for i, operation := range remainingKeys {
+		if !contains(bounds, physicalPosition(keyspace, operation.logical)) {
 			return i, set
 		}
 		if operation.check != nil {
@@ -197,7 +197,7 @@ func writeSetForRoute(pending []transactionKey, bounds *cluster.PhysicalKeyRange
 			set.Mutations = append(set.Mutations, operation.mutation)
 		}
 	}
-	return len(pending), set
+	return len(remainingKeys), set
 }
 
 func reportedCheck(set *cluster.TxnWriteSet, index uint32) bool {
@@ -209,12 +209,12 @@ func reportedCheck(set *cluster.TxnWriteSet, index uint32) bool {
 	return false
 }
 
-func (h *Handler) commitTimestamp(ctx context.Context, ref *cluster.TxnRef, minimum uint64) (_ uint64, err error) {
+func (h *Handler) allocateCommitTimestamp(ctx context.Context, ref *cluster.TxnRef, minCommitTimestamp uint64) (_ uint64, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("allocate_commit_ts", start, "", err) }()
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		ts, err := h.routes.AllocateTimestamp(ctx, ref.ClusterIncarnation)
-		if err == nil && ts > ref.StartTs && ts >= minimum {
+		if err == nil && ts > ref.StartTs && ts >= minCommitTimestamp {
 			return ts, nil
 		}
 		if pause(ctx, attempt) != nil {
@@ -224,21 +224,21 @@ func (h *Handler) commitTimestamp(ctx context.Context, ref *cluster.TxnRef, mini
 	return 0, unavailable(ctx)
 }
 
-func (h *Handler) abortDistributed(ctx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef,
+func (h *Handler) requestTwoPhaseRollback(ctx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef,
 	condition *pb.ConditionFailed, failure error,
 ) (*pb.ApplyResponse, error) {
-	decision := h.finishDistributed(ctx, ref, 0)
-	if !terminal(decision) {
+	decision := h.finishPrimary(ctx, ref, 0)
+	if !terminalPrimaryDecision(decision) {
 		decision = h.primaryStatus(ctx, ref)
 	}
-	return distributedResult(input, ref, decision, condition, failure)
+	return twoPhaseResult(input, ref, decision, condition, failure)
 }
 
-func terminal(result *cluster.PrimaryStatus) bool {
+func terminalPrimaryDecision(result *cluster.PrimaryStatus) bool {
 	return result.GetCommitted() != nil || result.GetRolledBack() != nil
 }
 
-func distributedResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster.PrimaryStatus,
+func twoPhaseResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster.PrimaryStatus,
 	condition *pb.ConditionFailed, failure error,
 ) (*pb.ApplyResponse, error) {
 	if ts := result.GetCommitted().GetCommitTs(); ts > ref.StartTs {
@@ -264,7 +264,7 @@ func distributedResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *clus
 	return nil, detail(connect.CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
-func (h *Handler) finishDistributed(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
+func (h *Handler) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() {
 		phase := "commit_primary"
@@ -318,12 +318,12 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 func (h *Handler) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(
 	context.Context, clusterv1connect.TransactionServiceClient, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
-	address := physical(ref.KeyspaceId, ref.PrimaryKey)
+	physicalKey := physicalPosition(ref.KeyspaceId, ref.PrimaryKey)
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := h.routes.Refresh(ctx, address)
-		if err == nil && validTransactionRoute(route, address, ref) {
-			for _, replica := range routing.Candidates(route) {
-				client, err := h.routes.Transactions(replica)
+		route, err := h.routes.Refresh(ctx, physicalKey)
+		if err == nil && validTransactionRoute(route, physicalKey, ref) {
+			for _, replica := range routing.CandidateReplicas(route) {
+				client, err := h.routes.TransactionClient(replica)
 				if err != nil {
 					continue
 				}
@@ -331,11 +331,11 @@ func (h *Handler) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invok
 				result, err := invoke(hop, client, route.Target)
 				cancel()
 				if err == nil {
-					h.routes.ObserveLeader(route, replica.ReplicaId)
+					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 					return result
 				}
 				if rejection := routeFailure(err); rejection != nil {
-					h.routes.ObserveHint(rejection.RouteHint)
+					h.routes.ObserveRouteHint(rejection.RouteHint)
 					if rejection.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 						break
 					}

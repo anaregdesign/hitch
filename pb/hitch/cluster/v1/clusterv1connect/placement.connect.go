@@ -60,7 +60,7 @@ type PlacementServiceClient interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
 	// An authenticated Gateway reserves two adjacent timestamps in one durable
-	// catalog operation for one single-shard transaction attempt.
+	// catalog Raft operation for one single-shard transaction attempt.
 	AllocateOnePhaseTimestamps(context.Context, *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error)
 	// A registered Store polls for work and may acknowledge its previous step.
 	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)
@@ -137,7 +137,7 @@ type PlacementServiceHandler interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
 	// An authenticated Gateway reserves two adjacent timestamps in one durable
-	// catalog operation for one single-shard transaction attempt.
+	// catalog Raft operation for one single-shard transaction attempt.
 	AllocateOnePhaseTimestamps(context.Context, *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error)
 	// A registered Store polls for work and may acknowledge its previous step.
 	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)

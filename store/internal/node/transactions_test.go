@@ -22,16 +22,16 @@ import (
 
 func installTxnRouteTestHint(t *testing.T, instance *Node, route *cluster.ShardRoute) {
 	t.Helper()
-	clock, err := catalog.Open(filepath.Join(t.TempDir(), "catalog"), []byte("transaction routing fixture"), false, telemetry.TarpDatabase{})
+	catalogState, err := catalog.Open(filepath.Join(t.TempDir(), "catalog"), []byte("transaction routing fixture"), false, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = clock.Close() })
-	if err := clock.BootstrapTopology(route.Target.ClusterIncarnation, []*cluster.ShardRoute{route},
+	t.Cleanup(func() { _ = catalogState.Close() })
+	if err := catalogState.BootstrapTopology(route.Target.ClusterIncarnation, []*cluster.ShardRoute{route},
 		[]*cluster.StoreEndpoint{route.Replicas[0].Store}); err != nil {
 		t.Fatal(err)
 	}
-	instance.clock = clock
+	instance.catalog = catalogState
 }
 
 func TestTxnRouteHintFindsExactTerminalPrimaryWithoutCatalogQuorum(t *testing.T) {
@@ -40,8 +40,8 @@ func TestTxnRouteHintFindsExactTerminalPrimaryWithoutCatalogQuorum(t *testing.T)
 	instance, local, target := openRecoveryTestPrimary(t, ctx)
 	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
 		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
-	prepareRecoveryTestPrimary(t, ctx, local.group, target, txn, [][]byte{txn.PrimaryKey})
-	commitRecoveryTestPrimary(t, ctx, local.group, target, txn)
+	prepareRecoveryTestPrimary(t, ctx, local.raft, target, txn, [][]byte{txn.PrimaryKey})
+	commitRecoveryTestPrimary(t, ctx, local.raft, target, txn)
 	installTxnRouteTestHint(t, instance, &cluster.ShardRoute{
 		Target: target, Range: new(cluster.PhysicalKeyRange),
 		Replicas: []*cluster.ShardReplica{{ReplicaId: 1, Store: &cluster.StoreEndpoint{StoreId: 1, Origin: "https://store.test"}}},
@@ -114,19 +114,19 @@ func TestTxnRouteFailedHintRefreshesAndRegroupsSecondaryResolution(t *testing.T)
 			}
 			current := proto.CloneOf(old)
 			current.Target.RangeEpoch++
-			current.Range.End = mvcc.Address(1, []byte("c"))
+			current.Range.End = mvcc.PhysicalPosition(1, []byte("c"))
 			fake := &txnRouteTestPeer{current: current, calls: make(chan string, 8), timeout: test.timeout}
 			mux := http.NewServeMux()
 			mux.Handle(clusterv1connect.NewPlacementServiceHandler(fake))
 			mux.Handle(clusterv1connect.NewTransactionServiceHandler(fake))
 			server := httptest.NewServer(mux)
 			defer server.Close()
-			remote := &peer{id: endpoint.StoreId, origin: endpoint.Origin,
-				catalog: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
-				txn:     clusterv1connect.NewTransactionServiceClient(server.Client(), server.URL),
+			remote := &storePeer{storeID: endpoint.StoreId, origin: endpoint.Origin,
+				placement: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
+				txn:       clusterv1connect.NewTransactionServiceClient(server.Client(), server.URL),
 			}
 			instance := &Node{cfg: config.Config{StoreID: 1, Incarnation: incarnation},
-				peers: map[uint64]*peer{endpoint.StoreId: remote}, seeds: []*peer{remote},
+				storePeers: map[uint64]*storePeer{endpoint.StoreId: remote}, seedStores: []*storePeer{remote},
 			}
 			installTxnRouteTestHint(t, instance, old)
 			txn := &cluster.TxnRef{KeyspaceId: 1, StartTs: 1, ClusterIncarnation: incarnation,

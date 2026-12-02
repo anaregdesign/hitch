@@ -64,8 +64,8 @@ windows. All calls succeeded.
 | 1PC overwrite, write-only windows 1 and 2 | 16.55–17.84 ms | 24.63–27.38 ms | 36.07–38.41 ms |
 | 1PC overwrite, write-only window 3 | 52.80 ms | 211.69 ms | 260.37 ms |
 
-The slow write-only window raised mean catalog and data Raft journal sync
-from about 0.5 ms to about 2 ms and mean proposal commit time from about
+The slow write-only window raised mean journal sync for catalog and shard Raft
+groups from about 0.5 ms to about 2 ms and mean proposal commit time from about
 4–5 ms to 16–17 ms. The serial request still used one timestamp-pair allocation
 and one Store Apply. The results locate a durability-path tail in the local
 fixture. The storage implementation, Docker VM and host storage all

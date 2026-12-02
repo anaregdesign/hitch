@@ -30,7 +30,7 @@ const (
 
 type state struct {
 	applied     uint64
-	fence       uint64
+	readFence   uint64
 	mutations   uint64
 	lastCommit  uint64
 	intents     uint64
@@ -39,7 +39,7 @@ type state struct {
 
 func (s state) encode() []byte {
 	result := binary.BigEndian.AppendUint64([]byte{stateVersion}, s.applied)
-	result = binary.BigEndian.AppendUint64(result, s.fence)
+	result = binary.BigEndian.AppendUint64(result, s.readFence)
 	result = binary.BigEndian.AppendUint64(result, s.mutations)
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
@@ -52,7 +52,7 @@ func decodeState(raw []byte) (state, error) {
 	}
 	return state{
 		applied:     binary.BigEndian.Uint64(raw[1:]),
-		fence:       binary.BigEndian.Uint64(raw[9:]),
+		readFence:   binary.BigEndian.Uint64(raw[9:]),
 		mutations:   binary.BigEndian.Uint64(raw[17:]),
 		lastCommit:  binary.BigEndian.Uint64(raw[25:]),
 		intents:     binary.BigEndian.Uint64(raw[33:]),
@@ -294,7 +294,7 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) (proto.Message, uint64, error) {
 	switch kind {
 	case fenceGet, fenceBatch, fenceScan, fencePrimary:
-		timestamp, err := m.applyFence(next, kind, payload)
+		timestamp, err := m.applyReadFence(next, kind, payload)
 		return nil, timestamp, err
 	case onePhase:
 		request := new(cluster.ApplyRequest)

@@ -18,12 +18,12 @@ type Keyspace struct {
 	id     uint32
 }
 
-type namespacedRequest interface {
+type keyspaceRequest interface {
 	proto.Message
 	GetKeyspaceId() uint32
 }
 
-func withKeyspace[T namespacedRequest](space *Keyspace, request T, bind func(T, uint32)) (T, error) {
+func withKeyspace[T keyspaceRequest](space *Keyspace, request T, bind func(T, uint32)) (T, error) {
 	var zero T
 	if space == nil || space.client == nil {
 		return zero, invalidRequest("a configured Keyspace handle is required")

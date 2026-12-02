@@ -25,8 +25,8 @@ func TestGatewayStartupSettings(t *testing.T) {
 	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.ReadinessAddr != "" {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	if cfg.Seeds[0].Origin != "https://a" || cfg.Seeds[2].Origin != "https://[::1]:18443" {
-		t.Fatalf("noncanonical seed origins: %v", cfg.Seeds)
+	if cfg.SeedStores[0].Origin != "https://a" || cfg.SeedStores[2].Origin != "https://[::1]:18443" {
+		t.Fatalf("noncanonical seed Store origins: %v", cfg.SeedStores)
 	}
 	if _, err := Parse([]string{"--help"}, lookup); err == nil || !strings.Contains(err.Error(), "command-line arguments") {
 		t.Fatalf("expected argument rejection, got %v", err)

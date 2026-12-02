@@ -8,11 +8,11 @@ import (
 	"time"
 )
 
-func raftRole(group uint64) raftGroupRole {
-	if group == catalogID {
+func raftRole(groupID uint64) raftGroupRole {
+	if groupID == catalogGroupID {
 		return raftCatalog
 	}
-	return raftData
+	return raftShard
 }
 
 type raftTransportMetrics struct {

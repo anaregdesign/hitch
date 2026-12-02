@@ -4,7 +4,7 @@ This round follows the [local workload benchmark](workload-benchmark.md). It
 compares the three-Store, two-Gateway Docker Desktop fixture before and after
 changes to current point reads, terminal-intent recovery and Raft dispatch.
 Each window ran for eight seconds with three quiet seconds between windows.
-The reused Go SDK fixture holds 16 tenants in two data ranges. The runner
+The reused Go SDK fixture holds 16 tenants across two shards. The runner
 captures Prometheus counters and histograms over mTLS on all five instances.
 Rates below count successful application operations and include client drain.
 Latency quantiles are per window, from the public SDK.
@@ -34,12 +34,12 @@ for the two pure Get windows. The post-burst recovery path recorded 256
 immutable primary status reads over the two reservation windows. The same
 windows completed 254 recovery manifests under sustained load.
 
-The isolated sender change reduced data-group queue residence at 32 workers
-from 51–69 ms to 1.5–4.1 ms. In one repetition it also recorded 30 unavailable
-SDK reads out of 84, with a 206 ms mean catalog message queue. The slow window
+The isolated sender change reduced queue time for shard Raft messages at 32
+workers from 51–69 ms to 1.5–4.1 ms. In one repetition it also recorded 30
+unavailable SDK reads out of 84, with a 206 ms mean catalog message queue. The slow window
 placed all three leaders on one Store and had journal append sync around
 5.3–5.6 ms, compared with 0.8–1.0 ms in the faster repetition. The receiver
-still waited on repeated admissions into the same catalog group. The first
+still waited on repeated admissions into the catalog Raft group. The first
 combined run also recorded 20 unknown commits in the slower write-heavy
 window. Those outcomes remained unresolved after its first receipt lookup.
 These runs motivated the bounded receiver admission turns and closer

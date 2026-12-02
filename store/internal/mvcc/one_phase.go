@@ -69,7 +69,7 @@ func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluste
 		return retryResult(), nil
 	}
 	record := primaryRecord{mode: onePhaseMode, txn: txn, requestHash: hash, status: abortedStatus()}
-	if req.ProposedCommitTs <= next.fence {
+	if req.ProposedCommitTs <= next.readFence {
 		return retryResult(), storePrimary(batch, record)
 	}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
