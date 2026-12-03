@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math/rand/v2"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -269,7 +270,11 @@ func (f *workloadFixture) layout(t *testing.T) workloadLayout {
 				hop, stop := context.WithTimeout(ctx, 600*time.Millisecond)
 				reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
 				stop()
-				if err != nil || reply.Msg.GetRoute().GetLeaderReplicaId() == 0 {
+				if err != nil {
+					continue
+				}
+				route := reply.Msg.GetRoute()
+				if route.GetTarget().GetShardId() == 0 {
 					continue
 				}
 				catalog := uint64(i + 1)
@@ -277,7 +282,7 @@ func (f *workloadFixture) layout(t *testing.T) workloadLayout {
 					t.Fatal("Catalog changed leaders while sampling the layout")
 				}
 				layout.Catalog = catalog
-				layout.Routes = append(layout.Routes, reply.Msg.Route)
+				layout.Routes = append(layout.Routes, route)
 				break
 			}
 			if len(layout.Routes) > position {
@@ -290,4 +295,36 @@ func (f *workloadFixture) layout(t *testing.T) workloadLayout {
 		t.Fatalf("capacity fixture requires separately placed lower and upper workload keys: %+v", layout)
 	}
 	return layout
+}
+
+func TestWorkloadLayoutWithoutLeaderHint(t *testing.T) {
+	lower := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 1}, LeaderReplicaId: 1,
+	}
+	upper := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 2},
+		Replicas: []*cluster.ShardReplica{
+			{ReplicaId: 4, Store: &cluster.StoreEndpoint{StoreId: 4, Origin: "https://store-4:8443"}},
+		},
+	}
+	server := httptest.NewServer(connect.NewUnaryHandler(clusterv1connect.PlacementServiceLookupShardProcedure,
+		func(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
+			switch string(req.Msg.GetPhysicalKey()) {
+			case "\x00\x00\x00\x01\x24":
+				return connect.NewResponse(&cluster.LookupShardResponse{Route: lower}), nil
+			case "\x00\x00\x00\x01\xa4":
+				return connect.NewResponse(&cluster.LookupShardResponse{Route: upper}), nil
+			default:
+				t.Errorf("unexpected lookup key: %x", req.Msg.GetPhysicalKey())
+				return connect.NewResponse(&cluster.LookupShardResponse{}), nil
+			}
+		}))
+	defer server.Close()
+	f := workloadFixture{probes: []clusterv1connect.PlacementServiceClient{
+		clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL),
+	}}
+	want := workloadLayout{Catalog: 1, Routes: []*cluster.ShardRoute{lower, upper}}
+	if got := f.layout(t); !got.equal(want) {
+		t.Fatalf("layout = %+v, want %+v", got, want)
+	}
 }

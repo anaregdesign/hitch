@@ -86,8 +86,12 @@ same documents. `held-out-mix` uses 65% hot draws with 8 KiB documents,
 The workload warms connections and seeds the same dataset before the first
 quiet interval. It captures the actual Catalog and shard layout at the
 start and end; compare those placements and per-window election counters
-before comparing latencies. Do not combine different placements, clock
-domains or changed layouts into a single envelope. The runner captures
+before comparing latencies. The Catalog can omit a data-shard leader hint,
+including after moving its local replica. The recorded membership still
+applies, but a missing hint is not evidence that the leader stayed the
+same. Confirm actual leaders separately for matched comparisons. Do not
+combine different placements, clock domains or changed layouts into a
+single envelope. The runner captures
 source, service image IDs, Docker host resources, and the actual offer counts.
 The Compose result is a local regression, not a production SLO. For hour-long
 windows use one paced profile at a time (for example

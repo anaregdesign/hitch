@@ -306,6 +306,17 @@ container limit. These samples are not memory bounds. Cluster backup
 and restore still materialize logical data; the streamed checkpoint
 results above do not bound this path.
 
+### Workload tooling after relocation
+
+On one Docker VM, an operator replaced the upper range's voter on Store 3
+with Store 4. Store 3 remained the Catalog leader and still returned the
+upper range's current membership, but without a data-shard leader hint.
+The old workload driver rejected that layout. The corrected driver
+completed a six-second Direct scan/write window before and after the
+move; the collector verified all three and then all four scrape targets.
+The driver reseeded the workload on the same cluster, so this is a
+tooling check, not a matched latency comparison.
+
 ### Remaining qualification
 
 The open qualification needs the same dataset before and after relocation
@@ -347,6 +358,9 @@ verdict from the Gateway availability drill. Reproduce with
 The `capacity-large-recovery-local` capture retains the interrupted seed
 log, session-only harness, cut manifest, live and independent digest
 verdicts, resource samples, and restore markers.
+The `capacity-relocation-tooling` capture retains the topology operation,
+pre- and post-move Catalog responses, the old driver's error, and the
+validated Direct windows and raw scrapes for both placements.
 
 Use the [runner commands](../benchmarks/README.md) with
 `HITCH_WORKLOAD_DURATION=6s` at the recorded revision. For the control,
