@@ -7,11 +7,8 @@ import (
 	"math"
 	"time"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
 type transactionKey struct {
@@ -140,20 +137,20 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 			request := &cluster.PrewriteRequest{
 				Target: route.Target, Transaction: ref, WriteSet: set, Primary: manifest,
 			}
-			for _, replica := range routing.CandidateReplicas(route) {
-				client, err := h.routes.TransactionClient(replica)
+			for _, replica := range candidateReplicas(route) {
+				store, err := h.routes.Replica(replica)
 				if err != nil {
 					continue
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				response, err := client.Prewrite(hop, connect.NewRequest(request))
+				response, err := store.Prewrite(hop, request)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
-					if minCommit := response.Msg.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
+					if minCommit := response.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
 						return prewriteResult{count: count, minCommitTimestamp: minCommit}, nil
 					}
-					if condition := response.Msg.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
+					if condition := response.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
 						return prewriteResult{condition: condition}, nil
 					}
 					break
@@ -258,10 +255,10 @@ func twoPhaseResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster
 		case failure != nil && effectFreeApplyError(failure):
 			return nil, failure
 		default:
-			return nil, status(connect.CodeAborted, "distributed Apply was durably rolled back")
+			return nil, status(CodeAborted, "distributed Apply was durably rolled back")
 		}
 	}
-	return nil, detail(connect.CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
+	return nil, detail(CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
 func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) (result *cluster.PrimaryStatus) {
@@ -273,7 +270,7 @@ func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, co
 		}
 		h.recordPhase(phase, start, phasePrimaryOutcome(result), nil)
 	}()
-	return h.contactPrimary(ctx, ref, func(ctx context.Context, client clusterv1connect.TransactionServiceClient, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
+	return h.contactPrimary(ctx, ref, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		request := &cluster.FinishPrimaryRequest{Target: target, Transaction: ref}
 		if commitTimestamp == 0 {
 			request.Decision = &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
@@ -282,23 +279,23 @@ func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, co
 		} else {
 			request.Decision = &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: commitTimestamp}}
 		}
-		response, err := client.FinishPrimary(ctx, connect.NewRequest(request))
+		response, err := store.FinishPrimary(ctx, request)
 		if err != nil {
 			return nil, err
 		}
-		return response.Msg.GetStatus(), nil
+		return response.GetStatus(), nil
 	})
 }
 
 func (h *Coordinator) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() { h.recordPhase("primary_status", start, phasePrimaryOutcome(result), nil) }()
-	return h.contactPrimary(ctx, ref, func(ctx context.Context, client clusterv1connect.TransactionServiceClient, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
-		response, err := client.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: target, Transaction: ref}))
+	return h.contactPrimary(ctx, ref, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
+		response, err := store.GetPrimaryStatus(ctx, &cluster.GetPrimaryStatusRequest{Target: target, Transaction: ref})
 		if err != nil {
 			return nil, err
 		}
-		return response.Msg.GetStatus(), nil
+		return response.GetStatus(), nil
 	})
 }
 
@@ -316,19 +313,19 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 }
 
 func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(
-	context.Context, clusterv1connect.TransactionServiceClient, *cluster.ShardTarget,
+	context.Context, Replica, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
 	physicalKey := physicalPosition(ref.KeyspaceId, ref.PrimaryKey)
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := h.routes.Refresh(ctx, physicalKey)
 		if err == nil && validTransactionRoute(route, physicalKey, ref) {
-			for _, replica := range routing.CandidateReplicas(route) {
-				client, err := h.routes.TransactionClient(replica)
+			for _, replica := range candidateReplicas(route) {
+				store, err := h.routes.Replica(replica)
 				if err != nil {
 					continue
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				result, err := invoke(hop, client, route.Target)
+				result, err := invoke(hop, store, route.Target)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)

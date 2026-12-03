@@ -5,7 +5,8 @@ import (
 	"fmt"
 
 	"connectrpc.com/connect"
-	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
 var (
@@ -21,12 +22,12 @@ var (
 // [connect.Error] and its details.
 type RPCError struct {
 	Code   connect.Code
-	Reason kv.ErrorReason
+	Reason pb.ErrorReason
 	cause  error
 }
 
 func (e *RPCError) Error() string {
-	if e.Reason == kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
+	if e.Reason == pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
 		return fmt.Sprintf("%v: %v", ErrUnknownCommit, e.cause)
 	}
 	return e.cause.Error()
@@ -38,15 +39,15 @@ func (e *RPCError) Unwrap() error {
 
 func (e *RPCError) Is(target error) bool {
 	switch e.Reason {
-	case kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
+	case pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
 		return target == ErrUnknownCommit
-	case kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
+	case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 		return target == ErrReadViewChanged
-	case kv.ErrorReason_ERROR_REASON_CROSS_SHARD:
+	case pb.ErrorReason_ERROR_REASON_CROSS_SHARD:
 		return target == ErrCrossShard
-	case kv.ErrorReason_ERROR_REASON_INVALID_CURSOR:
+	case pb.ErrorReason_ERROR_REASON_INVALID_CURSOR:
 		return target == ErrInvalidCursor
-	case kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
+	case pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
 		return target == ErrTransactionConflict
 	default:
 		return false
@@ -54,20 +55,64 @@ func (e *RPCError) Is(target error) bool {
 }
 
 func publicError(err error) *RPCError {
+	err = connectError(err)
 	result := &RPCError{Code: connect.CodeOf(err), cause: err}
 	var remote *connect.Error
 	if errors.As(err, &remote) {
 		for _, detail := range remote.Details() {
 			value, err := detail.Value()
-			if reason, ok := value.(*kv.ErrorDetail); err == nil && ok {
+			if reason, ok := value.(*pb.ErrorDetail); err == nil && ok {
 				result.Reason = reason.Reason
-				if result.Reason == kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
+				if result.Reason == pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
 					break
 				}
 			}
 		}
 	}
 	return result
+}
+
+func connectError(err error) error {
+	var failure *kv.Failure
+	if !errors.As(err, &failure) {
+		return err
+	}
+	var wire *connect.Error
+	if errors.As(failure.Cause, &wire) {
+		return failure.Cause
+	}
+	wire = connect.NewError(connectCode(failure.Code), failure.Cause)
+	if failure.Reason != pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
+		detail, err := connect.NewErrorDetail(&pb.ErrorDetail{Reason: failure.Reason})
+		if err != nil {
+			return connect.NewError(connect.CodeInternal, fmt.Errorf("encode Hitch error detail: %w", err))
+		}
+		wire.AddDetail(detail)
+	}
+	return wire
+}
+
+func connectCode(code kv.Code) connect.Code {
+	switch code {
+	case kv.CodeInvalidArgument:
+		return connect.CodeInvalidArgument
+	case kv.CodeResourceExhausted:
+		return connect.CodeResourceExhausted
+	case kv.CodeAborted:
+		return connect.CodeAborted
+	case kv.CodeFailedPrecondition:
+		return connect.CodeFailedPrecondition
+	case kv.CodeInternal:
+		return connect.CodeInternal
+	case kv.CodeUnavailable:
+		return connect.CodeUnavailable
+	case kv.CodeDeadlineExceeded:
+		return connect.CodeDeadlineExceeded
+	case kv.CodeCanceled:
+		return connect.CodeCanceled
+	default:
+		return connect.CodeUnknown
+	}
 }
 
 func invalidRequest(message string) error {

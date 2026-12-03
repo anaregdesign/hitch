@@ -6,10 +6,8 @@ import (
 	"slices"
 	"time"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
 func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (response *pb.ApplyResponse, err error) {
@@ -41,7 +39,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 		if !contains(route.Range, physicalPosition(input.KeyspaceId, keys[len(keys)-1])) {
 			mode = "2pc"
 			if h.applyTwoPhase == nil {
-				return nil, status(connect.CodeUnavailable, "distributed transaction coordination is unavailable")
+				return nil, status(CodeUnavailable, "distributed transaction coordination is unavailable")
 			}
 			result, err := h.applyTwoPhase(ctx, input)
 			if err != nil {
@@ -92,20 +90,20 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 			}
 		}
 		request.Target = route.Target
-		for _, replica := range routing.CandidateReplicas(route) {
-			client, err := h.routes.StoreKVClient(replica)
+		for _, replica := range candidateReplicas(route) {
+			store, err := h.routes.Replica(replica)
 			if err != nil {
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			resp, err := client.Apply(hop, connect.NewRequest(request))
+			resp, err := store.Apply(hop, request)
 			cancel()
 			if err == nil {
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
-				if result := resp.Msg.GetResponse(); validApplyResult(result, checks) {
+				if result := resp.GetResponse(); validApplyResult(result, checks) {
 					return result, false, nil
 				}
-				if resp.Msg.GetRetry() != nil {
+				if resp.GetRetry() != nil {
 					return nil, true, nil
 				}
 				return h.resolveOnePhaseOutcome(ctx, primaryPhysicalKey, ref, checks)
@@ -138,14 +136,15 @@ func validApplyResult(result *pb.ApplyResponse, checks int) bool {
 }
 
 func effectFreeApplyError(err error) bool {
-	if !connect.IsWireError(err) {
+	failure := failureOf(err)
+	if failure == nil || !failure.StoreReplied {
 		return false
 	}
-	switch connect.CodeOf(err) {
-	case connect.CodeInvalidArgument, connect.CodeResourceExhausted:
+	switch failure.Code {
+	case CodeInvalidArgument, CodeResourceExhausted:
 		return true
-	case connect.CodeAborted:
-		return publicReason(err) == pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
+	case CodeAborted:
+		return failure.Reason == pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
 	default:
 		return false
 	}
@@ -160,33 +159,33 @@ func (h *Coordinator) resolveOnePhaseOutcome(ctx context.Context, primaryPhysica
 		if !bytes.Equal(route.Target.ClusterIncarnation, ref.ClusterIncarnation) {
 			break
 		}
-		for _, replica := range routing.CandidateReplicas(route) {
-			client, err := h.routes.TransactionClient(replica)
+		for _, replica := range candidateReplicas(route) {
+			store, err := h.routes.Replica(replica)
 			if err != nil {
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			resp, err := client.GetPrimaryStatus(hop, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
+			resp, err := store.GetPrimaryStatus(hop, &cluster.GetPrimaryStatusRequest{
 				Target: route.Target, Transaction: ref,
-			}))
+			})
 			cancel()
 			if err != nil {
 				continue
 			}
-			result := resp.Msg.GetStatus()
+			result := resp.GetStatus()
 			if result.GetUnknown() != nil {
 				hop, cancel = context.WithTimeout(ctx, replicaDeadline)
-				rolledBack, err := client.FinishPrimary(hop, connect.NewRequest(&cluster.FinishPrimaryRequest{
+				rolledBack, err := store.FinishPrimary(hop, &cluster.FinishPrimaryRequest{
 					Target: route.Target, Transaction: ref,
 					Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
 						Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,
 					}},
-				}))
+				})
 				cancel()
 				if err != nil {
 					continue
 				}
-				result = rolledBack.Msg.GetStatus()
+				result = rolledBack.GetStatus()
 			}
 			if reply := result.GetOnePhaseResult(); reply != nil {
 				if validApplyResult(reply, checks) {
@@ -199,23 +198,23 @@ func (h *Coordinator) resolveOnePhaseOutcome(ctx context.Context, primaryPhysica
 			}
 		}
 	}
-	return nil, false, detail(connect.CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
+	return nil, false, detail(CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
 func applyKeys(request *pb.ApplyRequest) ([][]byte, error) {
 	total := len(request.Checks) + len(request.Mutations)
 	if total > maxOperations {
-		return nil, status(connect.CodeResourceExhausted, "Apply check and mutation count exceeds 128")
+		return nil, status(CodeResourceExhausted, "Apply check and mutation count exceeds 128")
 	}
 	if total == 0 {
-		return nil, status(connect.CodeInvalidArgument, "Apply requires one to 128 checks and mutations")
+		return nil, status(CodeInvalidArgument, "Apply requires one to 128 checks and mutations")
 	}
 	keys := make([][]byte, 0, total)
 	checks := make(map[string]bool, len(request.Checks))
 	for _, check := range request.Checks {
 		key := check.GetKey()
 		if !validKey(key) || checks[string(key)] || !validCondition(check) {
-			return nil, status(connect.CodeInvalidArgument, "invalid or duplicate Apply check")
+			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply check")
 		}
 		checks[string(key)] = true
 		keys = append(keys, key)
@@ -224,7 +223,7 @@ func applyKeys(request *pb.ApplyRequest) ([][]byte, error) {
 	for _, mutation := range request.Mutations {
 		key := mutation.GetKey()
 		if !validKey(key) || mutations[string(key)] || !validMutation(mutation) {
-			return nil, status(connect.CodeInvalidArgument, "invalid or duplicate Apply mutation")
+			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply mutation")
 		}
 		mutations[string(key)] = true
 		if !checks[string(key)] {

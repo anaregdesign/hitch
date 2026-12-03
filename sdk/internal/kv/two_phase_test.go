@@ -10,42 +10,36 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 type transactionStore struct {
-	clusterv1connect.TransactionServiceClient
+	Replica
 	prewrite func(*cluster.PrewriteRequest) (*cluster.PrewriteResponse, error)
 	finish   func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error)
 	status   func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
 }
 
-func (s transactionStore) Prewrite(_ context.Context, request *connect.Request[cluster.PrewriteRequest]) (*connect.Response[cluster.PrewriteResponse], error) {
-	response, err := s.prewrite(request.Msg)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(response), nil
+func (s transactionStore) Prewrite(_ context.Context, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+	return s.prewrite(request)
 }
 
-func (s transactionStore) FinishPrimary(_ context.Context, request *connect.Request[cluster.FinishPrimaryRequest]) (*connect.Response[cluster.FinishPrimaryResponse], error) {
-	result, err := s.finish(request.Msg)
+func (s transactionStore) FinishPrimary(_ context.Context, request *cluster.FinishPrimaryRequest) (*cluster.FinishPrimaryResponse, error) {
+	result, err := s.finish(request)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&cluster.FinishPrimaryResponse{Status: result}), nil
+	return &cluster.FinishPrimaryResponse{Status: result}, nil
 }
 
-func (s transactionStore) GetPrimaryStatus(_ context.Context, request *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
-	result, err := s.status(request.Msg)
+func (s transactionStore) GetPrimaryStatus(_ context.Context, request *cluster.GetPrimaryStatusRequest) (*cluster.GetPrimaryStatusResponse, error) {
+	result, err := s.status(request)
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&cluster.GetPrimaryStatusResponse{Status: result}), nil
+	return &cluster.GetPrimaryStatusResponse{Status: result}, nil
 }
 
 type transactionRouter struct {
@@ -58,16 +52,14 @@ func (r *transactionRouter) AllocateTimestamp(_ context.Context, _ []byte) (uint
 	return r.allocate(), nil
 }
 
-func (r *transactionRouter) TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
+func (r *transactionRouter) Replica(*cluster.ShardReplica) (Replica, error) {
 	return r.transactions, nil
 }
 
 func (*transactionRouter) ObserveRouteHint(*cluster.ShardRoute) {}
 
 func transactionHandler(r *transactionRouter) *Coordinator {
-	h := &Coordinator{routes: r, coordinatorID: "gateway-a"}
-	h.applyTwoPhase = h.coordinateTwoPhaseApply
-	return h
+	return New(r, "gateway-a")
 }
 
 func prepared(bound uint64) *cluster.PrewriteResponse {
@@ -383,7 +375,7 @@ func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 				if err != nil || response.GetConditionFailed() == nil || response.GetConditionFailed().CheckIndex != 0 {
 					t.Fatalf("durable rollback lost original condition result: %v, %v", response, err)
 				}
-			} else if publicReason(err) != pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
+			} else if failure := failureOf(err); failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
 				t.Fatalf("unknown primary incorrectly reported definitive condition failure: %v, %v", response, err)
 			}
 		})

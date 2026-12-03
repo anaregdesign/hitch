@@ -206,24 +206,6 @@ func (r *Router) drainIdleConnections() {
 	}
 }
 
-func (r *Router) StoreKVClient(replica *cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error) {
-	key, err := parseStoreEndpoint(replica.GetStore())
-	if err != nil {
-		return nil, err
-	}
-	client, err := r.getStoreClients(key)
-	return client.storeKV, err
-}
-
-func (r *Router) TransactionClient(replica *cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
-	key, err := parseStoreEndpoint(replica.GetStore())
-	if err != nil {
-		return nil, err
-	}
-	client, err := r.getStoreClients(key)
-	return client.transactions, err
-}
-
 func (r *Router) Lookup(ctx context.Context, position []byte) (*cluster.ShardRoute, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -454,24 +436,6 @@ func (r *Router) ObserveRouteHint(route *cluster.ShardRoute) {
 	if route != nil {
 		r.ObserveLeaderHint(route, route.LeaderReplicaId)
 	}
-}
-
-func CandidateReplicas(route *cluster.ShardRoute) []*cluster.ShardReplica {
-	var candidates []*cluster.ShardReplica
-	for _, replica := range route.GetReplicas() {
-		if replica.GetReplicaId() != 0 && !replica.GetLearner() {
-			candidates = append(candidates, replica)
-		}
-	}
-	leaderReplicaID := route.GetLeaderReplicaId()
-	sort.Slice(candidates, func(i, j int) bool {
-		left, right := candidates[i].ReplicaId, candidates[j].ReplicaId
-		if (left == leaderReplicaID) != (right == leaderReplicaID) {
-			return left == leaderReplicaID
-		}
-		return left < right
-	})
-	return candidates
 }
 
 func validLeaderReplica(route *cluster.ShardRoute, replicaID uint64) bool {

@@ -60,7 +60,7 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 		if mode == "" {
 			return
 		}
-		code := outcome(err, nil)
+		code := outcome(connectError(err), nil)
 		if err == nil && result.GetConditionFailed() != nil {
 			code = "condition_failed"
 		}
@@ -68,7 +68,7 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 	})
 	coordinator.SetPhaseObserver(func(phase string, duration time.Duration, result string, err error) {
 		if result == "" {
-			result = outcome(err, nil)
+			result = outcome(connectError(err), nil)
 		}
 		observe(Event{Kind: EventPhase, Operation: phase, Outcome: result, Duration: duration})
 	})

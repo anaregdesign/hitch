@@ -5,11 +5,8 @@ import (
 	"context"
 	"time"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -18,18 +15,18 @@ func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetRes
 		return nil, err
 	}
 	if !validKey(input.Key) {
-		return nil, status(connect.CodeInvalidArgument, "invalid logical key")
+		return nil, status(CodeInvalidArgument, "invalid logical key")
 	}
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
 	return readReplica(ctx, h.routes, physicalPosition(input.KeyspaceId, input.Key),
-		func(ctx context.Context, route *cluster.ShardRoute, client clusterv1connect.StoreKVServiceClient) (*pb.GetResponse, error) {
-			reply, err := client.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: input}))
+		func(ctx context.Context, route *cluster.ShardRoute, store Replica) (*pb.GetResponse, error) {
+			reply, err := store.Get(ctx, &cluster.GetRequest{Target: route.Target, Request: input})
 			if err != nil {
 				return nil, err
 			}
-			return reply.Msg.GetResponse(), nil
+			return reply.GetResponse(), nil
 		})
 }
 
@@ -38,15 +35,15 @@ func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (
 		return nil, err
 	}
 	if len(input.Keys) > maxOperations {
-		return nil, status(connect.CodeResourceExhausted, "BatchGet key count exceeds 128")
+		return nil, status(CodeResourceExhausted, "BatchGet key count exceeds 128")
 	}
 	if len(input.Keys) == 0 {
-		return nil, status(connect.CodeInvalidArgument, "BatchGet requires one to 128 keys")
+		return nil, status(CodeInvalidArgument, "BatchGet requires one to 128 keys")
 	}
 	physicalKeys := make([][]byte, len(input.Keys))
 	for i, key := range input.Keys {
 		if !validKey(key) {
-			return nil, status(connect.CodeInvalidArgument, "invalid logical key")
+			return nil, status(CodeInvalidArgument, "invalid logical key")
 		}
 		physicalKeys[i] = physicalPosition(input.KeyspaceId, key)
 	}
@@ -54,26 +51,26 @@ func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (
 		return nil, err
 	}
 	return readReplica(ctx, h.routes, physicalKeys[0],
-		func(ctx context.Context, route *cluster.ShardRoute, client clusterv1connect.StoreKVServiceClient) (*pb.BatchGetResponse, error) {
+		func(ctx context.Context, route *cluster.ShardRoute, store Replica) (*pb.BatchGetResponse, error) {
 			for _, physicalKey := range physicalKeys {
 				if !contains(route.Range, physicalKey) {
-					return nil, detail(connect.CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_CROSS_SHARD, "BatchGet spans shards")
+					return nil, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_CROSS_SHARD, "BatchGet spans shards")
 				}
 			}
-			reply, err := client.BatchGet(ctx, connect.NewRequest(&cluster.BatchGetRequest{Target: route.Target, Request: input}))
+			reply, err := store.BatchGet(ctx, &cluster.BatchGetRequest{Target: route.Target, Request: input})
 			if err != nil {
 				return nil, err
 			}
-			result := reply.Msg.GetResponse()
+			result := reply.GetResponse()
 			if len(result.GetResults()) != len(input.Keys) {
-				return nil, status(connect.CodeInternal, "Store returned incomplete batch results")
+				return nil, status(CodeInternal, "Store returned incomplete batch results")
 			}
 			return result, nil
 		})
 }
 
 func readReplica[R any](ctx context.Context, routes routes, position []byte,
-	call func(context.Context, *cluster.ShardRoute, clusterv1connect.StoreKVServiceClient) (*R, error),
+	call func(context.Context, *cluster.ShardRoute, Replica) (*R, error),
 ) (*R, error) {
 	lookup := routes.Lookup
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
@@ -82,39 +79,43 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 		if err != nil {
 			continue
 		}
-		for _, replica := range routing.CandidateReplicas(route) {
+		for _, replica := range candidateReplicas(route) {
 			if ctx.Err() != nil {
 				return nil, unavailable(ctx)
 			}
-			client, err := routes.StoreKVClient(replica)
+			store, err := routes.Replica(replica)
 			if err != nil {
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			answer, err := call(hop, route, client)
+			answer, err := call(hop, route, store)
 			cancel()
 			if err == nil {
 				if answer == nil {
-					return nil, status(connect.CodeInternal, "Store returned an empty response")
+					return nil, status(CodeInternal, "Store returned an empty response")
 				}
 				if message, ok := any(answer).(proto.Message); ok && proto.Size(message) > MaxMessageBytes {
-					return nil, status(connect.CodeResourceExhausted, "response exceeds the encoded budget")
+					return nil, status(CodeResourceExhausted, "response exceeds the encoded budget")
 				}
 				routes.ObserveLeaderHint(route, replica.ReplicaId)
 				return answer, nil
 			}
-			if failure := routeFailure(err); failure != nil {
-				routes.ObserveRouteHint(failure.RouteHint)
-				if failure.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
+			if failure := failureOf(err); failure != nil {
+				if routing := failure.Routing; routing != nil {
+					routes.ObserveRouteHint(routing.RouteHint)
+					if routing.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
+						continue
+					}
+					break
+				}
+				if failure.Code == CodeUnavailable || failure.Code == CodeDeadlineExceeded {
+					continue
+				}
+				if failure.Code == CodeFailedPrecondition && failure.Reason == pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
 					break
 				}
 			}
-			if !retryableRead(err) {
-				if connect.CodeOf(err) == connect.CodeFailedPrecondition && publicReason(err) == pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
-					break
-				}
-				return nil, err
-			}
+			return nil, err
 		}
 		if err := pause(ctx, attempt); err != nil {
 			break
