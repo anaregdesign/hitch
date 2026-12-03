@@ -35,6 +35,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	outcome, err := parent.Apply(3, command)
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(outcome))
+	raiseHistoryFloor(t, parent, 6)
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
@@ -46,7 +47,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	}
 	fenceCommand, err := parent.FenceSplitCommand(t.Context(), fence)
 	requireNoError(t, err)
-	applyTopologyTest(t, parent, 4, fenceCommand)
+	applyTopologyTest(t, parent, 5, fenceCommand)
 	work, _, err := parent.RecoveryWork(t.Context(), nil, 1)
 	requireNoError(t, err)
 	if len(work) != 0 {
@@ -57,9 +58,9 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	}
 	seed, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
-	applyTestPut(t, parent, 5, 1, lower, []byte("later parent"), 6)
+	applyTestPut(t, parent, 6, 1, lower, []byte("later parent"), 6)
 	parentQuery := getRequest(parent, 1, lower)
-	pin := pinTestRead(t, parent, 6, 8, parentQuery)
+	pin := pinTestRead(t, parent, 7, 8, parentQuery)
 	lowerRead, err := pin.Get(t.Context(), parentQuery)
 	requireNoError(t, err)
 	if len(lowerRead.GetResponse().GetReadView()) == 0 {
@@ -67,23 +68,23 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	}
 	rejected, err := ApplyCommand(singlePut(parent, 1, boundary, []byte("outside"), 10, 11))
 	requireNoError(t, err)
-	outcome, err = parent.Apply(7, rejected)
+	outcome, err = parent.Apply(8, rejected)
 	requireNoError(t, err)
 	if err := CheckOutcome(outcome); !errors.Is(err, ErrWrongShard) {
 		t.Fatalf("parent accepted write on the child's boundary: %v", err)
 	}
 	requireNoError(t, parent.Close())
 	parent = openTestMachine(t, parentDir) // Bootstrap still supplies the original wider range.
-	applyTopologyTest(t, parent, 8, fenceCommand)
+	applyTopologyTest(t, parent, 9, fenceCommand)
 	applied, err := parent.StepApplied(fence.Id)
 	requireNoError(t, err)
 	if !applied {
 		t.Fatal("fence completion disappeared after reopen")
 	}
-	image, err := parent.Snapshot(8)
+	image, err := parent.Snapshot(9)
 	requireNoError(t, err)
 	follower := openTestMachine(t, filepath.Join(t.TempDir(), "lagging-parent"))
-	requireNoError(t, follower.Restore(8, image))
+	requireNoError(t, follower.Restore(9, image))
 	recoveredSeed, err := follower.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
 	if !bytes.Equal(recoveredSeed, seed) {
@@ -94,6 +95,9 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	requireNoError(t, err)
 	t.Cleanup(func() { requireNoError(t, machine.Close()) })
 	requireNoError(t, machine.Restore(0, recoveredSeed))
+	if _, err := machine.PinFencedRead(5); !errors.Is(err, ErrReadTooOld) {
+		t.Fatalf("split child did not inherit the parent's floor: %v", err)
+	}
 	work, _, err = machine.RecoveryWork(t.Context(), nil, 1)
 	requireNoError(t, err)
 	if len(work) != 1 || !proto.Equal(work[0].Transaction, txn) || work[0].Status.GetPending() == nil {

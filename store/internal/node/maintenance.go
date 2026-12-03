@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"log"
 	"os"
 	"runtime/metrics"
 	"strconv"
@@ -12,8 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -24,14 +28,17 @@ const (
 	maxMaintenanceApplyLag     = 8
 	maxIdleCPUUtilization      = 0.70
 	maxIdleDiskBytesPerSecond  = 8 << 20
+	historyWorkPeriod          = 2 * time.Second
 )
 
+type maintenanceTimestamp struct{}
+
 type MaintenanceOptions struct {
-	// Interval defaults to 30 seconds. A negative value disables sorting.
+	// Interval defaults to 30 seconds. A negative value disables history maintenance and sorting.
 	Interval time.Duration
 	// MinFreeBytes reserves free space before counting checkpoint requirements.
 	MinFreeBytes uint64
-	// Suspended is optional and reports when cluster operations fence sorting.
+	// Suspended is optional and reports when cluster operations fence maintenance.
 	Suspended func() bool
 }
 
@@ -63,6 +70,7 @@ type Operations struct {
 	splitPreflight     map[string]uint64
 	unlinked           uint64
 	retained           uint64
+	historyReclaimed   uint64
 	raftElections      uint64
 	raftLosses         uint64
 	raftObserved       map[*raftReplica]raftObservation
@@ -111,11 +119,20 @@ type completedSort struct {
 	commits    uint64
 }
 
+type historySweep struct {
+	generation string
+	target     *cluster.ShardTarget
+	mutations  uint64
+	before     []byte
+	complete   bool
+}
+
 func (o *Operations) runMaintenance() {
 	timer := time.NewTicker(o.options.Interval)
 	defer timer.Stop()
 	previous := takeResourceSample()
 	completed := make(map[*mvcc.Machine]completedSort)
+	history := make(map[*mvcc.Machine]historySweep)
 	index := 0
 	for {
 		select {
@@ -136,11 +153,11 @@ func (o *Operations) runMaintenance() {
 		}
 		// At most one shard is compacted per tick and one is active per Store.
 		live := make(map[*mvcc.Machine]bool)
-		var candidates []*mvcc.Machine
+		var candidates []*raftReplica
 		for _, replica := range replicas {
 			if replica.shardState != nil {
 				live[replica.shardState] = true
-				candidates = append(candidates, replica.shardState)
+				candidates = append(candidates, replica)
 			}
 		}
 		for machine := range completed {
@@ -148,14 +165,29 @@ func (o *Operations) runMaintenance() {
 				delete(completed, machine)
 			}
 		}
+		for machine := range history {
+			if !live[machine] {
+				delete(history, machine)
+			}
+		}
 		if len(candidates) == 0 {
 			continue
 		}
-		machine := candidates[index%len(candidates)]
+		replica := candidates[index%len(candidates)]
 		index++
+		machine := replica.shardState
 		stats := machine.MaintenanceStats()
 		if stats.Generation == "" {
 			continue
+		}
+		if replica.raft.IsLeader() && stats.Mutations != 0 {
+			sweep, err := o.pruneShard(replica, stats, history[machine])
+			history[machine] = sweep
+			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+				!errors.Is(err, consensus.ErrNotLeader) && !errors.Is(err, mvcc.ErrStaleTarget) {
+				log.Printf("Store %d MVCC history maintenance: %v", o.node.cfg.StoreID, err)
+			}
+			stats = machine.MaintenanceStats()
 		}
 		checkpoint := completedSort{generation: stats.Generation, commits: stats.Storage.WriteCommits}
 		if completed[machine] == checkpoint {
@@ -168,6 +200,76 @@ func (o *Operations) runMaintenance() {
 		}
 		if o.sortShard(machine) {
 			completed[machine] = checkpoint
+		}
+	}
+}
+
+func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStats, sweep historySweep) (historySweep, error) {
+	machine := replica.shardState
+	target := machine.Target()
+	if sweep.generation != stats.Generation || !proto.Equal(sweep.target, target) {
+		sweep = historySweep{}
+	}
+	if sweep.complete && sweep.mutations == stats.Mutations {
+		return sweep, nil
+	}
+	ctx, cancel := context.WithTimeout(o.node.ctx, historyWorkPeriod)
+	finish := o.registerMaintenance(cancel)
+	defer finish()
+	pressure := func() string {
+		if reason := o.operationalPressure(o.node.localReplicas()); reason != "" {
+			return reason
+		}
+		return o.spacePressure(0)
+	}
+	if reason := pressure(); reason != "" {
+		o.recordDeferral(reason)
+		return sweep, nil
+	}
+	if sweep.target == nil || sweep.complete {
+		ts, err := o.node.allocate(context.WithValue(ctx, maintenanceTimestamp{}, true))
+		if err != nil {
+			return sweep, err
+		}
+		command, err := mvcc.ReadFloorCommand(target, ts)
+		if err != nil {
+			return sweep, err
+		}
+		result, err := replica.raft.Propose(ctx, command)
+		if err != nil {
+			return sweep, err
+		}
+		if err := mvcc.CheckOutcome(result); err != nil {
+			return sweep, err
+		}
+		sweep = historySweep{generation: stats.Generation, target: target, mutations: stats.Mutations}
+	}
+	for {
+		if reason := pressure(); reason != "" {
+			o.recordDeferral(reason)
+			return sweep, nil
+		}
+		page, err := machine.PlanHistory(ctx, sweep.before)
+		if err != nil {
+			return sweep, err
+		}
+		if len(page.Command) != 0 {
+			result, err := replica.raft.Propose(ctx, page.Command)
+			if err != nil {
+				return sweep, err
+			}
+			reclaimed, err := mvcc.PrunedHistoryBytes(result)
+			if err != nil {
+				return sweep, err
+			}
+			o.mu.Lock()
+			o.historyReclaimed += reclaimed
+			o.mu.Unlock()
+		}
+		sweep.before = page.Before
+		if page.Before == nil {
+			sweep.complete = true
+			return sweep, nil
 		}
 	}
 }
@@ -204,17 +306,22 @@ func (o *Operations) spacePressure(liveBytes uint64) string {
 	return ""
 }
 
-func (o *Operations) sortShard(machine *mvcc.Machine) bool {
-	ctx, cancel := context.WithCancel(o.node.ctx)
+func (o *Operations) registerMaintenance(cancel context.CancelFunc) func() {
 	o.cancelMu.Lock()
 	o.cancel = cancel
 	o.cancelMu.Unlock()
-	defer func() {
+	return func() {
 		cancel()
 		o.cancelMu.Lock()
 		o.cancel = nil
 		o.cancelMu.Unlock()
-	}()
+	}
+}
+
+func (o *Operations) sortShard(machine *mvcc.Machine) bool {
+	ctx, cancel := context.WithCancel(o.node.ctx)
+	finish := o.registerMaintenance(cancel)
+	defer finish()
 	if reason := o.operationalPressure(o.node.localReplicas()); reason != "" {
 		o.recordDeferral(reason)
 		return false

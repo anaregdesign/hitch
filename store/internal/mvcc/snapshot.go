@@ -32,8 +32,10 @@ func (m *Machine) Snapshot(index uint64) ([]byte, error) {
 }
 
 type CheckpointPin struct {
-	index uint64
-	view  *tarp.Snapshot
+	index      uint64
+	view       *tarp.Snapshot
+	machine    *Machine
+	generation string
 }
 
 func (m *Machine) PinCheckpoint(index uint64) (*CheckpointPin, error) {
@@ -49,7 +51,7 @@ func (m *Machine) PinCheckpoint(index uint64) (*CheckpointPin, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &CheckpointPin{index: index, view: snapshot}, nil
+	return &CheckpointPin{index: index, view: snapshot, machine: m, generation: m.generation}, nil
 }
 
 func (p *CheckpointPin) Close() error { return p.view.Close() }
@@ -58,15 +60,29 @@ func (p *CheckpointPin) Write(ctx context.Context, w io.Writer) error {
 	if _, err := w.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), p.index)); err != nil {
 		return err
 	}
+	sample := FamilySample{Applied: p.index}
 	for entry, err := range p.view.ScanRange(ctx, nil, nil) {
 		if err != nil {
 			return err
 		}
+		if len(entry.Key) == 0 {
+			return errCorrupt
+		}
 		if err := writeSnapshotRecord(w, entry.Key, entry.Value); err != nil {
 			return err
 		}
+		sample.add(entry.Key, entry.Value)
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m := p.machine
+	m.mu.Lock()
+	if m.db != nil && m.generation == p.generation && m.familySample.Applied <= p.index {
+		m.familySample = sample
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 func writeSnapshotRecord(w io.Writer, key, value []byte) error {
@@ -222,6 +238,7 @@ func (s *PreparedRestore) Publish() error {
 	m.dbMetrics.Track(s.db)
 	m.db, m.generation, s.db = s.db, s.name, nil
 	m.target, m.bounds = s.route.Target, s.route.Range
+	m.familySample = FamilySample{}
 	m.publishState(s.next)
 	if err := m.dbMetrics.Close(old); err != nil {
 		return err

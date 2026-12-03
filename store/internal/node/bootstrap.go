@@ -16,8 +16,9 @@ import (
 )
 
 const (
+	storeCompatibility    = 3
 	bootstrapLayoutName   = "BOOTSTRAP-LAYOUT.json"
-	bootstrapLayoutFormat = 2
+	bootstrapLayoutFormat = storeCompatibility
 	replicaFormatName     = "REPLICA-FORMAT"
 	initializedName       = "INITIALIZED"
 )
@@ -93,7 +94,7 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 
 func prepareReplicaFormat(dir string) error {
 	path := filepath.Join(dir, replicaFormatName)
-	const expected = "hitch-store/2\n"
+	expected := fmt.Sprintf("hitch-store/%d\n", storeCompatibility)
 	check := func(body []byte) error {
 		if string(body) != expected {
 			return errors.New("unsupported non-bootstrap Store directory format")

@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"math"
 	"path/filepath"
@@ -165,8 +166,7 @@ func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
 	if prepared.GetPrepared().GetMinCommitTs() != 2 {
 		t.Fatalf("unexpected prepared lower bound: %v", prepared)
 	}
-	_, err = machine.Apply(2, nil)
-	requireNoError(t, err)
+	raiseHistoryFloor(t, machine, 4)
 	snapshot, err := machine.Snapshot(2)
 	requireNoError(t, err)
 	restoreDir := filepath.Join(t.TempDir(), "restore")
@@ -177,6 +177,9 @@ func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
 	requireNoError(t, restored.Restore(2, snapshot))
 	requireNoError(t, restored.Close())
 	restored = openTestMachine(t, restoreDir)
+	if _, err := restored.PinFencedRead(3); !errors.Is(err, ErrReadTooOld) {
+		t.Fatalf("snapshot did not retain the read floor: %v", err)
+	}
 	query := getRequest(restored, 1, []byte("s"))
 	pin := pinTestRead(t, restored, 3, 4, query)
 	var blocked *PendingIntentError
@@ -204,7 +207,20 @@ func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
 	requireNoError(t, err)
 	_, err = DecodeResolve(outcome)
 	requireNoError(t, err)
-	pin = pinTestRead(t, restored, 6, 5, query)
+	historical, err := pin.Get(WithPrimaryResolver(t.Context(), func(context.Context, *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+		return terminal.Status, nil
+	}), query)
+	requireNoError(t, err)
+	if string(historical.GetResponse().GetRecord().GetValue()) != "secondary" {
+		t.Fatal("a pin on a locally resolved intent could no longer read the terminal primary")
+	}
+	outcome = applyHistoryTest(t, restored, prepareCommand)
+	replay, err := DecodePrewrite(outcome)
+	requireNoError(t, err)
+	if !proto.Equal(replay, prepared) {
+		t.Fatal("delayed prewrite lost the resolved participant's exact answer")
+	}
+	pin = pinTestRead(t, restored, 7, 5, query)
 	resolved, err := pin.Get(t.Context(), query)
 	requireNoError(t, err)
 	if record := resolved.GetResponse().GetRecord(); string(record.GetValue()) != "secondary" ||

@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	snapshotFormat     = 2
+	snapshotFormat     = storeCompatibility
 	snapshotChunk      = 1024 * 1024
 	snapshotFrame      = snapshotChunk + (64 << 10)
 	maxCatalogSnapshot = catalog.MaxSnapshotBytes

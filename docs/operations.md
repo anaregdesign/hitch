@@ -107,6 +107,7 @@ be correlated with a change in its series.
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
+| MVCC history and retained families | `hitch_store_mvcc_read_floor`, `hitch_store_mvcc_history_pruned_bytes_total`, `hitch_store_mvcc_checkpoint_records`, `hitch_store_mvcc_checkpoint_bytes`, `hitch_store_mvcc_checkpoint_sampled_replicas`, `hitch_store_mvcc_checkpoint_sample_max_lag_entries` |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
 
 Track condition failures (`condition_failed`) as definite rejections. A transaction
@@ -177,6 +178,38 @@ unchanged Tarp generation is skipped. Disk I/O counters depend on platform
 support. The maintenance worker records deferrals and the outcome of each
 attempt for comparison with foreground latency and apply lag.
 
+### MVCC history reclamation
+
+On an eligible leader the same worker allocates a Catalog timestamp and
+replicates a monotonic read floor. In each pass it plans reverse pages of at
+most 1,024 version keys on an immutable Tarp snapshot and proposes at most
+16 deletions and 256 KiB of encoded keys at a time. Apply rechecks the
+target, owned range and a newer version at or below the floor. It keeps
+all versions newer than the floor and the newest version or tombstone at
+or below it. An in-progress plan stops for foreground activity, lag, or a
+backup fence; an already admitted Raft batch may still apply. Physical
+space is reclaimed by Tarp compaction, not by pruning alone. Busy shards
+may defer both indefinitely.
+
+The read floor series reports the minimum and maximum across local shard
+replicas. Pruned bytes count reclaimed encoded rows reported to the proposing
+Store. The eight family series count encoded rows and bytes (including
+the two field lengths) from each local replica's last successful checkpoint
+encoding, not current live data or physical disk usage. Check sampled replica
+coverage and lag before comparing them. These series include any rows
+needed for a frozen child seed; history pruning does not touch data outside
+the serving range. Compare them with selected and live Tarp bytes, pending
+intents, sorter deferrals, and foreground latency.
+
+Terminal primary decisions and per-key replay fences are **not** reclaimed.
+They can still grow with completed transactions even when the version family
+shrinks. Safe reclamation would require an incarnation-wide durable allocator
+seal, replicated rejection of obsolete phases on every current and future
+shard, settlement of affected pending transactions and recovery work, and
+draining any readers pinned before local resolution that can still consult a
+remote primary. Retiring exact replay results requires explicit contract
+review; age alone is not proof that a decision is unreachable.
+
 ### Checkpoint budgets and format
 
 - The encoded limit is **2 GiB** per shard snapshot or split seed, including
@@ -206,12 +239,13 @@ attempt for comparison with foreground latency and apply lag.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-Do not roll between Store peer formats. The v2 Store rejects older bootstrap
-layouts, assignments and journal formats before opening an incompatible
-replica for service. Use the source build to quiesce and cut the cluster,
-then restore into fresh v2 volumes and a new incarnation on isolated
+Do not roll between Store peer formats. The Store uses peer and bootstrap
+format 3 for the replicated read floor and pruning; the streamed shard
+journal encoding remains v2. Incompatible Store layouts are rejected before
+opening replicas. Use the source build to quiesce and cut the cluster,
+then restore into fresh volumes and a new incarnation on isolated
 networking. Verify ranges and guarded writes before opening ingress. Keep
-the source cut and binaries; never downgrade v2 volumes in place or treat
+the source cut and binaries; never downgrade volumes in place or treat
 resuming the old incarnation as rollback of writes accepted after cutover.
 
 ## Credential rotation

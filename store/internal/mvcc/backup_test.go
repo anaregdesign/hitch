@@ -66,6 +66,9 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	seed, err := RestoreSeed(cut.Image, next, 6)
 	requireNoError(t, err)
 	requireNoError(t, restored.Restore(0, seed))
+	if _, err := restored.PinFencedRead(5); !errors.Is(err, ErrReadTooOld) {
+		t.Fatalf("logical restore admitted a timestamp older than its available history: %v", err)
+	}
 	if restored.Applied() != 0 {
 		t.Fatal("restored application did not start with a fresh Raft index")
 	}

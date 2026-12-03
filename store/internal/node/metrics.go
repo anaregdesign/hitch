@@ -110,16 +110,21 @@ func (o *Operations) startRequest(operation string) (time.Time, func()) {
 	}
 }
 
-func (o *Operations) startTimestampRequest(path string) func(error) {
+func (o *Operations) startTimestampRequest(ctx context.Context, path string) func(error) {
 	if o == nil {
 		return func(error) {}
 	}
 	start := time.Now()
 	o.timestampInflight.Add(1)
-	finish := o.beginForeground()
+	var finish func()
+	if ctx.Value(maintenanceTimestamp{}) == nil {
+		finish = o.beginForeground()
+	}
 	return func(err error) {
 		o.recordDuration(o.timestamp, path, rpcOutcome(nil, err), time.Since(start))
-		finish()
+		if finish != nil {
+			finish()
+		}
 		o.timestampInflight.Add(-1)
 	}
 }
@@ -324,6 +329,8 @@ func (o *Operations) renderMetrics() []byte {
 	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
 	var indexKeys, cacheBytes uint64
+	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
+	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
 	for _, replica := range o.node.localReplicas() {
 		if replica.raft == nil {
 			continue
@@ -350,6 +357,21 @@ func (o *Operations) renderMetrics() []byte {
 			segments += disk.Storage.SelectedSegments
 			indexKeys += disk.Storage.LiveKeys
 			cacheBytes += disk.Storage.ValueCache.UsedBytes
+			if floorSamples == 0 || disk.ReadFloor < minFloor {
+				minFloor = disk.ReadFloor
+			}
+			maxFloor = max(maxFloor, disk.ReadFloor)
+			floorSamples++
+			if disk.Families.Applied != 0 {
+				familySamples++
+				if stats.Applied > disk.Families.Applied {
+					maxFamilyLag = max(maxFamilyLag, stats.Applied-disk.Families.Applied)
+				}
+				for i, usage := range disk.Families.Usage {
+					families[i].Records += usage.Records
+					families[i].Bytes += usage.Bytes
+				}
+			}
 		}
 	}
 	o.mu.Lock()
@@ -381,6 +403,7 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	writeScalar(&output, "hitch_store_maintenance_unlinked_bytes_total", "counter", o.unlinked)
 	writeScalar(&output, "hitch_store_maintenance_pinned_retired_bytes", "gauge", o.retained)
+	writeScalar(&output, "hitch_store_mvcc_history_pruned_bytes_total", "counter", o.historyReclaimed)
 	writeScalar(&output, "hitch_store_raft_elections_observed_total", "counter", o.raftElections)
 	writeScalar(&output, "hitch_store_raft_leader_losses_total", "counter", o.raftLosses)
 	o.mu.Unlock()
@@ -396,6 +419,17 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_tarp_selected_segments", "gauge", segments)
 	writeScalar(&output, "hitch_store_tarp_index_keys", "gauge", indexKeys)
 	writeScalar(&output, "hitch_store_tarp_value_cache_bytes", "gauge", cacheBytes)
+	writeType(&output, "hitch_store_mvcc_read_floor", "gauge")
+	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "min", minFloor)
+	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "max", maxFloor)
+	writeScalar(&output, "hitch_store_mvcc_checkpoint_sampled_replicas", "gauge", familySamples)
+	writeScalar(&output, "hitch_store_mvcc_checkpoint_sample_max_lag_entries", "gauge", maxFamilyLag)
+	writeType(&output, "hitch_store_mvcc_checkpoint_records", "gauge")
+	writeType(&output, "hitch_store_mvcc_checkpoint_bytes", "gauge")
+	for i, family := range mvcc.RecordFamilies {
+		fmt.Fprintf(&output, "hitch_store_mvcc_checkpoint_records{family=%q} %d\n", family, families[i].Records)
+		fmt.Fprintf(&output, "hitch_store_mvcc_checkpoint_bytes{family=%q} %d\n", family, families[i].Bytes)
+	}
 	heap := [...]metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 	metrics.Read(heap[:])
 	writeScalar(&output, "hitch_store_go_heap_objects_bytes", "gauge", heap[0].Value.Uint64())

@@ -74,6 +74,8 @@ func stateError(err error, current *raftReplica) error {
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, err.Error())
 	case errors.Is(err, mvcc.ErrReadView):
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, err.Error())
+	case errors.Is(err, mvcc.ErrReadTooOld):
+		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return proposalError(err)
 	}
@@ -144,7 +146,21 @@ func (n *Node) validateCurrentReadReplica(current *raftReplica, target *cluster.
 	return nil
 }
 
-func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
+func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+	for range 2 {
+		pin, err := n.readFenceAttempt(ctx, current, req, operation)
+		if !errors.Is(err, mvcc.ErrReadTooOld) {
+			return pin, err
+		}
+		n.operations.recordReadFallback(operation, "history_floor")
+		if err := ctx.Err(); err != nil {
+			return nil, proposalError(err)
+		}
+	}
+	return nil, stateError(mvcc.ErrReadTooOld, current)
+}
+
+func (n *Node) readFenceAttempt(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
 	start := time.Now()
 	ts, err := n.allocate(ctx)
 	if o := n.operations; o != nil {

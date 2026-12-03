@@ -24,7 +24,7 @@ var (
 )
 
 const (
-	stateVersion  = 1
+	stateVersion  = 2
 	maxRecordSize = 8 << 20
 )
 
@@ -34,6 +34,7 @@ type state struct {
 	mutations   uint64
 	lastCommit  uint64
 	intents     uint64
+	readFloor   uint64
 	lastOutcome []byte
 }
 
@@ -43,12 +44,24 @@ func (s state) encode() []byte {
 	result = binary.BigEndian.AppendUint64(result, s.mutations)
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
+	result = binary.BigEndian.AppendUint64(result, s.readFloor)
 	return append(result, s.lastOutcome...)
 }
 
 func decodeState(raw []byte) (state, error) {
-	if len(raw) < 41 || raw[0] != stateVersion {
+	if len(raw) < 41 || (raw[0] != 1 && raw[0] != stateVersion) {
 		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
+	}
+	var floor uint64
+	outcome := raw[41:]
+	if raw[0] == stateVersion {
+		if len(outcome) < 8 {
+			return state{}, errCorrupt
+		}
+		floor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
+		if floor > binary.BigEndian.Uint64(raw[9:]) {
+			return state{}, errCorrupt
+		}
 	}
 	return state{
 		applied:     binary.BigEndian.Uint64(raw[1:]),
@@ -56,7 +69,8 @@ func decodeState(raw []byte) (state, error) {
 		mutations:   binary.BigEndian.Uint64(raw[17:]),
 		lastCommit:  binary.BigEndian.Uint64(raw[25:]),
 		intents:     binary.BigEndian.Uint64(raw[33:]),
-		lastOutcome: bytes.Clone(raw[41:]),
+		readFloor:   floor,
+		lastOutcome: bytes.Clone(outcome),
 	}, nil
 }
 
@@ -69,6 +83,7 @@ type Machine struct {
 	target         *cluster.ShardTarget
 	bounds         *cluster.PhysicalKeyRange
 	state          state
+	familySample   FamilySample
 	readPins       map[uint64]*ReadPin
 	currentPins    map[*ReadPin]struct{}
 	appliedIntents atomic.Uint64
@@ -329,6 +344,11 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 	case recoveryComplete:
 		err := m.completeRecovery(batch, payload)
 		return nil, 0, err
+	case advanceReadFloor:
+		return nil, 0, m.applyReadFloor(next, payload)
+	case pruneHistory:
+		result, err := m.applyHistoryPrune(batch, next, payload)
+		return result, 0, err
 	default:
 		return nil, 0, errCorrupt
 	}

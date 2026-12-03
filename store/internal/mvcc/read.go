@@ -97,6 +97,9 @@ func (m *Machine) PinFencedRead(timestamp uint64) (*ReadPin, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
+	if timestamp < m.state.readFloor {
+		return nil, ErrReadTooOld
+	}
 	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
 		return nil, ErrTooLarge
 	}
@@ -287,6 +290,9 @@ func (m *Machine) applyReadFence(next *state, kind byte, payload []byte) (uint64
 	}
 	if err := m.checkRead(kind, payload[8:]); err != nil {
 		return 0, err
+	}
+	if timestamp < next.readFloor {
+		return 0, ErrReadTooOld
 	}
 	next.readFence = max(next.readFence, timestamp)
 	return timestamp, nil

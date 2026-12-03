@@ -248,7 +248,8 @@ func RestoreSeed(raw []byte, route *cluster.ShardRoute, floor uint64) ([]byte, e
 	}
 	type row struct{ key, value []byte }
 	rows := []row{{key: targetKey, value: target}, {key: rangeKey, value: bounds}}
-	state := state{readFence: floor}
+	// Logical cuts contain latest values, not the predecessor's history.
+	state := state{readFence: floor, readFloor: floor}
 	if err := walkBackup(raw, route.Range, floor, func(address []byte, timestamp uint64, value []byte) {
 		state.mutations++
 		state.lastCommit = max(state.lastCommit, timestamp)

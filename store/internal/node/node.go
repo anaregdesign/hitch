@@ -39,7 +39,7 @@ const (
 	catalogGroupID   = 1
 	maxPublic        = 4 * 1024 * 1024
 	maxInternal      = 8 * 1024 * 1024
-	assignmentFormat = 2
+	assignmentFormat = storeCompatibility
 )
 
 // raftReplica is a local member of a Raft group. Only shard replicas have MVCC state.
@@ -959,7 +959,7 @@ func (n *Node) allocate(ctx context.Context) (uint64, error) {
 }
 
 func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err error) {
-	finish := n.operations.startTimestampRequest("peer")
+	finish := n.operations.startTimestampRequest(ctx, "peer")
 	defer func() { finish(err) }()
 	resp, err := peer.placement.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
 	if err != nil {
@@ -972,7 +972,7 @@ func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err
 }
 
 func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
-	finish := n.operations.startTimestampRequest("local")
+	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
 	result, err := n.proposeTimestamp(ctx, catalog.AllocateCommand)
 	if err != nil {
@@ -1014,7 +1014,7 @@ func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Reques
 	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
-	finish := n.operations.startTimestampRequest("local")
+	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
 	result, err := n.proposeTimestamp(ctx, catalog.AllocateOnePhaseCommand)
 	if err != nil {
