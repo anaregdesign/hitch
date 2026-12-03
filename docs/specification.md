@@ -76,6 +76,70 @@ The operator can submit and inspect a split or replica move through the catalog.
 - To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Initialize the child from that seed. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
 - To move a replica, register the destination Store, catch up a learner, promote it through Raft and transfer leadership when moving the leader. Retire the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
 
+### Traffic-aware shard splitting (future)
+
+Hitch v0.3.0 supports operator-initiated splits, not automatic ones. A
+controller can choose when and where to split without replacing the existing
+catalog protocol: fence the parent, bootstrap the child on the parent's Store
+set, and publish both ranges together only after the child has a serving
+quorum. A split adds a Raft group; it does not guarantee leaders on different
+hosts or reduce total cluster load.
+
+Collect bounded samples at the serving shard leader so Direct SDK and Gateway
+traffic are measured at the same point. Track read and write rates, bytes, and
+Scan work (such as records or bytes examined) separately across the physical
+key range. Account for retry work separately from new demand, and exclude
+Raft peer traffic and replay from client measurements. Bound sampling
+overhead and retention; keep keys and Keyspace IDs out of metric and log
+labels. Existing Store RPC metrics are aggregate signals, not enough to
+choose a boundary.
+
+Choose a valid physical boundary strictly inside the current range where both
+sides carry enough separable work to justify the split. Estimate each side's
+load and size, the transient cost of splitting, and how many shard-local
+operations would cross the boundary. A `BatchGet` can cease to fit in one
+shard, and an `Apply` can shift from 1PC to 2PC. Do not split to address a
+single hot key, scans spanning the whole range, or a shared catalog or disk
+bottleneck. Require an expected benefit with the existing Store placement.
+
+Keep the controller off the request path and disabled by default.
+Recommendation mode reports candidates without submitting changes; execution
+requires explicit opt-in. Require sustained load over multiple windows,
+hysteresis between triggering and clearing conditions, and cooldowns for
+both the parent and child. Limit concurrent splits per cluster and per Store,
+and cap the total shard count, accounting for work already accepted. Expose
+recommendations, deferral or failure reasons, and operation status to
+authorized operators. An emergency stop prevents new automatic submissions
+without rolling back accepted changes or stopping their reconciliation.
+
+Limit the controller's topology administration privileges to submitting
+splits and inspecting their status. Use `TopologyAdminService.SubmitTopologyChange`
+with the current `ShardTarget` and an identity consisting of the cluster
+incarnation and a 16-byte request ID. Persist the exact request before
+sending it. After a lost reply, election, or restart, check the durable
+status and retry with the same request and ID only if new submissions are
+still allowed. Do not submit a replacement while the first may still take
+effect. After a catalog rejection for a stale target or conflict, re-evaluate
+from current state.
+
+Before submitting and again before fencing, require fresh samples for the
+current leader and target, current policy, healthy quorums, acceptable apply
+lag, and no conflicting backup, restore, or membership change. Verify the
+encoded child seed fits and every target Store has headroom for staging and
+installation. Defer or reject unsafe work before changing ownership. After a
+fence, recover through the durable split protocol rather than rolling back
+the fence or publishing partial state. Preserve revisions, boundary ownership,
+2PC intents and decisions, acknowledged writes, and Scan continuation across
+the split under the existing [RPC contract](rpc-contract.md#placement-and-topology).
+
+Do not support execution mode until [bounded checkpoints and split seeds](https://github.com/anaregdesign/hitch/issues/54)
+are qualified, split admission and recovery make progress under sustained
+writes within resource budgets, and [matched workload comparisons and fault tests](https://github.com/anaregdesign/hitch/issues/57)
+on independent Linux hosts show a benefit and preserve client guarantees.
+Use those measurements to set thresholds and budgets. Automatic replica
+moves and merges, unmeasured SLOs, and Flashlight-specific tuning are out of
+scope.
+
 ### Timestamp ordering
 
 The replicated oracle provides one scalar order across all groups. This allows
