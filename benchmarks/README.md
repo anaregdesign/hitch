@@ -14,8 +14,8 @@ HITCH_WORKLOAD_DURATION=8s HITCH_WORKLOAD_REPEATS=2 HITCH_WORKLOAD_PAUSE=3s \
   ./benchmarks/run.sh /tmp/hitch-workloads
 ```
 
-Use a new or empty results directory. The default workload runs every profile.
-Set `HITCH_WORKLOAD_PROFILES` to a comma-separated sequence for a focused run.
+Use a new or empty results directory. The default workload runs the baseline
+profiles. Set `HITCH_WORKLOAD_PROFILES` to a comma-separated sequence for a focused run.
 Explicit sequences keep their order on each repetition. The
 Go test has a 15-minute overall timeout by default. Override it with
 `HITCH_WORKLOAD_TEST_TIMEOUT` for longer investigations. If the Docker daemon's
@@ -41,9 +41,10 @@ HITCH_WORKLOAD_PROFILES=index-list,index-hydrate HITCH_WORKLOAD_OFFER_RATE=20 \
 
 The offer schedule spaces slots evenly over the window. Each slot can start
 one operation on an idle worker, including multi-RPC operations such as index
-hydration. Its PCG seed is `(repetition, slot + 1)` so two client paths offer
-the same operation, key and payload regardless of worker scheduling or
-skipped slots. A busy, delayed, or expired slot is counted and discarded.
+hydration. Its PCG seed is `(repetition, slot + 1)` so two client paths make
+the same operation, tenant, document, and payload draws regardless of worker
+scheduling or skipped slots. Queue heads and unique receipt identities
+depend on each run. A busy, delayed, or expired slot is counted and discarded.
 Each operation reports offered, attempted, and successful rates over the
 offer interval; outcomes and latency include completions during the drain.
 The default closed-loop workload counts each attempt as an offer and retains
@@ -138,7 +139,9 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
 sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
 ```
 
-The [benchmark report](../docs/workload-benchmark.md) records the initial
+The [local capacity regression](../docs/capacity-regression.md) records
+the paced Direct and Gateway captures and what remains unqualified. The
+[benchmark report](../docs/workload-benchmark.md) records the initial
 measurements and follow-up Issues. Follow-up reports cover
 [point reads and transaction recovery](../docs/performance-cycle-1.md),
 [1PC timestamp reservation](../docs/performance-cycle-2.md),
