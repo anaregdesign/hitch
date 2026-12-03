@@ -1,0 +1,101 @@
+name: Qualify published v0.3.0 artifacts
+
+on:
+  push:
+    branches: [verify/hitch-v030-public-artifacts]
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_SHA: 5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec
+  GOTOOLCHAIN: local
+  GOENV: "off"
+
+jobs:
+  qualify:
+    name: Qualify (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [kind, migration]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Confirm the release inputs and available disk
+        run: |
+          git merge-base --is-ancestor "$RELEASE_SHA" "$GITHUB_SHA"
+          git diff --exit-code "$RELEASE_SHA" "$GITHUB_SHA" -- . \
+            ':!.github/workflows/qualify-v030-artifacts.yml' ':!.github/qualification/v030'
+          test "$(git rev-parse 'refs/tags/v0.3.0^{commit}')" = "$RELEASE_SHA"
+          test "$(git rev-parse 'refs/tags/sdk/v0.2.0^{commit}')" = "$RELEASE_SHA"
+          test "$(git rev-parse 'refs/tags/v0.2.0^{commit}')" = fae08f8566a952b512da93f9be7d92173b54948a
+          jq -e --arg sha "$RELEASE_SHA" '.source_revision == $sha and .release_tag == "v0.3.0"' \
+            .github/qualification/v030/published-v030-provenance.json >/dev/null
+          git worktree add --detach "$RUNNER_TEMP/hitch-release" "$RELEASE_SHA"
+          printf 'Verification commit: %s\nRelease commit: %s\n' "$GITHUB_SHA" "$RELEASE_SHA"
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          sudo -n df -h "$RUNNER_TEMP" "$docker_root"
+          sudo -n df -Pk "$RUNNER_TEMP" "$docker_root" |
+            awk 'NR > 1 {if ($4 < 8388608) bad=1; n++} END {exit (n != 2 || bad)}'
+          docker version --format '{{.Server.Os}}/{{.Server.Arch}} Docker {{.Server.Version}}'
+          docker compose version
+          go version
+      - name: Exercise Store-only and Gateway Kind profiles with the public digests
+        if: matrix.suite == 'kind'
+        run: |
+          tools="$RUNNER_TEMP/hitch-tools"
+          mkdir "$tools"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 --output "$tools/kind"
+          curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+            https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl --output "$tools/kubectl"
+          printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d "$tools/kind" \
+            6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$tools/kubectl" | sha256sum --check
+          chmod 0755 "$tools/kind" "$tools/kubectl"
+          export PATH="$tools:$PATH"
+          kind version
+          kubectl version --client
+          record="$GITHUB_WORKSPACE/.github/qualification/v030/published-v030-provenance.json"
+          export HITCH_KUBE_PROFILE=both
+          export HITCH_KIND_NODE_IMAGE=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          HITCH_KUBE_STORE_IMAGE=$(jq -er '.images[] | select(.service=="store") | .reference' "$record")
+          HITCH_KUBE_GATEWAY_IMAGE=$(jq -er '.images[] | select(.service=="gateway") | .reference' "$record")
+          export HITCH_KUBE_STORE_IMAGE HITCH_KUBE_GATEWAY_IMAGE
+          printf 'Node: %s\nStore: %s\nGateway: %s\n' "$HITCH_KIND_NODE_IMAGE" "$HITCH_KUBE_STORE_IMAGE" "$HITCH_KUBE_GATEWAY_IMAGE"
+          cd "$RUNNER_TEMP/hitch-release"
+          export GOWORK="$PWD/go.work"
+          bash deploy/kubernetes/kind-smoke.sh 2>&1 | tee "$RUNNER_TEMP/kind-smoke.log"
+          grep -Fxq 'Only two Stores can schedule on two eligible node hosts' "$RUNNER_TEMP/kind-smoke.log"
+          grep -Eq '^Store-only mTLS: shard leader Store [123] restarted on the original PVC$' "$RUNNER_TEMP/kind-smoke.log"
+          grep -Fxq 'Kubernetes readiness: both Gateway endpoints recovered without restarting the disconnected Pod' "$RUNNER_TEMP/kind-smoke.log"
+          grep -Fxq 'Each isolated Gateway path committed writes with its own coordinator identity' "$RUNNER_TEMP/kind-smoke.log"
+          grep -Fxq 'One kind node lost: remaining Stores and Gateway served read and write requests (not physical-host evidence)' "$RUNNER_TEMP/kind-smoke.log"
+      - name: Rehearse the public v0.2.0 to v0.3.0 isolated migration
+        if: matrix.suite == 'migration'
+        run: |
+          harness="$GITHUB_WORKSPACE/.github/qualification/v030"
+          export HITCH_MIGRATION_PUBLIC_RECORD="$harness/published-v030-provenance.json"
+          docker pull alpine:3.24
+          docker pull golang:1.26.11-bookworm
+          cd "$RUNNER_TEMP/hitch-release"
+          evidence="$RUNNER_TEMP/public-migration"
+          if ! bash "$harness/rehearse-v020-migration.sh" "$evidence" >"$RUNNER_TEMP/migration.log" 2>&1; then
+            tail -100 "$RUNNER_TEMP/migration.log"
+            for file in published-client-build.log cleanup.log; do
+              if [[ -f "$evidence/$file" ]]; then tail -30 "$evidence/$file"; fi
+            done
+            exit 1
+          fi
+          bash "$harness/print-migration-verdict.sh" "$evidence"

@@ -1,0 +1,19 @@
+services:
+  cluster-backup:
+    image: ${HITCH_RELEASE_STORE_IMAGE:?set the published Store image digest}
+    volumes: !override
+      - source-copy-1:/sources/1
+      - source-copy-2:/sources/2
+      - source-copy-3:/sources/3
+      - backup-data:/var/lib/hitch
+
+volumes:
+  source-copy-1:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME}_cut-copy-1
+  source-copy-2:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME}_cut-copy-2
+  source-copy-3:
+    external: true
+    name: ${COMPOSE_PROJECT_NAME}_cut-copy-3

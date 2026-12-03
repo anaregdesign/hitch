@@ -1,0 +1,207 @@
+diff --git a/store/integration/transaction_test.go b/store/integration/transaction_test.go
+--- a/store/integration/transaction_test.go
++++ b/store/integration/transaction_test.go
+@@ -138,7 +138,12 @@
+ func (f *fixture) prepareTransaction(primary, secondary []byte, value string) prepared {
+ 	f.t.Helper()
++	return f.prepareTransactionFor(coordinator, primary, secondary, value)
++}
++
++func (f *fixture) prepareTransactionFor(id string, primary, secondary []byte, value string) prepared {
++	f.t.Helper()
+ 	primaryRoute := f.lookup(txnPhysical(primary), 0)
+ 	secondaryRoute := f.lookup(txnPhysical(secondary), 0)
+ 	ref := &cluster.TxnRef{
+-		KeyspaceId: 1, PrimaryKey: primary, CoordinatorId: coordinator,
++		KeyspaceId: 1, PrimaryKey: primary, CoordinatorId: id,
+ 		ClusterIncarnation: primaryRoute.Target.ClusterIncarnation, StartTs: f.allocate(),
+diff --git a/store/integration/backup_test.go b/store/integration/backup_test.go
+--- a/store/integration/backup_test.go
++++ b/store/integration/backup_test.go
+@@ -2,5 +2,6 @@
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"fmt"
+ 	"net"
+@@ -38,5 +39,6 @@
+ 	}
+ 	f := &fixture{t: t, env: sourceEnv, setup: make(map[uint64]endpoint)}
+ 	var admins []endpoint
++	legacyCoordinator := identity.Identity{Role: identity.GatewayRole, ID: "test-gateway"}
+ 	for id := uint64(1); id <= 3; id++ {
+-		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
++		f.setup[id] = f.client(id, "gateway", legacyCoordinator)
+ 		admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
+@@ -49,5 +51,21 @@
+ 	backupPut(t, ctx, public, 1, upper, "source upper shard", nil)
+ 	backupPut(t, ctx, public, 2, key, "source namespace 2", nil)
+ 	backupPut(t, ctx, public, 17, key, "", nil)
++	lower2PC, upper2PC := []byte{0x49, 'c'}, []byte{0xa5, 'c'}
++	if f.lookup(txnPhysical(lower2PC), 0).Target.ShardId == f.lookup(txnPhysical(upper2PC), 0).Target.ShardId {
++		t.Fatal("published Gateway 2PC fixture does not span different shards")
++	}
++	applied, err := public.Apply(ctx, connect.NewRequest(&kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{
++		{Key: lower2PC, Operation: &kv.Mutation_PutValue{PutValue: []byte("legacy 2PC lower")}},
++		{Key: upper2PC, Operation: &kv.Mutation_PutValue{PutValue: []byte("legacy 2PC upper")}},
++	}}))
++	if err != nil || len(applied.Msg.GetApplied().GetRevision()) == 0 {
++		t.Fatalf("published Gateway cross-shard write: %v, %v", applied, err)
++	}
+ 	lastAck := time.Now()
++	if low, high := transactionGet(t, ctx, public, 1, lower2PC), transactionGet(t, ctx, public, 1, upper2PC);
++		!bytes.Equal(low.GetRevision(), applied.Msg.GetApplied().GetRevision()) ||
++		!bytes.Equal(high.GetRevision(), applied.Msg.GetApplied().GetRevision()) ||
++		string(low.GetValue()) != "legacy 2PC lower" || string(high.GetValue()) != "legacy 2PC upper" {
++		t.Fatalf("acknowledged legacy 2PC did not settle to both values: %v, %v", low, high)
++	}
++	t.Log("published Gateway acknowledged 1PC writes and both members of a cross-shard 2PC")
+ 	get, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+@@ -59,4 +77,4 @@
+ 	}
+ 	afterSplit := []byte{0xa2, 'p'}
+-	abandoned := f.prepareTransaction([]byte{0x51, 'p'}, afterSplit, "not committed before cut")
++	abandoned := f.prepareTransactionFor(legacyCoordinator.ID, []byte{0x51, 'p'}, afterSplit, "not committed before cut")
+ 	split := txnPhysical([]byte{0x9a})
+@@ -68,6 +86,13 @@
+ 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: split}},
+ 	})
+-	stopRead := watchPublicValue(t, public, upper, "source upper shard")
++	if output, err := composeCommand(ctx, sourceEnv, nil, "stop", "gateway-1"); err != nil {
++		t.Fatalf("withdraw source Gateway ingress: %v\n%s", err, output)
++	}
++	if connection, err := net.DialTimeout("tcp", "127.0.0.1:18451", 250*time.Millisecond); err == nil {
++		connection.Close()
++		t.Fatal("source public Gateway remained reachable")
++	}
++	t.Log("source public Gateway closed before starting the backup fence")
+ 	cutOptions := []string{"HITCH_COMPOSE_BACKUP_CUT_ID=integration-cut"}
+@@ -80,6 +105,5 @@
+ 		return output
+ 	}
+ 	cut("up", "-d", "--no-build", "store-1", "store-2", "store-3")
+-	stopRead()
+ 	awaitChange(t, admins, id)
+@@ -100,20 +124,13 @@
+ 	}
+ 	fencedCtx, finish := context.WithTimeout(ctx, 2*time.Second)
+-	_, err = public.Get(fencedCtx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+-	finish()
+-	if err == nil {
+-		t.Fatal("fenced Stores still accepted a Gateway read")
+-	}
+-	direct := f.client(leaderStore(primary), "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
+-	fencedCtx, finish = context.WithTimeout(ctx, 2*time.Second)
+-	_, err = direct.kv.Get(fencedCtx, connect.NewRequest(&cluster.GetRequest{
++	legacy := f.client(leaderStore(primary), "gateway", legacyCoordinator)
++	_, err = legacy.kv.Get(fencedCtx, connect.NewRequest(&cluster.GetRequest{
+ 		Target:  primary.Target,
+ 		Request: &kv.GetRequest{KeyspaceId: 1, Key: abandoned.ref.PrimaryKey},
+ 	}))
+ 	finish()
+ 	if connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "quiescing") {
+-		t.Fatalf("direct coordinator during backup cut returned %v", err)
++		t.Fatalf("legacy Gateway coordinator during backup cut returned %v", err)
+ 	}
++	t.Log("source split terminated, abandoned primary rolled back, and the legacy coordinator was fenced")
++	awaitMigrationDrain(t, ctx, sourceEnv)
+ 	cut("stop", "gateway-1", "store-1", "store-2", "store-3")
+@@ -234,4 +251,25 @@
+ 	if record := awaitGateway(t, ctx, restored, key).GetRecord(); string(record.GetValue()) != "written after restore" {
+ 		t.Fatalf("restored cluster lost its latest write across restart: %v", record)
+ 	}
++	for id := 1; id <= 3; id++ {
++		container, err := composeCommand(ctx, restoreEnv, nil, "ps", "-q", fmt.Sprintf("store-%d", id))
++		if err != nil || strings.TrimSpace(container) == "" {
++			t.Fatalf("find restored Store %d: %v\n%s", id, err, container)
++		}
++		command := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{range .Mounts}}{{println .Destination}}{{end}}", strings.TrimSpace(container))
++		if mounts, err := command.CombinedOutput(); err != nil || bytes.Contains(mounts, []byte("/var/lib/hitch-backup")) {
++			t.Fatalf("restored Store %d restart was not mount-free: %v\n%s", id, err, mounts)
++		}
++	}
++	for _, origin := range []string{"", "https://gateway-1:8443"} {
++		command := exec.CommandContext(ctx, "docker", "run", "--rm", "--pull=never", "--network", network,
++			"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
++			"--volume", os.Getenv("HITCH_MIGRATION_SMOKE_BINARY")+":/hitch-smoke:ro",
++			"--volume", filepath.Dir(restoreEnv)+":/fixture:ro",
++			"--env", "HITCH_SMOKE_PKI_DIR=/fixture", "--env", "HITCH_SMOKE_PHASE=migration-read",
++			"--env", "HITCH_SMOKE_ORIGIN="+origin, "golang:1.26.11-bookworm", "/hitch-smoke")
++		if out, err := command.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("verified migration records")) {
++			t.Fatalf("validate migrated records via origin %q: %v\n%s", origin, err, out)
++		}
++	}
++	t.Log("verified migration records via the direct SDK after restart and via the Gateway")
+ }
+ 
++func awaitMigrationDrain(t *testing.T, ctx context.Context, env string) {
++	t.Helper()
++	operator := loadOpsCredentials(t, filepath.Dir(env), "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"})
++	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	last := make(map[uint64][]string)
++	stable := 0
++	for deadline.Err() == nil {
++		drained := true
++		for id := uint64(1); id <= 3; id++ {
++			sample := "\n" + scrape(deadline, t, operator.ClientTLS(identity.Store(id)), 18440+int(id))
++			last[id] = nil
++			for _, expected := range []string{
++				"hitch_store_raft_groups 4",
++				"hitch_store_raft_groups_without_leader 0",
++				"hitch_store_unresolved_intents 0",
++				"hitch_store_raft_max_apply_lag_entries 0",
++				"hitch_store_raft_max_replication_lag_entries 0",
++			} {
++				if !strings.Contains(sample, "\n"+expected+"\n") {
++					drained = false
++					last[id] = append(last[id], expected)
++				}
++			}
++		}
++		if drained {
++			stable++
++			if stable == 3 {
++				t.Log("three 500 ms-spaced source scrapes showed four active groups, no unresolved intents and zero Raft lag on all Stores")
++				return
++			}
++		} else {
++			stable = 0
++		}
++		time.Sleep(500 * time.Millisecond)
++	}
++	t.Fatalf("source Stores did not converge while fenced; unmet metric values by Store: %v", last)
++}
++
+ func assertPublicPortsClosed(t *testing.T) {
+diff --git a/deploy/smoke.go b/deploy/smoke.go
+--- a/deploy/smoke.go
++++ b/deploy/smoke.go
+@@ -73,4 +73,25 @@
+ 		return err
+ 	}
+ 	switch phase {
++	case "migration-read":
++		for _, record := range []struct {
++			space smokeKeyspace
++			key []byte
++			value string
++		}{
++			{first, []byte{0x48, 0x00, 0xff}, "written after restore"},
++			{first, []byte{0xc2, 'b'}, "source upper shard"},
++			{second, []byte{0x48, 0x00, 0xff}, "source namespace 2"},
++			{first, []byte{0x49, 'c'}, "legacy 2PC lower"},
++			{first, []byte{0xa5, 'c'}, "legacy 2PC upper"},
++		} {
++			reply, err := record.space.Get(ctx, &pb.GetRequest{Key: record.key})
++			if err != nil {
++				return fmt.Errorf("read migrated key %x: %w", record.key, err)
++			}
++			if len(reply.GetRecord().GetRevision()) == 0 || !bytes.Equal(reply.GetRecord().GetValue(), []byte(record.value)) {
++				return fmt.Errorf("migrated key %x differs: %v", record.key, reply)
++			}
++		}
++		fmt.Println("verified migration records")
++		return nil
+ 	case "write":
