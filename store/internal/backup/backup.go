@@ -177,6 +177,19 @@ type Verified struct {
 // Load checks format, checksums and complete range coverage before restore
 // touches any new Store. Images follow the active range order in the manifest.
 func Load(directory string) (*Verified, error) {
+	return load(directory, true)
+}
+
+// LoadManifest validates the complete cut without retaining its images.
+func LoadManifest(directory string) (Manifest, error) {
+	cut, err := load(directory, false)
+	if err != nil {
+		return Manifest{}, err
+	}
+	return cut.Manifest, nil
+}
+
+func load(directory string, keepImages bool) (*Verified, error) {
 	verified := new(Verified)
 	m := &verified.Manifest
 	if err := readJSON(filepath.Join(directory, manifestName), m); err != nil {
@@ -211,7 +224,9 @@ func Load(directory string) (*Verified, error) {
 		if err != nil || digest != shard.ImageDigest {
 			return nil, errors.Join(fmt.Errorf("shard %d logical content does not match the manifest", id), err)
 		}
-		verified.Images = append(verified.Images, payload)
+		if keepImages {
+			verified.Images = append(verified.Images, payload)
+		}
 	}
 	if !bytes.Equal(m.LogicalHash[:], logical.Sum(nil)) {
 		return nil, errors.New("cluster logical content does not match the manifest")

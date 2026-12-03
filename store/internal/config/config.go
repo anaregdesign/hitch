@@ -91,7 +91,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, fmt.Errorf("HITCH_STORE_LISTEN_ADDR: %w", err)
 	}
 	seedList, _ := lookup("HITCH_STORE_SEEDS")
-	if cfg.SeedStores, err = parseSeedStores(seedList); err != nil {
+	if cfg.SeedStores, err = ParseSeedStores(seedList); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
 	}
 
@@ -123,9 +123,9 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	if _, ok := cfg.SeedStores[cfg.StoreID]; !ok {
 		return Config{}, errors.New("HITCH_STORE_SEEDS must include the local Store when bootstrapping")
 	}
-	cfg.Incarnation, err = hex.DecodeString(incarnationText)
-	if err != nil || len(cfg.Incarnation) != incarnationSize || bytes.Equal(cfg.Incarnation, make([]byte, incarnationSize)) {
-		return Config{}, errors.New("HITCH_CLUSTER_INCARNATION must be a nonzero 16-byte value in hexadecimal")
+	cfg.Incarnation, err = ParseIncarnation(incarnationText)
+	if err != nil {
+		return Config{}, err
 	}
 	if cfg.InitialSplits, err = parseSplits(splitsText); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SPLITS: %w", err)
@@ -160,7 +160,15 @@ func validateListenAddress(value string) error {
 	return nil
 }
 
-func parseSeedStores(value string) (map[uint64]string, error) {
+func ParseIncarnation(value string) ([]byte, error) {
+	id, err := hex.DecodeString(value)
+	if err != nil || len(id) != incarnationSize || bytes.Equal(id, make([]byte, incarnationSize)) {
+		return nil, errors.New("HITCH_CLUSTER_INCARNATION must be a nonzero 16-byte value in hexadecimal")
+	}
+	return id, nil
+}
+
+func ParseSeedStores(value string) (map[uint64]string, error) {
 	items := strings.Split(value, ",")
 	if len(items) != seedCount {
 		return nil, errors.New("expected three comma-separated Store ID=HTTPS origin entries")

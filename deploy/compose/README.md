@@ -139,7 +139,10 @@ HITCH_COMPOSE_SORT_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
 For a recovery drill, create two new fixtures and build their images. The
 integration test starts the source, fences it with the backup overlay, waits for
 an interrupted transaction and a split, captures the stopped Store directories,
-and restores the cut under the second fixture's incarnation. Keep the usual
+and restores the cut under the second fixture's incarnation. The restore overlay
+uses an internal-only network and publishes no Store or Gateway ports. The drill
+runs `restore-verify` there, exercises mismatches and issues an isolated
+conditional write before explicitly reopening the client paths. Keep the usual
 fixture ports free before running it. Both sets of volumes are retained.
 
 ```sh

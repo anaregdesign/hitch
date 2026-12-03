@@ -77,44 +77,24 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 	if applied.intents != 0 || applied.applied == 0 {
 		return BackupState{}, errors.New("shard still has intents or has no applied backup cut")
 	}
-	for _, err := range snapshot.KeysRange(ctx, workBound(route.Range.Start, workFamily), workBound(route.Range.End, workFamily+1)) {
-		if err != nil {
-			return BackupState{}, err
-		}
-		return BackupState{}, errors.New("shard still has outstanding transaction recovery work")
+	if err := settledSnapshot(ctx, snapshot, route.Range); err != nil {
+		return BackupState{}, err
 	}
 	result := BackupState{
 		Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit), Image: []byte(backupMagic),
 	}
 	sum := sha256.New()
-	lower, upper := []byte{indexFamily}, []byte{indexFamily + 1}
-	if route.Range.Start != nil {
-		lower = append(lower, route.Range.Start...)
-	}
-	if route.Range.End != nil {
-		upper = append([]byte{indexFamily}, route.Range.End...)
-	}
-	for record, err := range snapshot.KeysRange(ctx, lower, upper) {
-		if err != nil {
-			return BackupState{}, err
-		}
-		address := record[1:]
-		if len(address) < 5 || !ValidPhysicalPosition(address) {
-			return BackupState{}, errors.New("invalid index address in shard backup")
-		}
-		version, err := visibleVersion(ctx, snapshot, binary.BigEndian.Uint32(address), address[4:], math.MaxUint64)
-		if err != nil {
-			return BackupState{}, err
-		}
+	if err := visitBackupRecords(ctx, snapshot, route.Range, func(address []byte, version version) {
 		result.MaxTimestamp = max(result.MaxTimestamp, version.timestamp)
 		if version.timestamp == 0 || version.deleted {
-			continue
+			return
 		}
 		result.Records++
-		digestField(sum, address)
-		digestField(sum, version.value)
+		digestRecord(sum, address, version.value)
 		result.Image = binary.BigEndian.AppendUint64(appendField(append(result.Image, indexFamily), address), version.timestamp)
 		result.Image = appendField(result.Image, version.value)
+	}); err != nil {
+		return BackupState{}, err
 	}
 	copy(result.LogicalHash[:], sum.Sum(nil))
 	sum.Reset()
@@ -136,6 +116,85 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 	return result, nil
 }
 
+func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cluster.PhysicalKeyRange, visit func([]byte, version)) error {
+	lower, upper := []byte{indexFamily}, []byte{indexFamily + 1}
+	if len(bounds.Start) != 0 {
+		lower = append(lower, bounds.Start...)
+	}
+	if len(bounds.End) != 0 {
+		upper = append([]byte{indexFamily}, bounds.End...)
+	}
+	for record, err := range snapshot.KeysRange(ctx, lower, upper) {
+		if err != nil {
+			return err
+		}
+		address := record[1:]
+		if len(address) < 5 || !ValidPhysicalPosition(address) || !Contains(bounds, address) {
+			return errors.New("invalid index address in shard digest")
+		}
+		version, err := visibleVersion(ctx, snapshot, binary.BigEndian.Uint32(address), address[4:], math.MaxUint64)
+		if err != nil {
+			return err
+		}
+		visit(address, version)
+	}
+	return ctx.Err()
+}
+
+func settledSnapshot(ctx context.Context, snapshot *tarp.Snapshot, bounds *cluster.PhysicalKeyRange) error {
+	for _, err := range snapshot.KeysRange(ctx, workBound(bounds.Start, workFamily), workBound(bounds.End, workFamily+1)) {
+		if err != nil {
+			return err
+		}
+		return errors.New("shard still has outstanding transaction recovery work")
+	}
+	return ctx.Err()
+}
+
+type LogicalDigest struct {
+	Records uint64
+	SHA256  [sha256.Size]byte
+}
+
+// InspectDigest pins the full owned interval after the caller's quorum barrier.
+// The applied index must be rechecked before reporting a successful result.
+func (m *Machine) InspectDigest(ctx context.Context, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) (digest LogicalDigest, index uint64, err error) {
+	m.mu.Lock()
+	if m.db == nil || !proto.Equal(m.target, target) || !proto.Equal(m.bounds, bounds) {
+		m.mu.Unlock()
+		return digest, 0, ErrStaleTarget
+	}
+	if m.state.intents != 0 || m.state.applied == 0 {
+		m.mu.Unlock()
+		return digest, 0, errors.New("shard has pending intents or is not initialized")
+	}
+	index = m.state.applied
+	snapshot, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return digest, 0, err
+	}
+	defer func() { err = errors.Join(err, snapshot.Close()) }()
+	if err := settledSnapshot(ctx, snapshot, bounds); err != nil {
+		return digest, 0, err
+	}
+	sum := sha256.New()
+	err = visitBackupRecords(ctx, snapshot, bounds, func(address []byte, version version) {
+		if version.timestamp != 0 && !version.deleted {
+			digest.Records++
+			digestRecord(sum, address, version.value)
+		}
+	})
+	copy(digest.SHA256[:], sum.Sum(nil))
+	return digest, index, err
+}
+
+func (m *Machine) ConfirmDigest(target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, index uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.db != nil && m.state.applied == index && proto.Equal(m.target, target) && proto.Equal(m.bounds, bounds)
+}
+
 func decisionBound(address []byte, unbounded byte) []byte {
 	if address == nil {
 		return []byte{unbounded}
@@ -151,14 +210,18 @@ func digestField(digest io.Writer, value []byte) {
 	_, _ = digest.Write(value)
 }
 
+func digestRecord(digest io.Writer, address, value []byte) {
+	digestField(digest, address)
+	digestField(digest, value)
+}
+
 // BackupDigest verifies the ordered logical content and range of an image.
 func BackupDigest(raw []byte, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords io.Writer) (result ImageDigest, err error) {
 	sum, decisions := sha256.New(), sha256.New()
 	records := io.MultiWriter(sum, clusterRecords)
 	err = walkBackup(raw, bounds, floor, func(address []byte, _ uint64, value []byte) {
 		result.Records++
-		digestField(records, address)
-		digestField(records, value)
+		digestRecord(records, address, value)
 	}, func(key, value []byte) {
 		result.Decisions++
 		digestField(decisions, key)

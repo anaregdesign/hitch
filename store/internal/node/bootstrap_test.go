@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/config"
 )
 
@@ -17,8 +18,8 @@ func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
 	reordered := testBootstrapConfig(t, map[string]string{
 		"HITCH_STORE_ID": "2", "HITCH_STORE_SEEDS": "3=https://c:8443/,2=https://B:443/,1=https://A",
 	})
-	expected := bootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, nil)
-	if got := bootstrapDigest(reordered.Incarnation, reordered.SeedStores, reordered.InitialSplits, nil); got != expected {
+	expected := backup.BootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, nil)
+	if got := backup.BootstrapDigest(reordered.Incarnation, reordered.SeedStores, reordered.InitialSplits, nil); got != expected {
 		t.Fatalf("equivalent seed plans or another local ID changed the bootstrap digest: %x vs %x", got, expected)
 	}
 	for _, change := range []map[string]string{
@@ -28,14 +29,14 @@ func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
 		{"HITCH_STORE_SPLITS": "0000000140"},
 	} {
 		other := testBootstrapConfig(t, change)
-		if got := bootstrapDigest(other.Incarnation, other.SeedStores, other.InitialSplits, nil); got == expected {
+		if got := backup.BootstrapDigest(other.Incarnation, other.SeedStores, other.InitialSplits, nil); got == expected {
 			t.Fatalf("changed input %v produced the same bootstrap digest", change)
 		}
 	}
 	firstCut := sha256.Sum256([]byte("first verified backup"))
 	secondCut := sha256.Sum256([]byte("second verified backup"))
-	first := bootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, firstCut[:])
-	second := bootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, secondCut[:])
+	first := backup.BootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, firstCut[:])
+	second := backup.BootstrapDigest(base.Incarnation, base.SeedStores, base.InitialSplits, secondCut[:])
 	if first == expected || second == expected || first == second {
 		t.Fatal("ordinary bootstrap and different backups share a digest")
 	}
@@ -136,7 +137,7 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 		Digest: sha256.Sum256([]byte("verified v0.1 backup")),
 		Splits: [][]byte{{0, 0, 0, 1, 0x51}, {0, 0, 0, 2}},
 	}
-	digest := bootstrapDigest(cfg.Incarnation, cfg.SeedStores, restored.Splits, restored.Digest[:])
+	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, restored.Splits, restored.Digest[:])
 	if _, err := pinBootstrapLayout(filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
 		Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
 	}); err != nil {

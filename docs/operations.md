@@ -206,13 +206,28 @@ attempt for comparison with foreground latency and apply lag.
    If capture fails or stops partway, retain the previous completed cut. Bring
    the fenced Stores up to let replication or recovery advance and retry to a
    new destination. A backup is complete when its `manifest.json` is published.
-4. To restore, give all three new seed Stores the same completed backup directory
-   and the same new `HITCH_CLUSTER_INCARNATION`. Use fresh Store directories.
-   Each Store verifies the manifest, image sizes, digests and range coverage
-   before installing the backup images. Wait for quorums and verify reads and a new
-   conditional write before reconnecting clients. Open new SDK clients against the restored seed
-   Stores, or reconnect through a Gateway using those Stores. Discard old
-   revisions, read views and scan continuations.
+4. Restore to a new, isolated network using fresh Store directories. Give all
+   three seeds the same read-only completed cut and new
+   `HITCH_CLUSTER_INCARNATION`. Block client routes to every advertised Store
+   origin, including addresses cached by old SDK clients. Use private addresses
+   or firewall/NetworkPolicy rules that deny ordinary coordinator egress to
+   restored Stores. Do not start a client-facing Gateway or publish a Service
+   or load balancer there. Permit only Store peer traffic, the verifier and the
+   isolated probe. DNS cutover or Gateway readiness alone does not fence Direct SDKs.
+5. From that network run [`hitch-verify-restore`](configuration.md#live-restore-verifier)
+   with operator mTLS, the original read-only cut and the exact restore seed and
+   incarnation inputs. Startup artifact checks are not a live verdict. The
+   verifier compares the effective incarnation and full ordered physical range
+   map, then the live count and digest of each quorum-confirmed shard. It
+   rechecks the Catalog before reporting success. Do not submit writes or
+   topology changes while it checks the restored state.
+6. Only after the verifier succeeds, run an isolated coordinator read and
+   revision-guarded conditional write and check its result. Record the last
+   acknowledged source write age at the cut, the reported cut age and the
+   elapsed time from restore start to the verified read/write. If verification
+   or the probe fails, leave ingress closed and retain the source cut. After
+   success, explicitly open Store routes or the Gateway ingress. Start new SDK
+   clients and discard source-incarnation revisions, views and scan tokens.
 
 The restored cluster derives the incarnation advertised in placement and used
 in Raft transport from the configured incarnation input, the verified manifest,

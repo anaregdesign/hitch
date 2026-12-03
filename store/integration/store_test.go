@@ -140,6 +140,10 @@ func (f *fixture) checkCoordinatorAdmission(route *cluster.ShardRoute) {
 }
 
 func (f *fixture) client(server uint64, certFolder string, localIdentity identity.Identity) endpoint {
+	return f.clientAt(server, fmt.Sprintf("https://localhost:%d", 18440+server), certFolder, localIdentity)
+}
+
+func (f *fixture) clientAt(server uint64, origin string, certFolder string, localIdentity identity.Identity) endpoint {
 	f.t.Helper()
 	root := filepath.Dir(f.env)
 	credentials, err := identity.Load(identity.Files{
@@ -154,7 +158,6 @@ func (f *fixture) client(server uint64, certFolder string, localIdentity identit
 	transport.TLSClientConfig = credentials.ClientTLS(identity.Store(server))
 	f.t.Cleanup(transport.CloseIdleConnections)
 	client := &http.Client{Transport: transport}
-	origin := fmt.Sprintf("https://localhost:%d", 18440+server)
 	return endpoint{
 		placement: clusterv1connect.NewPlacementServiceClient(client, origin),
 		kv:        clusterv1connect.NewStoreKVServiceClient(client, origin),

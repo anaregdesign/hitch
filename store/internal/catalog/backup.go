@@ -36,13 +36,8 @@ func ReadBackup(ctx context.Context, directory string) (_ BackupState, err error
 	if err := machine.load(raw[len(format):], true); err != nil {
 		return BackupState{}, err
 	}
-	if machine.topology == nil || machine.applied == 0 {
-		return BackupState{}, errors.New("catalog is not initialized at backup cut")
-	}
-	for _, op := range machine.topology.operations {
-		if op.status.State == inProgress || (op.step != nil && op.outstanding()) {
-			return BackupState{}, errors.New("catalog still has unfinished topology work")
-		}
+	if err := settledTopology(ctx, machine.topology, machine.applied); err != nil {
+		return BackupState{}, err
 	}
 	state := BackupState{
 		Index: machine.applied, Timestamp: machine.timestampHighWater, Incarnation: bytes.Clone(machine.topology.incarnation),
@@ -52,6 +47,45 @@ func ReadBackup(ctx context.Context, directory string) (_ BackupState, err error
 	}
 	state.Snapshot, err = machine.Snapshot(machine.applied)
 	return state, err
+}
+
+func settledTopology(ctx context.Context, topology *topology, applied uint64) error {
+	if topology == nil || applied == 0 {
+		return errors.New("catalog is not initialized")
+	}
+	for _, op := range topology.operations {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if op.status.State == inProgress || (op.step != nil && op.outstanding()) {
+			return errors.New("catalog still has unfinished topology work")
+		}
+	}
+	return nil
+}
+
+// InspectionRoutes returns the complete map from one immutable catalog state.
+func (c *Machine) InspectionRoutes(ctx context.Context, maxBytes int) ([]byte, []*cluster.ShardRoute, error) {
+	c.mu.Lock()
+	topology, applied := c.topology, c.applied
+	c.mu.Unlock()
+	if err := settledTopology(ctx, topology, applied); err != nil {
+		return nil, nil, err
+	}
+	var routes []*cluster.ShardRoute
+	for _, route := range topology.ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		maxBytes -= proto.Size(route)
+		if maxBytes < 0 {
+			return nil, nil, errors.New("catalog range map exceeds inspection limit")
+		}
+		copy := proto.CloneOf(route)
+		copy.LeaderReplicaId = 0
+		routes = append(routes, copy)
+	}
+	return bytes.Clone(topology.incarnation), routes, nil
 }
 
 // BootstrapTimestamp seeds a fresh catalog Raft group above the backup cut.

@@ -3,7 +3,6 @@ package node
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,10 +30,7 @@ type bootstrapLayout struct {
 	Restore *restoreLayout `json:",omitempty"`
 }
 
-type restoreLayout struct {
-	Digest [sha256.Size]byte
-	Splits [][]byte
-}
+type restoreLayout = backup.RestoreLayout
 
 // prepareBootstrap checks the local startup contract before any Tarp database
 // is opened or a stopped Store's backup seal is cleared.
@@ -73,7 +69,7 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 	if restored != nil {
 		splits, cutDigest = restored.Splits, restored.Digest[:]
 	}
-	digest := bootstrapDigest(cfg.Incarnation, cfg.SeedStores, splits, cutDigest)
+	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, splits, cutDigest)
 	if prior == nil {
 		prior, err = pinBootstrapLayout(path, bootstrapLayout{
 			Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
@@ -180,35 +176,12 @@ func restoreBootstrap(cfg *config.Config, prior *bootstrapLayout) (*restoreLayou
 	if bytes.Equal(cfg.Incarnation, verified.Manifest.Incarnation) {
 		return nil, nil, errors.New("restore requires a fresh cluster incarnation")
 	}
-	body, err := json.Marshal(verified.Manifest)
+	restored, err := backup.LayoutForRestore(verified.Manifest)
 	if err != nil {
 		return nil, nil, err
-	}
-	restored := &restoreLayout{Digest: sha256.Sum256(body)}
-	for _, shard := range verified.Manifest.Shards[1:] {
-		restored.Splits = append(restored.Splits, shard.Route.Range.Start)
 	}
 	if prior != nil && (prior.Restore.Digest != restored.Digest || !slices.EqualFunc(prior.Restore.Splits, restored.Splits, bytes.Equal)) {
 		return nil, nil, errBootstrapLayout
 	}
-	return restored, verified, nil
-}
-
-// Seed origins have already been canonicalized by the configuration parser.
-func bootstrapDigest(requested []byte, seeds map[uint64]string, splits [][]byte, cutDigest []byte) [sha256.Size]byte {
-	plan := append([]byte("hitch-bootstrap-layout-v1\x00"), requested...)
-	plan = binary.BigEndian.AppendUint32(plan, uint32(len(seeds)))
-	for _, id := range sortedIDs(seeds) {
-		origin := seeds[id]
-		plan = binary.BigEndian.AppendUint64(plan, id)
-		plan = binary.BigEndian.AppendUint32(plan, uint32(len(origin)))
-		plan = append(plan, origin...)
-	}
-	plan = binary.BigEndian.AppendUint32(plan, uint32(len(splits)))
-	for _, boundary := range splits {
-		plan = binary.BigEndian.AppendUint32(plan, uint32(len(boundary)))
-		plan = append(plan, boundary...)
-	}
-	plan = binary.BigEndian.AppendUint32(plan, uint32(len(cutDigest)))
-	return sha256.Sum256(append(plan, cutDigest...))
+	return &restored, verified, nil
 }

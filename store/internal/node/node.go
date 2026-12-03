@@ -89,6 +89,7 @@ type Node struct {
 	tarpMetrics    telemetry.Tarp
 	restoring      *backup.Verified
 	backupReady    bool
+	inspection     atomic.Bool
 
 	mu         sync.RWMutex
 	replicas   map[uint64]*raftReplica
@@ -815,6 +816,8 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, limits...))
 	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
+	mux.HandleFunc("GET "+backup.InspectionLayoutPath, n.inspectRestoreLayout)
+	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)

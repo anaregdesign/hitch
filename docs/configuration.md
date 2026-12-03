@@ -47,6 +47,25 @@ following environment variables and no arguments.
 | `HITCH_BACKUP_DEST_DIR` | Required | New directory to create under an existing writable parent. |
 | `HITCH_BACKUP_CUT_ID` | Required | The identifier used to fence and stop the source Stores. |
 
+## Live restore verifier
+
+Run `/usr/local/bin/hitch-verify-restore` from the Store image with no arguments
+on the [isolated restore network](operations.md#quiesced-backup-and-restore).
+It exits nonzero for an unavailable quorum, incomplete or changed placement,
+unfinished recovery, or a mismatch in the effective incarnation or live data.
+
+| Variable | Purpose |
+| --- | --- |
+| `HITCH_VERIFY_CUT_DIR` | Read-only path to the completed source cut. |
+| `HITCH_CLUSTER_INCARNATION` | The same fresh, configured input used for the restored Stores, not the derived live incarnation. |
+| `HITCH_STORE_SEEDS` | Exact canonical three-Store seed plan used for restore. The verifier must reach the advertised HTTPS origins. |
+| `HITCH_VERIFY_OPERATOR_ID` | Operator name from the certificate's `hitch://operator/<name>` URI. |
+| `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Operator mTLS credentials and Store trust roots. |
+
+Store inspection is limited to one call per Store at a time, a 90-second
+per-shard deadline and an 8 MiB complete-map reply cap. It never returns stored
+keys or values. Treat a limit or deadline failure as a closed gate, not a pass.
+
 ## Gateway
 
 | Variable | Required or default | Format and purpose |
