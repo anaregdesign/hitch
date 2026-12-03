@@ -99,6 +99,11 @@ func (f *releaseFixture) shardRoute(ctx context.Context, key []byte) *cluster.Sh
 
 func (f *releaseFixture) placement(ctx context.Context, key []byte) (uint64, *cluster.ShardRoute) {
 	f.t.Helper()
+	return f.lookupPlacement(ctx, key, true)
+}
+
+func (f *releaseFixture) lookupPlacement(ctx context.Context, key []byte, requireLeaderHint bool) (uint64, *cluster.ShardRoute) {
+	f.t.Helper()
 	httpClient := f.operatorHTTP()
 	defer httpClient.CloseIdleConnections()
 	physicalKey := append(binary.BigEndian.AppendUint32(nil, 1), key...)
@@ -111,7 +116,7 @@ func (f *releaseFixture) placement(ctx context.Context, key []byte) (uint64, *cl
 			if err != nil {
 				continue
 			}
-			if route := reply.Msg.GetRoute(); route.GetTarget().GetShardId() != 0 && route.GetLeaderReplicaId() != 0 {
+			if route := reply.Msg.GetRoute(); route.GetTarget().GetShardId() != 0 && (!requireLeaderHint || route.GetLeaderReplicaId() != 0) {
 				return uint64(id), route
 			}
 		}
@@ -120,7 +125,10 @@ func (f *releaseFixture) placement(ctx context.Context, key []byte) (uint64, *cl
 		case <-ctx.Done():
 		}
 	}
-	f.t.Fatalf("could not discover a leader replica for the shard: %v", ctx.Err())
+	if requireLeaderHint {
+		f.t.Fatalf("could not discover a leader replica for the shard: %v", ctx.Err())
+	}
+	f.t.Fatalf("could not discover the shard placement: %v", ctx.Err())
 	return 0, nil
 }
 
