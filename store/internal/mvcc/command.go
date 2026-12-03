@@ -26,6 +26,8 @@ const (
 	provedFenceSplit
 	advanceReadFloor
 	pruneHistory
+	sealPhases
+	pruneTerminal
 )
 
 const MaxCommandBytes = 7 << 20
@@ -41,9 +43,10 @@ var (
 	ErrPending           = errors.New("pending intent affects the read")
 	ErrSplitSeedTooLarge = errors.New("encoded split seed exceeds its limit")
 	ErrReadTooOld        = errors.New("read timestamp precedes the retained MVCC history")
+	ErrPhaseSealed       = errors.New("transaction start precedes the admission floor")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.

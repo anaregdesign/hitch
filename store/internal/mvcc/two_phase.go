@@ -160,7 +160,7 @@ func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cl
 			responseMinimum = max(responseMinimum, decidedMinimum)
 			continue
 		}
-		if existing != nil && existing.status.GetCommitted() != nil {
+		if txn.StartTs <= next.phaseFloor || existing != nil && existing.status.GetCommitted() != nil {
 			return nil, ErrTxnConflict
 		}
 		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
@@ -338,10 +338,11 @@ func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, tx
 		return err
 	}
 	if raw != nil {
-		if len(raw) != 49 || raw[0] != 1 {
-			return errCorrupt
+		decision, err := decodeKeyDecision(raw)
+		if err != nil {
+			return err
 		}
-		if binary.BigEndian.Uint64(raw[1:]) != timestamp {
+		if decision.commit != timestamp {
 			return ErrTxnConflict
 		}
 		return nil
@@ -351,6 +352,11 @@ func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, tx
 		return err
 	}
 	exact := hold != nil && proto.Equal(hold.txn, txn)
+	if !exact && timestamp == 0 && txn.StartTs <= next.phaseFloor {
+		// The caller authenticated the exact primary rollback. With admission
+		// sealed, this no-op need not write another anti-prewrite marker.
+		return nil
+	}
 	if timestamp != 0 {
 		if !exact || timestamp < hold.minimum {
 			return ErrTxnConflict
@@ -375,8 +381,10 @@ func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, tx
 	if exact {
 		minimum, hash = hold.minimum, hold.hash
 	}
-	outcome := binary.BigEndian.AppendUint64([]byte{1}, timestamp)
-	outcome = binary.BigEndian.AppendUint64(outcome, minimum)
-	batch.Put(decided, append(outcome, hash[:]...))
+	if timestamp != 0 || txn.StartTs > next.phaseFloor {
+		outcome := binary.BigEndian.AppendUint64([]byte{1}, timestamp)
+		outcome = binary.BigEndian.AppendUint64(outcome, minimum)
+		batch.Put(decided, append(outcome, hash[:]...))
+	}
 	return nil
 }

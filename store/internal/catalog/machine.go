@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -22,6 +23,7 @@ const (
 	submitCommand           byte = 3
 	reconcileCommand        byte = 4
 	AllocateOnePhaseCommand byte = 5
+	phaseCommand            byte = 6
 
 	MaxSnapshotBytes = 64 << 20
 )
@@ -112,10 +114,10 @@ func (c *Machine) load(identity []byte, requireExisting bool) error {
 		rows = append(rows, catalogRow{entry.Key, entry.Value})
 	}
 	c.topology, err = readTopology(rows)
-	if err != nil {
-		return err
+	if err == nil && c.topology != nil {
+		err = c.topology.validatePhase(c.timestampHighWater)
 	}
-	return nil
+	return err
 }
 
 func (c *Machine) Applied() (uint64, error) {
@@ -165,6 +167,20 @@ func (c *Machine) Apply(index uint64, data []byte) ([]byte, error) {
 	case submitCommand, reconcileCommand:
 		var err error
 		nextTopology, outcome, err = c.applyTopology(command, data[1:])
+		if err != nil {
+			return nil, err
+		}
+	case phaseCommand:
+		if c.topology == nil {
+			return nil, errors.New("catalog topology is uninitialized")
+		}
+		var request PhaseRequest
+		if err := json.Unmarshal(data[1:], &request); err != nil {
+			return nil, err
+		}
+		next, floor, err := c.topology.advancePhase(request, nextValue)
+		nextTopology = next
+		outcome, err = controlOutcome(floor, err)
 		if err != nil {
 			return nil, err
 		}
@@ -254,6 +270,11 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 	if err != nil {
 		return err
 	}
+	if topology != nil {
+		if err := topology.validatePhase(value); err != nil {
+			return err
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if index < c.applied || value < c.timestampHighWater {
@@ -261,6 +282,11 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 	}
 	if c.topology != nil && (topology == nil || !bytes.Equal(topology.incarnation, c.topology.incarnation)) {
 		return errors.New("catalog snapshot belongs to another incarnation")
+	}
+	if c.topology != nil && c.topology.phase != nil &&
+		(topology.phase == nil || topology.phase.Through < c.topology.phase.Through ||
+			topology.phase.Certified < c.topology.phase.Certified) {
+		return errors.New("catalog snapshot would regress transaction admission")
 	}
 	return c.persist(index, value, command, outcome, topology, true)
 }
@@ -306,7 +332,7 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > AllocateOnePhaseCommand {
+	if len(data) != 17 || data[16] > phaseCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil

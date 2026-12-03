@@ -342,6 +342,7 @@ func (o *Operations) renderMetrics() []byte {
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
 	var indexKeys, cacheBytes uint64
 	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
+	var minPhase, maxPhase uint64
 	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
 	for _, replica := range o.node.localReplicas() {
 		if replica.raft == nil {
@@ -373,6 +374,10 @@ func (o *Operations) renderMetrics() []byte {
 				minFloor = disk.ReadFloor
 			}
 			maxFloor = max(maxFloor, disk.ReadFloor)
+			if floorSamples == 0 || disk.PhaseFloor < minPhase {
+				minPhase = disk.PhaseFloor
+			}
+			maxPhase = max(maxPhase, disk.PhaseFloor)
 			floorSamples++
 			if disk.Families.Applied != 0 {
 				familySamples++
@@ -416,6 +421,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_maintenance_unlinked_bytes_total", "counter", o.unlinked)
 	writeScalar(&output, "hitch_store_maintenance_pinned_retired_bytes", "gauge", o.retained)
 	writeScalar(&output, "hitch_store_mvcc_history_pruned_bytes_total", "counter", o.historyReclaimed)
+	writeScalar(&output, "hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total", "counter", o.terminalReclaimed)
 	writeScalar(&output, "hitch_store_raft_elections_observed_total", "counter", o.raftElections)
 	writeScalar(&output, "hitch_store_raft_leader_losses_total", "counter", o.raftLosses)
 	o.mu.Unlock()
@@ -434,6 +440,14 @@ func (o *Operations) renderMetrics() []byte {
 	writeType(&output, "hitch_store_mvcc_read_floor", "gauge")
 	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "min", minFloor)
 	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "max", maxFloor)
+	writeType(&output, "hitch_store_mvcc_phase_floor", "gauge")
+	fmt.Fprintf(&output, "hitch_store_mvcc_phase_floor{aggregate=%q} %d\n", "min", minPhase)
+	fmt.Fprintf(&output, "hitch_store_mvcc_phase_floor{aggregate=%q} %d\n", "max", maxPhase)
+	if o.node.catalog != nil {
+		floor := o.node.catalog.PhaseFloor()
+		writeScalar(&output, "hitch_store_catalog_phase_floor_proposed", "gauge", floor.Through)
+		writeScalar(&output, "hitch_store_catalog_phase_floor_certified", "gauge", floor.Certified)
+	}
 	writeScalar(&output, "hitch_store_mvcc_checkpoint_sampled_replicas", "gauge", familySamples)
 	writeScalar(&output, "hitch_store_mvcc_checkpoint_sample_max_lag_entries", "gauge", maxFamilyLag)
 	writeType(&output, "hitch_store_mvcc_checkpoint_records", "gauge")

@@ -90,7 +90,7 @@ func WriteBackup(ctx context.Context, dir string, route *cluster.ShardRoute, w i
 	if _, err := io.WriteString(w, backupMagic); err != nil {
 		return BackupState{}, err
 	}
-	result := BackupState{Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit)}
+	result := BackupState{Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit, applied.phaseFloor)}
 	sum := sha256.New()
 	if err := visitBackupRecords(ctx, snapshot, route.Range, func(address []byte, version version) error {
 		result.MaxTimestamp = max(result.MaxTimestamp, version.timestamp)
@@ -294,7 +294,7 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 		return state{}, err
 	}
 	// Logical cuts contain latest values, not the predecessor's history.
-	next := state{readFence: floor, readFloor: floor}
+	next := state{readFence: floor, readFloor: floor, phaseFloor: floor}
 	versionValue := []byte{0}
 	actual, err := walkBackup(ctx, input, route.Range, floor, nil, func(address []byte, timestamp uint64, value []byte) error {
 		next.mutations++

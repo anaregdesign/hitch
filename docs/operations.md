@@ -301,14 +301,27 @@ needed for a frozen child seed; history pruning does not touch data outside
 the serving range. Compare them with selected and live Tarp bytes, pending
 intents, sorter deferrals, and foreground latency.
 
-Terminal primary decisions and per-key replay fences are **not** reclaimed.
-They can still grow with completed transactions even when the version family
-shrinks. Safe reclamation would require an incarnation-wide durable allocator
-seal, replicated rejection of obsolete phases on every current and future
-shard, settlement of affected pending transactions and recovery work, and
-draining any readers pinned before local resolution that can still consult a
-remote primary. Retiring exact replay results requires explicit contract
-review; age alone is not proof that a decision is unreachable.
+Candidate-only terminal metadata retirement is disabled by default. When
+explicitly enabled on all Stores, the Catalog seals an inclusive timestamp
+cut in allocator order. A shard installs that cut only when its owned range
+has neither intents nor unfinished primary recovery work. The Catalog
+certifies the cut only after every current route generation acknowledges it.
+Busy shards can defer a round indefinitely. Raft snapshots and split seeds
+carry the installed floor; replica replacement preserves the same Raft state.
+A logical restore starts a fresh incarnation sealed through the cut's
+timestamp, with its allocator above that watermark.
+
+The same cancellable maintenance worker deletes redundant rollback fences
+and completed-recovery markers and compacts eligible terminal encodings.
+It retains exact primary identities and outcomes (including 1PC results),
+committed prewrite manifests and per-key commit replay facts. This preserves
+remote status lookups by pinned readers and exact supported replays; those
+rows can still grow with transaction count. Check Catalog proposed/certified
+floor, local `hitch_store_mvcc_phase_floor`, the `transaction_drain`
+deferral, and `hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total`.
+Restarting without the opt-in pauses maintenance but does not roll back a
+seal. Readers of these checkpoints and logical cuts must understand compact
+terminal rows. This is not a bounded-storage or qualification claim.
 
 ### Checkpoint budgets and format
 

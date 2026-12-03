@@ -187,6 +187,16 @@ route on the catalog and group the remaining keys under that route.
 
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
 
+With opt-in transaction retirement, a replicated allocator seal prevents an
+old start from creating new work once the shard has drained. An unknown
+sealed 1PC start returns `Unavailable`; a prewrite that would create a new
+intent for a sealed start conflicts. Neither result defines the outcome of an
+earlier ambiguous dispatch. Exact accepted phases and terminal status stay
+replayable. After certification the shard may omit a per-key rollback marker:
+the seal prevents that prewrite, and an authenticated replay of primary
+rollback remains a no-op on a key without the intent. Missing primary status
+remains unknown, not rollback or success.
+
 ### Placement and topology
 
 The initial Stores host the three voting replicas of the catalog Raft group. The catalog contains the shard map, timestamp high-water mark, Store registry, and topology operations. Reserve Raft group ID 1 for the catalog. Its snapshot envelope uses range epoch 1 and the applied membership version. Give user shards distinct IDs and expose only their ranges through `LookupShard`. `AllocateTimestamp` supplies both the timestamp and its incarnation. Serve catalog lookups and operation status through a linearizable read of the catalog. Configure all three seed Store endpoints. A seed unable to serve the authenticated procedure returns `Unavailable` so the caller can try another seed within its deadline.

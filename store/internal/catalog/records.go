@@ -20,6 +20,7 @@ const (
 	routeFamily
 	storeFamily
 	operationFamily
+	phaseFamily
 )
 
 type catalogRow struct {
@@ -80,6 +81,13 @@ func topologyRows(t, previous *topology) ([]catalogRow, error) {
 		raw := binary.BigEndian.AppendUint64(nil, t.shardIDs)
 		raw = binary.BigEndian.AppendUint64(raw, t.replicaIDs)
 		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], metaFamily}, append(raw, t.incarnation...)})
+	}
+	if t.phase != nil && (previous == nil || t.phase != previous.phase) {
+		raw, err := json.Marshal(t.phase)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], phaseFamily}, raw})
 	}
 	for _, id := range slices.Sorted(maps.Keys(t.routes)) {
 		route := t.routes[id]
@@ -179,6 +187,9 @@ func (t *topology) loadRow(row catalogRow) error {
 			t.operations[id] = op
 			return nil
 		}
+	case row.key[1] == phaseFamily && len(row.key) == 2 && t.phase == nil:
+		t.phase = new(phaseSeal)
+		return json.Unmarshal(row.value, t.phase)
 	}
 	return fmt.Errorf("invalid or duplicate catalog topology key %x", row.key)
 }

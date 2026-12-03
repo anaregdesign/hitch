@@ -197,7 +197,9 @@ func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
 		(record.status.GetCommitted() == nil && record.status.GetRolledBack() == nil) {
 		return ErrTxnConflict
 	}
-	batch.Put(resolutionKey(txn), []byte{1})
+	if txn.StartTs > m.state.phaseFloor {
+		batch.Put(resolutionKey(txn), []byte{1})
+	}
 	batch.Delete(workKey(txn))
 	return nil
 }

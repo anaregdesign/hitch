@@ -240,6 +240,9 @@ func (s *PreparedRestore) Publish() error {
 	if s.db == nil {
 		return ErrStaleTarget
 	}
+	if s.next.phaseFloor < m.state.phaseFloor {
+		return fmt.Errorf("%w: snapshot regressed transaction admission", errCorrupt)
+	}
 	// A failed directory sync after rename leaves an uncertain pointer.
 	s.keep = true
 	if err := publishGeneration(m.dir, s.name); err != nil {

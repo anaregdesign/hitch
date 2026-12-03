@@ -11,6 +11,7 @@ type MaintenanceStats struct {
 	Storage    tarp.Stats
 	Intents    uint64
 	ReadFloor  uint64
+	PhaseFloor uint64
 	Mutations  uint64
 	Families   FamilySample
 }
@@ -18,13 +19,13 @@ type MaintenanceStats struct {
 func (m *Machine) MaintenanceStats() MaintenanceStats {
 	m.mu.Lock()
 	db, generation, intents := m.db, m.generation, m.state.intents
-	floor, mutations, families := m.state.readFloor, m.state.mutations, m.familySample
+	floor, phase, mutations, families := m.state.readFloor, m.state.phaseFloor, m.state.mutations, m.familySample
 	m.mu.Unlock()
 	if db == nil {
 		return MaintenanceStats{}
 	}
 	return MaintenanceStats{Generation: generation, Storage: db.Stats(), Intents: intents,
-		ReadFloor: floor, Mutations: mutations, Families: families}
+		ReadFloor: floor, PhaseFloor: phase, Mutations: mutations, Families: families}
 }
 
 // CompactKeyOrder uses Tarp's concurrent checkpoint path. Holding the

@@ -40,6 +40,7 @@ type Config struct {
 	BackupCutID           string
 	RestoreBackupDir      string
 	RecommendSplits       bool
+	ReclaimTransactions   bool
 }
 
 func Load() (Config, error) {
@@ -53,6 +54,13 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 
 	var cfg Config
 	var err error
+	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "false"); reclaim {
+	case "true":
+		cfg.ReclaimTransactions = true
+	case "false":
+	default:
+		return Config{}, errors.New("HITCH_STORE_RECLAIM_TRANSACTIONS must be true or false")
+	}
 	if mode, _ := valueOrDefault(lookup, "HITCH_STORE_TRAFFIC_SPLIT_MODE", "off"); mode != "off" {
 		if mode != "recommend" {
 			return Config{}, errors.New("HITCH_STORE_TRAFFIC_SPLIT_MODE must be off or recommend; automatic execution is unavailable")

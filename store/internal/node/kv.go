@@ -74,7 +74,7 @@ func stateError(err error, current *raftReplica) error {
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, err.Error())
 	case errors.Is(err, mvcc.ErrReadView):
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, err.Error())
-	case errors.Is(err, mvcc.ErrReadTooOld):
+	case errors.Is(err, mvcc.ErrReadTooOld), errors.Is(err, mvcc.ErrPhaseSealed):
 		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return proposalError(err)

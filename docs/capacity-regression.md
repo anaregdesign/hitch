@@ -395,7 +395,9 @@ In a separate fixed-key reclamation control, obsolete-version pruning and
 compaction reduced 192 version rows to eight and selected Tarp bytes from
 3,176,443 to 136,836. All 24 primary records were retained. This proves
 obsolete-version reclamation, not a bound on space at a fixed live key
-count. Terminal primary decisions and per-key replay fences can still grow.
+count. It predates the candidate-only transaction retirement path and
+provides no evidence for that path. Exact primary outcomes and committed
+per-key replay facts can still grow even with retirement enabled.
 
 ### Large topology and live recovery
 

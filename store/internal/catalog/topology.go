@@ -58,6 +58,7 @@ type topology struct {
 	stores      map[uint64]*cluster.StoreEndpoint
 	operations  map[[16]byte]*operation
 	ordered     []*cluster.ShardRoute
+	phase       *phaseSeal
 }
 
 type operation struct {

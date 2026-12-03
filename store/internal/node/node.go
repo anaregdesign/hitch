@@ -853,6 +853,7 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
 	mux.HandleFunc("POST "+splitRecommendationPath, n.inspectSplitRecommendation)
 	mux.HandleFunc("POST "+splitProbePath, n.inspectSplitProbe)
+	mux.HandleFunc("POST "+phaseFloorPath, n.servePhaseFloor)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)

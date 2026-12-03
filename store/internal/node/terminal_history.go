@@ -1,0 +1,155 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"google.golang.org/protobuf/proto"
+)
+
+const phaseFloorPath = "/internal/v1/transaction/phase-floor"
+
+type phaseFloorInput struct {
+	Target  *cluster.ShardTarget `json:"target,omitempty"`
+	Through uint64               `json:"through,omitempty"`
+}
+
+func (n *Node) servePhaseFloor(w http.ResponseWriter, r *http.Request) {
+	caller, err := permit(r.Context(), identity.StoreRole)
+	if err != nil {
+		http.Error(w, "Store role required", http.StatusForbidden)
+		return
+	}
+	id, _ := caller.StoreID()
+	var input phaseFloorInput
+	if !readSplitInspection(w, r, &input) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), catalogControlHop)
+	defer cancel()
+	result, err := n.phaseFloor(ctx, id, input)
+	if err != nil {
+		http.Error(w, "Catalog phase floor unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeInspection(w, result)
+}
+
+func (n *Node) phaseFloor(ctx context.Context, store uint64, input phaseFloorInput) (catalog.PhaseFloor, error) {
+	if !n.cfg.ReclaimTransactions || n.cfg.BackupCutID != "" || n.inspection.Load() {
+		return catalog.PhaseFloor{}, errors.New("transaction retirement is disabled or suspended")
+	}
+	if err := n.catalogBarrier(ctx); err != nil {
+		return catalog.PhaseFloor{}, err
+	}
+	if n.catalog.Store(store) == nil {
+		return catalog.PhaseFloor{}, catalog.ErrStoreNotRegistered
+	}
+	local := n.localReplica(catalogGroupID)
+	current := n.catalog.PhaseFloor()
+	if input.Target == nil && current.Through != current.Certified {
+		return current, nil
+	}
+	command, err := catalog.PhaseCommand(catalog.PhaseRequest{Store: store, Target: input.Target, Through: input.Through})
+	if err != nil {
+		return catalog.PhaseFloor{}, err
+	}
+	result, err := local.raft.Propose(ctx, command)
+	if err != nil {
+		return catalog.PhaseFloor{}, err
+	}
+	return catalog.DecodePhaseFloor(result)
+}
+
+func (n *Node) requestPhaseFloor(ctx context.Context, input phaseFloorInput) (catalog.PhaseFloor, error) {
+	if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
+		return n.phaseFloor(ctx, n.cfg.StoreID, input)
+	}
+	var result catalog.PhaseFloor
+	err := n.callCatalogControl(ctx, phaseFloorPath, input, &result)
+	return result, err
+}
+
+type terminalSweep struct {
+	acknowledged uint64
+	certified    uint64
+	after        []byte
+	complete     bool
+}
+
+func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, target *cluster.ShardTarget,
+	sweep *terminalSweep, pressure func() string,
+) error {
+	floor, err := o.node.requestPhaseFloor(ctx, phaseFloorInput{})
+	if err != nil {
+		return err
+	}
+	machine := replica.shardState
+	if floor.Through > sweep.acknowledged && floor.Through > floor.Certified {
+		sealed := true
+		if machine.PhaseFloor() < floor.Through {
+			command, err := mvcc.PhaseSealCommand(target, floor.Through)
+			if err != nil {
+				return err
+			}
+			result, err := replica.raft.Propose(ctx, command)
+			if err != nil {
+				return err
+			}
+			if err := mvcc.CheckOutcome(result); err != nil {
+				if !errors.Is(err, mvcc.ErrPending) {
+					return err
+				}
+				o.recordDeferral("transaction_drain")
+				sealed = false
+			}
+		}
+		if sealed {
+			if !replica.raft.IsLeader() || !proto.Equal(target, machine.Target()) {
+				return mvcc.ErrStaleTarget
+			}
+			floor, err = o.node.requestPhaseFloor(ctx, phaseFloorInput{Target: target, Through: floor.Through})
+			if err != nil {
+				return err
+			}
+			sweep.acknowledged = floor.Through
+		}
+	}
+	if floor.Certified == 0 || floor.Certified > machine.PhaseFloor() {
+		return nil
+	}
+	if sweep.certified == 0 || (sweep.complete && floor.Certified > sweep.certified) {
+		sweep.certified = floor.Certified
+		sweep.after, sweep.complete = nil, false
+	}
+	for !sweep.complete {
+		if reason := pressure(); reason != "" {
+			o.recordDeferral(reason)
+			return nil
+		}
+		page, err := machine.PlanTerminalHistory(ctx, sweep.certified, sweep.after)
+		if err != nil {
+			return err
+		}
+		if len(page.Command) != 0 {
+			result, err := replica.raft.Propose(ctx, page.Command)
+			if err != nil {
+				return err
+			}
+			reclaimed, err := mvcc.PrunedHistoryBytes(result)
+			if err != nil {
+				return err
+			}
+			o.mu.Lock()
+			o.terminalReclaimed += reclaimed
+			o.mu.Unlock()
+		}
+		sweep.after, sweep.complete = page.Before, page.Before == nil
+	}
+	return nil
+}

@@ -35,28 +35,45 @@ type state struct {
 	lastCommit  uint64
 	intents     uint64
 	readFloor   uint64
+	phaseFloor  uint64
 	lastOutcome []byte
 }
 
 func (s state) encode() []byte {
-	result := binary.BigEndian.AppendUint64([]byte{stateVersion}, s.applied)
+	version := byte(stateVersion)
+	if s.phaseFloor != 0 {
+		version = 3
+	}
+	result := binary.BigEndian.AppendUint64([]byte{version}, s.applied)
 	result = binary.BigEndian.AppendUint64(result, s.readFence)
 	result = binary.BigEndian.AppendUint64(result, s.mutations)
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
 	result = binary.BigEndian.AppendUint64(result, s.readFloor)
+	if version == 3 {
+		result = binary.BigEndian.AppendUint64(result, s.phaseFloor)
+	}
 	return append(result, s.lastOutcome...)
 }
 
 func decodeState(raw []byte) (state, error) {
-	if len(raw) < 41 || (raw[0] != 1 && raw[0] != stateVersion) {
+	if len(raw) < 41 || raw[0] < 1 || raw[0] > 3 {
 		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
 	}
-	var floor uint64
+	var floor, phaseFloor uint64
 	outcome := raw[41:]
-	if raw[0] == stateVersion {
+	if raw[0] >= stateVersion {
 		if len(outcome) < 8 {
 			return state{}, errCorrupt
+		}
+		if raw[0] == 3 {
+			if len(outcome) < 8 {
+				return state{}, errCorrupt
+			}
+			phaseFloor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
+			if phaseFloor == 0 {
+				return state{}, errCorrupt
+			}
 		}
 		floor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
 		if floor > binary.BigEndian.Uint64(raw[9:]) {
@@ -70,6 +87,7 @@ func decodeState(raw []byte) (state, error) {
 		lastCommit:  binary.BigEndian.Uint64(raw[25:]),
 		intents:     binary.BigEndian.Uint64(raw[33:]),
 		readFloor:   floor,
+		phaseFloor:  phaseFloor,
 		lastOutcome: bytes.Clone(outcome),
 	}, nil
 }
@@ -348,6 +366,11 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 		return nil, 0, m.applyReadFloor(next, payload)
 	case pruneHistory:
 		result, err := m.applyHistoryPrune(batch, next, payload)
+		return result, 0, err
+	case sealPhases:
+		return nil, 0, m.applyPhaseSeal(next, payload)
+	case pruneTerminal:
+		result, err := m.applyTerminalPrune(batch, next, payload)
 		return result, 0, err
 	default:
 		return nil, 0, errCorrupt

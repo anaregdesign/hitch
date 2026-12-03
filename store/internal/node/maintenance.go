@@ -71,6 +71,7 @@ type Operations struct {
 	unlinked           uint64
 	retained           uint64
 	historyReclaimed   uint64
+	terminalReclaimed  uint64
 	raftElections      uint64
 	raftLosses         uint64
 	raftObserved       map[*raftReplica]raftObservation
@@ -124,7 +125,9 @@ type historySweep struct {
 	target     *cluster.ShardTarget
 	mutations  uint64
 	before     []byte
+	started    bool
 	complete   bool
+	terminal   terminalSweep
 }
 
 func (o *Operations) runMaintenance() {
@@ -180,7 +183,7 @@ func (o *Operations) runMaintenance() {
 		if stats.Generation == "" {
 			continue
 		}
-		if replica.raft.IsLeader() && stats.Mutations != 0 {
+		if replica.raft.IsLeader() && (stats.Mutations != 0 || o.node.cfg.ReclaimTransactions) {
 			sweep, err := o.pruneShard(replica, stats, history[machine])
 			history[machine] = sweep
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
@@ -208,10 +211,7 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	machine := replica.shardState
 	target := machine.Target()
 	if sweep.generation != stats.Generation || !proto.Equal(sweep.target, target) {
-		sweep = historySweep{}
-	}
-	if sweep.complete && sweep.mutations == stats.Mutations {
-		return sweep, nil
+		sweep = historySweep{generation: stats.Generation, target: target}
 	}
 	ctx, cancel := context.WithTimeout(o.node.ctx, historyWorkPeriod)
 	finish := o.registerMaintenance(cancel)
@@ -226,7 +226,16 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		o.recordDeferral(reason)
 		return sweep, nil
 	}
-	if sweep.target == nil || sweep.complete {
+	var terminalErr error
+	if o.node.cfg.ReclaimTransactions {
+		terminalCtx, cancel := context.WithTimeout(ctx, historyWorkPeriod/2)
+		terminalErr = o.pruneTerminal(terminalCtx, replica, target, &sweep.terminal, pressure)
+		cancel()
+	}
+	if stats.Mutations == 0 || (sweep.complete && sweep.mutations == stats.Mutations) {
+		return sweep, terminalErr
+	}
+	if !sweep.started || sweep.complete {
 		ts, err := o.node.allocate(context.WithValue(ctx, maintenanceTimestamp{}, true))
 		if err != nil {
 			return sweep, err
@@ -242,7 +251,7 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		if err := mvcc.CheckOutcome(result); err != nil {
 			return sweep, err
 		}
-		sweep = historySweep{generation: stats.Generation, target: target, mutations: stats.Mutations}
+		sweep.started, sweep.complete, sweep.mutations, sweep.before = true, false, stats.Mutations, nil
 	}
 	for {
 		if reason := pressure(); reason != "" {
@@ -269,7 +278,7 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		sweep.before = page.Before
 		if page.Before == nil {
 			sweep.complete = true
-			return sweep, nil
+			return sweep, terminalErr
 		}
 	}
 }
