@@ -4,6 +4,9 @@ The schemas in `pb/proto/hitch/` define the wire types. This document defines th
 
 The failure model covers process and disk loss, partitions, and retried, reordered or lost requests, with correctly implemented authenticated coordinator and Store processes. A Raft group needs a live quorum to accept fresh operations. The SDK coordinator drives 2PC and confirms that all participants prepared before it requests commit. The Store serving the primary shard verifies the coordinator identity and the shard's durable state. See [implementation checks](specification.md#v01-implementation-checks) for the corresponding release cases.
 
+For topology choices, application-level receipts and retry examples, see
+[Adopting Hitch](adopting.md) and the [Go SDK quickstart](../sdk/README.md).
+
 ## Direct SDK and optional Gateway
 
 This section specifies the RPC changes for the [direct SDK migration](specification.md#direct-go-sdk-and-optional-gateway). The SDK and the optional Gateway's `KVService` share the Keyspace, request and response limits, consistency, Scan continuation, and Apply outcome semantics in this contract. The Gateway authenticates the public client and invokes the SDK in process.

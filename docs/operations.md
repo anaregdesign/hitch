@@ -1,5 +1,8 @@
 # Hitch operations
 
+See [Adopting Hitch](adopting.md) for client credential scope, consistency and
+capacity assumptions that operators and application owners share.
+
 ## Online shard placement
 
 Connect with an operator certificate to any of the three seed Store endpoints.

@@ -98,16 +98,8 @@ func (q *parityFixture) directResponseLoss(t *testing.T, ctx context.Context, wr
 
 func (q *parityFixture) publicResponseLoss(t *testing.T, ctx context.Context, write receiptWrite, before bool) {
 	t.Helper()
-	proxy := &responseDropGateway{upstream: rawClient(t, q.roots, q.client, q.origins[0]), commit: !before}
-	_, handler := kvv1connect.NewKVServiceHandler(proxy)
-	server := httptest.NewUnstartedServer(handler)
-	server.EnableHTTP2 = true
-	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientCAs: q.roots, Certificates: []tls.Certificate{loadCertificate(t, filepath.Join(q.dir, "gateway-1"))}}
-	server.StartTLS()
-	t.Cleanup(server.Close)
+	faulty, proxy := q.publicResponseDrop(t, before)
 	healthy := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[1]), 1)
-	faulty := keyspace(t, newGatewayClient(t, q.roots, q.client, server.URL, q.origins[1]), 1)
 	_, err := faulty.Apply(ctx, write.request())
 	if !errors.Is(err, sdk.ErrUnknownCommit) || proxy.calls.Load() != 1 || (proxy.forwards.Load() == 0) != before {
 		t.Fatalf("Apply replayed or uncertainty lost: %v; received %d forwarded %d", err, proxy.calls.Load(), proxy.forwards.Load())
@@ -122,6 +114,19 @@ func (q *parityFixture) publicResponseLoss(t *testing.T, ctx context.Context, wr
 	if actual := q.resolveFault(ctx, t, write, receipt); (actual == "no write dispatch") != before {
 		t.Fatalf("wrong original outcome: %s", actual)
 	}
+}
+
+func (q *parityFixture) publicResponseDrop(t *testing.T, before bool) (kvKeyspace, *responseDropGateway) {
+	t.Helper()
+	proxy := &responseDropGateway{upstream: rawClient(t, q.roots, q.client, q.origins[0]), commit: !before}
+	_, handler := kvv1connect.NewKVServiceHandler(proxy)
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs: q.roots, Certificates: []tls.Certificate{loadCertificate(t, filepath.Join(q.dir, "gateway-1"))}}
+	server.StartTLS()
+	t.Cleanup(server.Close)
+	return keyspace(t, newGatewayClient(t, q.roots, q.client, server.URL, q.origins[1]), 1), proxy
 }
 
 func (q *parityFixture) topology(t *testing.T, ctx context.Context) {

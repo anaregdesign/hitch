@@ -68,6 +68,7 @@ for path in "${paths[@]}"; do
             "TestFaultParity/coordinator_exit/after_prewrite",
             "TestFaultParity/coordinator_exit/after_primary_commit",
             "TestFaultParity/split_and_relocate",
+            "TestFaultParity/adopter_examples",
             "TestFaultParity/flashlight_compatibility",
             "TestFaultParity/roles_and_backup_fence"
         ][]; . as $required | $passed | index($required) != null)

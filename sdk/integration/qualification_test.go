@@ -84,6 +84,7 @@ func TestFaultParity(t *testing.T) {
 	t.Run("lost_responses", func(t *testing.T) { q.lostResponses(t, ctx) })
 	t.Run("coordinator_exit", func(t *testing.T) { q.coordinatorExit(t, ctx) })
 	t.Run("split_and_relocate", func(t *testing.T) { q.topology(t, ctx) })
+	t.Run("adopter_examples", func(t *testing.T) { q.adopterExamples(t, ctx) })
 	t.Run("flashlight_compatibility", func(t *testing.T) { exerciseFlashlight(t, q.open(t, 1), q.open(t, 9011)) })
 	t.Run("roles_and_backup_fence", func(t *testing.T) { q.rolesAndFence(t, ctx) })
 }

@@ -37,6 +37,10 @@ Share one client across concurrent calls. The SDK caches routes, tries eligible 
 
 Applications that use the optional Gateway can connect with the generated `kvv1connect.KVServiceClient` and a `hitch://client/<id>` credential.
 
+Read the [adopter contract](../docs/adopting.md) for credential scope, read
+consistency, practical limits, and reservation and queue examples. Keyspaces
+are namespaces, not authorization boundaries.
+
 ## Apply outcomes
 
 `Apply` routes one logical operation and selects 1PC or 2PC. The SDK retries eligible phases using their original transaction identity and checks the primary when a reply is lost. A failed precondition is returned in `ApplyResponse.condition_failed`. Recognize typed RPC errors with `errors.Is` and inspect the original Connect error with `errors.As`. When `errors.Is(err, sdk.ErrUnknownCommit)` is true, the writes may already be durable.
