@@ -75,6 +75,9 @@ jobs:
           export HITCH_KUBE_STORE_IMAGE HITCH_KUBE_GATEWAY_IMAGE
           printf 'Node: %s\nStore: %s\nGateway: %s\n' "$HITCH_KIND_NODE_IMAGE" "$HITCH_KUBE_STORE_IMAGE" "$HITCH_KUBE_GATEWAY_IMAGE"
           cd "$RUNNER_TEMP/hitch-release"
+          patch="$GITHUB_WORKSPACE/.github/qualification/v030/linux-smoke-mktemp.patch"
+          git apply --whitespace=error --check "$patch"
+          git apply --whitespace=error "$patch"
           export GOWORK="$PWD/go.work"
           bash deploy/kubernetes/kind-smoke.sh 2>&1 | tee "$RUNNER_TEMP/kind-smoke.log"
           grep -Fxq 'Only two Stores can schedule on two eligible node hosts' "$RUNNER_TEMP/kind-smoke.log"
@@ -82,6 +85,17 @@ jobs:
           grep -Fxq 'Kubernetes readiness: both Gateway endpoints recovered without restarting the disconnected Pod' "$RUNNER_TEMP/kind-smoke.log"
           grep -Fxq 'Each isolated Gateway path committed writes with its own coordinator identity' "$RUNNER_TEMP/kind-smoke.log"
           grep -Fxq 'One kind node lost: remaining Stores and Gateway served read and write requests (not physical-host evidence)' "$RUNNER_TEMP/kind-smoke.log"
+      - name: Exercise published Compose on Linux with public Go modules
+        if: matrix.suite == 'kind'
+        run: |
+          record="$GITHUB_WORKSPACE/.github/qualification/v030/published-v030-provenance.json"
+          HITCH_RELEASE_STORE_IMAGE=$(jq -er '.images[] | select(.service=="store") | .reference' "$record")
+          HITCH_RELEASE_GATEWAY_IMAGE=$(jq -er '.images[] | select(.service=="gateway") | .reference' "$record")
+          export HITCH_RELEASE_STORE_IMAGE HITCH_RELEASE_GATEWAY_IMAGE
+          export HITCH_RELEASE_SDK_VERSION=v0.2.0 HITCH_RELEASE_PB_VERSION=v0.3.0
+          cd "$RUNNER_TEMP/hitch-release"
+          bash deploy/compose/release-smoke.sh 2>&1 | tee "$RUNNER_TEMP/compose-smoke.log"
+          grep -Fxq 'Published images and Go modules passed direct mTLS write, restart, and Gateway read smoke checks.' "$RUNNER_TEMP/compose-smoke.log"
       - name: Rehearse the public v0.2.0 to v0.3.0 isolated migration
         if: matrix.suite == 'migration'
         run: |

@@ -20,9 +20,15 @@ if [ "$fixture" != "$HITCH_COMPOSE_BACKUP_SOURCE_ENV" ]; then
             image=$HITCH_RELEASE_STORE_IMAGE
             if [ "$service" = gateway-1 ]; then image=$HITCH_RELEASE_GATEWAY_IMAGE; fi
             id=$("$compose" ps -q "$service")
-            test -n "$id"
-            test "$(docker inspect -f '{{.Config.Image}}' "$id")" = "$image"
-            test "$(docker inspect -f '{{.Image}}' "$id")" = "$(docker image inspect -f '{{.Id}}' "$image")"
+            if [ -z "$id" ]; then
+                printf 'No running %s found for image verification\n' "$service" >&2
+                exit 1
+            fi
+            if [ "$(docker inspect -f '{{.Config.Image}}' "$id")" != "$image" ] ||
+                [ "$(docker inspect -f '{{.Image}}' "$id")" != "$(docker image inspect -f '{{.Id}}' "$image")" ]; then
+                printf '%s is not running the expected digest: %s\n' "$service" "$image" >&2
+                exit 1
+            fi
             docker inspect -f '{{.Name}} {{.Config.Image}} {{.Image}}' "$id"
         done
     )
@@ -33,6 +39,9 @@ if [ "$fixture" != "$HITCH_COMPOSE_BACKUP_SOURCE_ENV" ]; then
             destination_compose -f "$here/restore.yaml" -f "$evidence/published-verifier.yaml" "$@"
         }
         if [ "$1" = run ]; then
+            if [ ! -s "$evidence/isolated-running-image-ids.txt" ]; then
+                record_images isolated_compose store-1 store-2 store-3 >"$evidence/isolated-running-image-ids.txt"
+            fi
             isolated_compose --profile restore-verify config --format json |
                 jq -e --arg store "$HITCH_RELEASE_STORE_IMAGE" \
                     '.services["restore-verify"] |
@@ -42,9 +51,6 @@ if [ "$fixture" != "$HITCH_COMPOSE_BACKUP_SOURCE_ENV" ]; then
             isolated_compose run --pull never "$@"
         else
             isolated_compose "$@"
-            if [ "$1" = up ]; then
-                record_images isolated_compose store-1 store-2 store-3 >"$evidence/isolated-running-image-ids.txt"
-            fi
         fi
     else
         destination_compose "$@"
