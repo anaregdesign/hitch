@@ -38,7 +38,7 @@ func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, inde
 	}
 	if record != nil {
 		if len(record.Seed) != 0 {
-			// A restore interrupted by an older format-3 binary has a staged seed.
+			// A legacy restore using the same Store format may already have staged a seed.
 			return nil
 		}
 		if _, err := os.Stat(filepath.Join(dir, "CURRENT")); err != nil {

@@ -423,11 +423,11 @@ count. Terminal primary decisions and per-key replay fences can still grow.
   at 42.838 s from the start of restore. Cut age at that verdict was
   51.396 s. A guarded insert succeeded while isolated; the first
   successful Gateway read after restart without the cut mounted was at
-  48.646 s. The VM had at least
-  17.10 GiB of sampled free space. Logical cut verification still
-  materializes data; neither the resource samples nor those elapsed times
-  bound memory or RTO. The smaller Compose restore also rejected extra,
-  missing, and changed records before ingress.
+  48.646 s. The VM had at least 17.10 GiB of sampled free space. This
+  run predates [streamed logical backup and restore](operations.md#backup-and-restore-resource-limits);
+  its timings do not qualify the new path or bound RTO. The smaller
+  Compose restore also rejected extra, missing, and changed records
+  before ingress.
 
 In the loaded Gateway split, all assigned voters started online. The
 1,424,168,140-byte seed took 12.945 s through the topology checks
