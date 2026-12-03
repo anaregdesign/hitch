@@ -328,17 +328,18 @@ func buildRestoreProbe(t *testing.T, ctx context.Context) string {
 
 func runRestoreProbe(t *testing.T, ctx context.Context, env, network, binary, mode, helperImage string) {
 	t.Helper()
-	root := filepath.Dir(env)
+	coordinatorDir := filepath.Join(filepath.Dir(env), "coordinator")
 	args := []string{"run", "--rm", "--network", network}
 	if helperImage == "" {
 		helperImage = "golang:1.26.11-bookworm"
 	} else {
 		args = append(args, migrationProbeFlags()...)
 	}
+	// The coordinator's CA copy is readable by the probe UID even under umask 077.
 	command := exec.CommandContext(ctx, "docker", append(args,
 		"--volume", binary+":/restore.test:ro",
-		"--volume", filepath.Join(root, "ca.pem")+":/fixture/ca.pem:ro",
-		"--volume", filepath.Join(root, "coordinator")+":/fixture/coordinator:ro",
+		"--volume", filepath.Join(coordinatorDir, "ca.pem")+":/fixture/ca.pem:ro",
+		"--volume", coordinatorDir+":/fixture/coordinator:ro",
 		"--env", "HITCH_RESTORE_PROBE_MODE="+mode, helperImage, "/restore.test", "-test.v", "-test.run=^TestRestoreIsolatedProbe$")...)
 	if out, err := command.CombinedOutput(); err != nil || !strings.Contains(string(out), "completed isolated probe") {
 		t.Fatalf("isolated probe %s: %v\n%s", mode, err, out)
