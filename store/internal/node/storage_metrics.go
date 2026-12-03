@@ -57,12 +57,22 @@ func (m *raftProposalMetrics) write(output *bytes.Buffer) {
 	}
 }
 
-var raftCheckpointPhases = [...]string{consensus.CheckpointCapture: "capture", consensus.CheckpointPersist: "persist"}
+var raftCheckpointPhases = [...]string{
+	consensus.CheckpointCapture: "capture", consensus.CheckpointPersist: "persist",
+	consensus.CheckpointSend: "send", consensus.CheckpointInstall: "install", consensus.CheckpointSeed: "seed",
+}
 var raftCheckpointOutcomes = [...]string{"ok", "error"}
 
 type raftCheckpointMetrics struct {
 	mu     sync.Mutex
 	phases [raftGroupRoles][len(raftCheckpointPhases)][len(raftCheckpointOutcomes)]durationMetric
+	sizes  [raftGroupRoles][len(raftCheckpointPhases)]uint64
+}
+
+func (m *raftCheckpointMetrics) size(group raftGroupRole, phase consensus.CheckpointPhase, size uint64) {
+	m.mu.Lock()
+	m.sizes[group][phase] = max(m.sizes[group][phase], size)
+	m.mu.Unlock()
 }
 
 func (m *raftCheckpointMetrics) observer(group raftGroupRole) func(consensus.CheckpointPhase, time.Duration, bool) {
@@ -81,6 +91,7 @@ func (m *raftCheckpointMetrics) write(output *bytes.Buffer) {
 	const name = "hitch_store_raft_checkpoint_duration_seconds"
 	m.mu.Lock()
 	phases := m.phases
+	sizes := m.sizes
 	m.mu.Unlock()
 	writeType(output, name, "histogram")
 	for group, groupName := range raftGroups {
@@ -91,6 +102,15 @@ func (m *raftCheckpointMetrics) write(output *bytes.Buffer) {
 					labels := fmt.Sprintf("group=%q,phase=%q,outcome=%q", groupName, phaseName, outcomeName)
 					writeHistogram(output, name, labels, metric)
 				}
+			}
+		}
+	}
+	const bytesMetric = "hitch_store_snapshot_size_bytes"
+	writeType(output, bytesMetric, "gauge")
+	for group, groupName := range raftGroups {
+		for phase, phaseName := range raftCheckpointPhases {
+			if value := sizes[group][phase]; value != 0 {
+				fmt.Fprintf(output, "%s{group=%q,phase=%q} %d\n", bytesMetric, groupName, phaseName, value)
 			}
 		}
 	}

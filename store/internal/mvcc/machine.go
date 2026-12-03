@@ -123,6 +123,9 @@ func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRa
 			return nil, errors.Join(err, dbMetrics.Close(db))
 		}
 	}
+	if err := pruneRestoreStages(dir, string(name)); err != nil {
+		return nil, errors.Join(err, dbMetrics.Close(db))
+	}
 	return m, nil
 }
 

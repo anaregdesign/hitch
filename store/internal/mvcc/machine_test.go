@@ -165,6 +165,8 @@ func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
 	if prepared.GetPrepared().GetMinCommitTs() != 2 {
 		t.Fatalf("unexpected prepared lower bound: %v", prepared)
 	}
+	_, err = machine.Apply(2, nil)
+	requireNoError(t, err)
 	snapshot, err := machine.Snapshot(2)
 	requireNoError(t, err)
 	restoreDir := filepath.Join(t.TempDir(), "restore")

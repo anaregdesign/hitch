@@ -102,7 +102,7 @@ be correlated with a change in its series.
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
-| Locally submitted Raft proposals and checkpoints | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds` |
+| Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
@@ -146,7 +146,14 @@ for processing. The attempted-message counter includes successful and failed
 batches. The standby counter counts original batches sent through the standby
 dispatcher. Membership retries also contribute to the regular send metrics.
 These peer metrics cover regular Raft messages and exclude snapshot transfer.
-Checkpoint timings cover application snapshot capture and persistence.
+Checkpoint timings distinguish capture, persistence, send, installation and
+split seed generation; `outcome="error"` includes staging and admission
+failures after a valid snapshot assignment. Checkpoint samples are not
+per-shard. Process heap (`hitch_store_go_heap_objects_bytes`) is separate from
+the current shard Tarp index key count and charged value-cache bytes
+(`hitch_store_tarp_index_keys`, `hitch_store_tarp_value_cache_bytes`). The
+index key count is not a measurement of index heap bytes, and those Tarp
+series exclude staged generations.
 Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 `outcome`. They include replica work on leaders and followers. Some Tarp phases overlap, including
 the rotation and its inner operations. Use per-phase counts and distributions
@@ -169,6 +176,43 @@ backup cut. An incoming foreground RPC cancels active sort work. An
 unchanged Tarp generation is skipped. Disk I/O counters depend on platform
 support. The maintenance worker records deferrals and the outcome of each
 attempt for comparison with foreground latency and apply lag.
+
+### Checkpoint budgets and format
+
+- The encoded limit is **2 GiB** per shard snapshot or split seed, including
+  history, intents, decisions, topology metadata and bytes retained for a
+  frozen child. It is not a 2 GiB live-value capacity target. The separate
+  Catalog path encodes at most 64 MiB in memory and is not shard streaming.
+- Shard capture pins the exact applied index and exports ordered rows
+  off-loop. A Store admits at most two captures (shared with split sizing and
+  seed export), two sends and two incoming stages, including restore
+  preparation. The sender reads 1 MiB at a time; the receiver validates
+  one bounded frame at a time, stages through a 64 KiB writer, and decodes
+  through a 64 KiB reader into at most 8 MiB / 256 rows per restore batch.
+  Protobuf and Tarp may keep their own copies; these are payload and batch
+  bounds, not a process heap limit. Tarp indexes, journals, caches and the
+  old and prepared application generations can coexist.
+- For incoming shard snapshots, admission requires free bytes for twice
+  the encoded image plus a 256 MiB filesystem reserve. Staging and restore
+  check free space as they write. These checks are not reservations; budget
+  for concurrent artifacts, old generations and Tarp's retained files.
+  A too-large split seed is rejected before the parent fences. If disk
+  pressure later interrupts a valid fenced split, restore capacity so its
+  deterministic seed can be retried.
+- Capture is triggered by applied-index growth or about 64 MiB of applied
+  log payload. At 512 MiB or 16,384 retained applied entries, proposals and
+  further follower appends backpressure while a new transferable artifact
+  is unavailable. The last recoverable artifact and required log are not
+  discarded to relieve pressure. This bounds retained work; physical
+  journal bytes depend on Tarp compaction and may be larger.
+
+Do not roll between Store peer formats. The v2 Store rejects older bootstrap
+layouts, assignments and journal formats before opening an incompatible
+replica for service. Use the source build to quiesce and cut the cluster,
+then restore into fresh v2 volumes and a new incarnation on isolated
+networking. Verify ranges and guarded writes before opening ingress. Keep
+the source cut and binaries; never downgrade v2 volumes in place or treat
+resuming the old incarnation as rollback of writes accepted after cutover.
 
 ## Credential rotation
 

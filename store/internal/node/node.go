@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
@@ -37,7 +39,7 @@ const (
 	catalogGroupID   = 1
 	maxPublic        = 4 * 1024 * 1024
 	maxInternal      = 8 * 1024 * 1024
-	assignmentFormat = 1
+	assignmentFormat = 2
 )
 
 // raftReplica is a local member of a Raft group. Only shard replicas have MVCC state.
@@ -74,22 +76,25 @@ type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
-	cfg            config.Config
-	catalog        *catalog.Machine
-	credentials    *identity.Credentials
-	txnRecovery    recoveryState
-	ctx            context.Context
-	cancel         context.CancelFunc
-	worker         sync.WaitGroup
-	snapSlots      chan struct{}
-	operations     *Operations
-	raftMetrics    raftProposalMetrics
-	raftCheckpoint raftCheckpointMetrics
-	raftTransport  raftTransportMetrics
-	tarpMetrics    telemetry.Tarp
-	restoring      *backup.Verified
-	backupReady    bool
-	inspection     atomic.Bool
+	cfg             config.Config
+	catalog         *catalog.Machine
+	credentials     *identity.Credentials
+	txnRecovery     recoveryState
+	ctx             context.Context
+	cancel          context.CancelFunc
+	worker          sync.WaitGroup
+	snapSlots       chan struct{}
+	snapSendSlots   chan struct{}
+	captureSlots    chan struct{}
+	snapshotStaging string
+	operations      *Operations
+	raftMetrics     raftProposalMetrics
+	raftCheckpoint  raftCheckpointMetrics
+	raftTransport   raftTransportMetrics
+	tarpMetrics     telemetry.Tarp
+	restoring       *backup.Verified
+	backupReady     bool
+	inspection      atomic.Bool
 
 	mu         sync.RWMutex
 	replicas   map[uint64]*raftReplica
@@ -135,11 +140,12 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
+	staging := filepath.Join(cfg.DataDir, "checkpoint-staging")
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &Node{
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
-		restoring: restore,
+		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging, restoring: restore,
 	}
 	defer func() {
 		if err != nil {
@@ -158,10 +164,13 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	if err != nil {
 		return nil, fmt.Errorf("open replica assignments: %w", err)
 	}
+	if err := node.bindIdentity(startup); err != nil {
+		return nil, err
+	}
 	if err := backup.ClearSeal(cfg.DataDir); err != nil {
 		return nil, err
 	}
-	if err := node.bindIdentity(startup); err != nil {
+	if err := cleanCheckpointStages(staging); err != nil {
 		return nil, err
 	}
 	if cfg.Bootstrap {
@@ -321,6 +330,7 @@ func (n *Node) bootstrap() error {
 		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
 		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
 		Apply: n.catalog.Apply, Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
+		SnapshotLimit:    maxCatalogSnapshot,
 		ProposalTiming:   n.raftMetrics.observer(raftCatalog),
 		CheckpointTiming: n.raftCheckpoint.observer(raftCatalog),
 		JournalMetrics:   n.tarpMetrics.Database("catalog", "journal"),
@@ -502,7 +512,7 @@ func findReplicaAssignment(route *cluster.ShardRoute, storeID uint64) *cluster.S
 	return nil
 }
 
-func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, joining bool) (*raftReplica, error) {
+func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded *checkpoint.Artifact, joining bool) (*raftReplica, error) {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
 	if err := n.updateRoutePeers(route); err != nil {
@@ -511,19 +521,27 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, join
 	id := route.Target.ShardId
 	replica := findReplicaAssignment(route, n.cfg.StoreID)
 	if id == catalogGroupID || replica == nil || joining != replica.Learner ||
-		(joining && len(seeded) != 0) || (!joining && len(seeded) == 0) {
+		(joining && seeded != nil) || (!joining && seeded == nil) {
 		return nil, errors.New("replica is not assigned as a joining learner or seeded child")
 	}
-	if !joining {
-		if len(seeded) > mvcc.MaxSplitSeedBytes {
+	var digest [32]byte
+	if seeded != nil {
+		if seeded.Size > mvcc.MaxSplitSeedBytes {
 			return nil, mvcc.ErrSplitSeedTooLarge
 		}
-		seedRoute, err := mvcc.SnapshotRoute(seeded)
-		if err != nil || !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {
+		file, err := seeded.Open()
+		if err != nil {
+			return nil, err
+		}
+		seedRoute, err := mvcc.SnapshotRouteFrom(file)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return nil, err
+		}
+		if !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {
 			return nil, errors.New("split seed does not match the assigned range")
 		}
+		digest = seeded.Sum
 	}
-	digest := sha256.Sum256(seeded)
 	record, err := n.loadAssignment(id)
 	if err != nil {
 		return nil, err
@@ -545,9 +563,9 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, join
 			Format: assignmentFormat, ReplicaID: replica.ReplicaId,
 			Initial: proto.CloneOf(route), Observed: proto.CloneOf(route), Joining: joining,
 		}
-		if len(seeded) != 0 {
+		if seeded != nil {
 			record.Seed = digest[:]
-			if err := stageFile(n.seedPath(record), seeded); err != nil {
+			if err := seeded.Commit(n.seedPath(record)); err != nil {
 				return nil, err
 			}
 		}
@@ -591,15 +609,12 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		}
 	}()
 	if len(record.Seed) != 0 && !record.Ready {
-		seed, err := os.ReadFile(n.seedPath(record))
+		seed, err := os.Open(n.seedPath(record))
 		if err != nil {
 			return nil, err
 		}
-		sum := sha256.Sum256(seed)
-		if !bytes.Equal(sum[:], record.Seed) {
-			return nil, errors.New("staged shard seed does not match the durable replica assignment")
-		}
-		if err := data.Restore(0, seed); err != nil {
+		err = data.RestoreFrom(n.ctx, 0, seed, [32]byte(record.Seed))
+		if err = errors.Join(err, seed.Close()); err != nil {
 			return nil, fmt.Errorf("restore staged shard seed: %w", err)
 		}
 	}
@@ -621,10 +636,19 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
-		Apply: data.Apply, Snapshot: data.Snapshot, Restore: data.Restore,
+		Apply: data.Apply, CaptureSlots: n.captureSlots,
+		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) { return data.PinCheckpoint(index) },
+		PrepareRestore: func(ctx context.Context, index uint64, r io.Reader, digest [32]byte) (consensus.PreparedRestore, error) {
+			staged, err := data.PrepareRestore(ctx, index, r, digest)
+			if err != nil {
+				return nil, err
+			}
+			return staged, nil
+		},
 		RecoverApplied:   func() (uint64, error) { return data.Applied(), nil },
 		ProposalTiming:   n.raftMetrics.observer(raftShard),
 		CheckpointTiming: n.raftCheckpoint.observer(raftShard),
+		CheckpointSize:   func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
 		JournalMetrics:   n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
@@ -814,7 +838,13 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
-	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, limits...))
+	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
+		if spec.Procedure == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure {
+			return []connect.HandlerOption{connect.WithReadMaxBytes(snapshotFrame)}
+		}
+		return nil
+	}))
+	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, raftLimits...))
 	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
 	mux.HandleFunc("GET "+backup.InspectionLayoutPath, n.inspectRestoreLayout)
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)

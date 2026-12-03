@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -33,13 +34,15 @@ const (
 )
 
 var (
-	ErrClosed         = errors.New("Raft replica is closed")
-	ErrNotLeader      = errors.New("local Raft replica is not the leader")
-	ErrOutcomeUnknown = errors.New("Raft proposal outcome is unknown")
-	ErrSnapshotStale  = errors.New("Raft snapshot was superseded or rejected")
-	ErrCommandSize    = errors.New("Raft command exceeds the maximum size")
-	ErrPeerNotMember  = errors.New("Raft peer is outside the applied membership")
-	ErrReadBusy       = errors.New("too many pending Raft read barriers")
+	ErrClosed             = errors.New("Raft replica is closed")
+	ErrNotLeader          = errors.New("local Raft replica is not the leader")
+	ErrOutcomeUnknown     = errors.New("Raft proposal outcome is unknown")
+	ErrSnapshotStale      = errors.New("Raft snapshot was superseded or rejected")
+	ErrCommandSize        = errors.New("Raft command exceeds the maximum size")
+	ErrPeerNotMember      = errors.New("Raft peer is outside the applied membership")
+	ErrReadBusy           = errors.New("too many pending Raft read barriers")
+	ErrCheckpointBusy     = errors.New("Raft checkpoint is not durable yet")
+	ErrCheckpointPressure = errors.New("Raft log retention budget reached; a new transferable checkpoint is required")
 )
 
 type CheckpointPhase uint8
@@ -47,6 +50,9 @@ type CheckpointPhase uint8
 const (
 	CheckpointCapture CheckpointPhase = iota
 	CheckpointPersist
+	CheckpointSend
+	CheckpointInstall
+	CheckpointSeed
 )
 
 // Config binds a Raft replica to its durable application state. Apply receives
@@ -68,6 +74,11 @@ type Config struct {
 	Apply           func(index uint64, command []byte) ([]byte, error)
 	Snapshot        func(index uint64) ([]byte, error)
 	Restore         func(index uint64, data []byte) error
+	PinCheckpoint   func(index uint64) (CheckpointPin, error)
+	PrepareRestore  func(context.Context, uint64, io.Reader, [32]byte) (PreparedRestore, error)
+	CaptureSlots    chan struct{}
+	CheckpointSize  func(uint64)
+	SnapshotLimit   uint64
 	RecoverApplied  func() (uint64, error)
 	JournalMetrics  telemetry.TarpDatabase
 	// ProposalTiming receives queue, durable commit, and application durations
@@ -102,11 +113,14 @@ type Replica struct {
 	failure      atomic.Pointer[groupFailure]
 
 	// Accessed only by the group loop after Open.
-	pending    map[proposalID]pendingProposal
-	reads      map[proposalID]pendingRead
-	recovered  uint64
-	snapshotAt uint64
-	logBytes   uint64
+	pending        map[proposalID]pendingProposal
+	reads          map[proposalID]pendingRead
+	recovered      uint64
+	snapshotAt     uint64
+	logBytes       uint64
+	capture        <-chan checkpointResult
+	cancelCapture  context.CancelFunc
+	retryCaptureAt time.Time
 }
 
 type groupFailure struct{ err error }
@@ -142,6 +156,12 @@ func Open(cfg Config) (_ *Replica, err error) {
 	}
 	if (cfg.Snapshot == nil) != (cfg.Restore == nil) {
 		return nil, errors.New("Raft snapshot and restore callbacks must be supplied together")
+	}
+	if (cfg.PinCheckpoint == nil) != (cfg.PrepareRestore == nil) || cfg.PinCheckpoint != nil && cfg.Snapshot != nil {
+		return nil, errors.New("streamed Raft checkpoints require pin and restore callbacks without byte callbacks")
+	}
+	if cfg.PinCheckpoint != nil && cfg.CaptureSlots == nil {
+		cfg.CaptureSlots = make(chan struct{}, 1)
 	}
 	cfg.InitialVoters = slices.Clone(cfg.InitialVoters)
 	slices.Sort(cfg.InitialVoters)
@@ -202,7 +222,7 @@ func Open(cfg Config) (_ *Replica, err error) {
 		}
 	}
 	if g.snapshotAt > j.state.Applied {
-		if err := g.restore(snapshot); err != nil {
+		if err := g.restore(snapshot, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -313,6 +333,9 @@ func (g *Replica) QuorumReadBarrier(ctx context.Context) error {
 // ForceSnapshot checkpoints the current durable apply point and its Raft
 // membership. Retrying at the same index keeps the existing snapshot.
 func (g *Replica) ForceSnapshot(ctx context.Context) error {
+	if g.cfg.PinCheckpoint != nil {
+		return g.EnsureCheckpoint(ctx, g.Applied())
+	}
 	return g.call(ctx, func() error {
 		if g.cfg.Snapshot == nil || g.Applied() == 0 {
 			return errors.New("Raft replica has no checkpointable application state")
@@ -355,6 +378,10 @@ func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, measu
 		status := g.raw.BasicStatus()
 		if status.RaftState != raft.StateLeader || (term != 0 && status.GetTerm() != term) {
 			reply <- proposalResult{err: ErrNotLeader}
+			return
+		}
+		if g.retentionPressure() {
+			reply <- proposalResult{err: ErrCheckpointPressure}
 			return
 		}
 		if err := submit(); err != nil {
@@ -476,6 +503,10 @@ func (g *Replica) applyStep(message *raftpb.Message, admit func(*raftpb.Message)
 		if err := admit(message); err != nil {
 			return err
 		}
+		if entries := message.GetEntries(); message.GetType() == raftpb.MsgApp && len(entries) != 0 &&
+			entries[len(entries)-1].GetIndex() > g.journal.state.Last && g.retentionPressure() {
+			return ErrCheckpointPressure
+		}
 	}
 	if !g.journal.state.EverMember && g.probeBeforeSnapshot(message) {
 		return nil
@@ -523,6 +554,9 @@ func (g *Replica) InstallVerified(ctx context.Context, message *raftpb.Message, 
 }
 
 func (g *Replica) install(ctx context.Context, message *raftpb.Message, admit func(*raftpb.Message) error) error {
+	if g.cfg.PrepareRestore != nil {
+		return errors.New("this Raft replica requires a staged snapshot artifact")
+	}
 	if message == nil || message.GetType() != raftpb.MsgSnap || message.GetTo() != g.cfg.ID ||
 		message.GetFrom() == 0 || raft.IsEmptySnap(message.GetSnapshot()) {
 		return errors.New("invalid Raft snapshot message")
@@ -541,13 +575,8 @@ func (g *Replica) install(ctx context.Context, message *raftpb.Message, admit fu
 		index := snapshot.GetMetadata().GetIndex()
 		if index <= g.Applied() {
 			sum := sha256.Sum256(snapshot.GetData())
-			meta, err := proto.MarshalOptions{Deterministic: true}.Marshal(snapshot.GetMetadata())
-			if err != nil {
+			if match, err := g.checkpointMatches(snapshot.GetMetadata(), sum[:]); match || err != nil {
 				return err
-			}
-			if index == g.snapshotAt && bytes.Equal(meta, g.journal.state.Snapshot) &&
-				bytes.Equal(sum[:], g.journal.state.SnapshotSum) {
-				return nil
 			}
 			return ErrSnapshotStale
 		}
@@ -711,6 +740,7 @@ func (g *Replica) run() {
 			g.fail(err)
 		}
 	}()
+	defer g.stopCheckpoint()
 	for {
 		if g.Err() != nil {
 			return
@@ -726,6 +756,14 @@ func (g *Replica) run() {
 			g.raw.Tick()
 			g.clearPending()
 			g.finishReads()
+			if g.cfg.PinCheckpoint != nil {
+				g.startCheckpoint(false)
+			}
+		case result := <-g.capture:
+			if err := g.finishCheckpoint(result); err != nil {
+				g.fail(err)
+				return
+			}
 		case <-g.notify:
 			g.processReports()
 		case f := <-g.requests:
@@ -774,6 +812,10 @@ func (g *Replica) finishReads() {
 }
 
 func (g *Replica) processReady() error {
+	return g.processReadyWithRestore(nil)
+}
+
+func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 	for g.raw.HasReady() {
 		ready := g.raw.Ready()
 		var snapshot *raftpb.Snapshot
@@ -789,12 +831,14 @@ func (g *Replica) processReady() error {
 			if err := g.storage.ApplySnapshot(snapshot); err != nil {
 				return err
 			}
-			if err := g.restore(snapshot); err != nil {
+			g.stopCheckpoint()
+			if err := g.restore(snapshot, prepared); err != nil {
 				return err
 			}
+			prepared = nil
 			g.snapshotAt = snapshot.GetMetadata().GetIndex()
 			g.logBytes = 0
-			g.journal.pruneSnapshots()
+			g.journal.pruneSnapshots(false)
 		}
 		if !raft.IsEmptyHardState(ready.HardState) {
 			if err := g.storage.SetHardState(ready.HardState); err != nil {
@@ -832,7 +876,9 @@ func (g *Replica) processReady() error {
 		g.raw.Advance(ready)
 		g.observeReplication()
 		g.clearPending()
-		if err := g.checkpoint(false); err != nil {
+		if g.cfg.PinCheckpoint != nil {
+			g.startCheckpoint(false)
+		} else if err := g.checkpoint(false); err != nil {
 			return err
 		}
 	}
@@ -858,14 +904,23 @@ func (g *Replica) observeReplication() {
 	g.snapshotting.Store(snapshotting)
 }
 
-func (g *Replica) restore(snapshot *raftpb.Snapshot) error {
+func (g *Replica) restore(snapshot *raftpb.Snapshot, prepared PreparedRestore) error {
 	metadata := snapshot.GetMetadata()
 	index := metadata.GetIndex()
-	if g.cfg.Restore == nil {
+	if g.cfg.Restore == nil && g.cfg.PrepareRestore == nil {
 		return errors.New("Raft snapshot restore callback is unavailable")
 	}
 	if index > g.recovered {
-		if err := g.cfg.Restore(index, snapshot.GetData()); err != nil {
+		var err error
+		switch {
+		case prepared != nil:
+			err = prepared.Publish()
+		case g.cfg.PrepareRestore != nil:
+			err = g.restoreArtifact(snapshot)
+		default:
+			err = g.cfg.Restore(index, snapshot.GetData())
+		}
+		if err != nil {
 			return fmt.Errorf("restore application at Raft index %d: %w", index, err)
 		}
 	}
@@ -938,7 +993,7 @@ func (g *Replica) apply(entry *raftpb.Entry, durable time.Time) error {
 
 func (g *Replica) checkpoint(force bool) (err error) {
 	index := g.Applied()
-	if g.cfg.Snapshot == nil || index <= g.snapshotAt ||
+	if g.cfg.Snapshot == nil || index <= g.snapshotAt || (!force && time.Now().Before(g.retryCaptureAt)) ||
 		(!force && index-g.snapshotAt < g.cfg.SnapshotEvery && g.logBytes < maxLogBytes) {
 		return nil
 	}
@@ -948,6 +1003,13 @@ func (g *Replica) checkpoint(force bool) (err error) {
 		started = time.Now()
 	}
 	data, err := g.cfg.Snapshot(index)
+	if errors.Is(err, checkpoint.ErrSize) || err == nil && g.cfg.SnapshotLimit != 0 && uint64(len(data)) > g.cfg.SnapshotLimit {
+		if force {
+			return ErrCheckpointPressure
+		}
+		g.checkpointFailed(started, ErrCheckpointPressure)
+		return nil
+	}
 	if observe != nil {
 		observe(CheckpointCapture, time.Since(started), err == nil)
 	}

@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/url"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
@@ -239,7 +243,13 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 			return nil
 		}
 		// Sizing can outlast the poll deadline, but must stop on Store shutdown.
+		select {
+		case n.captureSlots <- struct{}{}:
+		default:
+			return nil
+		}
 		command, err := parent.shardState.FenceSplitCommand(n.ctx, step)
+		<-n.captureSlots
 		if err == nil {
 			proposal, cancel := context.WithTimeout(n.ctx, 4*time.Second)
 			outcome, proposalErr := parent.raft.Propose(proposal, command)
@@ -267,12 +277,8 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		}
 		child := n.localReplica(childRoute.Target.ShardId)
 		if child == nil {
-			// Export runs locally and can outlast a catalog poll's deadline.
-			seed, err := parent.shardState.SplitSeed(n.ctx, childRoute)
-			if err != nil || n.ctx.Err() != nil {
-				return nil
-			}
-			child, err = n.assignShardReplica(childRoute, seed, false)
+			var err error
+			child, err = n.installSplitSeed(parent, childRoute)
 			if err != nil {
 				return nil
 			}
@@ -286,6 +292,35 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		}
 	}
 	return nil
+}
+
+func (n *Node) installSplitSeed(parent *raftReplica, route *cluster.ShardRoute) (_ *raftReplica, err error) {
+	select {
+	case n.captureSlots <- struct{}{}:
+		defer func() { <-n.captureSlots }()
+	default:
+		return nil, consensus.ErrCheckpointBusy
+	}
+	started := time.Now()
+	defer func() {
+		n.raftCheckpoint.observer(raftShard)(consensus.CheckpointSeed, time.Since(started), err == nil)
+		if err != nil && n.ctx.Err() == nil {
+			log.Printf("Store %d could not stage split seed: %v", n.cfg.StoreID, err)
+		}
+	}()
+	// Export can outlast a topology poll, but not the owning Store.
+	seed, err := checkpoint.Stage(n.ctx, n.snapshotStaging, mvcc.MaxSplitSeedBytes, func(w io.Writer) error {
+		return parent.shardState.WriteSplitSeed(n.ctx, route, w)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, seed.Close()) }()
+	if err := checkpoint.CheckSpace(n.snapshotStaging, seed.Size); err != nil {
+		return nil, err
+	}
+	n.raftCheckpoint.size(raftShard, consensus.CheckpointSeed, seed.Size)
+	return n.assignShardReplica(route, seed, false)
 }
 
 func proposeTopology(ctx context.Context, replica *raftReplica, command []byte) bool {

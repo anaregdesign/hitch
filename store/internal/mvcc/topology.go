@@ -10,6 +10,7 @@ import (
 	"math"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -17,7 +18,7 @@ import (
 var seedKey = []byte{0, 6}
 
 const (
-	MaxSplitSeedBytes = 1 << 30
+	MaxSplitSeedBytes = checkpoint.MaxBytes
 	splitProofBytes   = 8 + 8 + 1
 	stepMarkerBytes   = sha256.Size + 8
 )
@@ -192,6 +193,16 @@ func (m *Machine) SplitSeed(ctx context.Context, child *cluster.ShardRoute) ([]b
 	return seed.export(ctx)
 }
 
+// WriteSplitSeed exports the deterministic child image without buffering it.
+func (m *Machine) WriteSplitSeed(ctx context.Context, child *cluster.ShardRoute, w io.Writer) error {
+	seed, err := m.captureSplitSeed(ctx, child)
+	if err != nil {
+		return err
+	}
+	_, err = seed.encode(ctx, &seedSink{dst: w, remaining: MaxSplitSeedBytes})
+	return err
+}
+
 type splitSeed struct {
 	route    *cluster.ShardRoute
 	state    []byte
@@ -276,21 +287,8 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 	if _, err := w.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)); err != nil {
 		return 0, err
 	}
-	var length [4]byte
-	writeRecord := func(key, value []byte) error {
-		for _, field := range [...][]byte{key, value} {
-			binary.BigEndian.PutUint32(length[:], uint32(len(field)))
-			if _, err := w.Write(length[:]); err != nil {
-				return err
-			}
-			if _, err := w.Write(field); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, s.state}} {
-		if err := writeRecord(row[0], row[1]); err != nil {
+		if err := writeSnapshotRecord(w, row[0], row[1]); err != nil {
 			return 0, err
 		}
 	}
@@ -307,7 +305,7 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 			if err != nil || !Contains(s.route.Range, key) {
 				return 0, errCorrupt
 			}
-			if err := writeRecord(entry.Key, entry.Value); err != nil {
+			if err := writeSnapshotRecord(w, entry.Key, entry.Value); err != nil {
 				return 0, err
 			}
 			if family == intentFamily {

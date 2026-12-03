@@ -476,6 +476,14 @@ func loadOpsCredentials(t *testing.T, root, name string, expected identity.Ident
 
 func scrape(ctx context.Context, t *testing.T, config *tls.Config, port int) string {
 	t.Helper()
+	body, err := fetchMetrics(ctx, config, port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func fetchMetrics(ctx context.Context, config *tls.Config, port int) (string, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.TLSClientConfig = config
@@ -483,19 +491,16 @@ func scrape(ctx context.Context, t *testing.T, config *tls.Config, port int) str
 	client := &http.Client{Transport: transport}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("https://localhost:%d/metrics", port), nil)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != 200 {
-		t.Fatalf("metrics returned %s", response.Status)
+		return "", fmt.Errorf("metrics returned %s", response.Status)
 	}
 	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(body)
+	return string(body), err
 }

@@ -9,12 +9,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
@@ -25,11 +30,45 @@ import (
 )
 
 const (
-	snapshotFormat = 1
-	snapshotChunk  = 1024 * 1024
-	maxSnapshot    = 1024 * 1024 * 1024
-	maxRaftBatch   = 128
+	snapshotFormat     = 2
+	snapshotChunk      = 1024 * 1024
+	snapshotFrame      = snapshotChunk + (64 << 10)
+	maxCatalogSnapshot = catalog.MaxSnapshotBytes
+	maxRaftBatch       = 128
 )
+
+// Zero is not a valid first Protobuf tag. Old and new Stores reject
+// incompatible Raft envelopes before admitting any message in the batch.
+var raftWirePrefix = []byte{0, snapshotFormat}
+
+func marshalPeerMessage(message *raftpb.Message) ([]byte, error) {
+	return proto.MarshalOptions{}.MarshalAppend(bytes.Clone(raftWirePrefix), message)
+}
+
+func unmarshalPeerMessage(raw []byte, message *raftpb.Message) error {
+	if !bytes.HasPrefix(raw, raftWirePrefix) {
+		return errors.New("unsupported Raft peer format")
+	}
+	return proto.Unmarshal(raw[len(raftWirePrefix):], message)
+}
+
+func cleanCheckpointStages(path string) error {
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	files, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if !file.IsDir() && strings.HasPrefix(file.Name(), ".staging-") {
+			if err := os.Remove(filepath.Join(path, file.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 
 type delivery struct {
 	group    uint64
@@ -103,7 +142,7 @@ func raftEnvelopeSize(entry delivery) int {
 	size := protowire.SizeTag(1) + protowire.SizeVarint(entry.group) +
 		protowire.SizeTag(2) + protowire.SizeVarint(entry.msg.GetFrom()) +
 		protowire.SizeTag(3) + protowire.SizeVarint(entry.msg.GetTo()) +
-		protowire.SizeTag(4) + protowire.SizeBytes(proto.Size(entry.msg))
+		protowire.SizeTag(4) + protowire.SizeBytes(len(raftWirePrefix)+proto.Size(entry.msg))
 	return protowire.SizeTag(3) + protowire.SizeBytes(size)
 }
 
@@ -156,7 +195,7 @@ func (n *Node) sendBatch(p *storePeer, lane peerDispatchLane, entries []delivery
 		if n.localReplica(item.group) != item.local {
 			continue
 		}
-		wire, err := proto.Marshal(item.msg)
+		wire, err := marshalPeerMessage(item.msg)
 		if err != nil {
 			continue
 		}
@@ -270,7 +309,7 @@ func (n *Node) SendMessages(ctx context.Context, req *connect.Request[cluster.Se
 			return nil, rpcError(connect.CodeInvalidArgument, "nil Raft message envelope")
 		}
 		message := new(raftpb.Message)
-		if err := proto.Unmarshal(entry.Payload, message); err != nil || message.GetFrom() != entry.SourceReplicaId ||
+		if err := unmarshalPeerMessage(entry.Payload, message); err != nil || message.GetFrom() != entry.SourceReplicaId ||
 			message.GetTo() != entry.TargetReplicaId || message.GetType() == raftpb.MessageType_MsgSnap ||
 			raft.IsLocalMsg(message.GetType()) {
 			return nil, rpcError(connect.CodeInvalidArgument, "invalid Raft message envelope")
@@ -342,31 +381,54 @@ func raftMembershipError(message string) error {
 	return err
 }
 
-func (n *Node) sendSnapshot(p *storePeer, entry delivery) error {
+func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
+	group := raftRole(entry.group)
+	started := time.Now()
+	defer func() { n.raftCheckpoint.observer(group)(consensus.CheckpointSend, time.Since(started), err == nil) }()
+	select {
+	case n.snapSendSlots <- struct{}{}:
+		defer func() { <-n.snapSendSlots }()
+	default:
+		return consensus.ErrCheckpointBusy
+	}
 	if n.localReplica(entry.group) != entry.local {
 		return errors.New("snapshot sender was retired")
 	}
-	message := proto.CloneOf(entry.msg)
-	snapshot := message.GetSnapshot()
+	snapshot := entry.msg.GetSnapshot()
 	payload := snapshot.GetData()
-	if len(payload) == 0 || len(payload) > maxSnapshot {
-		return errors.New("snapshot payload is outside the supported bounds")
-	}
 	target := entry.local.route.Load().Target
+	var source io.Reader
+	var descriptor checkpoint.Descriptor
 	if entry.local.shardState != nil {
-		route, err := mvcc.SnapshotRoute(payload)
+		file, desc, err := entry.local.raft.OpenCheckpoint(payload)
 		if err != nil {
 			return err
 		}
+		defer func() { err = errors.Join(err, file.Close()) }()
+		route, err := mvcc.SnapshotRouteFrom(file)
+		if err != nil {
+			return err
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
 		target = route.Target
+		source, descriptor = file, desc
+	} else {
+		if len(payload) == 0 || len(payload) > maxCatalogSnapshot {
+			return errors.New("Catalog snapshot payload is outside the supported bounds")
+		}
+		source = bytes.NewReader(payload)
+		descriptor = checkpoint.Descriptor{Size: uint64(len(payload)), Sum: sha256.Sum256(payload)}
 	}
-	snapshot.Data = nil
-	raftWire, err := proto.Marshal(message)
+	metadata := snapshot.GetMetadata()
+	raftWire, err := marshalPeerMessage(&raftpb.Message{
+		Type: raftpb.MsgSnap.Enum(), From: proto.Uint64(entry.msg.GetFrom()), To: proto.Uint64(entry.msg.GetTo()),
+		Term: proto.Uint64(entry.msg.GetTerm()), Snapshot: &raftpb.Snapshot{Metadata: metadata},
+	})
 	if err != nil {
 		return err
 	}
-	digest := sha256.Sum256(payload)
-	metadata := snapshot.GetMetadata()
 	ctx, cancel := context.WithTimeout(n.ctx, 2*time.Minute)
 	defer cancel()
 	stream := p.raft.InstallSnapshot(ctx)
@@ -375,15 +437,24 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) error {
 		Source:            &cluster.RaftPeer{StoreId: n.cfg.StoreID, ReplicaId: entry.msg.GetFrom()},
 		Target:            &cluster.RaftPeer{StoreId: p.storeID, ReplicaId: entry.msg.GetTo()},
 		LastIncludedIndex: metadata.GetIndex(), LastIncludedTerm: metadata.GetTerm(),
-		RaftMessage: raftWire, SizeBytes: uint64(len(payload)), PayloadSha256: digest[:], FormatVersion: snapshotFormat,
+		RaftMessage: raftWire, SizeBytes: descriptor.Size, PayloadSha256: descriptor.Sum[:], FormatVersion: snapshotFormat,
 	}
 	if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: header}}); err != nil {
 		return err
 	}
-	for chunk := range slices.Chunk(payload, snapshotChunk) {
+	buffer := make([]byte, snapshotChunk)
+	for remaining := descriptor.Size; remaining > 0; {
+		if err := ctx.Err(); err != nil || n.localReplica(entry.group) != entry.local {
+			return errors.Join(err, errors.New("snapshot send interrupted"))
+		}
+		chunk := buffer[:min(remaining, snapshotChunk)]
+		if _, err := io.ReadFull(source, chunk); err != nil {
+			return err
+		}
 		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Data{Data: chunk}}); err != nil {
 			return err
 		}
+		remaining -= uint64(len(chunk))
 	}
 	resp, err := stream.CloseAndReceive()
 	if err != nil {
@@ -392,10 +463,11 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) error {
 	if resp.Msg.LastIncludedIndex != header.LastIncludedIndex {
 		return fmt.Errorf("snapshot receiver returned index %d, want %d", resp.Msg.LastIncludedIndex, header.LastIncludedIndex)
 	}
+	n.raftCheckpoint.size(group, consensus.CheckpointSend, descriptor.Size)
 	return nil
 }
 
-func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream[cluster.InstallSnapshotRequest]) (*connect.Response[cluster.InstallSnapshotResponse], error) {
+func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream[cluster.InstallSnapshotRequest]) (_ *connect.Response[cluster.InstallSnapshotResponse], err error) {
 	if !stream.Receive() {
 		return nil, rpcError(connect.CodeInvalidArgument, "snapshot header required")
 	}
@@ -410,16 +482,23 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	if err != nil {
 		return nil, err
 	}
+	group := raftRole(header.Shard.ShardId)
+	started := time.Now()
+	defer func() { n.raftCheckpoint.observer(group)(consensus.CheckpointInstall, time.Since(started), err == nil) }()
 	if err := current.raft.CheckPeer(ctx, header.Source.ReplicaId, raftpb.MsgSnap, current.joining); err != nil {
 		return nil, peerStepError(err)
 	}
-	if header.FormatVersion != snapshotFormat || header.SizeBytes == 0 || header.SizeBytes > maxSnapshot ||
+	limit := uint64(checkpoint.MaxBytes)
+	if current.shardState == nil {
+		limit = maxCatalogSnapshot
+	}
+	if header.FormatVersion != snapshotFormat || header.SizeBytes == 0 || header.SizeBytes > limit ||
 		len(header.PayloadSha256) != sha256.Size || header.LastIncludedIndex == 0 || header.LastIncludedTerm == 0 ||
 		header.Shard.RangeEpoch == 0 || header.Shard.MembershipVersion == 0 {
 		return nil, rpcError(connect.CodeInvalidArgument, "unsupported snapshot format or size")
 	}
 	message := new(raftpb.Message)
-	if err := proto.Unmarshal(header.RaftMessage, message); err != nil || message.GetType() != raftpb.MessageType_MsgSnap ||
+	if err := unmarshalPeerMessage(header.RaftMessage, message); err != nil || message.GetType() != raftpb.MessageType_MsgSnap ||
 		message.GetFrom() != header.Source.ReplicaId || message.GetTo() != header.Target.ReplicaId || message.GetTerm() == 0 ||
 		len(message.GetSnapshot().GetData()) != 0 ||
 		message.GetSnapshot().GetMetadata().GetIndex() != header.LastIncludedIndex ||
@@ -438,42 +517,67 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	default:
 		return nil, rpcError(connect.CodeResourceExhausted, "all snapshot staging slots are in use")
 	}
-	file, err := os.CreateTemp(n.cfg.DataDir, "snapshot-stage-*")
+	required := header.SizeBytes
+	if current.shardState != nil {
+		required *= 2 // The durable artifact and prepared Tarp generation coexist.
+	}
+	if err := checkpoint.CheckSpace(n.snapshotStaging, required); err != nil {
+		return nil, snapshotStageError(err)
+	}
+	artifact, err := checkpoint.Stage(ctx, n.snapshotStaging, header.SizeBytes, func(w io.Writer) error {
+		var size uint64
+		for stream.Receive() {
+			chunk := stream.Msg().GetData()
+			if len(chunk) == 0 || len(chunk) > snapshotChunk || uint64(len(chunk)) > header.SizeBytes-size {
+				return rpcError(connect.CodeInvalidArgument, "invalid snapshot data frame")
+			}
+			if _, err := w.Write(chunk); err != nil {
+				return err
+			}
+			size += uint64(len(chunk))
+		}
+		if err := stream.Err(); err != nil {
+			return err
+		}
+		if size != header.SizeBytes {
+			return rpcError(connect.CodeDataLoss, "snapshot length mismatch")
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, proposalError(err)
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	digest := sha256.New()
-	writer := io.MultiWriter(file, digest)
-	var size uint64
-	for stream.Receive() {
-		chunk := stream.Msg().GetData()
-		if len(chunk) == 0 || len(chunk) > snapshotChunk || uint64(len(chunk)) > header.SizeBytes-size {
-			return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot data frame")
+		var wire *connect.Error
+		if errors.As(err, &wire) {
+			return nil, err
 		}
-		if _, err := writer.Write(chunk); err != nil {
-			return nil, proposalError(err)
+		return nil, snapshotStageError(err)
+	}
+	defer func() {
+		if cleanupErr := artifact.Close(); cleanupErr != nil && err == nil {
+			err = proposalError(cleanupErr)
 		}
-		size += uint64(len(chunk))
+	}()
+	if artifact.Sum != [32]byte(header.PayloadSha256) {
+		return nil, rpcError(connect.CodeDataLoss, "snapshot digest mismatch")
 	}
-	if err := stream.Err(); err != nil {
-		return nil, proposalError(err)
-	}
-	if size != header.SizeBytes || !bytes.Equal(digest.Sum(nil), header.PayloadSha256) {
-		return nil, rpcError(connect.CodeDataLoss, "snapshot length or digest mismatch")
-	}
-	payload, err := os.ReadFile(file.Name())
+	file, err := artifact.Open()
 	if err != nil {
 		return nil, proposalError(err)
 	}
 	if current.shardState != nil {
-		route, err := mvcc.SnapshotRoute(payload)
+		route, err := mvcc.SnapshotRouteFrom(file)
+		err = errors.Join(err, file.Close())
 		if err != nil || !proto.Equal(route.Target, header.Shard) {
 			return nil, rpcError(connect.CodeInvalidArgument, "snapshot application target does not match the header")
 		}
-	} else if !proto.Equal(current.Route().Target, header.Shard) {
-		return nil, rpcError(connect.CodeInvalidArgument, "snapshot catalog target does not match the header")
+	} else {
+		payload, err := io.ReadAll(io.LimitReader(file, int64(maxCatalogSnapshot)))
+		if err = errors.Join(err, file.Close()); err != nil {
+			return nil, proposalError(err)
+		}
+		if !proto.Equal(current.Route().Target, header.Shard) {
+			return nil, rpcError(connect.CodeInvalidArgument, "snapshot catalog target does not match the header")
+		}
+		message.GetSnapshot().Data = payload
 	}
 	authorized, err := n.assignedReplica(header.Shard.ShardId, header.Source.StoreId, header.Source.ReplicaId, header.Target.ReplicaId)
 	if err != nil {
@@ -482,12 +586,30 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	if authorized != current {
 		return nil, rpcError(connect.CodePermissionDenied, "the snapshot recipient was retired")
 	}
-	message.GetSnapshot().Data = payload
-	if err := current.raft.InstallVerified(ctx, message, current.joining); err != nil {
-		if errors.Is(err, consensus.ErrSnapshotStale) {
+	if current.shardState != nil {
+		err = current.raft.InstallCheckpoint(ctx, message, artifact, current.joining, func() bool {
+			local, err := n.assignedReplica(header.Shard.ShardId, header.Source.StoreId, header.Source.ReplicaId, header.Target.ReplicaId)
+			return err == nil && local == current
+		})
+	} else {
+		err = current.raft.InstallVerified(ctx, message, current.joining)
+	}
+	if err != nil {
+		if errors.Is(err, checkpoint.ErrSpace) || errors.Is(err, syscall.ENOSPC) {
+			return nil, snapshotStageError(err)
+		}
+		if errors.Is(err, consensus.ErrSnapshotStale) || errors.Is(err, mvcc.ErrStaleTarget) {
 			return nil, rpcError(connect.CodeFailedPrecondition, "snapshot was superseded")
 		}
 		return nil, peerStepError(err)
 	}
+	n.raftCheckpoint.size(group, consensus.CheckpointInstall, header.SizeBytes)
 	return connect.NewResponse(&cluster.InstallSnapshotResponse{LastIncludedIndex: header.LastIncludedIndex}), nil
+}
+
+func snapshotStageError(err error) error {
+	if errors.Is(err, checkpoint.ErrSpace) || errors.Is(err, checkpoint.ErrSize) || errors.Is(err, syscall.ENOSPC) {
+		return connect.NewError(connect.CodeResourceExhausted, err)
+	}
+	return proposalError(err)
 }

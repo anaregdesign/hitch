@@ -17,7 +17,8 @@ import (
 
 const (
 	bootstrapLayoutName   = "BOOTSTRAP-LAYOUT.json"
-	bootstrapLayoutFormat = 1
+	bootstrapLayoutFormat = 2
+	replicaFormatName     = "REPLICA-FORMAT"
 	initializedName       = "INITIALIZED"
 )
 
@@ -57,7 +58,7 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 		return nil, errBootstrapLayout
 	}
 	if !cfg.Bootstrap {
-		return nil, nil
+		return nil, prepareReplicaFormat(cfg.DataDir)
 	}
 
 	restored, verified, err := restoreBootstrap(cfg, prior)
@@ -90,6 +91,41 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 	return verified, nil
 }
 
+func prepareReplicaFormat(dir string) error {
+	path := filepath.Join(dir, replicaFormatName)
+	const expected = "hitch-store/2\n"
+	check := func(body []byte) error {
+		if string(body) != expected {
+			return errors.New("unsupported non-bootstrap Store directory format")
+		}
+		return syncDir(dir)
+	}
+	body, err := os.ReadFile(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return err
+		}
+		return check(body)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "assignments")); !errors.Is(err, os.ErrNotExist) {
+		if err == nil {
+			return errors.New("legacy non-bootstrap Store directory requires a fresh replica after quiesced restore")
+		}
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := publishFile(path, []byte(expected), os.Link); !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	body, err = os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return check(body)
+}
+
 func checkUnmarkedDirectory(cfg *config.Config) error {
 	entries, err := os.ReadDir(cfg.DataDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -103,7 +139,7 @@ func checkUnmarkedDirectory(cfg *config.Config) error {
 		if name == initializedName || name == "catalog" || name == "RESTORED-LAYOUT.json" ||
 			cfg.Bootstrap && (name == "assignments" || name == "BACKUP-CUT.json" ||
 				strings.HasPrefix(name, "raft-") || strings.HasPrefix(name, "state-") || strings.HasPrefix(name, "seed-")) {
-			return errors.New("legacy bootstrap Store directory requires a v0.1 backup and restore into a fresh directory")
+			return errors.New("legacy bootstrap Store directory requires a quiesced backup and restore into a fresh directory")
 		}
 		if cfg.RestoreBackupDir != "" && name != bootstrapLayoutName &&
 			!(entry.IsDir() && name == "lost+found") && !strings.HasPrefix(name, "."+bootstrapLayoutName+".pending-") {

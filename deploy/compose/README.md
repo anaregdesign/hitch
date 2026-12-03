@@ -115,6 +115,22 @@ transaction.
 HITCH_COMPOSE_TXN_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestPercolatorCompose ./integration
 ```
 
+For a large checkpoint drill, use a fresh, disposable Store-only fixture for
+each case. Leave room for several copies of a 1.33 GiB logical dataset in the
+Store data and journal volumes. `catchup` stops a voter during fill, requires a
+snapshot and replaces a voter with a new Store 4 learner. `split` verifies a
+seed above 1.25 GiB and starts the child with two of its three voters online
+to limit disposable disk usage. Both cases verify ordered data and exact revisions.
+
+```sh
+HITCH_COMPOSE_LARGE_CHECKPOINT_ENV="$fixture_env" \
+  HITCH_COMPOSE_LARGE_CHECKPOINT_CASE=catchup \
+  GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -timeout 13m -v -run '^TestLargeCheckpointCompose$' ./integration
+```
+
+Repeat with `HITCH_COMPOSE_LARGE_CHECKPOINT_CASE=split` on the second fixture.
+These are local topology drills, not a production capacity claim.
+
 ## Operations and recovery
 
 Use a fresh fixture with the Stores and Gateway 1 running to check operator-only

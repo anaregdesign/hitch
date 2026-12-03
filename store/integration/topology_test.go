@@ -185,7 +185,12 @@ func submitChange(t *testing.T, peers []endpoint, request *cluster.SubmitTopolog
 
 func awaitChange(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId) {
 	t.Helper()
-	timeout, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+	awaitChangeWithin(t, peers, id, 35*time.Second)
+}
+
+func awaitChangeWithin(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId, wait time.Duration) {
+	t.Helper()
+	timeout, cancel := context.WithTimeout(t.Context(), wait)
 	defer cancel()
 	for timeout.Err() == nil {
 		for _, peer := range peers {

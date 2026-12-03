@@ -29,7 +29,7 @@ func InspectCut(ctx context.Context, dir string, replicaID uint64) (_ CutPositio
 	if err != nil {
 		return CutPosition{}, err
 	}
-	if len(raw) == 0 || raw[0] != journalVersion {
+	if len(raw) == 0 || (raw[0] != journalVersion && raw[0] != streamedJournalVersion) {
 		return CutPosition{}, errors.New("unsupported Raft journal at backup cut")
 	}
 	var state diskState

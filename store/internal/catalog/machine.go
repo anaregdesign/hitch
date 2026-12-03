@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -21,6 +22,8 @@ const (
 	submitCommand           byte = 3
 	reconcileCommand        byte = 4
 	AllocateOnePhaseCommand byte = 5
+
+	MaxSnapshotBytes = 64 << 20
 )
 
 var (
@@ -189,6 +192,10 @@ func OnePhaseTimestamps(result []byte) (start, commit uint64, err error) {
 }
 
 func (c *Machine) Snapshot(index uint64) ([]byte, error) {
+	return c.snapshot(index, MaxSnapshotBytes)
+}
+
+func (c *Machine) snapshot(index uint64, limit int) ([]byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if index < c.applied {
@@ -198,13 +205,18 @@ func (c *Machine) Snapshot(index uint64) ([]byte, error) {
 		return nil, fmt.Errorf("catalog snapshot index %d differs from state index %d", index, c.applied)
 	}
 	raw := append(bytes.Clone(format), encodeState(index, c.timestampHighWater, c.command)...)
-	raw = appendField(raw, c.outcome)
-	rows, err := topologyRows(c.topology, nil)
-	if err != nil {
-		return nil, err
+	if len(raw)+4+len(c.outcome) > limit {
+		return nil, checkpoint.ErrSize
 	}
-	for _, row := range rows {
-		raw = appendField(appendField(raw, row.key), row.value)
+	raw = appendField(raw, c.outcome)
+	for row, err := range c.db.ScanRange(context.Background(), topologyPrefix, []byte{topologyPrefix[0] + 1}) {
+		if err != nil {
+			return nil, err
+		}
+		if len(raw)+8+len(row.Key)+len(row.Value) > limit {
+			return nil, checkpoint.ErrSize
+		}
+		raw = appendField(appendField(raw, row.Key), row.Value)
 	}
 	return raw, nil
 }

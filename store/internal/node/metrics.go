@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -322,6 +323,7 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
+	var indexKeys, cacheBytes uint64
 	for _, replica := range o.node.localReplicas() {
 		if replica.raft == nil {
 			continue
@@ -346,6 +348,8 @@ func (o *Operations) renderMetrics() []byte {
 			selected += disk.Storage.SelectedDataBytes
 			obsolete += disk.Storage.ObsoletePutBytes
 			segments += disk.Storage.SelectedSegments
+			indexKeys += disk.Storage.LiveKeys
+			cacheBytes += disk.Storage.ValueCache.UsedBytes
 		}
 	}
 	o.mu.Lock()
@@ -390,6 +394,11 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_tarp_selected_bytes", "gauge", selected)
 	writeScalar(&output, "hitch_store_tarp_obsolete_bytes", "gauge", obsolete)
 	writeScalar(&output, "hitch_store_tarp_selected_segments", "gauge", segments)
+	writeScalar(&output, "hitch_store_tarp_index_keys", "gauge", indexKeys)
+	writeScalar(&output, "hitch_store_tarp_value_cache_bytes", "gauge", cacheBytes)
+	heap := [...]metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(heap[:])
+	writeScalar(&output, "hitch_store_go_heap_objects_bytes", "gauge", heap[0].Value.Uint64())
 	if free, err := filesystemFree(o.node.cfg.DataDir); err == nil {
 		writeScalar(&output, "hitch_store_disk_available_bytes", "gauge", free)
 	}
