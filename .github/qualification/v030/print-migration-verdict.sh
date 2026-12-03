@@ -16,7 +16,7 @@ cut=$(jq -ce '
 ' "$evidence/cut-manifest.json")
 test "$(sed -nE 's/.*logical_sha256=([0-9a-f]{64})$/\1/p' "$log")" = "$(jq -er .sha256 <<<"$cut")"
 jq -er '.ranges[] | "verified range \(.range) records=\(.records) sha256=\(.sha256)"' <<<"$cut" |
-    diff -u - <(sed -n 's/^[[:space:]]*\(verified range [0-9].*\)$/\1/p' "$log" | LC_ALL=C sort -u)
+    diff -u - <(sed -nE 's/^.*(verified range [0-9]+ records=[0-9]+ sha256=[0-9a-f]{64})[[:space:]]*$/\1/p' "$log" | LC_ALL=C sort -u)
 cmp "$evidence/source-before.sha256" "$evidence/source-after.sha256"
 awk -F= '/^HITCH_CLUSTER_INCARNATION=/{print $2}' "$evidence/configured-incarnations.txt" |
     awk 'NR==1 {source=$0} NR==2 {destination=$0} END {exit (NR!=2 || source=="" || destination=="" || source==destination)}'
