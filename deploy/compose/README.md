@@ -67,6 +67,27 @@ Configure a generated Connect client with the fixture CA and `client/cert.pem` a
 
 To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
 
+### Matched fault qualification
+
+With the fixture ports free, run `bash deploy/compose/qualify-faults.sh both NEW_EVIDENCE_DIRECTORY`
+from a clean source revision. The runner needs `jq`; use `direct` or `gateway` to
+rerun one path without counting it as a matched result. Each path gets fresh
+Store volumes and credentials. It runs the same reservation/receipt and
+ordered traversal cases and a separate Flashlight compatibility case.
+
+The Direct SDK and the actual Gateway processes run on the test host. A test-only
+mTLS bridge maps advertised origins to the Compose Stores without changing
+shard placement or simulating Store responses. It can drop a reply before
+forwarding or after a durable phase. Store-to-Store Raft traffic stays on the
+Compose network. The backup case reuses the coordinator's connection to the
+bridge while the backends restart into backup mode. It is not a live change to
+the Store's startup-only backup setting.
+
+Keep the evidence directory: it contains the source revision, fixture
+incarnations, leader placement, request/decision traces, recovery times and
+process logs. The runner fails on a skipped or missing case. This is a local
+fault drill, not multi-host qualification or a published-artifact smoke.
+
 ## Online scale-out
 
 Once the three seed Stores are serving, add the fourth Store to the same project.

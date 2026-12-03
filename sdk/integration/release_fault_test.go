@@ -35,6 +35,8 @@ type releaseFixture struct {
 	admin   tls.Certificate
 	nonce   string
 	origins []string
+	open    func(*testing.T, uint32) kvKeyspace
+	resolve func(context.Context, *testing.T, receiptWrite, string) string
 }
 
 func releaseFixtureFor(t *testing.T) *releaseFixture {
@@ -55,6 +57,9 @@ func releaseFixtureFor(t *testing.T) *releaseFixture {
 
 func (f *releaseFixture) keyspace(origins ...string) kvKeyspace {
 	f.t.Helper()
+	if f.open != nil && len(origins) == 0 {
+		return f.open(f.t, 1)
+	}
 	if len(origins) == 0 {
 		origins = f.origins
 	}
@@ -88,6 +93,12 @@ func (f *releaseFixture) leaderStoreService(ctx context.Context, key []byte) str
 
 func (f *releaseFixture) shardRoute(ctx context.Context, key []byte) *cluster.ShardRoute {
 	f.t.Helper()
+	_, route := f.placement(ctx, key)
+	return route
+}
+
+func (f *releaseFixture) placement(ctx context.Context, key []byte) (uint64, *cluster.ShardRoute) {
+	f.t.Helper()
 	httpClient := f.operatorHTTP()
 	defer httpClient.CloseIdleConnections()
 	physicalKey := append(binary.BigEndian.AppendUint32(nil, 1), key...)
@@ -101,7 +112,7 @@ func (f *releaseFixture) shardRoute(ctx context.Context, key []byte) *cluster.Sh
 				continue
 			}
 			if route := reply.Msg.GetRoute(); route.GetTarget().GetShardId() != 0 && route.GetLeaderReplicaId() != 0 {
-				return route
+				return uint64(id), route
 			}
 		}
 		select {
@@ -110,7 +121,7 @@ func (f *releaseFixture) shardRoute(ctx context.Context, key []byte) *cluster.Sh
 		}
 	}
 	f.t.Fatalf("could not discover a leader replica for the shard: %v", ctx.Err())
-	return nil
+	return 0, nil
 }
 
 func (f *releaseFixture) operatorHTTP() *http.Client {
@@ -177,6 +188,8 @@ type receiptWrite struct {
 	key, receipt, value []byte
 }
 
+var errReceiptInvariant = errors.New("receipt invariant violated")
+
 func (f *releaseFixture) pair(scenario string, attempt int, crossShard bool) receiptWrite {
 	suffix := fmt.Sprintf("release/%s/%s/%03d", f.nonce, scenario, attempt)
 	receiptPosition := byte(0x10)
@@ -203,30 +216,39 @@ func (w receiptWrite) request() *kv.ApplyRequest {
 }
 
 func (w receiptWrite) verify(ctx context.Context, space kvKeyspace, expectedRevision []byte) (string, error) {
+	b, err := space.Get(ctx, &kv.GetRequest{Key: w.receipt})
+	if err != nil {
+		return "", err
+	}
 	a, err := space.Get(ctx, &kv.GetRequest{Key: w.key})
 	if err != nil {
 		return "", err
 	}
-	b, err := space.Get(ctx, &kv.GetRequest{Key: w.receipt})
-	if err != nil {
-		return "", err
+	if b.Record == nil && a.Record != nil {
+		// Different reads have different read points. Check the receipt after
+		// observing the business value before calling this a partial commit.
+		b, err = space.Get(ctx, &kv.GetRequest{Key: w.receipt})
+		if err != nil {
+			return "", err
+		}
 	}
 	if a.Record == nil && b.Record == nil && len(expectedRevision) == 0 {
 		return "receipt absent; outcome may still be pending", nil
 	}
 	if a.Record == nil || b.Record == nil {
-		return "", errors.New("business value and receipt are not both visible")
+		return "", fmt.Errorf("%w: business value and receipt are not both visible", errReceiptInvariant)
 	}
 	if !bytes.Equal(a.Record.Value, w.value) || !bytes.Equal(b.Record.Value, w.value) ||
 		len(a.Record.Revision) == 0 || !bytes.Equal(a.Record.Revision, b.Record.Revision) ||
 		(len(expectedRevision) != 0 && !bytes.Equal(b.Record.Revision, expectedRevision)) {
-		return "", errors.New("business and receipt values or committed revisions differ")
+		return "", fmt.Errorf("%w: business and receipt values or committed revisions differ", errReceiptInvariant)
 	}
 	return "receipt confirmed", nil
 }
 
 type releaseEvent struct {
 	Sequence   int    `json:"sequence"`
+	Operation  string `json:"operation"`
 	ElapsedMS  int64  `json:"elapsed_ms"`
 	Outcome    string `json:"outcome"`
 	Revision   string `json:"revision,omitempty"`
@@ -276,13 +298,14 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		faultDone <- faultResult{time.Now(), err}
 	}()
 	var history []releaseEvent
-	var injected, recovery time.Time
+	var injected, recoveredReads, recovery time.Time
 	defer func() {
 		type faultHistory struct {
 			Scenario   string         `json:"scenario"`
 			Affected   string         `json:"affected"`
 			InjectedMS *int64         `json:"injected_ms,omitempty"`
 			RecoveryMS *int64         `json:"recovery_ms,omitempty"`
+			ReadMS     *int64         `json:"reads_ms,omitempty"`
 			PreFault   string         `json:"pre_fault_revision"`
 			History    []releaseEvent `json:"history"`
 		}
@@ -296,6 +319,10 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 			duration := recovery.Sub(start).Milliseconds()
 			report.RecoveryMS = &duration
 		}
+		if !recoveredReads.IsZero() {
+			duration := recoveredReads.Sub(start).Milliseconds()
+			report.ReadMS = &duration
+		}
 		raw, err := json.Marshal(report)
 		if err != nil {
 			t.Error(err)
@@ -303,7 +330,7 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		}
 		t.Logf("release history %s", raw)
 	}()
-	sustained := 0
+	sustained, reads := 0, 0
 	for attempt := 1; sustained < 3 && ctx.Err() == nil; attempt++ {
 		select {
 		case result := <-faultDone:
@@ -316,7 +343,7 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		write := f.pair(scenario, attempt, true)
 		probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 		apply, err := space.Apply(probe, write.request())
-		event := releaseEvent{Sequence: attempt, Outcome: classifyOutcome(apply, err), write: write}
+		event := releaseEvent{Sequence: attempt, Operation: string(write.value), Outcome: classifyOutcome(apply, err), write: write}
 		if err != nil {
 			event.Error = err.Error()
 		}
@@ -334,12 +361,23 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		if event.Outcome == "acknowledged" && len(event.revision) == 0 {
 			t.Fatal("Apply acknowledged puts without a revision")
 		}
-		if apply.GetApplied() == nil {
+		if errors.Is(err, errReceiptInvariant) {
+			t.Fatal(err)
+		}
+		if recoveredReads.IsZero() || apply.GetApplied() == nil {
 			// A successful read also teaches the SDK which Gateway to use
 			// for its next independent write after loss of the first one.
 			read, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			_, _ = space.Get(read, &kv.GetRequest{Key: baseline.key})
+			result, err := space.Get(read, &kv.GetRequest{Key: baseline.key})
 			cancel()
+			if !injected.IsZero() && err == nil && bytes.Equal(result.GetRecord().GetRevision(), reply.GetApplied().Revision) {
+				reads++
+				if reads == 3 && recoveredReads.IsZero() {
+					recoveredReads = time.Now()
+				}
+			} else {
+				reads = 0
+			}
 		}
 		if !injected.IsZero() && event.Outcome == "acknowledged" && event.Reconciled == "receipt confirmed" {
 			sustained++
@@ -363,6 +401,9 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		if event.Reconciled == "receipt confirmed" && (event.Outcome == "condition_failed" || event.Outcome == "conflict") {
 			t.Errorf("sequence %d returned a definite %s but committed a receipt", event.Sequence, event.Outcome)
 		}
+		if f.resolve != nil {
+			event.Reconciled = f.resolve(ctx, t, event.write, event.Reconciled)
+		}
 	}
 }
 
@@ -376,6 +417,9 @@ func waitReceipt(t *testing.T, ctx context.Context, space kvKeyspace, write rece
 		verdict, err = write.verify(deadline, space, revision)
 		if err == nil {
 			return verdict
+		}
+		if errors.Is(err, errReceiptInvariant) {
+			t.Fatal(err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
