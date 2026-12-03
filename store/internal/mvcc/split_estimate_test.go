@@ -2,6 +2,7 @@ package mvcc
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -32,13 +33,19 @@ func TestSplitEstimateUsesSeedEncodingWithoutFencing(t *testing.T) {
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
 		Range:  &cluster.PhysicalKeyRange{Start: boundary, End: source.Range.End},
 	}
-	proof, err := parent.ProveSplit(t.Context(), &cluster.TopologyStep{
+	work, err := splitWork(&cluster.TopologyStep{
 		Id: topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT), Source: source,
 		Assignment: &cluster.TopologyStep_Child{Child: child},
 	})
 	requireNoError(t, err)
-	applyTopologyTest(t, parent, 3, proof.Command)
-	seed, err := parent.SplitSeed(t.Context(), child)
+	raw, err := deterministic.Marshal(work)
+	requireNoError(t, err)
+	plan, _, err := parent.pinSplitPlan(t.Context(), work, sha256.Sum256(raw))
+	requireNoError(t, err)
+	if plan == nil {
+		t.Fatal("expected a fresh split plan")
+	}
+	seed, err := plan.export(t.Context())
 	requireNoError(t, err)
 	if int(upperBound) != len(seed)+9 { // The estimate reserves a 10-byte rather than one-byte shard ID.
 		t.Fatalf("upper bound %d did not use the same encoded rows as the %d-byte seed", upperBound, len(seed))
