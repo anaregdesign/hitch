@@ -23,22 +23,24 @@ const (
 	fenceSplit
 	setTarget
 	recoveryComplete
+	provedFenceSplit
 )
 
 const MaxCommandBytes = 7 << 20
 
 var (
-	ErrInvalid     = errors.New("invalid request")
-	ErrTooLarge    = errors.New("request or response exceeds its limit")
-	ErrWrongShard  = errors.New("address is outside the shard range")
-	ErrStaleTarget = errors.New("shard target is stale")
-	ErrIncarnation = errors.New("cluster incarnation does not match")
-	ErrTxnConflict = errors.New("transaction conflict")
-	ErrReadView    = errors.New("read view changed")
-	ErrPending     = errors.New("pending intent affects the read")
+	ErrInvalid           = errors.New("invalid request")
+	ErrTooLarge          = errors.New("request or response exceeds its limit")
+	ErrWrongShard        = errors.New("address is outside the shard range")
+	ErrStaleTarget       = errors.New("shard target is stale")
+	ErrIncarnation       = errors.New("cluster incarnation does not match")
+	ErrTxnConflict       = errors.New("transaction conflict")
+	ErrReadView          = errors.New("read view changed")
+	ErrPending           = errors.New("pending intent affects the read")
+	ErrSplitSeedTooLarge = errors.New("encoded split seed exceeds its limit")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.

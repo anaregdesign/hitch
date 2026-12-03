@@ -16,6 +16,8 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/tarp"
 )
 
@@ -253,11 +255,28 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "transfer_leadership"
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER:
 		label = "remove_voter"
+	case catalog.RejectSplitSeedReport:
+		label = "reject_split_seed"
 	default:
 		return
 	}
 	o.mu.Lock()
 	o.topology[label]++
+	o.mu.Unlock()
+}
+
+func (o *Operations) recordSplitPreflight(err error) {
+	outcome := "retry"
+	switch {
+	case err == nil:
+		outcome = "admitted"
+	case errors.Is(err, mvcc.ErrSplitSeedTooLarge):
+		outcome = "oversized"
+	case errors.Is(err, mvcc.ErrStaleTarget):
+		outcome = "stale"
+	}
+	o.mu.Lock()
+	o.splitPreflight[outcome]++
 	o.mu.Unlock()
 }
 
@@ -350,6 +369,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
+	writeSortedCounters(&output, "hitch_store_split_preflight_total", "outcome", o.splitPreflight)
 	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
 	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
 	for _, outcome := range slices.Sorted(maps.Keys(o.sort)) {

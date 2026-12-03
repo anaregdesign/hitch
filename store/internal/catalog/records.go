@@ -202,8 +202,12 @@ func (t *topology) validate() error {
 	}
 	for _, op := range t.operations {
 		if !bytes.Equal(t.incarnation, op.status.Id.ClusterIncarnation) ||
-			(op.status.State != inProgress && op.status.State != succeeded) {
+			(op.status.State != inProgress && op.status.State != succeeded && op.status.State != failed) {
 			return fmt.Errorf("invalid persisted topology operation")
+		}
+		if op.status.State == failed && (op.step.GetId().GetKind() != fenceParent ||
+			op.status.Detail == "" || len(op.completed) != 0) {
+			return fmt.Errorf("invalid persisted split rejection")
 		}
 		if op.step != nil {
 			if err := t.validateStep(op); err != nil {

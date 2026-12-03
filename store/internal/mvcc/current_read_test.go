@@ -173,7 +173,7 @@ func TestCurrentReadRejectsOldTargetAndMovedRange(t *testing.T) {
 			Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, moved)},
 		}},
 	}
-	command, err := FenceSplitCommand(step)
+	command, err := machine.FenceSplitCommand(t.Context(), step)
 	requireNoError(t, err)
 	applyTopologyTest(t, machine, 2, command)
 	if pin, err := machine.PinCurrentRead(t.Context(), oldRequest); pin != nil || !errors.Is(err, ErrStaleTarget) {

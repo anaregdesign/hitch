@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"google.golang.org/protobuf/proto"
 )
 
 func topologyError(err error) error {
@@ -184,8 +185,8 @@ func (n *Node) startTopology() {
 			step, err := n.pollTopology(ctx, completed)
 			if err == nil {
 				completed = nil
-				if step != nil && n.executeTopology(ctx, step) {
-					completed = step.Id
+				if step != nil {
+					completed = n.executeTopology(ctx, step)
 				}
 			} else if connect.CodeOf(err) == connect.CodeFailedPrecondition ||
 				connect.CodeOf(err) == connect.CodeNotFound {
@@ -224,42 +225,67 @@ func (n *Node) pollTopology(ctx context.Context, completed *cluster.TopologyStep
 	return nil, proposalError(failure)
 }
 
-func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) bool {
+func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) *cluster.TopologyStepId {
 	if step.GetId() == nil || step.GetSource().GetTarget() == nil {
-		return false
+		return nil
 	}
 	if err := n.ObserveRoute(step.Source); err != nil {
-		return false
+		return nil
 	}
 	parent := n.localReplica(step.Source.Target.ShardId)
 	switch step.Id.Kind {
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT:
 		if parent == nil || !parent.raft.IsLeader() {
-			return false
+			return nil
 		}
-		command, err := mvcc.FenceSplitCommand(step)
-		return err == nil && proposeTopology(ctx, parent, command)
+		// Sizing can outlast the poll deadline, but must stop on Store shutdown.
+		command, err := parent.shardState.FenceSplitCommand(n.ctx, step)
+		if err == nil {
+			proposal, cancel := context.WithTimeout(n.ctx, 4*time.Second)
+			outcome, proposalErr := parent.raft.Propose(proposal, command)
+			cancel()
+			err = proposalErr
+			if err == nil {
+				err = mvcc.CheckOutcome(outcome)
+			}
+		}
+		if n.operations != nil {
+			n.operations.recordSplitPreflight(err)
+		}
+		if errors.Is(err, mvcc.ErrSplitSeedTooLarge) {
+			report := proto.CloneOf(step.Id)
+			report.Kind = catalog.RejectSplitSeedReport
+			return report
+		}
+		if err == nil {
+			return step.Id
+		}
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD:
 		childRoute := step.GetChild()
 		if parent == nil || childRoute == nil {
-			return false
+			return nil
 		}
 		child := n.localReplica(childRoute.Target.ShardId)
 		if child == nil {
 			// Export runs locally and can outlast a catalog poll's deadline.
 			seed, err := parent.shardState.SplitSeed(n.ctx, childRoute)
 			if err != nil || n.ctx.Err() != nil {
-				return false
+				return nil
 			}
 			child, err = n.assignShardReplica(childRoute, seed, false)
 			if err != nil {
-				return false
+				return nil
 			}
 		}
-		return child.raft.QuorumReadBarrier(ctx) == nil
+		if child.raft.QuorumReadBarrier(ctx) == nil {
+			return step.Id
+		}
 	default:
-		return n.moveReplica(ctx, step, parent)
+		if n.moveReplica(ctx, step, parent) {
+			return step.Id
+		}
 	}
+	return nil
 }
 
 func proposeTopology(ctx context.Context, replica *raftReplica, command []byte) bool {

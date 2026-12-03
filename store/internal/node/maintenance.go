@@ -60,6 +60,7 @@ type Operations struct {
 	sort               map[string]*durationMetric
 	deferrals          map[string]uint64
 	topology           map[string]uint64
+	splitPreflight     map[string]uint64
 	unlinked           uint64
 	retained           uint64
 	raftElections      uint64
@@ -83,6 +84,7 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 		readFence:          make(map[rpcMetricKey]*durationMetric), readSnapshot: make(map[rpcMetricKey]*durationMetric),
 		sort: make(map[string]*durationMetric), deferrals: make(map[string]uint64),
 		topology: make(map[string]uint64), raftObserved: make(map[*raftReplica]raftObservation),
+		splitPreflight: make(map[string]uint64),
 	}
 	if options.Interval > 0 {
 		n.worker.Go(ops.runMaintenance)

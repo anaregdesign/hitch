@@ -514,8 +514,8 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, join
 		return nil, errors.New("replica is not assigned as a joining learner or seeded child")
 	}
 	if !joining {
-		if len(seeded) > maxSnapshot {
-			return nil, errors.New("split seed exceeds the snapshot limit")
+		if len(seeded) > mvcc.MaxSplitSeedBytes {
+			return nil, mvcc.ErrSplitSeedTooLarge
 		}
 		seedRoute, err := mvcc.SnapshotRoute(seeded)
 		if err != nil || !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {

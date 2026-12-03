@@ -23,6 +23,12 @@ const (
 	removeVoter    = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER
 	inProgress     = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS
 	succeeded      = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
+	failed         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
+
+	// This open-enum report value can be carried by the tagged pb/v0.2.0
+	// bindings as well as by bindings that name REJECT_SPLIT_SEED.
+	RejectSplitSeedReport = cluster.TopologyStepKind(7)
+	splitSeedFailure      = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
 )
 
 var (
@@ -324,6 +330,22 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	op := t.operations[key]
 	if op == nil || op.step == nil {
 		return ErrNotFound
+	}
+	if report.Kind == RejectSplitSeedReport {
+		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) {
+			return ErrUnauthorized
+		}
+		if op.status.State == failed {
+			return nil
+		}
+		if op.status.State != inProgress || op.step.Id.Kind != fenceParent {
+			return ErrStale
+		}
+		next := *op
+		next.status = proto.CloneOf(op.status)
+		next.status.State, next.status.Detail = failed, splitSeedFailure
+		t.operations[key] = &next
+		return nil
 	}
 	if report.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_UNSPECIFIED || report.Kind > op.step.Id.Kind {
 		return ErrInvalid

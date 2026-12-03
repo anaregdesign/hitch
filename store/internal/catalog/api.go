@@ -157,7 +157,7 @@ func (c *Machine) SeedRetained(id *cluster.TopologyChangeId) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return op.step != nil && (op.step.Id.Kind == fenceParent || op.outstanding()), nil
+	return op.step != nil && ((op.status.State == inProgress && op.step.Id.Kind == fenceParent) || op.outstanding()), nil
 }
 
 func (c *Machine) operation(id *cluster.TopologyChangeId) (*operation, error) {

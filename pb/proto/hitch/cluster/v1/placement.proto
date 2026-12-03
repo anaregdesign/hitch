@@ -122,6 +122,8 @@ enum TopologyStepKind {
   TOPOLOGY_STEP_KIND_PROMOTE_LEARNER = 4;
   TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP = 5;
   TOPOLOGY_STEP_KIND_REMOVE_VOTER = 6;
+  // Report only after the parent has durably rejected an oversized split seed.
+  TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED = 7;
 }
 
 message TopologyStepId {

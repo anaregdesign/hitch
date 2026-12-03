@@ -188,6 +188,40 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	}
 }
 
+func TestOversizedSplitReportIsTerminalAcrossCatalogSnapshot(t *testing.T) {
+	f := openTestCatalog(t)
+	parent := f.machine.Route(2)
+	boundary := []byte{0, 0, 0, 1, 'm'}
+	request := requestSplit(1, parent.Target, boundary)
+	if _, err := f.submit(request); err != nil {
+		t.Fatal(err)
+	}
+	step, err := f.machine.Assigned(1)
+	if err != nil || step == nil {
+		t.Fatalf("split assignment: %v, %v", step, err)
+	}
+	report := &cluster.TopologyStepId{Change: request.Id, Kind: RejectSplitSeedReport}
+	if next, err := f.report(1, report); err != nil || next != nil {
+		t.Fatalf("failed split still had work: %v, %v", next, err)
+	}
+	restored := openTestCatalog(t)
+	f.snapshotTo(restored)
+	for _, late := range []*cluster.TopologyStepId{step.Id, report} {
+		if next, err := restored.report(2, late); err != nil || next != nil {
+			t.Fatalf("delayed report resurrected failed split: %v, %v", next, err)
+		}
+	}
+	if op, err := restored.submit(request); err != nil || op.GetState() != failed || op.GetDetail() != splitSeedFailure {
+		t.Fatalf("replayed split did not retain diagnostic: %v, %v", op, err)
+	}
+	if routes := restored.machine.Routes(); len(routes) != 1 || !proto.Equal(routes[0], parent) {
+		t.Fatalf("failed split changed the catalog layout: %v", routes)
+	}
+	if next, err := restored.submit(requestSplit(2, parent.Target, boundary)); err != nil || next.GetState() != inProgress {
+		t.Fatalf("failed split still monopolizes the parent: %v, %v", next, err)
+	}
+}
+
 func TestMovePersistsLearnerReplacementAndLeadershipStages(t *testing.T) {
 	f := openTestCatalog(t)
 	register := &cluster.SubmitTopologyChangeRequest{

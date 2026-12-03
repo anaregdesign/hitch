@@ -23,6 +23,22 @@ upper child. The transferred range can return a retryable rejection during
 cutover. A Store that missed the split can bootstrap from the retained parent
 state after the child has started serving.
 
+The parent first sizes the canonical, encoded child seed against the 1 GiB limit.
+The count includes history and transaction metadata, not just live user values.
+If an intervening apply invalidates the proof, the Store retries without changing
+ownership. Try during a quieter window if this persists. An oversized split
+ends as `FAILED` without fencing either half. Retain the failed ID for diagnosis;
+look up the current route and submit a new ID with a higher boundary to transfer
+a smaller upper interval. Allow memory and disk headroom on every child voter.
+`hitch_store_split_preflight_total` reports admitted, oversized, stale and retry
+outcomes; use the Catalog operation detail for the durable failure reason.
+
+Do not run topology changes with mixed Store builds. Historical fence entries
+remain replayable, but this safeguard cannot undo a split already fenced by an
+older build. Preserve the parent and child data, check whether the original
+child can attain quorum, and escalate recovery if it cannot. Do not clear the
+fence, publish a child manually, or reuse the ID with a different boundary.
+
 ### Add a Store and relocate a voter
 
 1. Provision a fresh data directory, unique Store ID and mTLS materials. Configure

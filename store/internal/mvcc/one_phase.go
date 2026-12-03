@@ -13,7 +13,7 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// durableFailure preserves a staged terminal rollback while returning a
+// durableFailure preserves a staged terminal record while returning a
 // no-effect application error to the caller.
 type durableFailure struct{ cause error }
 

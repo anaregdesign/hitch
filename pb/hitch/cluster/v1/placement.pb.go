@@ -83,6 +83,8 @@ const (
 	TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER     TopologyStepKind = 4
 	TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP TopologyStepKind = 5
 	TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER        TopologyStepKind = 6
+	// Report only after the parent has durably rejected an oversized split seed.
+	TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED TopologyStepKind = 7
 )
 
 // Enum value maps for TopologyStepKind.
@@ -95,6 +97,7 @@ var (
 		4: "TOPOLOGY_STEP_KIND_PROMOTE_LEARNER",
 		5: "TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP",
 		6: "TOPOLOGY_STEP_KIND_REMOVE_VOTER",
+		7: "TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED",
 	}
 	TopologyStepKind_value = map[string]int32{
 		"TOPOLOGY_STEP_KIND_UNSPECIFIED":         0,
@@ -104,6 +107,7 @@ var (
 		"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER":     4,
 		"TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP": 5,
 		"TOPOLOGY_STEP_KIND_REMOVE_VOTER":        6,
+		"TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED":   7,
 	}
 )
 
@@ -1266,7 +1270,7 @@ const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"!TOPOLOGY_CHANGE_STATE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!TOPOLOGY_CHANGE_STATE_IN_PROGRESS\x10\x01\x12#\n" +
 	"\x1fTOPOLOGY_CHANGE_STATE_SUCCEEDED\x10\x02\x12 \n" +
-	"\x1cTOPOLOGY_CHANGE_STATE_FAILED\x10\x03*\xa0\x02\n" +
+	"\x1cTOPOLOGY_CHANGE_STATE_FAILED\x10\x03*\xca\x02\n" +
 	"\x10TopologyStepKind\x12\"\n" +
 	"\x1eTOPOLOGY_STEP_KIND_UNSPECIFIED\x10\x00\x12#\n" +
 	"\x1fTOPOLOGY_STEP_KIND_FENCE_PARENT\x10\x01\x12&\n" +
@@ -1274,7 +1278,8 @@ const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"\x1eTOPOLOGY_STEP_KIND_ADD_LEARNER\x10\x03\x12&\n" +
 	"\"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER\x10\x04\x12*\n" +
 	"&TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP\x10\x05\x12#\n" +
-	"\x1fTOPOLOGY_STEP_KIND_REMOVE_VOTER\x10\x062\xcb\x03\n" +
+	"\x1fTOPOLOGY_STEP_KIND_REMOVE_VOTER\x10\x06\x12(\n" +
+	"$TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED\x10\a2\xcb\x03\n" +
 	"\x10PlacementService\x12Z\n" +
 	"\vLookupShard\x12$.hitch.cluster.v1.LookupShardRequest\x1a%.hitch.cluster.v1.LookupShardResponse\x12l\n" +
 	"\x11AllocateTimestamp\x12*.hitch.cluster.v1.AllocateTimestampRequest\x1a+.hitch.cluster.v1.AllocateTimestampResponse\x12\x87\x01\n" +

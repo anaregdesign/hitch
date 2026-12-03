@@ -44,7 +44,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
 		Source: source, Assignment: &cluster.TopologyStep_Child{Child: child},
 	}
-	fenceCommand, err := FenceSplitCommand(fence)
+	fenceCommand, err := parent.FenceSplitCommand(t.Context(), fence)
 	requireNoError(t, err)
 	applyTopologyTest(t, parent, 4, fenceCommand)
 	work, _, err := parent.RecoveryWork(t.Context(), nil, 1)
@@ -128,7 +128,7 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
 		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, upper)},
 	}
-	fence, err := FenceSplitCommand(&cluster.TopologyStep{
+	fence, err := parent.FenceSplitCommand(t.Context(), &cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
 		Source: source, Assignment: &cluster.TopologyStep_Child{Child: child},
 	})
@@ -298,6 +298,121 @@ func TestMembershipTargetUpdateIsDurableAndIdempotent(t *testing.T) {
 	if err := CheckOutcome(result); !errors.Is(err, ErrStaleTarget) {
 		t.Fatalf("old membership still served a read: %v", err)
 	}
+}
+
+func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T) {
+	lower, upper := []byte("a"), []byte("m")
+	fixture := func(t *testing.T, dir string) (*Machine, *cluster.TopologyStep) {
+		t.Helper()
+		parent := openTestMachine(t, dir)
+		applyTestPut(t, parent, 1, 1, lower, []byte("lower"), 1)
+		applyTestPut(t, parent, 2, 1, upper, bytes.Repeat([]byte{0xff}, 256), 3)
+		applyTestPut(t, parent, 3, 1, upper, []byte("new upper"), 5)
+		applyTestPut(t, parent, 4, 2, upper, []byte("different Keyspace"), 7)
+		applyPendingSplitIntent(t, parent, 5, 9)
+		return parent, testSplitStep(parent, upper)
+	}
+	original, step := fixture(t, t.TempDir())
+	proof, err := original.FenceSplitCommand(t.Context(), step)
+	requireNoError(t, err)
+	applyTopologyTest(t, original, 6, proof)
+	expected, err := original.SplitSeed(t.Context(), step.GetChild())
+	requireNoError(t, err)
+	for _, tc := range []struct {
+		name  string
+		extra int
+	}{{"below", 1}, {"exact", 0}, {"above", -1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			parent, work := fixture(t, dir)
+			admission, err := parent.proveSplit(t.Context(), work, len(expected)+tc.extra)
+			requireNoError(t, err)
+			outcome, err := parent.Apply(6, admission)
+			requireNoError(t, err)
+			if tc.extra >= 0 {
+				requireNoError(t, CheckOutcome(outcome))
+				image, err := parent.SplitSeed(t.Context(), work.GetChild())
+				requireNoError(t, err)
+				if !bytes.Equal(image, expected) {
+					t.Fatal("admitted seed differs from the original encoded image")
+				}
+				return
+			}
+			if !errors.Is(CheckOutcome(outcome), ErrSplitSeedTooLarge) {
+				t.Fatalf("oversized seed returned %v", CheckOutcome(outcome))
+			}
+			requireNoError(t, parent.Close())
+			parent = openTestMachine(t, dir)
+			image, err := parent.Snapshot(6)
+			requireNoError(t, err)
+			follower := openTestMachine(t, t.TempDir())
+			requireNoError(t, follower.Restore(6, image))
+			outcome, err = follower.Apply(7, proof) // Delayed admission for the same ID.
+			requireNoError(t, err)
+			if !errors.Is(CheckOutcome(outcome), ErrSplitSeedTooLarge) || !proto.Equal(follower.Route(), work.Source) {
+				t.Fatalf("failure was not retained across reopen and snapshot: %v, %v", CheckOutcome(outcome), follower.Route())
+			}
+			if _, err := follower.SplitSeed(t.Context(), work.GetChild()); !errors.Is(err, ErrStaleTarget) {
+				t.Fatalf("rejected split made a child seed available: %v", err)
+			}
+			for i, key := range [][]byte{lower, upper} {
+				index := uint64(8 + 2*i)
+				start := uint64(20 + 3*i)
+				applyTestPut(t, follower, index, 1, key, key, start)
+				get := getRequest(follower, 1, key)
+				pin := pinTestRead(t, follower, index+1, start+2, get)
+				reply, err := pin.Get(t.Context(), get)
+				requireNoError(t, err)
+				if !bytes.Equal(reply.GetResponse().GetRecord().GetValue(), key) {
+					t.Fatalf("parent did not serve acknowledged write at %q", key)
+				}
+			}
+		})
+	}
+}
+
+func TestSplitProofInvalidatedByIntentWithoutVisibleMutation(t *testing.T) {
+	parent := openTestMachine(t, t.TempDir())
+	step := testSplitStep(parent, []byte("m"))
+	admit, err := parent.FenceSplitCommand(t.Context(), step)
+	requireNoError(t, err)
+	oversized, err := parent.proveSplit(t.Context(), step, 1)
+	requireNoError(t, err)
+	applyPendingSplitIntent(t, parent, 1, 9)
+	for i, command := range [][]byte{admit, oversized} {
+		outcome, err := parent.Apply(uint64(i+2), command)
+		requireNoError(t, err)
+		if !errors.Is(CheckOutcome(outcome), ErrStaleTarget) || !proto.Equal(parent.Route(), step.Source) {
+			t.Fatalf("stale proof changed ownership or was not rejected: %v", CheckOutcome(outcome))
+		}
+	}
+	current, err := parent.FenceSplitCommand(t.Context(), step)
+	requireNoError(t, err)
+	applyTopologyTest(t, parent, 4, current)
+}
+
+func testSplitStep(parent *Machine, boundary []byte) *cluster.TopologyStep {
+	source := parent.Route()
+	child := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, boundary), End: source.Range.End},
+	}
+	return &cluster.TopologyStep{
+		Id: topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT), Source: source,
+		Assignment: &cluster.TopologyStep_Child{Child: child},
+	}
+}
+
+func applyPendingSplitIntent(t *testing.T, parent *Machine, index, timestamp uint64) {
+	t.Helper()
+	pending := []byte("z")
+	command, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target: parent.Target(), Transaction: transaction(parent, 1, pending, timestamp),
+		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{pending}},
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(pending, bytes.Repeat([]byte{1}, 512))}},
+	})
+	requireNoError(t, err)
+	applyTopologyTest(t, parent, index, command)
 }
 
 func topologyID(machine *Machine, kind cluster.TopologyStepKind) *cluster.TopologyStepId {

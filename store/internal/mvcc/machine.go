@@ -260,7 +260,7 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	// Consensus entries with no user command still advance the applied index.
 	if len(raw) != 0 {
 		switch raw[1] {
-		case fenceSplit, setTarget:
+		case fenceSplit, setTarget, provedFenceSplit:
 			topology, failure = m.applyTopology(&batch, &next, raw[1], raw[2:])
 		default:
 			message, timestamp, failure = m.evaluate(&batch, &next, raw[1], raw[2:])
