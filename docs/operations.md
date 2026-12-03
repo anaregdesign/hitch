@@ -88,6 +88,77 @@ each data directory to its original incarnation and refuses mismatched data.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
 
+### Traffic-based split recommendations
+
+`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` (default) does not collect range work.
+Set it to `recommend` on the catalog voters and the current range's assigned
+Stores to collect samples and run read-only assessments. Run matching builds
+of the SDK and Gateway. Their coordinator attaches `Hitch-Workload-Attempt`
+only to internal KV and prewrite calls. Routing rejections before serving do
+not count as data work; later ambiguous attempts and 1PC retries are separate
+from first attempts. Unmarked clients are unattributed, not first attempts.
+This is not deduplication of a new public call made by an application or
+authentication of a coordinator's assertion. Peer traffic, replay and lock
+recovery are not samples.
+
+The serving leader uses the three most recent complete 30-second windows.
+Samples are in memory, are scoped to one leadership and target generation, and
+are discarded as candidates after a leadership change, split or move. Each
+Store tracks at most 16 active sampled shards, four windows per shard (including
+the incomplete one) and 256 uniformly sampled first attempts per window.
+Assessment requires at least 32 samples per window and work above the measured
+clearing floor in each third of every window. Physical endpoints over 512 bytes count as unattributed work, not
+truncated boundaries. Retry and unattributed work has its own totals and cannot
+contribute to split demand. The limits bound telemetry, not supported KV input.
+
+Look up the current `ShardTarget` and contact the serving leader with operator
+mTLS: `POST /operator/topology/split-recommendation`. The bounded JSON body has
+`target` (`cluster_incarnation` as base64, `shard_id`, `range_epoch`,
+`membership_version` as numbers), `policy` and `evidence`:
+
+| Object | Fields |
+| --- | --- |
+| `policy` | `shard_ceiling` (positive per-second work limits), `trigger` and `clear` (`trigger > clear > 0`, in fractions of the limiting ceiling), `min_side_fraction` and `min_relief_fraction` (`0 < fraction <= 0.5`), `max_unattributed_fraction` (`0 <= fraction < 1`), `max_added_2pc_per_second`, `max_added_participants_per_second`, `max_replica_lag_entries`, `max_seed_bytes`. Zero cost limits permit no observed conversions or added participants. |
+| `evidence` | `measured_at` (RFC 3339, less than 60 seconds old), `catalog_spare_2pc_per_second` (zero if saturated), and `stores` with exactly one entry per assigned Store: `store_id`, `shared_headroom` (boolean), `extra_leader_room` (nonnegative per-second rate). |
+| Work rate | `read_keys_per_second`, `write_keys_per_second`, `bytes_per_second`, `scan_keys_examined_per_second`. |
+
+Supply thresholds from matched measurements on the intended placement:
+estimate the single-shard work limits at the desired tail latency; use the
+worst repeat for shared Catalog or Store capacity and the extra leader load
+that each voter can host. Include current Catalog timestamp/commit pressure,
+Store disk/CPU pressure, replication lag, seed sizing and staging overlap in
+that evidence. The [20 and 60 offers/s captures](capacity-regression.md) show
+why a single rate is not a default: similar rates produced very different
+Catalog tails and 2PC headroom across placements. No calibrated production
+thresholds ship with the feature.
+
+The assessment charges work crossing the boundary to both sides, rejects a
+sampled `BatchGet` that would cease to fit, and estimates new 2PCs and additional
+participants. Scan work includes invisible index entries and page lookahead,
+not just returned records; pages whose requested range crosses the candidate
+are not credited as separable. Bytes are work proxies, not disk I/O. The
+highest-ranked feasible-by-work candidate is sized once; if the seed or space
+budget fails, the assessment defers rather than sizing successive alternatives.
+It requires a current Catalog route without conflicting topology work,
+healthy replication, and a live space and staging check on **every** assigned
+Store. An active backup or isolated restore blocks assessment. The space
+check requires twice the encoded child estimate plus the
+[checkpoint reserve](#checkpoint-budgets-and-format). It is not a reservation.
+
+The JSON result has a bounded `reason`. A `recommended` result includes the
+base64 physical boundary, the sample cutoff, rates for each window, approximate
+encoded sizes (not physical disk usage or reclaimed space), and one possible
+child-leader Store. Actual child leadership is not promised. Metrics
+`hitch_store_traffic_split_observations_total`,
+`hitch_store_traffic_split_capacity_drops_total`, and
+`hitch_store_traffic_split_assessments_total` have only fixed labels, never
+physical keys or Keyspace IDs. Treat `missing_samples`, `unattributed_work`,
+`missing_evidence`, or failed probes as not assessable. Recommendation mode
+does not reserve, submit, or fence anything and does not change Scan or write
+acknowledgments. Automatic execution remains unavailable; the
+[scale and safety gates](specification.md#traffic-aware-shard-splitting) still
+apply.
+
 ## Gateway readiness
 
 Set `HITCH_GATEWAY_READINESS_ADDR` for a dedicated `GET /readyz` probe.

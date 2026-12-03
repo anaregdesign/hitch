@@ -422,6 +422,34 @@ func (pin *ReadPin) BatchGet(ctx context.Context, request *cluster.BatchGetReque
 }
 
 func (pin *ReadPin) Scan(ctx context.Context, request *cluster.ScanRequest) (*cluster.ScanResponse, error) {
+	return pin.ScanWithWork(ctx, request, nil)
+}
+
+// MaxWorkPositionBytes bounds retained observations, not the supported key size.
+const MaxWorkPositionBytes = 512
+
+// ScanWork accounts for visited index entries, including invisible records and
+// the lookahead that does not fit the page. It does not measure storage I/O.
+type ScanWork struct {
+	First, Last     []byte
+	Examined, Bytes uint64
+	Unbounded       bool
+}
+
+func (work *ScanWork) visit(physical []byte) {
+	work.Examined++
+	work.Bytes += uint64(len(physical))
+	if work.Unbounded || len(physical) > MaxWorkPositionBytes {
+		work.Unbounded = true
+		return
+	}
+	if work.First == nil {
+		work.First = bytes.Clone(physical)
+	}
+	work.Last = append(work.Last[:0], physical...)
+}
+
+func (pin *ReadPin) ScanWithWork(ctx context.Context, request *cluster.ScanRequest, work *ScanWork) (*cluster.ScanResponse, error) {
 	snapshot, err := pin.readSnapshot(request)
 	if err != nil {
 		return nil, err
@@ -444,6 +472,9 @@ func (pin *ReadPin) Scan(ctx context.Context, request *cluster.ScanRequest) (*cl
 		if len(key) < 6 {
 			return nil, errCorrupt
 		}
+		if work != nil {
+			work.visit(key[1:])
+		}
 		record, err := pin.readRecord(ctx, snapshot, request.Target, request.KeyspaceId, key[5:])
 		if err != nil {
 			return nil, err
@@ -451,7 +482,11 @@ func (pin *ReadPin) Scan(ctx context.Context, request *cluster.ScanRequest) (*cl
 		if record == nil {
 			continue
 		}
-		used += protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(record))
+		size := proto.Size(record)
+		if work != nil {
+			work.Bytes += uint64(size)
+		}
+		used += protowire.SizeTag(1) + protowire.SizeBytes(size)
 		if len(response.Records) >= int(limit) || used > MaxPublicBytes {
 			response.HasMore = true
 			break

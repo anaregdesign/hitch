@@ -474,6 +474,9 @@ func (o *Operations) renderMetrics() []byte {
 		activeSort = 1
 	}
 	writeScalar(&output, "hitch_store_maintenance_active", "gauge", activeSort)
+	if sampler := o.node.splitSampler; sampler != nil {
+		sampler.writeMetrics(&output)
+	}
 	return output.Bytes()
 }
 

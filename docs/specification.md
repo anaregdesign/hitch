@@ -76,14 +76,15 @@ The operator can submit and inspect a split or replica move through the catalog.
 - To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Initialize the child from that seed. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
 - To move a replica, register the destination Store, catch up a learner, promote it through Raft and transfer leadership when moving the leader. Retire the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
 
-### Traffic-aware shard splitting (future)
+### Traffic-aware shard splitting
 
-Hitch v0.3.0 supports operator-initiated splits, not automatic ones. A
-controller can choose when and where to split without replacing the existing
-catalog protocol: fence the parent, bootstrap the child on the parent's Store
-set, and publish both ranges together only after the child has a serving
-quorum. A split adds a Raft group; it does not guarantee leaders on different
-hosts or reduce total cluster load.
+Hitch v0.3.0 supports operator-initiated splits. Opt-in
+[traffic-based recommendations](operations.md#traffic-based-split-recommendations)
+on the source branch report a possible boundary without submitting a split.
+Only the existing catalog protocol can change range ownership: fence the
+parent, bootstrap the child on the parent's Store set, and publish both ranges
+together only after the child has a serving quorum. A split adds a Raft group;
+it does not guarantee leaders on different hosts or reduce total cluster load.
 
 Collect bounded samples at the serving shard leader so Direct SDK and Gateway
 traffic are measured at the same point. Track read and write rates, bytes, and
@@ -102,9 +103,11 @@ shard, and an `Apply` can shift from 1PC to 2PC. Do not split to address a
 single hot key, scans spanning the whole range, or a shared catalog or disk
 bottleneck. Require an expected benefit with the existing Store placement.
 
-Keep the controller off the request path and disabled by default.
-Recommendation mode reports candidates without submitting changes; execution
-requires explicit opt-in. Require sustained load over multiple windows,
+Keep the policy off the KV request path and disabled by default. Recommendations
+require sustained load over multiple windows and current capacity and topology
+evidence. Only authorized operators receive a proposed physical boundary, not
+the recorded sample keys. Execution is future work and requires explicit
+opt-in, sustained load over multiple windows,
 hysteresis between triggering and clearing conditions, and cooldowns for
 both the parent and child. Limit concurrent splits per cluster and per Store,
 and cap the total shard count, accounting for work already accepted. Expose
@@ -122,6 +125,12 @@ still allowed. Do not submit a replacement while the first may still take
 effect. After a catalog rejection for a stale target or conflict, re-evaluate
 from current state.
 
+Charge new automatic operation IDs and their retained catalog rows to a
+durable cluster-wide budget, including operations that fail preflight before
+fencing. Back off after a preflight failure. Preserve the exact recorded
+terminal result for the original ID; do not expire idempotency records to
+recover admission capacity.
+
 Before submitting and again before fencing, require fresh samples for the
 current leader and target, current policy, healthy quorums, acceptable apply
 lag, and no conflicting backup, restore, or membership change. Verify the
@@ -133,8 +142,8 @@ the fence or publishing partial state. Preserve revisions, boundary ownership,
 the split under the existing [RPC contract](rpc-contract.md#placement-and-topology).
 
 Do not support execution mode until [bounded checkpoints and split seeds](https://github.com/anaregdesign/hitch/issues/54)
-are qualified, split admission and recovery make progress under sustained
-writes within resource budgets, and [matched workload comparisons and fault tests](https://github.com/anaregdesign/hitch/issues/57)
+are qualified, [split admission and recovery](https://github.com/anaregdesign/hitch/issues/61)
+make progress under sustained writes within resource budgets, and [matched workload comparisons and fault tests](https://github.com/anaregdesign/hitch/issues/57)
 on independent Linux hosts show a benefit and preserve client guarantees.
 Use those measurements to set thresholds and budgets. Automatic replica
 moves and merges, unmeasured SLOs, and Flashlight-specific tuning are out of

@@ -94,6 +94,9 @@ type Node struct {
 	tarpMetrics     telemetry.Tarp
 	backupReady     bool
 	inspection      atomic.Bool
+	splitSampler    *splitSampler
+	splitAssessing  atomic.Bool
+	splitProbeBusy  atomic.Bool
 
 	mu         sync.RWMutex
 	replicas   map[uint64]*raftReplica
@@ -145,6 +148,9 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
 		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
+	}
+	if cfg.RecommendSplits {
+		node.splitSampler = newSplitSampler(time.Now, splitWindowDuration)
 	}
 	defer func() {
 		if err != nil {
@@ -845,6 +851,8 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST "+splitCapacityPath, n.serveSplitCapacity)
 	mux.HandleFunc("GET "+backup.InspectionLayoutPath, n.inspectRestoreLayout)
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
+	mux.HandleFunc("POST "+splitRecommendationPath, n.inspectSplitRecommendation)
+	mux.HandleFunc("POST "+splitProbePath, n.inspectSplitProbe)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)

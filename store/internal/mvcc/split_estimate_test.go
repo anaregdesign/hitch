@@ -1,0 +1,46 @@
+package mvcc
+
+import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestSplitEstimateUsesSeedEncodingWithoutFencing(t *testing.T) {
+	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
+	t.Cleanup(func() { requireNoError(t, parent.Close()) })
+	boundary := PhysicalPosition(1, []byte{'m', 0})
+	applyTestPut(t, parent, 1, 1, []byte{'a'}, bytes.Repeat([]byte{1}, 128), 1)
+	applyTestPut(t, parent, 2, 1, boundary[4:], bytes.Repeat([]byte{2}, 4096), 3)
+	source := parent.Route()
+	parentBytes, upperBound, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, boundary, MaxSplitSeedBytes)
+	requireNoError(t, err)
+	if parentBytes == 0 || parentBytes >= upperBound || parent.Applied() != 2 || !proto.Equal(source, parent.Route()) {
+		t.Fatalf("read-only sizing returned parent=%d child=%d or fenced serving state", parentBytes, upperBound)
+	}
+	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, boundary, 4096); !errors.Is(err, ErrSplitSeedTooLarge) {
+		t.Fatalf("encoded growth over the seed cap returned %v", err)
+	}
+	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, PhysicalPosition(1, nil), MaxSplitSeedBytes); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("accepted the first physical domain position: %v", err)
+	}
+	child := &cluster.ShardRoute{
+		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
+		Range:  &cluster.PhysicalKeyRange{Start: boundary, End: source.Range.End},
+	}
+	proof, err := parent.ProveSplit(t.Context(), &cluster.TopologyStep{
+		Id: topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT), Source: source,
+		Assignment: &cluster.TopologyStep_Child{Child: child},
+	})
+	requireNoError(t, err)
+	applyTopologyTest(t, parent, 3, proof.Command)
+	seed, err := parent.SplitSeed(t.Context(), child)
+	requireNoError(t, err)
+	if int(upperBound) != len(seed)+9 { // The estimate reserves a 10-byte rather than one-byte shard ID.
+		t.Fatalf("upper bound %d did not use the same encoded rows as the %d-byte seed", upperBound, len(seed))
+	}
+}

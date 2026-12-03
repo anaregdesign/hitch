@@ -27,6 +27,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 	}
 	primaryPhysicalKey := physicalPosition(input.KeyspaceId, keys[0])
 	lookup := h.routes.Lookup
+	var retry bool
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := lookup(ctx, primaryPhysicalKey)
 		lookup = h.routes.Refresh
@@ -41,7 +42,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			if h.applyTwoPhase == nil {
 				return nil, status(CodeUnavailable, "distributed transaction coordination is unavailable")
 			}
-			result, err := h.applyTwoPhase(ctx, input)
+			result, err := h.applyTwoPhase(ctx, input, retry)
 			if err != nil {
 				return nil, err
 			}
@@ -59,8 +60,9 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 		}
 		result, retryWithNewAttempt, err := h.applyOnePhase(ctx, route, keys, &cluster.ApplyRequest{
 			Transaction: ref, Request: input, ProposedCommitTs: commit,
-		})
+		}, retry)
 		if retryWithNewAttempt {
+			retry = true
 			continue
 		}
 		if err != nil {
@@ -73,7 +75,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 
 // applyOnePhase keeps the transaction identity when it refreshes the shard route.
 // A retry from this method means the transaction attempt cannot publish mutations.
-func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest) (*pb.ApplyResponse, bool, error) {
+func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest, retry bool) (*pb.ApplyResponse, bool, error) {
 	ref := request.Transaction
 	checks := len(request.Request.GetChecks())
 	primaryPhysicalKey := physicalPosition(ref.KeyspaceId, keys[0])
@@ -96,7 +98,7 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			resp, err := store.Apply(hop, request)
+			resp, err := store.Apply(withWorkloadAttempt(hop, retry), request)
 			cancel()
 			if err == nil {
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)

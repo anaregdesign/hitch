@@ -21,9 +21,10 @@ type prewriteResult struct {
 	count              int
 	minCommitTimestamp uint64
 	condition          *pb.ConditionFailed
+	retried            bool
 }
 
-func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest, retry bool) (*pb.ApplyResponse, error) {
 	keys, err := applyKeys(input)
 	if err != nil {
 		return nil, err
@@ -36,18 +37,20 @@ func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.App
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
 	// Record the full manifest with the primary shard's prewrite before
 	// sending prewrites to the other shards.
-	result, err := h.prewriteShard(ctx, ref, remainingKeys, manifest)
+	result, err := h.prewriteShard(ctx, ref, remainingKeys, manifest, retry)
 	if err != nil || result.condition != nil {
 		return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 	}
 	minCommitTimestamp := result.minCommitTimestamp
+	retry = result.retried
 	remainingKeys = remainingKeys[result.count:]
 	for len(remainingKeys) > 0 {
-		result, err = h.prewriteShard(ctx, ref, remainingKeys, nil)
+		result, err = h.prewriteShard(ctx, ref, remainingKeys, nil, retry)
 		if err != nil || result.condition != nil {
 			return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 		}
 		minCommitTimestamp = max(minCommitTimestamp, result.minCommitTimestamp)
+		retry = result.retried
 		remainingKeys = remainingKeys[result.count:]
 	}
 	commitTimestamp, err := h.allocateCommitTimestamp(ctx, ref, minCommitTimestamp)
@@ -114,7 +117,9 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, prim
 	return nil, unavailable(ctx)
 }
 
-func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey, manifest *cluster.PrimaryPrewrite) (result prewriteResult, err error) {
+func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey,
+	manifest *cluster.PrimaryPrewrite, retry bool,
+) (result prewriteResult, err error) {
 	start := time.Now()
 	defer func() {
 		phase := "prewrite_secondary"
@@ -143,16 +148,17 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 					continue
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				response, err := store.Prewrite(hop, request)
+				response, err := store.Prewrite(withWorkloadAttempt(hop, retry), request)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 					if minCommit := response.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
-						return prewriteResult{count: count, minCommitTimestamp: minCommit}, nil
+						return prewriteResult{count: count, minCommitTimestamp: minCommit, retried: retry}, nil
 					}
 					if condition := response.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
 						return prewriteResult{condition: condition}, nil
 					}
+					retry = true
 					break
 				}
 				if rejection := routeFailure(err); rejection != nil {
@@ -167,6 +173,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 				}
 				// Repeating the same logical prewrite is safe after an
 				// ambiguous attempt. A new route may split the write set.
+				retry = true
 			}
 		}
 		if pause(ctx, attempt) != nil {

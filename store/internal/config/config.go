@@ -39,6 +39,7 @@ type Config struct {
 	TLS                   identity.Files
 	BackupCutID           string
 	RestoreBackupDir      string
+	RecommendSplits       bool
 }
 
 func Load() (Config, error) {
@@ -52,6 +53,12 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 
 	var cfg Config
 	var err error
+	if mode, _ := valueOrDefault(lookup, "HITCH_STORE_TRAFFIC_SPLIT_MODE", "off"); mode != "off" {
+		if mode != "recommend" {
+			return Config{}, errors.New("HITCH_STORE_TRAFFIC_SPLIT_MODE must be off or recommend; automatic execution is unavailable")
+		}
+		cfg.RecommendSplits = true
+	}
 	if cfg.BackupCutID, _ = lookup("HITCH_STORE_BACKUP_CUT_ID"); cfg.BackupCutID != "" {
 		if err := backup.ValidateCutID(cfg.BackupCutID); err != nil {
 			return Config{}, fmt.Errorf("HITCH_STORE_BACKUP_CUT_ID: %w", err)

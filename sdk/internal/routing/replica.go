@@ -53,7 +53,15 @@ func (s storeClients) GetPrimaryStatus(ctx context.Context, req *cluster.GetPrim
 func callReplica[Req, Resp any](ctx context.Context,
 	call func(context.Context, *connect.Request[Req]) (*connect.Response[Resp], error), req *Req,
 ) (*Resp, error) {
-	reply, err := call(ctx, connect.NewRequest(req))
+	request := connect.NewRequest(req)
+	if retry, ok := kv.WorkloadAttempt(ctx); ok {
+		attempt := "first"
+		if retry {
+			attempt = "retry"
+		}
+		request.Header().Set("Hitch-Workload-Attempt", attempt)
+	}
+	reply, err := call(ctx, request)
 	if err != nil {
 		return nil, storeFailure(err)
 	}
