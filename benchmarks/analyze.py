@@ -17,6 +17,7 @@ from urllib.request import build_opener, ProxyHandler
 OPENER = build_opener(ProxyHandler({}))
 STORE_TARGETS = tuple(('hitch-store', f'store-{i}:8443') for i in (1, 2, 3))
 WINDOW_MARKER = 'HITCH_WORKLOAD_WINDOW '
+READBACK_MARKER = 'HITCH_WORKLOAD_READBACK_START '
 COUNTER_SUFFIXES = ('_total', '_bucket', '_count', '_sum')
 
 
@@ -79,14 +80,23 @@ def check_targets(base, results, path, timeout=30):
         time.sleep(0.5)
 
 
-def read_windows(path):
+def read_workload_log(path):
     windows = []
+    readback_ms = None
     for line in path.read_text().splitlines():
         if WINDOW_MARKER in line:
             windows.append(json.loads(line.split(WINDOW_MARKER, 1)[1]))
+        elif READBACK_MARKER in line:
+            if readback_ms is not None:
+                raise ValueError('workload log contains multiple readback starts')
+            readback_ms = json.loads(line.split(READBACK_MARKER, 1)[1])['started_unix_ms']
+            if not isinstance(readback_ms, int):
+                raise ValueError('invalid workload readback start')
     if not windows:
         raise ValueError('workload log contains no benchmark windows')
-    return windows
+    if readback_ms is not None and readback_ms <= windows[-1]['ended_unix_ms']:
+        raise ValueError('receipt readback must start after the last workload window')
+    return windows, readback_ms
 
 
 def server_offset(base):
@@ -294,7 +304,7 @@ def summarize_intent_drain(end, cutoff, intents, health, scrape_durations, store
 
 
 def collect(base, results):
-    windows = read_windows(results / 'workloads.log')
+    windows, readback_ms = read_workload_log(results / 'workloads.log')
     rtt, server_from_host = server_offset(base)
     offset = 0 if windows[0].get('clock_domain') == 'compose_vm' else server_from_host
     duration = math.ceil(time.time() + server_from_host - offset - windows[0]['started_unix_ms'] / 1000 + 12)
@@ -306,10 +316,10 @@ def collect(base, results):
     with gzip.open(results / 'prometheus-samples.json.gz', 'wt') as file:
         json.dump({'query': query, 'clock_rtt_seconds': rtt, 'clock_offset_seconds': offset,
                    'data': data}, file, separators=(',', ':'))
-    summarize(results, windows, data, rtt, offset)
+    summarize(results, windows, data, rtt, offset, readback_ms=readback_ms)
 
 
-def summarize(results, windows, data, rtt, offset, allow_partial=False):
+def summarize(results, windows, data, rtt, offset, allow_partial=False, readback_ms=None):
     if rtt >= 0.05:
         raise ValueError(f'Prometheus clock alignment query took {rtt:.3f} seconds')
     indexed = [index(series) for series in data['result'] if series['values']]
@@ -337,7 +347,7 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False):
                if labels['__name__'] == 'hitch_store_unresolved_intents'}
     if not all(target in intents for target in stores):
         raise ValueError('Prometheus did not record the unresolved intent gauge on every Store')
-    next_write = math.inf
+    next_write = math.inf if readback_ms is None else readback_ms / 1000 + offset
     for i, window in reversed(list(enumerate(windows))):
         if offers_writes(window):
             if i in measured and any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
@@ -372,8 +382,9 @@ def main():
     else:
         with gzip.open(args.results / 'prometheus-samples.json.gz', 'rt') as file:
             captured = json.load(file)
-        summarize(args.results, read_windows(args.results / 'workloads.log'), captured['data'],
-                  captured['clock_rtt_seconds'], captured['clock_offset_seconds'], args.allow_partial)
+        windows, readback_ms = read_workload_log(args.results / 'workloads.log')
+        summarize(args.results, windows, captured['data'], captured['clock_rtt_seconds'],
+                  captured['clock_offset_seconds'], args.allow_partial, readback_ms=readback_ms)
 
 
 if __name__ == '__main__':

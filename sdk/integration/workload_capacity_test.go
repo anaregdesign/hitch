@@ -147,6 +147,147 @@ func (w *workloadWorker) scanDocuments(ctx context.Context, profile workloadProf
 	return workloadCall{outcome: "ok", records: count, bytes: count * width}
 }
 
+type workloadReceipt struct {
+	Key   []byte `json:"receipt"`
+	value []byte
+}
+
+func (r workloadReceipt) observe(reply *kv.GetResponse, err error) string {
+	record := reply.GetRecord()
+	switch {
+	case err != nil:
+		return "unavailable"
+	case record == nil:
+		return "absent_at_lookup"
+	case !bytes.Equal(record.Key, r.Key) || !bytes.Equal(record.Value, r.value) || len(record.Revision) == 0:
+		return "mismatch"
+	default:
+		return "confirmed"
+	}
+}
+
+type workloadReadback struct {
+	workloadReceipt
+	Profile     string `json:"profile"`
+	Repetition  int    `json:"repetition"`
+	Operation   string `json:"operation"`
+	Observation string `json:"observation"`
+	Revision    []byte `json:"revision,omitempty"`
+	RPCOutcome  string `json:"rpc_outcome,omitempty"`
+}
+
+func (r *workloadReadback) lookup(ctx context.Context, space kvKeyspace) {
+	reply, err := space.Get(ctx, &kv.GetRequest{Key: r.Key})
+	r.Observation = r.observe(reply, err)
+	if err != nil {
+		r.RPCOutcome = baselineOutcome(err)
+	}
+	if r.Observation == "confirmed" {
+		r.Revision = reply.GetRecord().Revision
+	}
+}
+
+type workloadReadbacks struct {
+	pending []workloadReadback
+	skipped int
+}
+
+func (r *workloadReadbacks) record(window workloadTiming, samples []workloadCall) {
+	for _, sample := range samples {
+		if sample.readback == nil {
+			continue
+		}
+		if len(r.pending) >= 128 {
+			r.skipped++
+			continue
+		}
+		r.pending = append(r.pending, workloadReadback{
+			workloadReceipt: *sample.readback, Profile: window.Profile, Repetition: window.Repetition, Operation: sample.operation,
+		})
+	}
+}
+
+func (r *workloadReadbacks) verify(t *testing.T, space kvKeyspace) {
+	t.Helper()
+	if len(r.pending) == 0 {
+		return
+	}
+	// A receipt read may trigger recovery. Run these reads after the last quiet
+	// interval and tell the collector where passive intent-drain evidence ends.
+	workloadEvent(t, "HITCH_WORKLOAD_READBACK_START", map[string]int64{
+		"started_unix_ms": time.Now().UnixMilli(), "skipped": int64(r.skipped),
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	for i := range r.pending {
+		entry := &r.pending[i]
+		if ctx.Err() != nil {
+			entry.Observation = "budget_exhausted"
+		} else {
+			call, stop := context.WithTimeout(ctx, 2*time.Second)
+			entry.lookup(call, space)
+			stop()
+		}
+		workloadEvent(t, "HITCH_WORKLOAD_RECEIPT", entry)
+		if entry.Observation == "mismatch" {
+			t.Errorf("%s returned a mismatched receipt in post-window verification", entry.Operation)
+		}
+	}
+}
+
+func TestWorkloadReceiptReadbackUsesFreshDeadline(t *testing.T) {
+	receipt := []byte("reservation-receipt")
+	value := []byte("reservation")
+	space := &workloadReceiptTestSpace{record: &kv.Record{Key: receipt, Value: value, Revision: []byte("committed")}}
+	worker := workloadWorker{space: space}
+	expired, cancel := context.WithCancel(t.Context())
+	cancel()
+	sample := worker.applyMeasured(expired, new(kv.ApplyRequest), receipt, value, len(value))
+	if sample.outcome != "unknown_commit" || sample.receipt != "unavailable" || sample.readback == nil {
+		t.Fatalf("the lost response was not retained for verification: %+v", sample)
+	}
+	sample.operation = workloadReserve2PC
+	var pending workloadReadbacks
+	pending.record(workloadTiming{Profile: "held-out-mix", Repetition: 2}, []workloadCall{sample})
+	if len(pending.pending) != 1 {
+		t.Fatal("expected a single pending receipt")
+	}
+	entry := &pending.pending[0]
+	entry.lookup(t.Context(), space)
+	stats := summarizeWorkload([]workloadCall{sample}, time.Second)[sample.operation]
+	if entry.Observation != "confirmed" || !bytes.Equal(entry.Revision, []byte("committed")) ||
+		!bytes.Equal(space.lastKey, receipt) || space.applies != 1 ||
+		stats.Successful != 0 || stats.Outcomes["unknown_commit"] != 1 || stats.Receipts["unavailable"] != 1 {
+		t.Fatalf("readback changed the original attempt or failed to confirm its exact receipt: %+v", entry)
+	}
+	space.record = nil
+	absent := workloadReadback{workloadReceipt: *sample.readback}
+	absent.lookup(t.Context(), space)
+	if absent.Observation != "absent_at_lookup" || len(absent.Revision) != 0 {
+		t.Fatalf("an absent receipt was reported as settled: %+v", absent)
+	}
+}
+
+type workloadReceiptTestSpace struct {
+	kvKeyspace
+	record  *kv.Record
+	lastKey []byte
+	applies int
+}
+
+func (s *workloadReceiptTestSpace) Apply(context.Context, *kv.ApplyRequest) (*kv.ApplyResponse, error) {
+	s.applies++
+	return nil, sdk.ErrUnknownCommit
+}
+
+func (s *workloadReceiptTestSpace) Get(ctx context.Context, request *kv.GetRequest) (*kv.GetResponse, error) {
+	s.lastKey = request.Key
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &kv.GetResponse{Record: s.record}, nil
+}
+
 type workloadObserver struct {
 	mu      sync.Mutex
 	active  bool

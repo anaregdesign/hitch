@@ -133,6 +133,7 @@ func TestComposeWorkloads(t *testing.T) {
 	if _, err := cryptorand.Read(nonce[:]); err != nil {
 		t.Fatal(err)
 	}
+	var readbacks workloadReadbacks
 	dir := filepath.Dir(env)
 	fixture := newWorkloadFixture(t, dir)
 	spaces := fixture.spaces
@@ -167,7 +168,7 @@ func TestComposeWorkloads(t *testing.T) {
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}
-				runWorkload(t, fixture, profile, repeat+1, duration, pause, nonce, window, offerRate)
+				runWorkload(t, fixture, profile, repeat+1, duration, pause, nonce, window, offerRate, &readbacks)
 				window++
 			})
 		}
@@ -177,6 +178,7 @@ func TestComposeWorkloads(t *testing.T) {
 	}
 	endLayout := fixture.layout(t)
 	workloadEvent(t, "HITCH_WORKLOAD_LAYOUT", map[string]any{"final": endLayout, "changed": !layout.equal(endLayout)})
+	readbacks.verify(t, spaces[0])
 }
 
 func workloadOfferRate(t *testing.T) int {
@@ -272,6 +274,7 @@ type workloadCall struct {
 	records   int
 	bytes     int
 	receipt   string
+	readback  *workloadReceipt
 }
 
 type workloadWorker struct {
@@ -528,14 +531,11 @@ func (w *workloadWorker) applyMeasured(ctx context.Context, request *kv.ApplyReq
 		started = time.Now()
 		check, err := w.space.Get(ctx, &kv.GetRequest{Key: receipt})
 		w.noteRPC("Get", started, err)
-		switch {
-		case err != nil:
-			result.receipt = "unavailable"
-		case check.GetRecord() == nil:
-			result.receipt = "absent_at_lookup"
-		case bytes.Equal(check.GetRecord().GetValue(), value):
-			result.receipt = "confirmed"
-		default:
+		identity := &workloadReceipt{Key: receipt, value: value}
+		switch result.receipt = identity.observe(check, err); result.receipt {
+		case "unavailable", "absent_at_lookup":
+			result.readback = identity
+		case "mismatch":
 			result.outcome = workloadBadFixture
 		}
 	}
@@ -646,7 +646,7 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 	return &workloadQuantile{P50: quantile(50), P95: quantile(95), P99: quantile(99)}
 }
 
-func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int) {
+func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
 	t.Helper()
 	spaces := fixture.spaces
 	started := time.Now()
@@ -743,6 +743,7 @@ func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile
 		}
 	}
 	workloadEvent(t, "HITCH_WORKLOAD_WINDOW", result)
+	readbacks.record(meta, operations)
 	for name, stat := range result.Operations {
 		if stat.Outcomes[workloadBadFixture] > 0 {
 			t.Errorf("%s returned %d fixture mismatches", name, stat.Outcomes[workloadBadFixture])

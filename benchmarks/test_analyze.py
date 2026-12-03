@@ -51,3 +51,24 @@ class ExternalTargetsTest(unittest.TestCase):
         windows = json.loads((self.results / 'windows.json').read_text())
         self.assertEqual(len(windows[0]['scrapes']), 4)
         self.assertIsNone(windows[0]['intent_drain']['confirmed_zero_seconds'])
+
+    def test_receipt_readback_does_not_count_as_passive_intent_drain(self):
+        data = self.samples()
+        for series in data['result']:
+            if series['metric']['__name__'] == 'hitch_store_unresolved_intents':
+                for sample in series['values']:
+                    if sample[0] in (21, 22):
+                        sample[1] = '1'
+                series['values'].append([24, '0'])
+            elif series['metric']['__name__'] == 'up':
+                series['values'].append([24, '1'])
+            else:
+                series['values'].append([24, '0.1'])
+        log = self.results / 'workloads.log'
+        log.write_text(f'{analyze.WINDOW_MARKER}{json.dumps(self.window)}\n'
+                       f'{analyze.READBACK_MARKER}{{"started_unix_ms":23500}}\n')
+        windows, readback_ms = analyze.read_workload_log(log)
+        analyze.summarize(self.results, windows, data, 0.01, 0, readback_ms=readback_ms)
+        drain = json.loads((self.results / 'windows.json').read_text())[0]['intent_drain']
+        self.assertEqual(drain['observed_after_workload_seconds'], 3)
+        self.assertIsNone(drain['confirmed_zero_seconds'])

@@ -51,6 +51,16 @@ The default closed-loop workload counts each attempt as an offer and retains
 its per-worker write cap. Windows over one minute require pacing; there is
 an overall budget of one million paced offers per window.
 
+For queue claims and reservations whose unique receipt could not be confirmed
+within the original call deadline, the driver checks the same receipt once
+more after all timed windows and the final quiet interval. It records
+`HITCH_WORKLOAD_RECEIPT` observations separately in `workloads.log`, with a
+shared 15-second budget for up to 128 receipts. A matching receipt confirms
+the effect, not an acknowledged response; missing or unavailable receipts
+remain unknown. Blind overwrites have no unique receipt. The driver neither
+retries the writes nor adds readback successes to the timed rates. The
+collector stops counting passive intent drain when these follow-up reads start.
+
 | Profiles | Workload |
 | --- | --- |
 | `point-1`, `point-8`, `point-32` | Uniform document reads at 1, 8 and 32 concurrent workers |
