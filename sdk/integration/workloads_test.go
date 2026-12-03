@@ -100,6 +100,15 @@ func TestComposeWorkloads(t *testing.T) {
 	if env == "" {
 		t.Skip("set HITCH_COMPOSE_WORKLOAD_ENV to a running three-Store and two-Gateway fixture")
 	}
+	dataMode := os.Getenv("HITCH_WORKLOAD_DATA_MODE")
+	if dataMode == "" {
+		dataMode = "seed-and-run"
+	}
+	switch dataMode {
+	case "seed-and-run", "seed-only", "preseeded":
+	default:
+		t.Fatalf("HITCH_WORKLOAD_DATA_MODE must be seed-and-run, seed-only or preseeded, got %q", dataMode)
+	}
 	duration := workloadDuration(t, "HITCH_WORKLOAD_DURATION", 6*time.Second, time.Second, 2*time.Hour)
 	pause := workloadDuration(t, "HITCH_WORKLOAD_PAUSE", 3*time.Second, 3*time.Second, time.Minute)
 	offerRate := workloadOfferRate(t)
@@ -142,18 +151,24 @@ func TestComposeWorkloads(t *testing.T) {
 			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
 		}
 	}
-	seedWorkload(t, spaces[0])
-	if slices.ContainsFunc(profiles, func(p workloadProfile) bool { return p.payload != 0 || p.name == "ordered-queue" }) {
+	if dataMode == "preseeded" {
+		verifyWorkloadSeed(t, spaces[0])
+	} else {
+		seedWorkload(t, spaces[0])
 		seedCapacity(t, spaces[0], profiles)
 	}
 	layout := fixture.layout(t)
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
 		"keyspace": 1, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
+		"data_mode": dataMode, "profile_sequence": sequence,
 		"tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
 		"index_records_per_page": workloadPageSize, "duration_ms": duration.Milliseconds(), "quiet_ms": pause.Milliseconds(),
 		"repetitions": repeats, "offer_rate": offerRate, "closed_loop_write_limit_per_worker": workloadWriteLimit, "operation_timeout_ms": 6000,
 	})
+	if dataMode == "seed-only" {
+		return
+	}
 	window := 0
 	// Alternate the default order. An explicit sequence can exercise carryover.
 	for repeat := range repeats {
@@ -251,6 +266,26 @@ func seedWorkload(t *testing.T, space kvKeyspace) {
 			if err != nil || response.GetApplied() == nil {
 				t.Fatalf("populate workload tenant %d from document %d: %v, %v", tenant, start, response, err)
 			}
+		}
+	}
+}
+
+// Check that both workload ranges contain initial data. Full dataset equality
+// is established by the live cut verifier, not by these two reads.
+func verifyWorkloadSeed(t *testing.T, space kvKeyspace) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	for tenant := range 2 {
+		key := workloadDocumentKey(tenant, 'd', 0)
+		result, err := space.Get(ctx, &kv.GetRequest{Key: key})
+		if err != nil {
+			t.Fatalf("check preseeded workload key %x: %v", key, err)
+		}
+		want := workloadDocumentValue(rand.New(rand.NewPCG(uint64(tenant+1), 1)))
+		record := result.GetRecord()
+		if !bytes.Equal(record.GetKey(), key) || !bytes.Equal(record.GetValue(), want) || len(record.GetRevision()) == 0 {
+			t.Fatalf("preseeded workload key %x is missing or differs from the initial seed", key)
 		}
 	}
 }

@@ -147,10 +147,37 @@ python3 benchmarks/analyze.py collect "$prometheus" "$results"
 Set the paced offer rate, one representative profile, and the window
 duration before running the test. Record the machine and durable device
 configuration, resource limits, source and image IDs, and starting data and
-leader placement separately from the workload artifacts. Use matching
-starting datasets for the topology comparison. Fault drills need separate
-results: this collector intentionally rejects scrape outages and counter resets
-in regular workload windows.
+leader placement separately from the workload artifacts. Fault drills need
+separate results: this collector intentionally rejects scrape outages and
+counter resets in regular workload windows.
+
+### Same-data topology comparison
+
+The driver normally seeds on every invocation. To compare three Stores
+against the same data after split and relocation, prepare separate arms
+from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restore):
+
+1. On a clean dedicated source, run the Go command above with
+   `HITCH_WORKLOAD_DATA_MODE=seed-only` and the superset of profiles to be
+   measured. It seeds Keyspace 1 and exits before timed windows; keep its
+   config log and omit the collector for this invocation. Any additional
+   size-fixture data must not replace the seeded workload keys.
+2. Settle the source, take the cut, and restore each arm in fresh directories
+   and a new incarnation. Keep ingress isolated until live verification of
+   the cut succeeds. For the four-Store arm, split and move a voter using
+   the [operator runbook](../docs/operations.md#online-shard-placement).
+   Look up the actual source first. With the default layout, physical
+   boundary `00000001a4` keeps the driver's `0xa4` key band together in the
+   new child. Keep both workload bands intact. Verify the moved membership
+   and that the ordered workload keys and values still match the cut.
+   Compare exact revisions before and after the topology change within
+   that arm, not across different incarnations.
+3. Use `HITCH_WORKLOAD_DATA_MODE=preseeded` for both measurement arms with
+   the same profile, pacing, warm-up and drain. This mode checks an initial
+   document in both bands but does not reseed or certify the entire dataset.
+   Record the cut, verified contents, actual leader placements and scrape
+   inventory per arm. Start fresh arms for another comparison rather than
+   treating the data left by a timed write window as the common baseline.
 
 Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
 reads after a transaction burst. The collector reports observed time from the
