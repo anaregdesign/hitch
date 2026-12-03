@@ -217,7 +217,7 @@ func (peer *storePeer) splitProbe(ctx context.Context, input splitProbeInput) sp
 		return unavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
-	reply, err := peer.client.Do(req)
+	reply, err := peer.transport.RoundTrip(req)
 	if err != nil {
 		return unavailable
 	}

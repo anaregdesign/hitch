@@ -283,9 +283,11 @@ func openSplitRecommendationFixture(t *testing.T, ctx context.Context, route *cl
 			remote.inspectSplitProbe(w, r.WithContext(context.WithValue(r.Context(), callerIdentityKey{}, identity.Store(1))))
 		}))
 		t.Cleanup(server.Close)
+		transport := new(http.Transport)
+		t.Cleanup(transport.CloseIdleConnections)
 		for other, n := range nodes {
 			if other != id {
-				peer := &storePeer{storeID: id, origin: server.URL, client: server.Client()}
+				peer := &storePeer{storeID: id, origin: server.URL, transport: transport}
 				n.storePeers[id] = peer
 				n.seedStores = append(n.seedStores, peer)
 			}
