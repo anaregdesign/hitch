@@ -30,8 +30,12 @@ func generate() error {
 	dir := os.Getenv("HITCH_KUBE_PKI_DIR")
 	namespace := os.Getenv("HITCH_KUBE_NAMESPACE")
 	clusterDomain := os.Getenv("HITCH_KUBE_CLUSTER_DOMAIN")
+	profile := os.Getenv("HITCH_KUBE_PROFILE")
 	if dir == "" || namespace == "" || clusterDomain == "" {
 		return fmt.Errorf("set the test PKI directory, Kubernetes namespace and cluster domain in the environment")
+	}
+	if profile != "store-only" && profile != "gateway" {
+		return fmt.Errorf("set HITCH_KUBE_PROFILE to store-only or gateway")
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
@@ -53,18 +57,25 @@ func generate() error {
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	gatewayDNS := "hitch-gateway." + namespace + ".svc." + clusterDomain
 	peerDomain := "hitch-store-peer." + namespace + ".svc." + clusterDomain
-	instances := []struct {
+	type leaf struct {
 		directory string
 		role      string
 		id        string
 		dns       []string
-	}{
+	}
+	instances := []leaf{
 		{"store-1", "store", "1", []string{"hitch-store-1-0." + peerDomain}},
 		{"store-2", "store", "2", []string{"hitch-store-2-0." + peerDomain}},
 		{"store-3", "store", "3", []string{"hitch-store-3-0." + peerDomain}},
-		{"gateway-1", "gateway", "gateway-1", []string{"hitch-gateway", gatewayDNS, "localhost"}},
-		{"gateway-2", "gateway", "gateway-2", []string{"hitch-gateway", gatewayDNS, "localhost"}},
-		{"client", "client", "kind-smoke", nil},
+	}
+	if profile == "store-only" {
+		instances = append(instances, leaf{"coordinator", "coordinator", "kind-smoke-sdk", nil})
+	} else {
+		instances = append(instances, leaf{"client", "client", "kind-smoke-public", nil})
+		for _, id := range []string{"gateway-1", "gateway-2"} {
+			instances = append(instances, leaf{id, "gateway", id, []string{"hitch-gateway", gatewayDNS, "localhost"}},
+				leaf{id + "-coordinator", "coordinator", id, nil})
+		}
 	}
 	for i, instance := range instances {
 		cert := &x509.Certificate{
@@ -74,7 +85,7 @@ func generate() error {
 			DNSNames:    instance.dns,
 			URIs:        []*url.URL{{Scheme: "hitch", Host: instance.role, Path: "/" + instance.id}},
 		}
-		if instance.role != "client" {
+		if instance.role == "gateway" || instance.role == "store" {
 			cert.ExtKeyUsage = append(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
 		}
 		if instance.role == "gateway" {

@@ -7,14 +7,19 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/sdk"
@@ -45,18 +50,24 @@ func check() error {
 	if !roots.AppendCertsFromPEM(ca) {
 		return fmt.Errorf("cannot read the fixture certificate authority")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	phase := os.Getenv("HITCH_SMOKE_PHASE")
+	run := os.Getenv("HITCH_SMOKE_RUN")
+	low := []byte("release-smoke-acknowledged" + run)
+	high := append([]byte{0xff}, "smoke"+run...)
+	if phase == "leader" && origin == "" {
+		return reportShardLeader(ctx, pki, roots, low)
+	}
 	first, second, closeClient, err := connectKeyspaces(origin, pki, roots)
 	if err != nil {
 		return err
 	}
 	defer closeClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	defer cancel()
-	low, high := []byte("release-smoke-acknowledged"), []byte{0xff, 's', 'm', 'o', 'k', 'e'}
 	if err := waitForReads(ctx, first, low); err != nil {
 		return err
 	}
-	switch os.Getenv("HITCH_SMOKE_PHASE") {
+	switch phase {
 	case "write":
 		// The first transaction spans the default split at Keyspace 1 / 0x80.
 		if err := put(ctx, first, low, []*pb.Mutation{mutation(low, "lower"), mutation(high, "upper")}); err != nil {
@@ -67,7 +78,7 @@ func check() error {
 		}
 	case "read":
 	default:
-		return fmt.Errorf("HITCH_SMOKE_PHASE must be write or read")
+		return fmt.Errorf("HITCH_SMOKE_PHASE must be write, read or (direct only) leader")
 	}
 	for _, item := range []struct {
 		space smokeKeyspace
@@ -82,6 +93,7 @@ func check() error {
 			return fmt.Errorf("acknowledged key %x differs after failover", item.key)
 		}
 	}
+	fmt.Printf("verified %s run %q: acknowledged 1PC and 2PC values in both Keyspaces\n", phase, run)
 	return nil
 }
 
@@ -102,12 +114,12 @@ func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.Ce
 		}, origin)
 		return gatewayKeyspace{1, client}, gatewayKeyspace{2, client}, transport.CloseIdleConnections, nil
 	}
+	seeds, err := smokeSeeds()
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	client, err := sdk.NewClient(sdk.Config{
-		SeedStores: []sdk.SeedStore{
-			{StoreID: 1, Origin: "https://store-1:8443"},
-			{StoreID: 2, Origin: "https://store-2:8443"},
-			{StoreID: 3, Origin: "https://store-3:8443"},
-		},
+		SeedStores:  seeds,
 		Credentials: sdk.Credentials{Certificate: certificate, RootCAs: roots},
 	})
 	if err != nil {
@@ -124,6 +136,81 @@ func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.Ce
 		return nil, nil, nil, err
 	}
 	return first, second, client.Close, nil
+}
+
+func smokeSeeds() ([]sdk.SeedStore, error) {
+	raw := os.Getenv("HITCH_SMOKE_STORE_SEEDS")
+	if raw == "" {
+		raw = "1=https://store-1:8443,2=https://store-2:8443,3=https://store-3:8443"
+	}
+	items := strings.Split(raw, ",")
+	if len(items) != 3 {
+		return nil, fmt.Errorf("HITCH_SMOKE_STORE_SEEDS must contain three ID=HTTPS origin entries")
+	}
+	seeds := make([]sdk.SeedStore, 0, len(items))
+	for _, item := range items {
+		id, origin, ok := strings.Cut(item, "=")
+		number, err := strconv.ParseUint(id, 10, 64)
+		if !ok || err != nil || number == 0 {
+			return nil, fmt.Errorf("invalid ID in HITCH_SMOKE_STORE_SEEDS")
+		}
+		seeds = append(seeds, sdk.SeedStore{StoreID: number, Origin: origin})
+	}
+	return seeds, nil
+}
+
+func reportShardLeader(ctx context.Context, certificate tls.Certificate, roots *x509.CertPool, key []byte) error {
+	seeds, err := smokeSeeds()
+	if err != nil {
+		return err
+	}
+	// Use the SDK's seed validation before probing the fixture's leader hint.
+	client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+		Certificate: certificate, RootCAs: roots,
+	}})
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	request := &cluster.LookupShardRequest{PhysicalKey: binary.BigEndian.AppendUint32(nil, 1)}
+	request.PhysicalKey = append(request.PhysicalKey, key...)
+	for ctx.Err() == nil {
+		for _, seed := range seeds {
+			transport := &http.Transport{TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots,
+				VerifyConnection: func(state tls.ConnectionState) error {
+					expected := fmt.Sprintf("hitch://store/%d", seed.StoreID)
+					for _, uri := range state.PeerCertificates[0].URIs {
+						if uri.String() == expected {
+							return nil
+						}
+					}
+					return fmt.Errorf("unexpected Store identity for %s", seed.Origin)
+				},
+			}, ForceAttemptHTTP2: true}
+			placement := clusterv1connect.NewPlacementServiceClient(&http.Client{Transport: transport,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, seed.Origin)
+			hop, cancel := context.WithTimeout(ctx, time.Second)
+			reply, err := placement.LookupShard(hop, connect.NewRequest(request))
+			cancel()
+			transport.CloseIdleConnections()
+			if err != nil {
+				continue
+			}
+			route := reply.Msg.GetRoute()
+			for _, replica := range route.GetReplicas() {
+				if leader := route.GetLeaderReplicaId(); leader != 0 && replica.GetReplicaId() == leader {
+					fmt.Printf("leader_store=%d\n", replica.GetStore().GetStoreId())
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("discover shard leader: %w", ctx.Err())
 }
 
 type gatewayKeyspace struct {

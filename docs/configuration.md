@@ -67,3 +67,10 @@ its public origins and one `hitch://gateway/<name>` URI SAN. Provision a separat
 client-auth certificate with `hitch://coordinator/<name>` for the SDK. Both names
 match `HITCH_GATEWAY_ID`. Use `hitch://client/<name>` for public API clients and
 `hitch://operator/<name>` for operators.
+
+The [Kubernetes reference](../deploy/kubernetes/README.md) defaults to
+Store-only with an independent SDK coordinator identity. The optional
+two-Gateway profile mounts the serving and coordinator key pairs and the CA in
+one read-only Secret per Gateway. Both profiles require at least three eligible
+node hosts for the Store voters and use one PVC and one advertised DNS name per
+Store. Use matching images; the tagged v0.2.0 deployment is a separate reference.

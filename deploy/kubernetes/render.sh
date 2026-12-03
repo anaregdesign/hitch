@@ -3,8 +3,14 @@ set -euo pipefail
 
 namespace="${HITCH_KUBE_NAMESPACE:-hitch}"
 domain="${HITCH_KUBE_CLUSTER_DOMAIN:-cluster.local}"
-store_image="${HITCH_KUBE_STORE_IMAGE:-ghcr.io/anaregdesign/hitch-store:v0.2.0}"
-gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:-ghcr.io/anaregdesign/hitch-gateway:v0.2.0}"
+profile="${HITCH_KUBE_PROFILE:-store-only}"
+store_image="${HITCH_KUBE_STORE_IMAGE:?set a Store image matching the direct SDK reference}"
+gateway_image=""
+case "$profile" in
+    store-only) ;;
+    gateway) gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:?set the matching Gateway image}" ;;
+    *) echo 'HITCH_KUBE_PROFILE must be store-only or gateway' >&2; exit 1 ;;
+esac
 size="${HITCH_KUBE_STORE_SIZE:-1Gi}"
 incarnation="${HITCH_CLUSTER_INCARNATION:?set a nonzero 16-byte cluster incarnation in hexadecimal}"
 
@@ -16,13 +22,19 @@ if [[ ! "$domain" =~ ^[a-z0-9][a-z0-9.-]*[a-z0-9]$ || ! "$incarnation" =~ ^[0-9a
     echo 'invalid Kubernetes cluster domain or Hitch cluster incarnation' >&2
     exit 1
 fi
-if [[ ! "$store_image" =~ ^[a-zA-Z0-9._:/@-]+$ || ! "$gateway_image" =~ ^[a-zA-Z0-9._:/@-]+$ ||
+if [[ ! "$store_image" =~ ^[a-zA-Z0-9._:/@-]+$ || ( "$profile" == gateway && ! "$gateway_image" =~ ^[a-zA-Z0-9._:/@-]+$ ) ||
         ! "$size" =~ ^[1-9][0-9]*(Mi|Gi|Ti)$ ]]; then
     echo 'invalid image reference or Store volume size' >&2
     exit 1
 fi
 peer_domain="hitch-store-peer.${namespace}.svc.${domain}"
 seeds="1=https://hitch-store-1-0.${peer_domain}:8443,2=https://hitch-store-2-0.${peer_domain}:8443,3=https://hitch-store-3-0.${peer_domain}:8443"
+
+case "$#:$*" in
+    0:) ;;
+    1:--seeds) printf '%s\n' "$seeds"; exit ;;
+    *) echo 'usage: render.sh [--seeds]' >&2; exit 1 ;;
+esac
 
 cat <<EOF
 apiVersion: v1
@@ -36,20 +48,6 @@ spec:
   selector:
     app.kubernetes.io/name: hitch
     app.kubernetes.io/component: store
-  ports:
-    - name: rpc
-      port: 8443
-      targetPort: rpc
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: hitch-gateway
-  namespace: $namespace
-spec:
-  selector:
-    app.kubernetes.io/name: hitch
-    app.kubernetes.io/component: gateway
   ports:
     - name: rpc
       port: 8443
@@ -88,14 +86,12 @@ spec:
           type: RuntimeDefault
       affinity:
         podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: hitch
-                    app.kubernetes.io/component: store
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: hitch
+                  app.kubernetes.io/component: store
       containers:
         - name: store
           image: $store_image
@@ -138,6 +134,27 @@ spec:
 EOF
 done
 
+if [[ "$profile" == store-only ]]; then
+    exit
+fi
+
+cat <<EOF
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hitch-gateway
+  namespace: $namespace
+spec:
+  selector:
+    app.kubernetes.io/name: hitch
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: rpc
+      port: 8443
+      targetPort: rpc
+EOF
+
 for id in 1 2; do
     cat <<EOF
 ---
@@ -171,14 +188,12 @@ spec:
           type: RuntimeDefault
       affinity:
         podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: hitch
-                    app.kubernetes.io/component: gateway
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: hitch
+                  app.kubernetes.io/component: gateway
       containers:
         - name: gateway
           image: $gateway_image
@@ -198,6 +213,8 @@ spec:
             - {name: HITCH_TLS_CERT_FILE, value: "/etc/hitch/pki/cert.pem"}
             - {name: HITCH_TLS_KEY_FILE, value: "/etc/hitch/pki/key.pem"}
             - {name: HITCH_TLS_CA_FILE, value: "/etc/hitch/pki/ca.pem"}
+            - {name: HITCH_COORDINATOR_TLS_CERT_FILE, value: "/etc/hitch/pki/coordinator-cert.pem"}
+            - {name: HITCH_COORDINATOR_TLS_KEY_FILE, value: "/etc/hitch/pki/coordinator-key.pem"}
           readinessProbe:
             httpGet: {path: /readyz, port: readiness}
             periodSeconds: 2

@@ -15,8 +15,10 @@ kubectl_fixture() {
 
 export HITCH_KUBE_NAMESPACE=hitch
 export HITCH_KUBE_CLUSTER_DOMAIN=cluster.local
-export HITCH_KUBE_PKI_DIR="$dir/pki"
+export HITCH_KUBE_PROFILE="${HITCH_KUBE_PROFILE:?select a fixture profile}"
+export HITCH_KUBE_PKI_DIR="$dir/pki-$HITCH_KUBE_PROFILE"
 export HITCH_CLUSTER_INCARNATION="$(openssl rand -hex 16)"
+seeds="$("$here/render.sh" --seeds)"
 
 port_forward=""
 stop_forward() {
@@ -39,20 +41,62 @@ trap diagnose EXIT
 
 kubectl_fixture create namespace hitch
 (cd "$root" && go run ./deploy/kubernetes/pki.go)
-for instance in store-1 store-2 store-3 gateway-1 gateway-2 client; do
+instances=(store-1 store-2 store-3)
+if [[ "$HITCH_KUBE_PROFILE" == store-only ]]; then
+    instances+=(coordinator)
+    last_worker="$(kubectl_fixture get nodes -l '!node-role.kubernetes.io/control-plane' -o name | LC_ALL=C sort | tail -1)"
+    [[ "$last_worker" == "node/$cluster_name-worker"* ]]
+    kubectl_fixture cordon "$last_worker"
+    caller=coordinator
+    origin=""
+else
+    instances+=(gateway-1 gateway-2 client)
+    caller=client
+    origin=https://hitch-gateway.hitch.svc.cluster.local:8443
+fi
+for instance in "${instances[@]}"; do
+    outbound=()
+    if [[ "$instance" == gateway-* ]]; then
+        outbound=(--from-file="coordinator-cert.pem=$HITCH_KUBE_PKI_DIR/$instance-coordinator/cert.pem"
+                  --from-file="coordinator-key.pem=$HITCH_KUBE_PKI_DIR/$instance-coordinator/key.pem")
+    fi
     kubectl_fixture -n hitch create secret generic "hitch-$instance-tls" \
         --from-file="cert.pem=$HITCH_KUBE_PKI_DIR/$instance/cert.pem" \
         --from-file="key.pem=$HITCH_KUBE_PKI_DIR/$instance/key.pem" \
-        --from-file="ca.pem=$HITCH_KUBE_PKI_DIR/$instance/ca.pem"
+        --from-file="ca.pem=$HITCH_KUBE_PKI_DIR/$instance/ca.pem" ${outbound[@]+"${outbound[@]}"}
 done
 "$here/render.sh" | kubectl_fixture apply -f -
+
+nodes_for() {
+    kubectl_fixture -n hitch get pods -l "app.kubernetes.io/component=$1" \
+        -o 'jsonpath={range .items[*]}{.spec.nodeName}{"\n"}{end}' | awk 'NF' | LC_ALL=C sort -u
+}
+
+if [[ "$HITCH_KUBE_PROFILE" == store-only ]]; then
+    lacking_hosts=false
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        pending="$(kubectl_fixture -n hitch get pods -l app.kubernetes.io/component=store \
+            -o 'jsonpath={range .items[*]}{.status.conditions[?(@.type=="PodScheduled")].reason}{"\n"}{end}' \
+            | awk '$1=="Unschedulable"{n++} END{print n+0}')"
+        if [[ "$pending" == 1 && "$(nodes_for store | wc -l | tr -d ' ')" == 2 ]]; then
+            lacking_hosts=true
+            break
+        fi
+        sleep 1
+    done
+    test "$lacking_hosts" = true
+    kubectl_fixture uncordon "$last_worker"
+    if kubectl_fixture -n hitch get deployments,services,secrets -o name | grep -Eq 'hitch-(gateway|client)'; then
+        echo 'Store-only profile created a Gateway or public credential' >&2
+        exit 1
+    fi
+    echo 'Only two Stores can schedule on two eligible node hosts'
+fi
 
 for instance in 1 2 3; do
     kubectl_fixture -n hitch rollout status "statefulset/hitch-store-$instance" --timeout=150s
 done
-for instance in 1 2; do
-    kubectl_fixture -n hitch rollout status "deployment/hitch-gateway-$instance" --timeout=150s
-done
+test "$(nodes_for store | wc -l | tr -d ' ')" = 3
 
 wait_gateways() {
     local expected ready attempt
@@ -71,7 +115,7 @@ wait_gateways() {
 }
 
 smoke() {
-    local phase="$1" job="hitch-smoke-$2"
+    local phase="$1" job="hitch-smoke-$2" run="${3:-}"
     kubectl_fixture -n hitch apply -f - <<EOF
 apiVersion: batch/v1
 kind: Job
@@ -102,21 +146,49 @@ spec:
               drop: ["ALL"]
           env:
             - {name: HITCH_SMOKE_PKI_DIR, value: "/etc/hitch/pki"}
-            - {name: HITCH_SMOKE_ORIGIN, value: "https://hitch-gateway.hitch.svc.cluster.local:8443"}
+            - {name: HITCH_SMOKE_ORIGIN, value: "$origin"}
+            - {name: HITCH_SMOKE_STORE_SEEDS, value: "$seeds"}
             - {name: HITCH_SMOKE_PHASE, value: "$phase"}
+            - {name: HITCH_SMOKE_RUN, value: "$run"}
           volumeMounts:
-            - {name: credentials, mountPath: /etc/hitch/pki/client, readOnly: true}
+            - {name: credentials, mountPath: /etc/hitch/pki/$caller, readOnly: true}
       volumes:
         - name: credentials
           secret:
-            secretName: hitch-client-tls
+            secretName: hitch-$caller-tls
             defaultMode: 0440
 EOF
     if ! kubectl_fixture -n hitch wait --for=condition=Complete "job/$job" --timeout=75s; then
         kubectl_fixture -n hitch logs "job/$job" --all-containers || true
         return 1
     fi
+    kubectl_fixture -n hitch logs "job/$job"
 }
+
+if [[ "$HITCH_KUBE_PROFILE" == store-only ]]; then
+    smoke write direct-initial
+    leader="$(smoke leader leader | sed -n 's/^leader_store=//p')"
+    [[ "$leader" =~ ^[123]$ ]]
+    pod="hitch-store-$leader-0"
+    claim="data-$pod"
+    pod_uid="$(kubectl_fixture -n hitch get "pod/$pod" -o jsonpath='{.metadata.uid}')"
+    pvc_uid="$(kubectl_fixture -n hitch get "pvc/$claim" -o jsonpath='{.metadata.uid}')"
+    kubectl_fixture -n hitch delete pod "$pod" --wait=true --timeout=100s
+    kubectl_fixture -n hitch rollout status "statefulset/hitch-store-$leader" --timeout=150s
+    kubectl_fixture -n hitch wait --for=condition=Ready "pod/$pod" --timeout=150s
+    test "$pod_uid" != "$(kubectl_fixture -n hitch get "pod/$pod" -o jsonpath='{.metadata.uid}')"
+    test "$pvc_uid" = "$(kubectl_fixture -n hitch get "pvc/$claim" -o jsonpath='{.metadata.uid}')"
+    smoke read direct-reread
+    smoke write direct-restarted -after-restart
+    echo "Store-only mTLS: shard leader Store $leader restarted on the original PVC"
+    kubectl_fixture delete namespace hitch --wait=true --timeout=150s
+    exit
+fi
+
+for instance in 1 2; do
+    kubectl_fixture -n hitch rollout status "deployment/hitch-gateway-$instance" --timeout=150s
+done
+test "$(nodes_for gateway | wc -l | tr -d ' ')" = 2
 
 check_direct_https() {
     local pod="$1" port="" attempt status
@@ -198,6 +270,7 @@ wait_gateways "$healthy_gateway"
 test "$gateway_before" = "$(gateway_process "$isolated_gateway")"
 check_direct_https "$isolated_gateway"
 smoke read isolated
+smoke write only-gateway-two -via-gateway-two
 wait_gateways "$healthy_gateway"
 echo 'Kubernetes mTLS: the disconnected Gateway still listens, and only its ready sibling serves through the Service'
 
@@ -207,12 +280,33 @@ wait_gateways "$isolated_gateway" "$healthy_gateway"
 test "$gateway_before" = "$(gateway_process "$isolated_gateway")"
 echo 'Kubernetes readiness: both Gateway endpoints recovered without restarting the disconnected Pod'
 
-pod_uid="$(kubectl_fixture -n hitch get pod/hitch-store-1-0 -o jsonpath='{.metadata.uid}')"
-pvc_uid="$(kubectl_fixture -n hitch get pvc/data-hitch-store-1-0 -o jsonpath='{.metadata.uid}')"
-kubectl_fixture -n hitch delete pod hitch-store-1-0 --wait=true --timeout=100s
-kubectl_fixture -n hitch rollout status statefulset/hitch-store-1 --timeout=150s
-kubectl_fixture -n hitch wait --for=condition=Ready pod/hitch-store-1-0 --timeout=150s
-test "$pod_uid" != "$(kubectl_fixture -n hitch get pod/hitch-store-1-0 -o jsonpath='{.metadata.uid}')"
-test "$pvc_uid" = "$(kubectl_fixture -n hitch get pvc/data-hitch-store-1-0 -o jsonpath='{.metadata.uid}')"
-smoke read store-restarted
-echo 'Kubernetes mTLS: Store pod restarted on the original claim and the Gateway read all acknowledged values'
+set_catalog_fault "$healthy_gateway" -I
+wait_gateways "$isolated_gateway"
+smoke write only-gateway-one -via-gateway-one
+set_catalog_fault "$healthy_gateway" -D
+wait_gateways "$isolated_gateway" "$healthy_gateway"
+echo 'Each isolated Gateway path committed writes with its own coordinator identity'
+
+lost_node="$(kubectl_fixture -n hitch get "pod/$isolated_gateway" -o jsonpath='{.spec.nodeName}')"
+if [[ "$lost_node" != "$cluster_name-worker"* ||
+    "$(docker inspect --format '{{index .Config.Labels "io.x-k8s.kind.cluster"}}' "$lost_node")" != "$cluster_name" ]]; then
+    echo 'expected a worker node of this disposable kind fixture' >&2
+    exit 1
+fi
+kubectl_fixture cordon "$lost_node"
+docker stop "$lost_node"
+node_lost=false
+for ((attempt = 0; attempt < 90; attempt++)); do
+    if [[ "$(kubectl_fixture get "node/$lost_node" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}')" != True ]]; then
+        node_lost=true
+        break
+    fi
+    sleep 1
+done
+test "$node_lost" = true
+smoke read lost-node
+smoke write surviving-quorum -surviving-quorum
+docker start "$lost_node"
+kubectl_fixture uncordon "$lost_node"
+kubectl_fixture wait --for=condition=Ready "node/$lost_node" --timeout=150s
+echo 'One kind node lost: remaining Stores and Gateway served read and write requests (not physical-host evidence)'
