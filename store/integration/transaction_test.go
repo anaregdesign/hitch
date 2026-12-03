@@ -136,11 +136,15 @@ type prepared struct {
 }
 
 func (f *fixture) prepareTransaction(primary, secondary []byte, value string) prepared {
+	return f.prepareTransactionFor(coordinator, primary, secondary, value)
+}
+
+func (f *fixture) prepareTransactionFor(id string, primary, secondary []byte, value string) prepared {
 	f.t.Helper()
 	primaryRoute := f.lookup(txnPhysical(primary), 0)
 	secondaryRoute := f.lookup(txnPhysical(secondary), 0)
 	ref := &cluster.TxnRef{
-		KeyspaceId: 1, PrimaryKey: primary, CoordinatorId: coordinator,
+		KeyspaceId: 1, PrimaryKey: primary, CoordinatorId: id,
 		ClusterIncarnation: primaryRoute.Target.ClusterIncarnation, StartTs: f.allocate(),
 	}
 	result := prepared{ref: ref, secondary: secondary}

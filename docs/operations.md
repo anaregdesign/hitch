@@ -519,8 +519,9 @@ is not qualified.
 
 The [v0.3.0 release qualification](https://github.com/anaregdesign/hitch/releases/tag/v0.3.0)
 verified this quiesced direction with published v0.2.0 and v0.3.0 service
-images. That result does not qualify upgrades to the streamed checkpoint
-format described above.
+images. The [published-artifact gate](release-qualification.md#published-artifact-gate)
+repeats that fixture with immutable release images. Neither qualifies
+upgrades to the streamed checkpoint format described above.
 
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 
