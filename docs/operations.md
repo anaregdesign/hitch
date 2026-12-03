@@ -328,6 +328,32 @@ initialization of all new Stores is complete.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
+### Move from v0.2.0 to the direct SDK architecture
+
+The published v0.2.0 artifacts use Gateway coordination. Do not enable the
+direct SDK against those Stores or mix old and new Catalog voters. Every new
+Catalog voter must support the timestamp-pair proposal before the direct SDK
+is used. Start all new Stores and Gateways at a matching revision and issue
+new coordinator credentials separately from the Gateway's serving credential.
+
+Use the v0.2.0 Store's `hitch-cluster-backup` to create the quiesced cut.
+Closing the Gateway and observing an abandoned primary roll back are not
+proof that all participant recovery work is complete: wait for intents and
+replication to settle and require the capture tool to confirm a matching cut.
+Keep the old Store directories untouched during destination verification;
+capture from stopped copies if the backup tool needs write access to lock
+and open the journals. Use fresh Store directories, a new incarnation input,
+and the isolated verification sequence above. Do not reopen the old cluster
+as a rollback after the destination has accepted writes that it does not have.
+
+The [#55](https://github.com/anaregdesign/hitch/issues/55) rehearsal used
+the published v0.2.0 images and backup tool to restore a format-1 cut into
+a source build of `c3c673a`. All three published ranges matched (2, 0,
+and 4 records). The candidate rejected old tokens and peer traffic, and both
+client paths read the migrated data after a restart without the cut mounted.
+This tests the quiesced direction only, not a rolling upgrade. It does not
+replace testing the matching published destination artifacts.
+
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 
 Use the original v0.1.0 Store binary to capture and verify a quiesced cut. Restore
