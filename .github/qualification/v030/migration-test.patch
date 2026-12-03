@@ -123,6 +123,7 @@ diff --git a/store/integration/backup_test.go b/store/integration/backup_test.go
 +	}
 +	for _, origin := range []string{"", "https://gateway-1:8443"} {
 +		command := exec.CommandContext(ctx, "docker", "run", "--rm", "--pull=never", "--network", network,
++			"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 +			"--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 +			"--volume", os.Getenv("HITCH_MIGRATION_SMOKE_BINARY")+":/hitch-smoke:ro",
 +			"--volume", filepath.Dir(restoreEnv)+":/fixture:ro",
