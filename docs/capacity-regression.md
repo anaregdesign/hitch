@@ -3,8 +3,10 @@
 This is the single-host portion of [#57](https://github.com/anaregdesign/hitch/issues/57),
 not a production capacity or recovery envelope. The main capture collected
 16 valid windows per path at 60 offers/s. A separate control collected eight
-per path at 20 offers/s. The paced workload and Store binaries came from
-`484793097dcabbebc9f502d8dee2d975b37a5c1c`.
+per path at 20 offers/s. The original paced workload and Store binaries came from
+`484793097dcabbebc9f502d8dee2d975b37a5c1c`. The
+[integrated scale branch follow-up](#integrated-scale-branch-follow-up)
+is a separate source-built regression.
 
 ## Fixture
 
@@ -317,18 +319,171 @@ move; the collector verified all three and then all four scrape targets.
 The driver reseeded the workload on the same cluster, so this is a
 tooling check, not a matched latency comparison.
 
+## Integrated scale branch follow-up
+
+The following captures used `a4790210a682953a59eb3418ae6c9c48886bc451`,
+which includes the public `v0.3.0` base but uses the unreleased
+[streamed Store format and 2 GiB encoded cap](operations.md#checkpoint-budgets-and-format).
+They ran on the same laptop and Linux arm64 Docker VM as the earlier
+regressions. They do not qualify a mixed-version upgrade.
+
+### Paced load after integration
+
+Both paths ran two six-second windows at 60 offers/s for each of the
+eight profiles, with the same initial 9,224 application records, four-second
+quiet intervals, and per-operation offer draws. The Catalog/lower/upper
+leaders were `3/1/1` for Direct and `3/1/3` for Gateway. The first Gateway
+2PC window recorded one election and leader loss despite unchanged
+endpoint snapshots. The offered input matches, not the leader placement or
+resulting write history. Compare repetitions within each path; do not
+pool paths or attribute differences solely to the Gateway.
+
+| Profile | Direct successful ops/s | Gateway successful ops/s | Direct unattempted offers | Gateway unattempted offers |
+| --- | ---: | ---: | ---: | ---: |
+| `update-uniform` | 53.0 / 57.2 | 51.5 / 60.0 | 42 / 17 | 51 / 0 |
+| `update-skew` | 51.5 / 60.0 | 58.8 / 60.0 | 51 / 0 | 7 / 0 |
+| `overwrite-fixed` | 57.5 / 59.3 | 24.3 / 60.0 | 15 / 4 | 214 / 0 |
+| `ordered-queue` | 57.7 / 21.3 | 58.3 / 56.5 | 9 / 195 | 0 / 7 |
+| `reservation-1pc` | 48.5 / 57.3 | 48.5 / 28.8 | 69 / 16 | 69 / 187 |
+| `reservation-2pc` | 26.5 / 28.7 | 21.5 / 23.5 | 200 / 186 | 230 / 217 |
+| `scan-under-write` | 60.0 / 60.0 | 29.8 / 36.8 | 0 / 0 | 181 / 139 |
+| `held-out-mix` | 56.3 / 59.2 | 57.3 / 17.3 | 20 / 4 | 14 / 255 |
+
+Direct attempted 4,932 of 5,760 offers and succeeded on 4,884; Gateway
+attempted 4,189 of 5,760 and succeeded on 4,159. Direct had 42 failed
+conditions and six transaction conflicts; Gateway had 24 failed conditions,
+five conflicts, and one unknown outcome. One Direct slot was late; all
+other unattempted offers were busy. Per-operation offered, attempted, and
+successful rates and p50/p95/p99 are in the aligned captures. For example,
+successful Gateway 2PC p95 in the held-out mix varied from 388 to 1,692 ms
+while the second repeat dropped 255 offers. Do not size from successful
+latency alone.
+
+The unknown was a Gateway 2PC reservation in held-out repeat 2. Its
+inline receipt read exceeded the original deadline. The fixture is gone,
+so the effect remains unknown. `cb74c07` adds a bounded read of the original
+receipt after the last quiet interval; it neither reissues the write nor
+changes timed outcomes. A matching receipt confirms the effect, not an
+acknowledged reply. The controlled timeout test exercised that distinction.
+A separate Gateway follow-up verified two aligned held-out windows but
+produced no unknown outcome; it did not resolve the original one.
+
+| Signal | Direct | Gateway |
+| --- | ---: | ---: |
+| Local timestamp allocations/s | 23.57-51.45 | 12.50-51.44 |
+| Local allocation latency, ms | 10.42-188.04 | 10.52-276.51 |
+| Catalog / data Raft commit, ms | 6.30-124.43 / 5.10-48.31 | 6.34-183.19 / 5.28-65.07 |
+| Catalog / data journal sync, ms | 0.56-2.37 / 0.57-3.21 | 0.55-5.31 / 0.57-5.59 |
+| Peak sampled apply / replication lag, entries | 1 / 38 | 5 / 17 |
+| Data captures / largest encoded bytes | 71 / 34,347,963 | 60 / 26,959,117 |
+| Peak sampled Store heap, bytes | 235,373,568 | 242,741,656 |
+
+Timing ranges are over aligned window means, using the same denominators
+as the earlier capture. Longer quorum commit than local journal sync does
+not isolate the bottleneck. All Store intent gauges reached two zero
+samples 2.873-2.898 s after the Direct 2PC windows; neither Gateway 2PC
+trial confirmed drain before the next write window. The replicated read
+floor remained zero and no history pruning was observed in either short
+run. Store 1's last-window checkpoint samples contained 15,314-15,480
+version rows on Direct and 15,009-15,202 on Gateway, including current and
+retained versions. The corresponding primary rows were 4,356-4,522 and
+3,932-4,025. The samples lagged applied state and are not physical usage.
+Peak sampled Tarp live / selected bytes were 69,390,771 / 71,045,586 on
+Direct and 54,949,764 / 56,318,909 on Gateway; peaks need not coincide.
+
+In a separate fixed-key reclamation control, obsolete-version pruning and
+compaction reduced 192 version rows to eight and selected Tarp bytes from
+3,176,443 to 136,836. All 24 primary records were retained. This proves
+obsolete-version reclamation, not a bound on space at a fixed live key
+count. Terminal primary decisions and per-key replay fences can still grow.
+
+### Large topology and live recovery
+
+- **Catch-up and move:** a lagging Store 3 installed 1,394,803,466 bytes and
+  was required for the serving quorum. Store 4 installed 1,424,167,975 bytes
+  and served the moved range. The tested ordered data and revisions matched
+  across both states; the exact 1PC receipt and committed 2PC control survived.
+  The two receivers sampled heap peaks of 274,384,224 and 307,637,904 bytes
+  and apply lag peaks of three and zero entries. Tarp index sizes were
+  5,774 and 5,837 keys, not index heap bytes. A separate run killed Store 3
+  mid-transfer with 153,092,096 bytes staged. Restart removed the partial
+  file and both catch-up and move passed again.
+- **Split with pending intents:** the 1,424,168,537-byte seed carried the
+  pending primary and both intents. The child committed without another
+  prewrite and matched all 2,716 bulk records and their revisions. A
+  separate Linux control injected a remote capacity rejection and used
+  64 MiB free on the local staging filesystem (below the 256 MiB reserve)
+  before and after the fence. It recovered the original ID after a durable
+  fence reply was lost and leadership changed.
+- **Quiesced restore:** the larger image of a format-1 cut was
+  1,424,102,426 bytes and contained 2,719 records; the small range had
+  one additional record. Two of three source voters were sealed; three
+  isolated destination voters were initialized. Capture took 8.305 s.
+  Independent ordered counts and digests agreed with live verification
+  at 42.838 s from the start of restore. Cut age at that verdict was
+  51.396 s. A guarded insert succeeded while isolated; the first
+  successful Gateway read after restart without the cut mounted was at
+  48.646 s. The VM had at least
+  17.10 GiB of sampled free space. Logical cut verification still
+  materializes data; neither the resource samples nor those elapsed times
+  bound memory or RTO. The smaller Compose restore also rejected extra,
+  missing, and changed records before ingress.
+
+In the loaded Gateway split, all assigned voters started online. The
+1,424,168,140-byte seed took 12.945 s through the topology checks
+against a 150 s wait budget. The metrics recorded one admission and no
+stale proof rejects. The peak sampled staging size across any voter was
+1,389,776 KiB; the VM free-space minimum was 11.92 GiB. Staging samples
+do not include prepared Tarp generations. The 200 ms probes and their
+400 ms deadlines were the same in the moving and unaffected ranges:
+
+| Probe | Failed / attempted during split | Longest client success gap |
+| --- | ---: | ---: |
+| Unaffected Get | 0 / 63 | 0.253 s |
+| Unaffected Scan | 0 / 63 | 0.254 s |
+| Unaffected Apply | 9 / 35 | 3.504 s |
+| Child Get | 22 / 24 | 12.641 s |
+| Child Scan | 22 / 24 | 12.636 s |
+| Child Apply | 22 / 22 | 12.987 s |
+
+The gaps include cadence and latency and do not measure continuous
+downtime. All 30 acknowledged writes and 2,716 bulk values and revisions
+matched; the 31 error receipts were absent at reconciliation. A repeat
+with competing local work was slower and affected more control writes;
+the runs are not a controlled comparison with the older split. The
+separate matched Direct and Gateway fault suites passed with zero lost
+acknowledged writes and zero partial commits in their checked histories.
+In the injected post-commit reply loss case, exact receipts reconciled the
+effects; the Gateway API itself can still report unknown.
+
+### Same-data rehearsal
+
+A separate read-only comparison seeded 9,224 records once. Preseeded mode
+rejected an empty fixture and did not add writes during the point probes.
+After a split at `00000001a4` and relocation of the upper child's voter
+from Store 2 to Store 4, independent ordered scans reproduced both bands'
+exact key/value/revision digests. Both client paths completed all 30
+offered point reads each before and after the move. This checks fixture
+reuse and topology on one VM, not a matched write-capacity measurement.
+
 ### Remaining qualification
 
-The open qualification needs the same dataset before and after relocation
-to a fourth Store on independently hosted Linux with documented durable
-storage. Run each representative write/scan mix for at least one hour
-near the supported size, through checkpoint and reclamation cycles.
-Measure staging high-water bytes and split unavailability while running
-size-matched catch-up, host-loss, and quiesced-restore drills. Keep free
-disk above the [staging admission budget](operations.md#checkpoint-budgets-and-format)
-plus space for concurrent generations, and keep a receipt ledger outside
-the lost host. Until then, neither a sustained envelope nor placement,
-backup, or SLO changes are justified by these captures.
+The [same-data procedure](../benchmarks/README.md#same-data-topology-comparison)
+avoids reseeding, but the measured write windows above did not compare
+the same history after relocation. No approved independent Linux fixture
+with durable storage was available for this qualification. It still needs
+three initial Store hosts and a fourth independent destination, recorded
+devices and filesystem settings, a separate driver and receipt ledger,
+and matching starting cuts and layout checks. Run each representative
+write/scan mix for at least one hour near the supported size, through
+multiple checkpoint and reclamation cycles. Run size-matched split,
+catch-up, actual host loss and near-ceiling live restore. Keep free disk
+above the [staging admission budget](operations.md#checkpoint-budgets-and-format)
+plus space for concurrent generations. Treat scrape gaps, elections,
+unsettled intent drain and missed offers as reasons to investigate or
+lower the test envelope before ramping. Do not infer a production warning
+threshold, placement or backup policy, sustained envelope or SLO from
+these local measurements.
 
 ## Raw evidence and reproduction
 
@@ -369,3 +524,21 @@ set `HITCH_WORKLOAD_OFFER_RATE=20` and
 The Prometheus collector verified all windows with three Direct and five
 Gateway scrape targets and matched successful commit accounting to the
 SDK observer or Gateway counters respectively.
+
+The integrated capture is indexed under `integrated-roadmap/` in the
+session evidence. `a479021-capacity-direct` and `a479021-capacity-gateway`
+retain the workload and image inputs and all 32 aligned windows; replay
+from raw scrapes reproduced both summaries byte-for-byte. The
+`a479021-loaded-split-sampled`, `a479021-split`, `a479021-catchup`, and
+`a479021-transfer-interrupt` captures preserve source markers, topology
+and data verdicts, including staging observations. `a479021-faults`
+contains separate fault histories. `a479021-backup` and
+`a479021-large-live-restore` cover the isolated restores; the latter
+includes the recorded test-only seed patch, cut manifest, live and
+independent digest results, timing markers, and retained-volume inventory.
+`capacity-readback-go-and-collector.log`,
+`cb74c07-capacity-readback-gateway`, and
+`cb74c07-linux-low-space-and-lost-reply.log` record the follow-up controls.
+`preseeded-3-to-4-r3` and `rehearse-preseeded-workload.sh` retain the
+same-data rehearsal, including driver inputs, topology requests, and
+the independent digests before and after the move.
