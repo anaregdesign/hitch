@@ -304,9 +304,9 @@ write 61.037 s, and the first Gateway read 67.569 s. Cut age at the
 verdict was 69.706 s; the interrupted seeding did not leave a final
 acknowledgment timestamp. Docker sampled up to 3.091 GiB of memory use
 for capture and 4.526 GiB for an initializing Store, each with an 8 GiB
-container limit. These samples are not memory bounds. Cluster backup
-and restore still materialize logical data; the streamed checkpoint
-results above do not bound this path.
+container limit. These samples are not memory bounds. This predates the
+streamed [logical backup and restore path](operations.md#backup-and-restore-resource-limits);
+the checkpoint measurements above do not apply to it.
 
 ### Workload tooling after relocation
 

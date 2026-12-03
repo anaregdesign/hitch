@@ -313,9 +313,12 @@ destination has accepted writes.
    writes the cut seal for that Store.
 3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
    a matching durable majority of the catalog and of every published shard.
-   If capture fails or stops partway, retain the previous completed cut. Bring
-   the fenced Stores up to let replication or recovery advance and retry to a
-   new destination. A backup is complete when its `manifest.json` is published.
+   Capture will not replace an existing destination. It publishes `manifest.json`
+   only after the complete images and their directory entries are durable. If
+   capture fails or stops partway, retain the previous completed cut. Ignore any
+   destination without a manifest and retry to a new destination. If replicas
+   disagree, bring the fenced Stores up to let replication or recovery advance
+   before stopping and capturing again.
 4. Restore to a new, isolated network using fresh Store directories. Give all
    three seeds the same read-only completed cut and new
    `HITCH_CLUSTER_INCARNATION`. Block client routes to every advertised Store
@@ -332,12 +335,15 @@ destination has accepted writes.
    rechecks the Catalog before reporting success. Do not submit writes or
    topology changes while it checks the restored state.
 6. Only after the verifier succeeds, run an isolated coordinator read and
-   revision-guarded conditional write and check its result. Record the last
-   acknowledged source write age at the cut, the reported cut age and the
-   elapsed time from restore start to the verified read/write. If verification
-   or the probe fails, leave ingress closed and retain the source cut. After
-   success, explicitly open Store routes or the Gateway ingress. Start new SDK
-   clients and discard source-incarnation revisions, views and scan tokens.
+   revision-guarded conditional write and check its result. Restart the Stores
+   from their retained directories without the cut mounted, still on the
+   isolated network. Read the exact probe value and revision using a new Direct
+   SDK client and an isolated Gateway. Record the last acknowledged source
+   write age at the cut, the reported cut age and the elapsed time to the
+   verified write and the post-restart reads. If any check fails, leave ingress
+   closed and retain the source cut. Only then open Store routes or Gateway
+   ingress. Start new SDK clients and discard source-incarnation revisions,
+   views and scan tokens.
 
 The restored cluster derives the incarnation advertised in placement and used
 in Raft transport from the configured incarnation input, the verified manifest,
@@ -354,6 +360,61 @@ transaction decisions, which keep their source transaction identities. After a
 successful source capture, remove the cut variable when resuming the source
 cluster. For a restored cluster, the restore variable can be removed after the
 initialization of all new Stores is complete.
+
+### Backup and restore resource limits
+
+The public cut remains format 1. Capture hashes replicas serially and writes
+only the matching shard image, one at a time. Verification reads the entire cut
+in range order without retaining the images. Each Store then rechecks each
+image while importing directly into a fresh application generation. It uses
+a 64 KiB read buffer, a bounded record at a time (512 KiB live values or an
+8 MiB encoded terminal row), and batches of at most 8 MiB or 256 rows. The
+offline shard reader and builder each configure 16 MiB for Tarp's B-tree work
+and 16 MiB for its value cache. These are working budgets, not a process memory
+limit; manifest, Catalog and the normal Store startup have separate costs.
+Checkpoint transport limits do not apply to logical shard images or aggregate
+cut size.
+
+Capture needs room for the whole new cut alongside any retained cut. It checks
+space before writing each artifact. On restore, each Store needs room for a
+complete local copy of the restored data and Tarp's index and log overhead.
+There is no intermediate seed file or second full copy. At most one new
+generation per Store is under construction; already completed ranges remain on
+disk. Allow at least 256 MiB filesystem reserve in addition to the data and
+engine overhead. Space is checked before each import batch, not reserved, so
+size headroom for the sum of co-located Stores or stagger their starts.
+
+A Store does not open Raft or listen until all its ranges are staged and
+startup finishes. If space runs out or startup is interrupted, free space and
+retry with the same cut, directory, seed origins and incarnation input. Startup
+discards unreferenced generations and reuses completed ones. Do not remove the
+original cut from an unfinished Store, and keep ingress closed until the live
+checks and restart probe succeed.
+
+On arm64 macOS/APFS with Go 1.27.3, a one-Store startup test restored three
+ranges of 512 KiB values with `GOMEMLIMIT=96MiB` and `GOMAXPROCS=2`.
+Heap and file sizes were sampled every 5 ms; RSS is the process high-water
+mark. The unreferenced generation is included in the Store total.
+
+| Cut bytes | Sampled peak heap (bytes) | Peak RSS (bytes) | Peak Store bytes | Peak unreferenced generation bytes |
+|---:|---:|---:|---:|---:|
+| 25,169,651 | 33,008,240 | 64,094,208 | 26,853,669 | 8,946,124 |
+| 201,339,512 | 64,633,976 | 90,832,896 | 214,424,430 | 71,469,710 |
+
+Both runs observed one pending generation. To reproduce, run
+`go test -count=1 -run '^TestStreamingRestoreBudget$' -v ./store/internal/node`
+with those Go settings and `HITCH_TEST_RESTORE_MIB_PER_SHARD` set to `8` or
+`64`. These measurements use synthetic cuts, count logical file bytes rather
+than allocated filesystem blocks and do not establish a production envelope.
+
+A separate isolated Linux/arm64 fixture used the published v0.2.0 Store and
+Gateway to take a 9,301-byte cut. All three live range digests matched (one
+record each). A Direct SDK probe rejected a source revision, then applied a
+write guarded by the fresh revision. After restarting without the cut, Direct
+SDK and Gateway returned the exact values and revisions while no host ports
+were exposed. A 32 MiB destination refused restore before creating Raft
+journals or `INITIALIZED`. A capture missing the last range's quorum left no
+new manifest and preserved the previous completed manifest unchanged.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 

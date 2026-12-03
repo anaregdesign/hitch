@@ -92,7 +92,6 @@ type Node struct {
 	raftCheckpoint  raftCheckpointMetrics
 	raftTransport   raftTransportMetrics
 	tarpMetrics     telemetry.Tarp
-	restoring       *backup.Verified
 	backupReady     bool
 	inspection      atomic.Bool
 
@@ -118,7 +117,7 @@ type replicaAssignment struct {
 	ReplicaID uint64
 	Initial   *cluster.ShardRoute
 	Observed  *cluster.ShardRoute
-	Seed      []byte // SHA-256 of the staged split seed or restore seed.
+	Seed      []byte // SHA-256 of the staged seed file, when present.
 	Bootstrap bool   // True for replicas provisioned at cluster creation.
 	Joining   bool
 	Ready     bool
@@ -133,7 +132,7 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
-	restore, err := prepareBootstrap(&cfg)
+	restore, err := prepareBootstrap(startup, &cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +144,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	node := &Node{
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
-		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging, restoring: restore,
+		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
 	}
 	defer func() {
 		if err != nil {
@@ -174,11 +173,10 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 		return nil, err
 	}
 	if cfg.Bootstrap {
-		if err := node.bootstrap(); err != nil {
+		if err := node.bootstrap(startup, restore); err != nil {
 			return nil, err
 		}
 	}
-	node.restoring = nil
 	for item, err := range node.assignments.ScanPrefix(startup, replicaAssignmentPrefix) {
 		if err != nil {
 			return nil, err
@@ -265,7 +263,7 @@ func (n *Node) discoverIncarnation(ctx context.Context) ([]byte, error) {
 	return nil, errors.New("no authenticated catalog seed returned a cluster incarnation")
 }
 
-func (n *Node) bootstrap() error {
+func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 	markerPath := filepath.Join(n.cfg.DataDir, initializedName)
 	_, markerErr := os.Stat(markerPath)
 	marked := markerErr == nil
@@ -280,17 +278,6 @@ func (n *Node) bootstrap() error {
 	}{n.cfg.StoreID, n.cfg.Incarnation, n.cfg.SeedStores, n.cfg.InitialSplits})
 	if err != nil {
 		return err
-	}
-	n.catalog, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
-	if err != nil {
-		return fmt.Errorf("open catalog: %w", err)
-	}
-	reopening, err := n.catalog.Bootstrapped()
-	if err != nil {
-		return err
-	}
-	if marked && !reopening {
-		return errors.New("initialized Store has no catalog bootstrap marker")
 	}
 	voters := sortedIDs(n.cfg.SeedStores)
 	endpoints := make([]*cluster.StoreEndpoint, 0, len(voters))
@@ -311,11 +298,27 @@ func (n *Node) bootstrap() error {
 		}
 		routes = append(routes, n.initialRoute(uint64(i+2), bounds, replicas))
 	}
+	if restore != nil && !marked {
+		if err := n.stageRestore(ctx, restore, routes); err != nil {
+			return err
+		}
+	}
+	n.catalog, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
+	if err != nil {
+		return fmt.Errorf("open catalog: %w", err)
+	}
+	reopening, err := n.catalog.Bootstrapped()
+	if err != nil {
+		return err
+	}
+	if marked && !reopening {
+		return errors.New("initialized Store has no catalog bootstrap marker")
+	}
 	if err := n.catalog.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
 		return err
 	}
-	if n.restoring != nil && !reopening {
-		if err := n.catalog.BootstrapTimestamp(n.restoring.Manifest.Timestamp); err != nil {
+	if restore != nil && !reopening {
+		if err := n.catalog.BootstrapTimestamp(restore.Manifest.Timestamp); err != nil {
 			return err
 		}
 	}
@@ -341,7 +344,7 @@ func (n *Node) bootstrap() error {
 	n.mu.Lock()
 	n.replicas[catalogGroupID] = local
 	n.mu.Unlock()
-	for index, route := range routes {
+	for _, route := range routes {
 		id := route.Target.ShardId
 		record, err := n.loadAssignment(id)
 		if err != nil {
@@ -351,9 +354,6 @@ func (n *Node) bootstrap() error {
 			record = &replicaAssignment{
 				Format: assignmentFormat, ReplicaID: n.cfg.StoreID,
 				Initial: route, Observed: route, Bootstrap: true, Ready: reopening,
-			}
-			if err := n.stageRestoreSeed(index, record); err != nil {
-				return fmt.Errorf("seed restored shard %d: %w", id, err)
 			}
 			if err := n.saveAssignment(record); err != nil {
 				return err
@@ -773,10 +773,6 @@ func decodeAssignment(data []byte) (*replicaAssignment, error) {
 		return nil, errors.New("invalid replica assignment record")
 	}
 	return &record, nil
-}
-
-func stageFile(path string, payload []byte) error {
-	return publishFile(path, payload, os.Rename)
 }
 
 func publishFile(path string, payload []byte, publish func(string, string) error) error {

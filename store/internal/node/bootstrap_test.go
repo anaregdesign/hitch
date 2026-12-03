@@ -45,7 +45,7 @@ func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
 func TestBootstrapLayoutPrecedesMutableStoreStartup(t *testing.T) {
 	cfg := testBootstrapConfig(t, nil)
 	first := cfg
-	if _, err := prepareBootstrap(&first); err != nil {
+	if _, err := prepareBootstrap(t.Context(), &first); err != nil {
 		t.Fatal(err)
 	}
 	markerPath := filepath.Join(cfg.DataDir, bootstrapLayoutName)
@@ -72,7 +72,7 @@ func TestBootstrapLayoutPrecedesMutableStoreStartup(t *testing.T) {
 	if got := mustReadBootstrapFile(t, sealPath); string(got) != seal {
 		t.Fatalf("bootstrap mismatch changed the prior backup seal: %q", got)
 	}
-	if _, err := prepareBootstrap(&cfg); err != nil || !bytes.Equal(cfg.Incarnation, first.Incarnation) {
+	if _, err := prepareBootstrap(t.Context(), &cfg); err != nil || !bytes.Equal(cfg.Incarnation, first.Incarnation) {
 		t.Fatalf("same-plan partial startup did not resume: %x, %v", cfg.Incarnation, err)
 	}
 	if got := mustReadBootstrapFile(t, markerPath); !bytes.Equal(got, marker) {
@@ -132,7 +132,7 @@ func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
 	for _, cfg := range []config.Config{first, second} {
 		go func() {
 			<-begin
-			_, err := prepareBootstrap(&cfg)
+			_, err := prepareBootstrap(t.Context(), &cfg)
 			results <- result{incarnation: cfg.Incarnation, err: err}
 		}()
 	}
@@ -162,7 +162,7 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareBootstrap(&cfg); err == nil || !strings.Contains(err.Error(), "unfinished restore") {
+	if _, err := prepareBootstrap(t.Context(), &cfg); err == nil || !strings.Contains(err.Error(), "unfinished restore") {
 		t.Fatalf("incomplete restore reopened without its backup: %v", err)
 	}
 	if err := markInitialized(filepath.Join(cfg.DataDir, initializedName)); err != nil {
@@ -170,10 +170,10 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 	}
 	explicit := cfg
 	explicit.InitialSplitsExplicit = true
-	if _, err := prepareBootstrap(&explicit); !errors.Is(err, errBootstrapLayout) {
+	if _, err := prepareBootstrap(t.Context(), &explicit); !errors.Is(err, errBootstrapLayout) {
 		t.Fatalf("explicit startup splits could override a restored layout: %v", err)
 	}
-	if verified, err := prepareBootstrap(&cfg); err != nil || verified != nil || !bytes.Equal(cfg.Incarnation, digest[:16]) ||
+	if verified, err := prepareBootstrap(t.Context(), &cfg); err != nil || verified != nil || !bytes.Equal(cfg.Incarnation, digest[:16]) ||
 		len(cfg.InitialSplits) != 2 || !bytes.Equal(cfg.InitialSplits[0], restored.Splits[0]) {
 		t.Fatalf("reopen did not recover the pinned restored plan: %+v, %v", cfg, err)
 	}

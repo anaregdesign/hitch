@@ -86,17 +86,20 @@ func (p *CheckpointPin) Write(ctx context.Context, w io.Writer) error {
 }
 
 func writeSnapshotRecord(w io.Writer, key, value []byte) error {
-	var length [4]byte
-	for _, field := range [...][]byte{key, value} {
-		binary.BigEndian.PutUint32(length[:], uint32(len(field)))
-		if _, err := w.Write(length[:]); err != nil {
-			return err
-		}
-		if _, err := w.Write(field); err != nil {
-			return err
-		}
+	if err := writeSizedField(w, key); err != nil {
+		return err
 	}
-	return nil
+	return writeSizedField(w, value)
+}
+
+func writeSizedField(w io.Writer, value []byte) error {
+	var length [4]byte
+	binary.BigEndian.PutUint32(length[:], uint32(len(value)))
+	if _, err := w.Write(length[:]); err != nil {
+		return err
+	}
+	_, err := w.Write(value)
+	return err
 }
 
 // Restore verifies and stages the snapshot in a fresh Tarp directory. The
@@ -128,7 +131,7 @@ type PreparedRestore struct {
 	keep    bool
 }
 
-func (m *Machine) PrepareRestore(ctx context.Context, index uint64, input io.Reader, digest [32]byte) (_ *PreparedRestore, err error) {
+func (m *Machine) PrepareRestore(ctx context.Context, index uint64, input io.Reader, digest [32]byte) (*PreparedRestore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -148,35 +151,43 @@ func (m *Machine) PrepareRestore(ctx context.Context, index uint64, input io.Rea
 	if err != nil || already {
 		return staged, err
 	}
-	dir, err := os.MkdirTemp(m.dir, "state-restore-")
-	if err != nil {
-		return nil, err
-	}
-	staged.name = filepath.Base(dir)
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, staged.Close())
+	err = staged.stage(ctx, storageOptions(), func(db *tarp.DB, dir string) (state, error) {
+		next, err := loadSnapshot(ctx, db, dir, index, reader, entries)
+		if err == nil && [32]byte(hash.Sum(nil)) != digest {
+			err = fmt.Errorf("%w: snapshot checksum changed", errCorrupt)
 		}
-	}()
-	db, err := tarp.Open(dir, storageOptions())
-	if err != nil {
-		return nil, err
-	}
-	staged.next, err = loadSnapshot(ctx, db, dir, index, reader, entries)
-	if err == nil && [32]byte(hash.Sum(nil)) != digest {
-		err = fmt.Errorf("%w: snapshot checksum changed", errCorrupt)
-	}
-	if err == nil && index == 0 {
-		err = db.Put(seedKey, digest[:])
-	}
-	if err = errors.Join(err, db.Close()); err != nil {
-		return nil, err
-	}
-	staged.db, err = tarp.OpenExisting(ctx, dir, m.dbMetrics.Options(storageOptions()))
+		return next, err
+	})
 	if err != nil {
 		return nil, err
 	}
 	return staged, nil
+}
+
+func (s *PreparedRestore) stage(ctx context.Context, options tarp.Options, load func(*tarp.DB, string) (state, error)) (err error) {
+	dir, err := os.MkdirTemp(s.machine.dir, "state-restore-")
+	if err != nil {
+		return err
+	}
+	s.name = filepath.Base(dir)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	db, err := tarp.Open(dir, options)
+	if err != nil {
+		return err
+	}
+	s.next, err = load(db, dir)
+	if err == nil && s.index == 0 {
+		err = db.Put(seedKey, s.digest[:])
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return err
+	}
+	s.db, err = tarp.OpenExisting(ctx, dir, s.machine.dbMetrics.Options(options))
+	return err
 }
 
 func (s *PreparedRestore) checkLocked() (bool, error) {
@@ -325,32 +336,43 @@ func readSnapshotRow(r io.Reader) (row snapshotRow, err error) {
 	return row, err
 }
 
-func loadSnapshot(ctx context.Context, db *tarp.DB, dir string, index uint64, r io.Reader, metadata []snapshotRow) (state, error) {
-	var batch tarp.WriteBatch
-	var previous []byte
-	batchBytes := 0
-	flush := func() error {
-		if err := checkpoint.CheckSpace(dir, uint64(batchBytes)); err != nil {
-			return err
-		}
-		if err := db.Apply(&batch); err != nil {
-			return err
-		}
-		batch.Reset()
-		batchBytes = 0
-		return nil
+type restoreBatch struct {
+	db    *tarp.DB
+	dir   string
+	rows  tarp.WriteBatch
+	bytes int
+}
+
+func (b *restoreBatch) flush() error {
+	if err := checkpoint.CheckSpace(b.dir, uint64(b.bytes)); err != nil {
+		return err
 	}
-	appendRow := func(row snapshotRow) error {
-		charge := len(row.key) + len(row.value) + 48
-		if batch.Len() >= 256 || batchBytes+charge > maxRecordSize {
-			if err := flush(); err != nil {
-				return err
-			}
+	if err := b.db.Apply(&b.rows); err != nil {
+		return err
+	}
+	b.rows.Reset()
+	b.bytes = 0
+	return nil
+}
+
+func (b *restoreBatch) put(key, value []byte) error {
+	charge := len(key) + len(value) + 48
+	if b.rows.Len() >= 256 || b.bytes+charge > maxRecordSize {
+		if err := b.flush(); err != nil {
+			return err
 		}
-		batch.Put(row.key, row.value)
-		batchBytes += charge
+	}
+	b.rows.Put(key, value)
+	b.bytes += charge
+	return nil
+}
+
+func loadSnapshot(ctx context.Context, db *tarp.DB, dir string, index uint64, r io.Reader, metadata []snapshotRow) (state, error) {
+	batch := restoreBatch{db: db, dir: dir}
+	var previous []byte
+	appendRow := func(row snapshotRow) error {
 		previous = row.key
-		return nil
+		return batch.put(row.key, row.value)
 	}
 	for _, row := range metadata {
 		if err := appendRow(row); err != nil {
@@ -375,7 +397,7 @@ func loadSnapshot(ctx context.Context, db *tarp.DB, dir string, index uint64, r 
 			return state{}, err
 		}
 	}
-	if err := flush(); err != nil {
+	if err := batch.flush(); err != nil {
 		return state{}, err
 	}
 	stateBytes, err := db.Get(stateKey)

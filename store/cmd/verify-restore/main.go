@@ -56,10 +56,11 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("load operator credentials: %w", err)
 	}
 	start := time.Now()
-	manifest, err := backup.LoadManifest(cut)
+	verified, err := backup.Load(ctx, cut)
 	if err != nil {
 		return fmt.Errorf("validate source cut: %w", err)
 	}
+	manifest := verified.Manifest
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	stores := make(map[uint64]endpoint, len(seeds))

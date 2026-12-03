@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -36,7 +37,7 @@ type restoreLayout = backup.RestoreLayout
 
 // prepareBootstrap checks the local startup contract before any Tarp database
 // is opened or a stopped Store's backup seal is cleared.
-func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
+func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified, error) {
 	path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
 	prior, err := readBootstrapLayout(path)
 	if err != nil {
@@ -62,7 +63,7 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 		return nil, prepareReplicaFormat(cfg.DataDir)
 	}
 
-	restored, verified, err := restoreBootstrap(cfg, prior)
+	restored, verified, err := restoreBootstrap(ctx, cfg, prior)
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +73,9 @@ func prepareBootstrap(cfg *config.Config) (*backup.Verified, error) {
 		splits, cutDigest = restored.Splits, restored.Digest[:]
 	}
 	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, splits, cutDigest)
+	if verified != nil && bytes.Equal(digest[:16], verified.Manifest.Incarnation) {
+		return nil, errors.New("restore requires a fresh cluster incarnation")
+	}
 	if prior == nil {
 		prior, err = pinBootstrapLayout(path, bootstrapLayout{
 			Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
@@ -188,7 +192,7 @@ func pinBootstrapLayout(path string, layout bootstrapLayout) (*bootstrapLayout, 
 	return &layout, nil
 }
 
-func restoreBootstrap(cfg *config.Config, prior *bootstrapLayout) (*restoreLayout, *backup.Verified, error) {
+func restoreBootstrap(ctx context.Context, cfg *config.Config, prior *bootstrapLayout) (*restoreLayout, *backup.Verified, error) {
 	if cfg.RestoreBackupDir == "" {
 		if prior == nil || prior.Restore == nil {
 			return nil, nil, nil
@@ -206,7 +210,7 @@ func restoreBootstrap(cfg *config.Config, prior *bootstrapLayout) (*restoreLayou
 	if prior != nil && prior.Restore == nil {
 		return nil, nil, errBootstrapLayout
 	}
-	verified, err := backup.Load(cfg.RestoreBackupDir)
+	verified, err := backup.Load(ctx, cfg.RestoreBackupDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("verify restore backup: %w", err)
 	}
