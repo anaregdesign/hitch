@@ -26,12 +26,17 @@ upper child. The transferred range can return a retryable rejection during
 cutover. A Store that missed the split can bootstrap from the retained parent
 state after the child has started serving.
 
-All assigned parent voters must be reachable and current before a split can
-fence. The leader checks their minimum filesystem reserve before opening a
-proposal window of at most 10 seconds. An applied Raft marker drains earlier
-work. New parent proposals, including writes and timestamped read fences, can
-return retryable unavailability during the window. Quorum reads that do not
-need a new fence, Raft traffic, and other shard groups can continue.
+Check [Store headroom](#store-capacity-preflight) on every assigned voter.
+On the published v0.3.0 Store an intervening apply can invalidate the 1 GiB
+seed proof under load. If that repeats, try during a quieter window.
+
+On the streamed Store, all assigned parent voters must be reachable and
+current before a split can fence. The leader checks their minimum filesystem
+reserve before opening a proposal window of at most 10 seconds. An applied
+Raft marker drains earlier work. New parent proposals, including writes and
+timestamped read fences, can return retryable unavailability during the
+window. Quorum reads that do not need a new fence, Raft traffic, and other
+shard groups can continue.
 
 The leader counts the canonical child seed, including history, intents, and
 transaction metadata, against the 2 GiB encoded cap. The fence validates the
@@ -277,6 +282,63 @@ write before opening ingress. Keep the source cut and binaries; never
 downgrade volumes in place or resume the old incarnation after the
 destination has accepted writes.
 
+## Store capacity preflight
+
+Use the limits and observed peaks of the exact build in use. On the
+**published v0.3.0 Store** (`5453d2e`), the Raft
+snapshot transfer and split seed each have a **1 GiB encoded payload cap**.
+History, intents, retained decisions, and metadata count against that cap;
+it is neither a live-value capacity target nor the space needed on disk. The
+sender and receiver still materialize the snapshot even though the wire uses
+chunks. The [Kubernetes 1 GiB PVC request](../deploy/kubernetes/README.md#render-the-manifests)
+is a test/reference default, not enough to budget for a near-limit image.
+
+Before a split, voter move, catch-up, backup, or restore:
+
+1. Inventory each affected Store's data directory and actual mounted capacity
+   (including PVCs and any shared backing filesystem). Include live data, all
+   retained MVCC versions and transaction/topology records, and the Catalog
+   and shard Raft journals and retained checkpoints. Measure allocated disk
+   usage, not just logical bytes: Tarp index and segment overhead and obsolete
+   files awaiting reclamation still occupy space.
+2. Make sure usable free space covers the **additional peak**: the incoming
+   staged checkpoint or seed, any new checkpoint/journal files, and the full
+   new Tarp generation alongside the old one until publication and cleanup.
+   Budget for split parent and child overlap, simultaneous work on other
+   groups, ongoing writes and journal growth, and pending reclamation. Check
+   the cut destination and any source-directory copies separately; include
+   them in the same budget if they share a filesystem. Allow memory headroom
+   for full encoded buffers on v0.3.0 and for Tarp indexes on all builds.
+3. Use peaks from the same build, storage and representative workload to
+   set a local reserve. If there is no such evidence, rehearse at the intended
+   size or use a smaller workload envelope. Defer discretionary work or
+   schedule it separately when the space is not available; expand storage or
+   reduce growth before retrying. Do not delete journals, staging files, or
+   application generations to make a fenced operation proceed.
+
+| Watch per Store | Act when progress does not recover |
+| --- | --- |
+| `hitch_store_disk_available_bytes`, Tarp `hitch_store_tarp_live_bytes`, `hitch_store_tarp_selected_bytes`, `hitch_store_tarp_obsolete_bytes`, and filesystem/volume statistics | When free space trends below the measured peak plus reserve, defer concurrent maintenance or add verified usable space. Tarp gauges summarize tracked databases, not filesystem usage or transient files. Sample filesystem free space and directory usage during a drill for staging, journals and overlapping generations. |
+| `hitch_store_split_preflight_total{outcome="stale"}` and `outcome="retry"`, plus Catalog `GetTopologyChange` by request ID | If stale proofs or retries recur without a durable transition, check write churn, apply lag and errors. On the streamed Store, check the operation detail for capacity, proposal-window, and pending-fence deferrals. An `oversized` result is distinct; check the terminal detail and use a smaller upper interval. Do not clear a fence by hand. |
+| `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries`, `hitch_store_unresolved_intents`, and changes in `hitch_store_recovery_completed_total` / `hitch_store_recovery_failed_attempts_total` | If lag or intents do not drain, check leadership/quorum, disk and peer connectivity. Compare `hitch_store_recovery_admissions_total{outcome="full"}`, recovery duration by `source` / `phase`, and Store RPC outcomes with `operation="install_snapshot"` to distinguish queue pressure from catch-up failures. Keep the cut or restore gate closed until recovery is confirmed. |
+
+Use the existing bounded labels and instance targets, not key, tenant or
+shard labels. The release does not expose a per-image encoded-size or staging
+high-water metric. Collect those measurements outside the scraper and record
+cut age and time to verified service explicitly; the recovery histogram is
+not end-to-end restore time.
+
+The unreleased streamed Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
+use a **2 GiB** shard snapshot/seed cap and require free space for twice the
+encoded payload plus a 256 MiB filesystem reserve. Logical backups and restores
+have [separate working budgets](#backup-and-restore-resource-limits). The
+checks are not reservations or PVC-sizing rules; do not apply the candidate's
+limits to the published build. The [local trials](capacity-regression.md#integrated-scale-branch-follow-up)
+do not establish [#57](https://github.com/anaregdesign/hitch/issues/57)
+production margins or an RPO/RTO: sustained, near-limit mixed workloads on
+independently hosted Linux and size-matched fault and restore drills still
+need measurement.
+
 ## Credential rotation
 
 1. For a CA rollover, distribute an overlapping trust bundle to clients,
@@ -301,16 +363,26 @@ destination has accepted writes.
 
 ## Quiesced backup and restore
 
-1. Withdraw public ingress, including established connections, and stop
-   submitting topology changes. Start every source Store with the same
-   `HITCH_STORE_BACKUP_CUT_ID`. Keep its data directory and ordinary identity
-   settings. This mode fences all coordinator work and new topology requests
-   while allowing Raft, recovery and existing topology work to finish.
+1. Check [Store headroom](#store-capacity-preflight). Withdraw both Direct SDK
+   and public Gateway ingress, close or drain established client and
+   coordinator connections, and stop submitting topology changes. Start
+   every source Store with the same `HITCH_STORE_BACKUP_CUT_ID`, retaining
+   its data directory and identity. The Store rejects coordinator mTLS calls
+   to `Get`, `BatchGet`, `Scan`, `Apply`, `Prewrite`, `FinishPrimary`,
+   `GetPrimaryStatus`, `AllocateTimestamp` and `AllocateOnePhaseTimestamps`
+   with `Unavailable`, and rejects operator `SubmitTopologyChange`
+   (including resubmissions). The fence applies at the Store to both a
+   Direct SDK and the ordinary Gateway's outbound coordinator. It checks each
+   incoming RPC, not just new TLS connections, and does not undo work already
+   admitted. Lookups and topology status reads remain available; a ready
+   Gateway is not proof that coordinator requests are admitted.
 2. Wait for active topology operations to reach a terminal state and for
-   unresolved intents to drain. Keep the source fenced. Stop all source Stores
-   gracefully. Internal transaction recovery can allocate timestamps while it
-   drains. Shutdown seals the final allocator position; a successful shutdown
-   writes the cut seal for that Store.
+   unresolved intents and replication lag to drain. Raft peer traffic,
+   already-admitted topology work and Store-role transaction recovery remain
+   allowed, including timestamp allocation and participant lock resolution.
+   Keep the source fenced. Stop all source Stores gracefully. Shutdown seals
+   the final allocator position; a successful shutdown writes the cut seal
+   for that Store.
 3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
    a matching durable majority of the catalog and of every published shard.
    Capture will not replace an existing destination. It publishes `manifest.json`
@@ -321,12 +393,16 @@ destination has accepted writes.
    before stopping and capturing again.
 4. Restore to a new, isolated network using fresh Store directories. Give all
    three seeds the same read-only completed cut and new
-   `HITCH_CLUSTER_INCARNATION`. Block client routes to every advertised Store
-   origin, including addresses cached by old SDK clients. Use private addresses
-   or firewall/NetworkPolicy rules that deny ordinary coordinator egress to
-   restored Stores. Do not start a client-facing Gateway or publish a Service
-   or load balancer there. Permit only Store peer traffic, the verifier and the
-   isolated probe. DNS cutover or Gateway readiness alone does not fence Direct SDKs.
+   `HITCH_CLUSTER_INCARNATION`, **without** the source backup cut variable.
+   The restore setting and new incarnation do not replace network isolation.
+   Block ordinary SDK and Gateway coordinator access to every advertised
+   Store origin, including origins cached by old SDK clients and traffic on
+   any existing connection. Use a private network or enforced firewall or
+   NetworkPolicy rules; verify that ordinary clients cannot reach the
+   destination. Do not start a client-facing Gateway or publish a client
+   Service or load balancer. Permit Store peer traffic, the verifier and the
+   isolated probe. DNS cutover and Gateway readiness alone cannot fence
+   Direct SDKs or close established connections.
 5. From that network run [`hitch-verify-restore`](configuration.md#live-restore-verifier)
    with operator mTLS, the original read-only cut and the exact restore seed and
    incarnation inputs. Startup artifact checks are not a live verdict. The
