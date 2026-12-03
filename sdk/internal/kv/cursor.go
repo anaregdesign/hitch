@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 
-	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 )
 
@@ -70,5 +69,5 @@ func parseScanCursor(data []byte, id uint32, start, end []byte) (scanCursor, err
 }
 
 func invalidScanCursor() error {
-	return detail(connect.CodeInvalidArgument, pb.ErrorReason_ERROR_REASON_INVALID_CURSOR, "invalid Scan continuation")
+	return detail(CodeInvalidArgument, pb.ErrorReason_ERROR_REASON_INVALID_CURSOR, "invalid Scan continuation")
 }

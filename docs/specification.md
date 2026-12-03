@@ -27,6 +27,8 @@ Make the direct Store path the standard Go SDK entry point. Configure the SDK wi
 
 Make the SDK responsible for KV validation, shard routing, Scan continuation and page sizing, and 1PC and Percolator 2PC coordination. The catalog Raft group provides placement and timestamp allocation. Each shard Raft group enforces ownership and persists its state. Store recovery completes work from the durable transaction decision after coordinator failure.
 
+The SDK's KV coordinator uses typed Protobuf operations and routing information without depending on Connect. The Store adapter decodes routing failures and distinguishes Store rejections from local failures. At the public SDK boundary, errors retain their Connect codes and details for applications and the Gateway.
+
 Ship the Gateway as an optional Connect endpoint for applications that need only a Gateway URL and a client credential. Run the same SDK in process. The Gateway owns public authentication, ingress deadlines and message limits, readiness, credential administration, and the metrics endpoint. The SDK supplies operation and phase observations to its host. Use the generated public Connect client for Go applications that choose this path.
 
 Use `sdk/` for the direct Go client and `gateway/` for the optional adapter in the same repository. The Gateway depends on the SDK. Package and qualify a Store-only deployment with a direct SDK caller and a deployment with the Gateway adapter. Exercise the same KV semantics on both paths, including leader failover, Scan continuation, lost Apply replies, and recovery after coordinator exit. Compare direct and Gateway latency against the same Store layout and workload. See the [direct SDK RPC contract](rpc-contract.md#direct-sdk-and-optional-gateway).

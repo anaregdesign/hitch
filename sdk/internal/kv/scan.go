@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -16,7 +14,7 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 		return nil, err
 	}
 	if input.Limit > maxOperations {
-		return nil, status(connect.CodeResourceExhausted, "Scan page limit exceeds 128")
+		return nil, status(CodeResourceExhausted, "Scan page limit exceeds 128")
 	}
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
@@ -42,7 +40,7 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 		}
 	}
 	return readReplica(ctx, h.routes, cursor.position,
-		func(ctx context.Context, route *cluster.ShardRoute, client clusterv1connect.StoreKVServiceClient) (*pb.ScanResponse, error) {
+		func(ctx context.Context, route *cluster.ShardRoute, store Replica) (*pb.ScanResponse, error) {
 			if cursor.incarnation != nil && !bytes.Equal(cursor.incarnation, route.Target.ClusterIncarnation) {
 				return nil, invalidScanCursor()
 			}
@@ -56,18 +54,18 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 			if cursor.exclusive {
 				request.PhysicalAfterKey = cursor.position
 			}
-			reply, err := client.Scan(ctx, connect.NewRequest(request))
+			reply, err := store.Scan(ctx, request)
 			if err != nil {
 				return nil, err
 			}
-			return scanPage(input.KeyspaceId, start, end, cursor, route, bounds, reply.Msg)
+			return scanPage(input.KeyspaceId, start, end, cursor, route, bounds, reply)
 		})
 }
 
 func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.ShardRoute, bounds *cluster.PhysicalKeyRange, result *cluster.ScanResponse) (*pb.ScanResponse, error) {
 	if (result.HasMore && len(result.Records) == 0) || len(result.Records) > maxOperations ||
 		len(route.Target.ClusterIncarnation) == 0 || len(route.Target.ClusterIncarnation) > maxClusterIncarnationBytes {
-		return nil, status(connect.CodeInternal, "Store returned a Scan page without a valid continuation")
+		return nil, status(CodeInternal, "Store returned a Scan page without a valid continuation")
 	}
 	physicalKeys := make([][]byte, 0, len(result.Records))
 	for _, record := range result.Records {
@@ -75,7 +73,7 @@ func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.Sh
 		if !validKey(record.GetKey()) || !contains(bounds, physicalKey) ||
 			(cursor.exclusive && bytes.Compare(physicalKey, cursor.position) <= 0) ||
 			(len(physicalKeys) != 0 && bytes.Compare(physicalKeys[len(physicalKeys)-1], physicalKey) >= 0) {
-			return nil, status(connect.CodeInternal, "Store returned an out-of-range or unordered key")
+			return nil, status(CodeInternal, "Store returned an out-of-range or unordered key")
 		}
 		physicalKeys = append(physicalKeys, physicalKey)
 	}
@@ -86,7 +84,7 @@ func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.Sh
 		switch {
 		case result.HasMore || len(page.Records) < len(result.Records):
 			if len(page.Records) == 0 {
-				return nil, status(connect.CodeResourceExhausted, "Scan record and cursor exceed the response budget")
+				return nil, status(CodeResourceExhausted, "Scan record and cursor exceed the response budget")
 			}
 			next.position = physicalKeys[len(page.Records)-1]
 			next.exclusive = true
@@ -100,7 +98,7 @@ func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.Sh
 			return page, nil
 		}
 		if len(page.Records) == 0 {
-			return nil, status(connect.CodeResourceExhausted, "Scan response exceeds the encoded budget")
+			return nil, status(CodeResourceExhausted, "Scan response exceeds the encoded budget")
 		}
 		page.Records = page.Records[:len(page.Records)-1]
 	}

@@ -7,7 +7,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -262,12 +261,8 @@ func TestLeaderHintsCannotReplaceRoutingAuthority(t *testing.T) {
 	}
 	router.ObserveLeaderHint(route, 2)
 	known := assertRoute(t, router.Lookup, position('q'), 2, "test")
-	var order []uint64
-	for _, candidate := range CandidateReplicas(known) {
-		order = append(order, candidate.GetReplicaId())
-	}
-	if !reflect.DeepEqual(order, []uint64{2, 1}) {
-		t.Fatalf("candidate order = %v, want leader first and no learners", order)
+	if known.LeaderReplicaId != 2 {
+		t.Fatalf("cached leader = %d, want the voter hint 2", known.LeaderReplicaId)
 	}
 }
 

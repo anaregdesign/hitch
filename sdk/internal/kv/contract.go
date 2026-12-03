@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"math"
+	"sort"
 	"time"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,10 +28,21 @@ type routes interface {
 	Refresh(context.Context, []byte) (*cluster.ShardRoute, error)
 	AllocateTimestamp(context.Context, []byte) (uint64, error)
 	AllocateOnePhaseTimestamps(context.Context, []byte) (start, commit uint64, err error)
-	StoreKVClient(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error)
-	TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error)
+	Replica(*cluster.ShardReplica) (Replica, error)
 	ObserveLeaderHint(*cluster.ShardRoute, uint64)
 	ObserveRouteHint(*cluster.ShardRoute)
+}
+
+// Replica serves KV and transaction operations for a selected Store. Acquiring
+// it is separate from dispatch, so setup failures cannot imply an Apply outcome.
+type Replica interface {
+	Get(context.Context, *cluster.GetRequest) (*cluster.GetResponse, error)
+	BatchGet(context.Context, *cluster.BatchGetRequest) (*cluster.BatchGetResponse, error)
+	Scan(context.Context, *cluster.ScanRequest) (*cluster.ScanResponse, error)
+	Apply(context.Context, *cluster.ApplyRequest) (*cluster.ApplyResponse, error)
+	Prewrite(context.Context, *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error)
+	FinishPrimary(context.Context, *cluster.FinishPrimaryRequest) (*cluster.FinishPrimaryResponse, error)
+	GetPrimaryStatus(context.Context, *cluster.GetPrimaryStatusRequest) (*cluster.GetPrimaryStatusResponse, error)
 }
 
 // twoPhaseApply coordinates two-phase commit for a public Apply request.
@@ -57,30 +65,18 @@ func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.
 	h.observePhase = observe
 }
 
-func New(router *routing.Router, coordinatorID string) *Coordinator {
+func New(router routes, coordinatorID string) *Coordinator {
 	coordinator := &Coordinator{routes: router, coordinatorID: coordinatorID}
 	coordinator.applyTwoPhase = coordinator.coordinateTwoPhaseApply
 	return coordinator
 }
 
-func status(code connect.Code, message string) error {
-	return connect.NewError(code, errors.New(message))
-}
-
-func detail(code connect.Code, reason pb.ErrorReason, message string) error {
-	response := connect.NewError(code, errors.New(message))
-	if details, err := connect.NewErrorDetail(&pb.ErrorDetail{Reason: reason}); err == nil {
-		response.AddDetail(details)
-	}
-	return response
-}
-
 func validateRequest(id uint32, message proto.Message) error {
 	if id == 0 {
-		return status(connect.CodeInvalidArgument, "a nonzero Keyspace ID is required")
+		return status(CodeInvalidArgument, "a nonzero Keyspace ID is required")
 	}
 	if proto.Size(message) > MaxMessageBytes {
-		return status(connect.CodeResourceExhausted, "encoded request is larger than 4 MiB")
+		return status(CodeResourceExhausted, "encoded request is larger than 4 MiB")
 	}
 	return nil
 }
@@ -89,7 +85,7 @@ func validKey(key []byte) bool { return len(key) != 0 && len(key) <= maxKeyBytes
 
 func validateReadView(view []byte) error {
 	if len(view) > maxReadViewBytes {
-		return detail(connect.CodeAborted, pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, "read view is invalid")
+		return detail(CodeAborted, pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, "read view is invalid")
 	}
 	return nil
 }
@@ -106,7 +102,7 @@ func physicalRangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err
 	}
 	if (lower != nil && !validKey(lower)) || (upper != nil && !validKey(upper)) ||
 		(lower != nil && upper != nil && bytes.Compare(lower, upper) >= 0) {
-		return nil, nil, status(connect.CodeInvalidArgument, "invalid half-open range")
+		return nil, nil, status(CodeInvalidArgument, "invalid half-open range")
 	}
 	start = physicalPosition(id, lower)
 	if upper != nil {
@@ -121,51 +117,20 @@ func contains(bounds *cluster.PhysicalKeyRange, position []byte) bool {
 	return bytes.Compare(position, bounds.Start) >= 0 && (bounds.End == nil || bytes.Compare(position, bounds.End) < 0)
 }
 
-func routeFailure(err error) *cluster.RoutingFailure {
-	var envelope *connect.Error
-	if !errors.As(err, &envelope) {
-		return nil
-	}
-	for _, detail := range envelope.Details() {
-		message, err := detail.Value()
-		if err != nil {
-			continue
-		}
-		if failure, ok := message.(*cluster.RoutingFailure); ok {
-			return failure
+func candidateReplicas(route *cluster.ShardRoute) []*cluster.ShardReplica {
+	var candidates []*cluster.ShardReplica
+	for _, replica := range route.GetReplicas() {
+		if replica.GetReplicaId() != 0 && !replica.GetLearner() {
+			candidates = append(candidates, replica)
 		}
 	}
-	return nil
-}
-
-func publicReason(err error) pb.ErrorReason {
-	var envelope *connect.Error
-	if !errors.As(err, &envelope) {
-		return pb.ErrorReason_ERROR_REASON_UNSPECIFIED
-	}
-	for _, detail := range envelope.Details() {
-		message, err := detail.Value()
-		if err != nil {
-			continue
+	leaderReplicaID := route.GetLeaderReplicaId()
+	sort.Slice(candidates, func(i, j int) bool {
+		left, right := candidates[i].ReplicaId, candidates[j].ReplicaId
+		if (left == leaderReplicaID) != (right == leaderReplicaID) {
+			return left == leaderReplicaID
 		}
-		if public, ok := message.(*pb.ErrorDetail); ok {
-			return public.Reason
-		}
-	}
-	return pb.ErrorReason_ERROR_REASON_UNSPECIFIED
-}
-
-func retryableRead(err error) bool {
-	return routeFailure(err) != nil || connect.CodeOf(err) == connect.CodeUnavailable ||
-		connect.CodeOf(err) == connect.CodeDeadlineExceeded
-}
-
-func unavailable(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return connect.NewError(connect.CodeDeadlineExceeded, err)
-		}
-		return connect.NewError(connect.CodeCanceled, err)
-	}
-	return status(connect.CodeUnavailable, "no Store could serve the requested shard")
+		return left < right
+	})
+	return candidates
 }
