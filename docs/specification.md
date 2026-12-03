@@ -129,7 +129,9 @@ Charge new automatic operation IDs and their retained catalog rows to a
 durable cluster-wide budget, including operations that fail preflight before
 fencing. Back off after a preflight failure. Preserve the exact recorded
 terminal result for the original ID; do not expire idempotency records to
-recover admission capacity.
+recover admission capacity. Keep that result independent of diagnostics that
+can change as remaining voters finish bootstrapping. Reserve space for both in
+the Catalog checkpoint budget.
 
 Before submitting and again before fencing, require fresh samples for the
 current leader and target, current policy, healthy quorums, acceptable apply
@@ -148,6 +150,12 @@ on independent Linux hosts show a benefit and preserve client guarantees.
 Use those measurements to set thresholds and budgets. Automatic replica
 moves and merges, unmeasured SLOs, and Flashlight-specific tuning are out of
 scope.
+
+The private admission and submission-journal models have no registered
+endpoint, controller, or execution setting. Wiring them requires replicated
+disablement and admission, a split-only credential, durable parent and child
+cooldowns, and a fresh safety check in the existing fence path. A successful
+dry run or a local recovery test does not qualify execution.
 
 ### Timestamp ordering
 
