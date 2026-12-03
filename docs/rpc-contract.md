@@ -224,4 +224,4 @@ go mod tidy -diff
 go test ./...
 ```
 
-The Go module pins both generators. Regeneration must reproduce the committed generated files. Release the module with the `pb/v0.1.0` tag after the contract lands, then verify the tagged dependency from a separate Go module with the development workspace disabled.
+The Go module pins both generators. Regeneration must reproduce the committed generated files. After the contract lands, release the module independently with a `pb/vX.Y.Z` tag, then verify the exact version from a separate Go module with the development workspace disabled before updating consumers.

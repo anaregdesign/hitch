@@ -25,9 +25,7 @@ const (
 	succeeded      = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
 	failed         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
 
-	// This open-enum report value can be carried by the tagged pb/v0.2.0
-	// bindings as well as by bindings that name REJECT_SPLIT_SEED.
-	RejectSplitSeedReport = cluster.TopologyStepKind(7)
+	RejectSplitSeedReport = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED
 	splitSeedFailure      = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
 )
 

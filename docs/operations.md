@@ -250,6 +250,29 @@ initialization of all new Stores is complete.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
+### Move from v0.2.0 to the direct SDK architecture
+
+The published v0.2.0 service images use Gateway coordination. Do not enable the
+direct SDK against those Stores or mix old and new Catalog voters. Every new
+Catalog voter must support timestamp-pair allocation. Start all new Stores and
+Gateways at one matching revision, and give the SDK and Gateway coordinator
+identities distinct from the Gateway's serving credential.
+
+Use the v0.2.0 Store's `hitch-cluster-backup` to create the quiesced cut.
+Close ingress, fence source writes, and let participant recovery and replication
+settle before stopping the Stores. A rolled-back primary alone does not prove
+that its participants are resolved. Keep the stopped source directories intact
+and capture from copies if the backup tool needs write access to open the
+journals.
+
+Restore into fresh directories with a new incarnation input. Follow the
+isolated live verification and guarded-write sequence above before reopening
+ingress. Reconnect clients with matching credentials and discard source
+revisions, read views and scan continuations. Keep the old source directories
+and cut through verification. Do not resume the old cluster once the destination
+has accepted writes not present on the source. A mixed-version rolling upgrade
+is not qualified.
+
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 
 Use the original v0.1.0 Store binary to capture and verify a quiesced cut. Restore

@@ -21,7 +21,7 @@ trap cleanup EXIT
 : "${HITCH_RELEASE_GATEWAY_IMAGE:?set the Gateway image reference by digest}"
 : "${HITCH_RELEASE_SDK_VERSION:?set the published direct SDK version}"
 sdk_version=$HITCH_RELEASE_SDK_VERSION
-pb_version=${HITCH_RELEASE_PB_VERSION:-v0.2.0}
+pb_version=${HITCH_RELEASE_PB_VERSION:-v0.3.0}
 docker_endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
 mkdir "$dir/docker" "$dir/module"
 for image in "$HITCH_RELEASE_STORE_IMAGE" "$HITCH_RELEASE_GATEWAY_IMAGE"; do
