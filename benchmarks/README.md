@@ -98,6 +98,46 @@ Linux cluster with durable storage and advertised origins reachable by the
 driver. The Go driver accepts `HITCH_WORKLOAD_STORE_ORIGINS` (three Catalog
 origins in ID order) and `HITCH_WORKLOAD_GATEWAY_ORIGINS` for such a fixture.
 
+For an independently provisioned experiment, do not use `run.sh`: it creates
+the local Compose cluster. Run only on a dedicated test cluster; the Go
+driver seeds and writes Keyspace 1. Set `HITCH_COMPOSE_WORKLOAD_ENV` to a
+fixture marker path beside `ca.pem` and the `operator`, `coordinator`
+(Direct) or `client` (Gateway) credential directories. Supply the actual
+reachable origins and keep the three Catalog voters in Store ID order.
+The advertised replica origins must also be reachable from the driver.
+
+Configure a dedicated, one-second Prometheus scrape for the selected Stores
+(including the fourth when testing relocation) and any Gateways used by the
+driver. Keep job labels `hitch-store` and `hitch-gateway`, and write their exact
+`instance` labels in `targets.json` in the results directory. For example, a
+Direct run after relocation can use:
+
+```json
+{"hitch-store":["store1.lab:8443","store2.lab:8443","store3.lab:8443","store4.lab:8443"]}
+```
+
+For Gateway runs also include `"hitch-gateway": ["gateway1.lab:8443"]`
+with the actual endpoints. Run the driver and collector in the same clock
+domain, leave `HITCH_WORKLOAD_CLOCK` unset outside the local Compose runner,
+and keep the same target inventory with the raw capture. In a shell with
+`pipefail` enabled, `results` pointing to that directory, and `prometheus`
+pointing to the collector endpoint, the run sequence is:
+
+```sh
+python3 benchmarks/analyze.py ready --path "$HITCH_WORKLOAD_PATH" "$prometheus" "$results"
+GOWORK=off GOTOOLCHAIN=go1.26.11 go -C sdk test -count=1 -v -timeout 65m \
+  -run '^TestComposeWorkloads$' ./integration | tee "$results/workloads.log"
+python3 benchmarks/analyze.py collect "$prometheus" "$results"
+```
+
+Set the paced offer rate, one representative profile, and the window
+duration before running the test. Record the machine and durable device
+configuration, resource limits, source and image IDs, and starting data and
+leader placement separately from the workload artifacts. Use matching
+starting datasets for the topology comparison. Fault drills need separate
+results: this collector intentionally rejects scrape outages and counter resets
+in regular workload windows.
+
 Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
 reads after a transaction burst. The collector reports observed time from the
 last SDK completion to the first pair of consecutive zero intent samples on

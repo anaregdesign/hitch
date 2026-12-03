@@ -37,16 +37,32 @@ def target_of(labels):
     return labels.get('job'), labels.get('instance')
 
 
-def expected_targets(path):
-    if path == 'direct':
-        return set(STORE_TARGETS)
+def expected_targets(path, results):
+    if path not in ('direct', 'gateway'):
+        raise ValueError(f'unknown client path: {path}')
+    inventory = results / 'targets.json'
+    if not inventory.exists():
+        return set(STORE_TARGETS) | ({('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)}
+                                     if path == 'gateway' else set())
+    targets = json.loads(inventory.read_text())
+    minimums = {'hitch-store': 3}
     if path == 'gateway':
-        return set(STORE_TARGETS) | {('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)}
-    raise ValueError(f'unknown client path: {path}')
+        minimums['hitch-gateway'] = 1
+    if not isinstance(targets, dict) or targets.keys() != minimums.keys():
+        raise ValueError(f'targets.json for {path} must contain exactly {", ".join(minimums)}')
+    expected = set()
+    for job, minimum in minimums.items():
+        instances = targets[job]
+        if (not isinstance(instances, list) or len(instances) < minimum or
+                any(not isinstance(instance, str) or not instance.strip() or instance != instance.strip()
+                    for instance in instances) or len(set(instances)) != len(instances)):
+            raise ValueError(f'targets.json must list at least {minimum} distinct {job} instance labels')
+        expected.update((job, instance) for instance in instances)
+    return expected
 
 
 def check_targets(base, results, path, timeout=30):
-    expected = expected_targets(path)
+    expected = expected_targets(path, results)
     end = time.monotonic() + timeout
     while True:
         try:
@@ -88,7 +104,7 @@ def index(series):
     return series['metric'], times, values
 
 
-def summarize_window(window, following, offset, indexed, health, scrape_durations):
+def summarize_window(window, following, offset, indexed, health, scrape_durations, expected):
     start = window['started_unix_ms'] / 1000 + offset
     end = window['ended_unix_ms'] / 1000 + offset
     next_start = following['started_unix_ms'] / 1000 + offset if following else math.inf
@@ -97,7 +113,7 @@ def summarize_window(window, following, offset, indexed, health, scrape_duration
 
     boundaries = {}
     path = window.get('path', 'gateway')
-    for target in sorted(expected_targets(path)):
+    for target in sorted(expected):
         _, stamps, values = health[target]
         # Prometheus stamps the sample at scrape start. The baseline scrape
         # must finish before traffic starts, with room for clock alignment.
@@ -248,11 +264,11 @@ def offers_writes(window):
     return any(offer['operation'].endswith(('_1pc', '_2pc')) for offer in window['mix_percent'])
 
 
-def summarize_intent_drain(end, cutoff, intents, health, scrape_durations):
+def summarize_intent_drain(end, cutoff, intents, health, scrape_durations, stores):
     # A scrape can see a follower before its local cleanup applies. Confirm
     # zero on all replicas with two successive observations per instance.
     confirmed, observed_until = [], []
-    for target in STORE_TARGETS:
+    for target in stores:
         stamps, values = intents[target]
         _, health_stamps, health_values = health[target]
         up = dict(zip(health_stamps, health_values))
@@ -305,27 +321,28 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False):
     if len(streams) != 1:
         raise ValueError('Do not pool different client paths or clock domains in one capture')
     path, _ = streams.pop()
-    expected = expected_targets(path)
+    expected = expected_targets(path, results)
+    stores = sorted(target for target in expected if target[0] == 'hitch-store')
     if not expected <= health.keys() & durations.keys():
         raise ValueError(f'Prometheus did not record scrape health and duration for all {len(expected)} targets')
     measured, invalid = {}, []
     for i, window in enumerate(windows):
         following = windows[i + 1] if i + 1 < len(windows) else None
         try:
-            measured[i] = summarize_window(window, following, offset, indexed, health, durations)
+            measured[i] = summarize_window(window, following, offset, indexed, health, durations, expected)
         except ValueError as error:
             invalid.append({'window': i + 1, 'profile': window['profile'],
                             'repetition': window['repetition'], 'error': str(error)})
     intents = {target_of(labels): (stamps, values) for labels, stamps, values in indexed
                if labels['__name__'] == 'hitch_store_unresolved_intents'}
-    if not all(target in intents for target in STORE_TARGETS):
+    if not all(target in intents for target in stores):
         raise ValueError('Prometheus did not record the unresolved intent gauge on every Store')
     next_write = math.inf
     for i, window in reversed(list(enumerate(windows))):
         if offers_writes(window):
             if i in measured and any(offer['operation'] == 'reservation_2pc' for offer in window['mix_percent']):
                 end = window['ended_unix_ms'] / 1000 + offset
-                measured[i]['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations)
+                measured[i]['intent_drain'] = summarize_intent_drain(end, next_write, intents, health, durations, stores)
             next_write = window['started_unix_ms'] / 1000 + offset
     write_json(results / 'windows.json', list(measured.values()))
     write_json(results / 'invalid-windows.json', invalid)
