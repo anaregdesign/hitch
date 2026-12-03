@@ -330,29 +330,31 @@ initialization of all new Stores is complete.
 
 ### Move from v0.2.0 to the direct SDK architecture
 
-The published v0.2.0 artifacts use Gateway coordination. Do not enable the
+The published v0.2.0 service images use Gateway coordination. Do not enable the
 direct SDK against those Stores or mix old and new Catalog voters. Every new
-Catalog voter must support the timestamp-pair proposal before the direct SDK
-is used. Start all new Stores and Gateways at a matching revision and issue
-new coordinator credentials separately from the Gateway's serving credential.
+Catalog voter must support timestamp-pair allocation. Start all new Stores and
+Gateways at one matching revision, and give the SDK and Gateway coordinator
+identities distinct from the Gateway's serving credential.
 
 Use the v0.2.0 Store's `hitch-cluster-backup` to create the quiesced cut.
-Closing the Gateway and observing an abandoned primary roll back are not
-proof that all participant recovery work is complete: wait for intents and
-replication to settle and require the capture tool to confirm a matching cut.
-Keep the old Store directories untouched during destination verification;
-capture from stopped copies if the backup tool needs write access to lock
-and open the journals. Use fresh Store directories, a new incarnation input,
-and the isolated verification sequence above. Do not reopen the old cluster
-as a rollback after the destination has accepted writes that it does not have.
+Close ingress, fence source writes, and let participant recovery and replication
+settle before stopping the Stores. A rolled-back primary alone does not prove
+that its participants are resolved. Keep the stopped source directories intact
+and capture from copies if the backup tool needs write access to open the
+journals.
 
-The [#55](https://github.com/anaregdesign/hitch/issues/55) rehearsal used
-the published v0.2.0 images and backup tool to restore a format-1 cut into
-a source build of `c3c673a`. All three published ranges matched (2, 0,
-and 4 records). The candidate rejected old tokens and peer traffic, and both
-client paths read the migrated data after a restart without the cut mounted.
-This tests the quiesced direction only, not a rolling upgrade. It does not
-replace testing the matching published destination artifacts.
+Restore into fresh directories with a new incarnation input. Follow the
+isolated live verification and guarded-write sequence above before reopening
+ingress. Reconnect clients with matching credentials and discard source
+revisions, read views and scan continuations. Keep the old source directories
+and cut through verification. Do not resume the old cluster once the destination
+has accepted writes not present on the source. A mixed-version rolling upgrade
+is not qualified.
+
+The [v0.3.0 release qualification](https://github.com/anaregdesign/hitch/releases/tag/v0.3.0)
+verified this quiesced direction with published v0.2.0 and v0.3.0 service
+images. That result does not qualify upgrades to the streamed checkpoint
+format described above.
 
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 

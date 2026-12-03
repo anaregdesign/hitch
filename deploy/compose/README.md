@@ -65,7 +65,7 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gat
 
 Configure a generated Connect client with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway uses its own outbound coordinator credential and waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
 
-To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
+To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.3.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
 
 ### Matched fault qualification
 
