@@ -280,6 +280,34 @@ it reached a serving child but the primary had expired before the commit
 check, so it did not finish receipt reconciliation. The independent,
 unloaded pending-intent drill above is separate.
 
+### Quiesced restore at a smaller size
+
+A local backup trial at `8ce7016` stopped during bulk seeding when host
+APFS free space fell despite the Docker VM still having room. No cut was
+taken at the intended size. A separate recovery phase reused the retained
+data without writing more load. Two of three configured source voters
+converged with no reported apply lag or unresolved intents and were
+stopped for capture.
+
+The larger shard image in the format-1 cut was 752,425,259 bytes. The
+live verifier's ordered counts and digests matched an independently
+generated dataset: an empty lower range and 1,437 upper-range records
+(1,435 values of 512 KiB and both committed 2PC control values). Before
+reopening ingress, the isolated destination accepted a guarded insert.
+After restart without the cut mounted, a Gateway Get returned that value.
+
+Capture took 9.815 s. From the start of sequential initialization of
+three destination Stores, the live verdict took 59.660 s, the guarded
+write 61.037 s, and the first Gateway read 67.569 s. Cut age at the
+verdict was 69.706 s; the interrupted seeding did not leave a final
+acknowledgment timestamp. Docker sampled up to 3.091 GiB of memory use
+for capture and 4.526 GiB for an initializing Store, each with an 8 GiB
+container limit. These samples are not memory bounds. Cluster backup
+and restore still materialize logical data; the streamed checkpoint
+results above do not bound this path.
+
+### Remaining qualification
+
 The open qualification needs the same dataset before and after relocation
 to a fourth Store on independently hosted Linux with documented durable
 storage. Run each representative write/scan mix for at least one hour
@@ -315,6 +343,10 @@ The `capacity-large-split-probe` and `capacity-large-split-probe-r2` runs retain
 attempt times, RPC outcomes, topology counters, and the successful receipt
 verdict from the Gateway availability drill. Reproduce with
 `HITCH_COMPOSE_LARGE_SPLIT_PROBE=1` in the Compose `split` case.
+
+The `capacity-large-recovery-local` capture retains the interrupted seed
+log, session-only harness, cut manifest, live and independent digest
+verdicts, resource samples, and restore markers.
 
 Use the [runner commands](../benchmarks/README.md) with
 `HITCH_WORKLOAD_DURATION=6s` at the recorded revision. For the control,
