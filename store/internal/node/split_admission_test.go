@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -51,9 +52,23 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		t.Fatal(err)
 	}
 	defer machine.Close()
+	fenceCtx, loseReply := context.WithCancel(ctx)
+	defer loseReply()
+	workerReturned := make(chan struct{})
+	var dropFenceReply atomic.Bool
 	group, err := consensus.Open(consensus.Config{
 		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
-		Apply: machine.Apply, RecoverApplied: func() (uint64, error) { return machine.Applied(), nil },
+		Apply: func(index uint64, command []byte) ([]byte, error) {
+			result, err := machine.Apply(index, command)
+			if err == nil && dropFenceReply.Load() && machine.Target().RangeEpoch == target.RangeEpoch+1 &&
+				dropFenceReply.CompareAndSwap(true, false) {
+				// Lose the worker's reply after durable apply, but before Raft can deliver it.
+				loseReply()
+				<-workerReturned
+			}
+			return result, err
+		},
+		RecoverApplied: func() (uint64, error) { return machine.Applied(), nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -134,15 +149,36 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	}
 	n.snapshotStaging = dir
 	low.Store(false)
-	if kind, err := n.admitSplit(replica, step); kind != step.Id.Kind || err != nil {
-		t.Fatalf("same request did not fence after recovery: %v, %v", kind, err)
+	before, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropFenceReply.Store(true)
+	n.ctx = fenceCtx
+	func() {
+		defer close(workerReturned)
+		if kind, err := n.admitSplit(replica, step); kind != catalog.AwaitSplitFenceReport || !errors.Is(err, context.Canceled) {
+			t.Fatalf("a lost reply was not reconciled as an unknown fence outcome: %v, %v", kind, err)
+		}
+	}()
+	n.ctx = ctx
+	if err := group.Step(ctx, &raftpb.Message{
+		Type: raftpb.MsgHeartbeat.Enum(), From: proto.Uint64(2), To: proto.Uint64(1),
+		Term: proto.Uint64(before.GetTerm() + 1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	campaignForMetricsTest(t, ctx, group)
+	after, err := group.Status(ctx)
+	if err != nil || after.GetTerm() <= before.GetTerm() {
+		t.Fatalf("expected a replacement leadership term: %v, %v", after, err)
 	}
 	n.snapshotStaging = tight
 	if _, err := n.installSplitSeed(replica, child); !errors.Is(err, wantDiskError) {
 		t.Fatalf("expected a post-fence staging failure: %v", err)
 	}
 	if kind, err := n.admitSplit(replica, step); kind != step.Id.Kind || err != nil {
-		t.Fatalf("post-fence storage failure hid the durable outcome: %v, %v", kind, err)
+		t.Fatalf("the new term could not recover the lost fence outcome despite low disk: %v, %v", kind, err)
 	}
 	if _, err := machine.PinCurrentRead(ctx, &cluster.GetRequest{
 		Target: machine.Target(), Request: &kv.GetRequest{KeyspaceId: 1, Key: key},
