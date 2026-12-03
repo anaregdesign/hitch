@@ -54,8 +54,8 @@ verify_images() {
     for service in store gateway; do
         image_repo="anaregdesign/hitch-$service"
         index=$(jq -er "$scope.images.$service.index" "$record")
-        amd=$(jq -er "$scope.images.$service[\"linux/amd64\"]" "$record")
-        arm=$(jq -er "$scope.images.$service[\"linux/arm64\"]" "$record")
+        amd=$(jq -er "$scope.images.${service}[\"linux/amd64\"]" "$record")
+        arm=$(jq -er "$scope.images.${service}[\"linux/arm64\"]" "$record")
         printf 'Verifying ghcr.io/%s@%s\n' "$image_repo" "$index"
         token=$(registry --get --data-urlencode 'service=ghcr.io' \
             --data-urlencode "scope=repository:$image_repo:pull" https://ghcr.io/token | jq -er .token)
@@ -71,7 +71,7 @@ verify_images() {
             == [["amd64", $amd], ["arm64", $arm]]
         ' "$work/index.json" >/dev/null || fail "$image_repo linux platform digests differ from the record"
         for arch in amd64 arm64; do
-            digest=$(jq -er "$scope.images.$service[\"linux/$arch\"]" "$record")
+            digest=$(jq -er "$scope.images.${service}[\"linux/$arch\"]" "$record")
             registry -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
                 "https://ghcr.io/v2/$image_repo/manifests/$digest" -o "$work/manifest.json"
             verify_digest "$digest" "$work/manifest.json" "$image_repo linux/$arch manifest"

@@ -99,9 +99,10 @@ jobs:
         run: bash .github/qualification/rehearse-migration.sh "$QUALIFICATION_RECORD" "$QUALIFICATION_WORK"
       - name: Record the qualification gate
         run: |
+          revision=$(git rev-parse HEAD)
           {
             printf '### Published artifact qualification passed\n\n'
-            printf 'Harness revision: `%s`\n\n' "$(git rev-parse HEAD)"
+            printf '%s\n\n' "Harness revision: \`$revision\`"
             printf 'Compose restart/readback, both Kind profiles and isolated migration passed on Linux amd64.\n\n'
             printf '```json\n'
             cat "$QUALIFICATION_RECORD"
