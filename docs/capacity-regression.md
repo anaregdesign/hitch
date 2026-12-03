@@ -201,6 +201,52 @@ Separate earlier drills are context, not samples of this envelope:
 | `7b80a49` | A lagging voter installed 1,387,461,806 encoded bytes in 9.784 s from phase start (302,029,144 bytes sampled receiver heap), then an exact receipt replay succeeded with a quorum requiring that voter. The large learner did not complete, and the large split hit the 256 MiB filesystem reserve. The full ordered key/value/revision check did not run in either large trial. |
 | `b6c910e` | A fixed eight-key compaction test reduced 192 version rows to eight and retained all 24 primary records. On a small isolated three-range restore, cut age at the first successful live verification was 4.397 s. Last acknowledged write age at shutdown was 10.555 s; restore to verified service, including negative checks, took 4.893 s and the first public read 7.681 s. These are not RPO/RTO commitments. |
 
+### Large checkpoint follow-up
+
+Separate [#54](https://github.com/anaregdesign/hitch/issues/54) trials used
+the Store binaries from `7ccee51`, a test-only harness diff, and fresh
+native Docker volumes on the same laptop. The VM started with about 31 GiB
+free and stayed above 20 GiB in the baseline catch-up and split. Each trial
+acknowledged 2,716 values of 512 KiB without Store 3. The tests compared
+every ordered key, value, and pre-fault revision and checked the exact
+1PC primary result. The caught-up voter was required for quorum; the move
+required an authenticated read from the new voter on Store 4, not a Catalog hint.
+
+| Action | Encoded bytes | Trial elapsed | Peak sampled staging directory |
+| --- | ---: | ---: | ---: |
+| Store 3 snapshot catch-up | 1,387,461,814 | 8.08 s to observed install | 1,354,952 KiB |
+| Move to Store 4 | 1,424,167,389 | 19.73 s to verified serving read | 1,390,800 KiB |
+| Split with two child voters online | 1,424,168,538 | 18.02 s through the transaction and seed checks | 1,390,800 KiB per online Store |
+
+The split also transferred a pending primary and both intents: the
+coordinator committed on the child without prewriting again, and both
+values shared one revision. The catch-up and move covered terminal decisions,
+not unresolved live intents. Separately, an isolated MVCC test streamed
+509-byte and 1,343,271,029-byte checkpoints and verified the pending intents,
+read floor, exact prewrite replay, and final revision after restore and
+reopen. The earlier learner timeout did not recur; these runs do not
+establish its cause or an upper bound on move time.
+Staging directory usage was sampled once per second and excludes prepared
+Tarp generations. Samples during the topology periods peaked at
+414,464,896 bytes of Go heap on the catch-up source (Store 2),
+289,741,432 on Store 4, and 735,577,768 on the split's serving Store.
+Store 4 reported 5,829 Tarp index keys and the split's serving Store
+11,688; these are key counts, not index heap bytes. The one-second samples
+recorded at most one entry of apply lag. Elapsed times include local process
+and topology work; the split time is not measured client unavailability.
+
+A separate transfer-fault run killed Store 3 with 174,063,616 bytes still
+in the staging file. Restart removed that file and installed a complete
+1,391,132,933-byte checkpoint. The serving quorum and subsequent Store 4
+move matched all 2,716 values and revisions, the exact 1PC receipt, and
+the committed two-phase primary and both values. Capture cancellation,
+paused-capture foreground apply, and a publication failure after the
+journal pointer write were exercised in controlled tests, including
+exact retry after the simulated lost install reply. A separate live
+Store fixture rejected an old incarnation and truncated, corrupt, and
+oversized snapshot frames. These are not measurements of host failure or
+an SLO.
+
 The open qualification needs the same dataset before and after relocation
 to a fourth Store on independently hosted Linux with documented durable
 storage. Run each representative write/scan mix for at least one hour
@@ -221,6 +267,17 @@ subdirectories. Each workload capture includes `workloads.log`, aligned
 records include initial/final layout, fixture inputs, and outcome details.
 Raw fault checks are in `faults`, `fault-recheck`, and `fault-hint-fix`;
 they are separate from the timed workload directories.
+
+The `stream-checkpoint-native-catchup`, `stream-checkpoint-native-split`,
+and `stream-checkpoint-native-interrupt` captures retain source markers,
+test-only patches, per-Store metrics, volume samples, image IDs and
+complete ordered-data verdicts. Reproduce the baseline and split with
+the [large checkpoint drill](../deploy/compose/README.md#online-scale-out).
+The `stream-checkpoint-native-wire` capture covers wire rejections.
+The `stream-checkpoint-native-engine` capture covers the unresolved
+intent restore. To reproduce the large engine control, set
+`HITCH_MVCC_LARGE_CHECKPOINT=1` and run `TestLargePrimaryAndIntentRestoreBeforeResolution`
+in `store/internal/mvcc` with room for three copies of the large shard.
 
 Use the [runner commands](../benchmarks/README.md) with
 `HITCH_WORKLOAD_DURATION=6s` at the recorded revision. For the control,

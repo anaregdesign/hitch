@@ -192,24 +192,29 @@ func awaitChangeWithin(t *testing.T, peers []endpoint, id *cluster.TopologyChang
 	t.Helper()
 	timeout, cancel := context.WithTimeout(t.Context(), wait)
 	defer cancel()
+	var last *cluster.TopologyChange
+	var lastErr error
 	for timeout.Err() == nil {
 		for _, peer := range peers {
 			ctx, stop := context.WithTimeout(timeout, 1200*time.Millisecond)
 			response, err := peer.admin.GetTopologyChange(ctx, connect.NewRequest(&cluster.GetTopologyChangeRequest{Id: id}))
 			stop()
 			if err != nil {
+				lastErr = err
 				continue
 			}
-			switch op := response.Msg.Operation; op.State {
+			last = response.Msg.GetOperation()
+			switch last.GetState() {
 			case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED:
 				return
 			case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED:
-				t.Fatal(op.Detail)
+				t.Fatalf("topology operation %x failed: %s", id.RequestId, last.GetDetail())
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("topology operation %x did not complete", id.RequestId)
+	t.Fatalf("topology operation %x did not complete: last state=%s detail=%q last RPC error=%v",
+		id.RequestId, last.GetState(), last.GetDetail(), lastErr)
 }
 
 func lookupPublished(t *testing.T, f *fixture, physical []byte) *cluster.ShardRoute {

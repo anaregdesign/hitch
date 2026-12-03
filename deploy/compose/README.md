@@ -117,10 +117,14 @@ HITCH_COMPOSE_TXN_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C stor
 
 For a large checkpoint drill, use a fresh, disposable Store-only fixture for
 each case. Leave room for several copies of a 1.33 GiB logical dataset in the
-Store data and journal volumes. `catchup` stops a voter during fill, requires a
-snapshot and replaces a voter with a new Store 4 learner. `split` verifies a
-seed above 1.25 GiB and starts the child with two of its three voters online
-to limit disposable disk usage. Both cases verify ordered data and exact revisions.
+Store data and journal volumes. On Docker Desktop check free space inside the
+VM, not only on the host. `catchup` stops a voter during fill, verifies data
+with a quorum that needs that voter, then replaces a voter with a new Store 4
+learner and verifies that Store 4 serves. `split` verifies a seed above 1.25 GiB
+and starts the child with two of its three voters online, then commits a
+transaction prepared on the parent without prewriting again. Both cases
+compare all ordered data and revisions, verify terminal primary decisions,
+and sample per-Store checkpoint metrics.
 
 ```sh
 HITCH_COMPOSE_LARGE_CHECKPOINT_ENV="$fixture_env" \

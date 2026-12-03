@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestLargeCheckpointCompose(t *testing.T) {
@@ -41,7 +44,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 			admins = append(admins, f.client(id, "operator", operatorID))
 		}
 	}
-	scrape := func(id uint64) (string, error) {
+	scrape := func(ctx context.Context, id uint64) (string, error) {
 		call, done := context.WithTimeout(ctx, 2*time.Second)
 		defer done()
 		return fetchMetrics(call, operator.ClientTLS(identity.Store(id)), 18440+int(id))
@@ -58,7 +61,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 		var last error
 		var maxHeap, maxLag uint64
 		for ctx.Err() == nil && time.Now().Before(stopBy) {
-			sample, err := scrape(id)
+			sample, err := scrape(ctx, id)
 			last = err
 			if err == nil {
 				maxHeap = max(maxHeap, metricValue(sample, "hitch_store_go_heap_objects_bytes"))
@@ -86,6 +89,9 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	// disk budget. The catch-up case restarts Store 3 after creating the gap.
 	f.compose("stop", "store-3")
 	parent = f.lookup(first, 3)
+	terminal := prepareLargeTransaction(t, ctx, f, parent, "terminal")
+	commitTS := terminal.commit(t, ctx, f, parent)
+	commitRevision := terminal.verify(t, ctx, f, parent, commitTS, nil)
 	revisions := make([][]byte, rows)
 	var writeLatency []time.Duration
 	fillStarted := time.Now()
@@ -110,7 +116,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 		if i%350 == 0 {
 			t.Logf("written_keys=%d elapsed=%s", i+batch, time.Since(fillStarted))
 			id := leaderStore(parent)
-			if sample, err := scrape(id); err == nil {
+			if sample, err := scrape(ctx, id); err == nil {
 				logStore("foreground_fill", id, sample)
 			} else {
 				t.Logf("metrics unavailable on Store %d during fill: %v", id, err)
@@ -132,6 +138,39 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	replay := f.onePhase(parent, 1, replayKey, []byte("receipt"), nil)
 	parent, replayRevision := applyLargeControl(t, ctx, f, parent, replay)
 	phaseStarted := time.Now()
+	samples, stopSamples := context.WithCancel(ctx)
+	var samplers sync.WaitGroup
+	for id := uint64(1); id <= 4; id++ {
+		samplers.Go(func() {
+			tick := time.NewTicker(time.Second)
+			defer tick.Stop()
+			reportedError := false
+			for {
+				if sample, err := scrape(samples, id); err == nil {
+					reportedError = false
+					recordLargeCheckpointSample(t, id, sample)
+				} else if !reportedError && samples.Err() == nil {
+					t.Logf("checkpoint_sample store=%d unavailable: %v", id, err)
+					reportedError = true
+				}
+				select {
+				case <-samples.Done():
+					return
+				case <-tick.C:
+				}
+			}
+		})
+	}
+	defer func() {
+		stopSamples()
+		samplers.Wait()
+	}()
+	verify := func(phase string, route *cluster.ShardRoute) {
+		t.Helper()
+		assertLargeReceipt(t, f, route, replay, replayRevision)
+		terminal.verify(t, ctx, f, route, commitTS, commitRevision)
+		scanLargeCheckpoint(t, ctx, f, phase, route, first, batch, revisions, keyAt, valueAt)
+	}
 	var current *cluster.ShardRoute
 	switch mode {
 	case "catchup":
@@ -146,8 +185,8 @@ func TestLargeCheckpointCompose(t *testing.T) {
 			victim = 1 // The recovered Store already leads; make it necessary for quorum.
 		}
 		f.compose("stop", fmt.Sprintf("store-%d", victim))
-		current = f.lookup(first, victim)
-		assertLargeReceipt(t, f, current, replay, replayRevision)
+		current = awaitLargeServingRoute(t, ctx, f, lookupPublished(t, f, first), keyAt(0), valueAt(0), revisions[0], 0)
+		verify("caught_up_voter", current)
 		f.compose("start", fmt.Sprintf("store-%d", victim))
 		f.compose("up", "-d", "--no-build", "store-4")
 		register := operationID(t, current.Target.ClusterIncarnation)
@@ -163,37 +202,224 @@ func TestLargeCheckpointCompose(t *testing.T) {
 				Target: current.Target, SourceReplicaId: current.LeaderReplicaId, DestinationStoreId: 4,
 			}},
 		})
-		awaitChangeWithin(t, admins, move, 150*time.Second)
+		awaitLargeChange(t, f, admins, move)
 		awaitSize(4, "install")
-		current = f.lookup(first, 0)
-		if len(current.Replicas) != 3 || leaderStore(current) != 4 {
-			t.Fatalf("replacement is not serving as a voter/leader: %v", current)
+		published := lookupPublished(t, f, first)
+		if len(published.Replicas) != len(current.Replicas) ||
+			published.Target.MembershipVersion != current.Target.MembershipVersion+3 {
+			t.Fatalf("unexpected published membership after replacement: %v", published)
 		}
+		for _, replica := range published.Replicas {
+			if replica.Learner || replica.ReplicaId == current.LeaderReplicaId {
+				t.Fatalf("learner or retired voter remains in the published membership: %v", published)
+			}
+		}
+		current = awaitLargeServingRoute(t, ctx, f, published, keyAt(0), valueAt(0), revisions[0], 4)
 	case "split":
+		pending := prepareLargeTransaction(t, ctx, f, parent, "pending")
 		id := operationID(t, parent.Target.ClusterIncarnation)
+		phaseStarted = time.Now()
 		submitChange(t, admins, &cluster.SubmitTopologyChangeRequest{Id: id,
 			Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
 				Target: parent.Target, PhysicalSplitKey: first,
 			}},
 		})
-		awaitChangeWithin(t, admins, id, 150*time.Second)
-		current = f.lookup(first, 0)
+		awaitLargeChange(t, f, admins, id)
+		current = lookupPublished(t, f, first)
 		if parent.Target.ShardId == current.Target.ShardId || !bytes.Equal(current.Range.Start, first) {
 			t.Fatalf("large split did not publish the exact boundary: %v", current)
 		}
+		current = awaitLargeServingRoute(t, ctx, f, current, keyAt(0), valueAt(0), revisions[0], 0)
+		commitTS := pending.commit(t, ctx, f, current)
+		pending.verify(t, ctx, f, current, commitTS, nil)
+		t.Logf("split preserved the pending primary and both intents: committed at %d without a new prewrite", commitTS)
 		awaitSize(leaderStore(current), "seed")
 	}
 	t.Logf("%s topology elapsed=%s", mode, time.Since(phaseStarted))
-	assertLargeReceipt(t, f, current, replay, replayRevision)
-	// Compare every ordered key, value and exact pre-fault revision.
-	scan := &cluster.ScanRequest{Target: current.Target, KeyspaceId: 1, Limit: batch,
+	verify(mode, current)
+}
+
+type largeTransaction struct {
+	ref     *cluster.TxnRef
+	keys    [][]byte
+	value   []byte
+	minimum uint64
+}
+
+func prepareLargeTransaction(t *testing.T, ctx context.Context, f *fixture, route *cluster.ShardRoute, label string) largeTransaction {
+	t.Helper()
+	keys := [][]byte{append([]byte{0xa1}, label+"-primary"...), append([]byte{0xa1}, label+"-secondary"...)}
+	txn := largeTransaction{keys: keys, value: []byte(label), ref: &cluster.TxnRef{
+		KeyspaceId: 1, PrimaryKey: keys[0], CoordinatorId: coordinator,
+		ClusterIncarnation: route.Target.ClusterIncarnation, StartTs: f.allocate(),
+	}}
+	writeSet := new(cluster.TxnWriteSet)
+	for _, key := range keys {
+		writeSet.Mutations = append(writeSet.Mutations, &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: txn.value}})
+	}
+	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	prewrite, err := f.setup[leaderStore(route)].txn.Prewrite(call, connect.NewRequest(&cluster.PrewriteRequest{
+		Target: route.Target, Transaction: txn.ref, Primary: &cluster.PrimaryPrewrite{ParticipantKeys: keys}, WriteSet: writeSet,
+	}))
+	if err != nil || prewrite.Msg.GetPrepared() == nil {
+		t.Fatalf("prewrite %s: %v, %v", label, prewrite, err)
+	}
+	txn.minimum = prewrite.Msg.GetPrepared().GetMinCommitTs()
+	return txn
+}
+
+func (txn largeTransaction) commit(t *testing.T, ctx context.Context, f *fixture, route *cluster.ShardRoute) uint64 {
+	t.Helper()
+	if status := f.status(route, txn.ref); status.GetPending() == nil {
+		t.Fatalf("transaction at %x is not pending before commit: %v", txn.ref.PrimaryKey, status)
+	}
+	ts := f.allocate()
+	if ts < txn.minimum {
+		t.Fatalf("commit timestamp %d is below the acknowledged prewrite bound %d", ts, txn.minimum)
+	}
+	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	commit, err := f.setup[leaderStore(route)].txn.FinishPrimary(call, connect.NewRequest(&cluster.FinishPrimaryRequest{
+		Target: route.Target, Transaction: txn.ref,
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: ts}},
+	}))
+	if err != nil || commit.Msg.GetStatus().GetCommitted().GetCommitTs() != ts {
+		t.Fatalf("commit transaction at %x: %v, %v", txn.ref.PrimaryKey, commit, err)
+	}
+	return ts
+}
+
+func (txn largeTransaction) verify(t *testing.T, ctx context.Context, f *fixture, route *cluster.ShardRoute, ts uint64, revision []byte) []byte {
+	t.Helper()
+	if status := f.status(route, txn.ref); status.GetCommitted().GetCommitTs() != ts {
+		t.Fatalf("transaction at %x lost its exact primary decision: %v", txn.ref.PrimaryKey, status)
+	}
+	call, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for _, key := range txn.keys {
+		read, err := f.setup[leaderStore(route)].kv.Get(call, connect.NewRequest(&cluster.GetRequest{
+			Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key},
+		}))
+		if err != nil {
+			t.Fatalf("verify transaction record at %x: %v", key, err)
+		}
+		record := read.Msg.GetResponse().GetRecord()
+		if !bytes.Equal(record.GetKey(), key) || !bytes.Equal(record.GetValue(), txn.value) || len(record.GetRevision()) == 0 ||
+			(len(revision) != 0 && !bytes.Equal(record.GetRevision(), revision)) {
+			t.Fatalf("transaction record at %x changed key, value or revision", key)
+		}
+		revision = record.Revision
+	}
+	return revision
+}
+
+func recordLargeCheckpointSample(t *testing.T, id uint64, sample string) {
+	t.Helper()
+	var snapshots []string
+	for line := range strings.SplitSeq(sample, "\n") {
+		if strings.HasPrefix(line, `hitch_store_snapshot_size_bytes{group="data",`) ||
+			strings.HasPrefix(line, `hitch_store_raft_checkpoint_duration_seconds_count{group="data",`) ||
+			strings.HasPrefix(line, `hitch_store_raft_checkpoint_duration_seconds_sum{group="data",`) {
+			snapshots = append(snapshots, line)
+		}
+	}
+	t.Logf("checkpoint_sample at=%s store=%d heap_objects_bytes=%d tarp_index_keys=%d tarp_cache_bytes=%d apply_lag=%d replication_lag=%d %s",
+		time.Now().UTC().Format(time.RFC3339Nano), id, metricValue(sample, "hitch_store_go_heap_objects_bytes"),
+		metricValue(sample, "hitch_store_tarp_index_keys"), metricValue(sample, "hitch_store_tarp_value_cache_bytes"),
+		metricValue(sample, "hitch_store_raft_max_apply_lag_entries"),
+		metricValue(sample, "hitch_store_raft_max_replication_lag_entries"), strings.Join(snapshots, " "))
+}
+
+func awaitLargeChange(t *testing.T, f *fixture, admins []endpoint, id *cluster.TopologyChangeId) {
+	t.Helper()
+	var peers []endpoint
+	for store := uint64(1); store <= 3; store++ {
+		peers = append(peers, f.client(store, "store-1", identity.Store(1)))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		request := &cluster.ReconcileStoreRequest{StoreId: 1, ClusterIncarnation: id.ClusterIncarnation}
+		var last cluster.TopologyStepKind
+		for {
+			for _, peer := range peers {
+				call, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+				result, err := peer.placement.ReconcileStore(call, connect.NewRequest(request))
+				stop()
+				if err != nil {
+					continue
+				}
+				step := result.Msg.GetStep()
+				if observed := step.GetId(); proto.Equal(observed.GetChange(), id) && observed.GetKind() != last {
+					last = observed.GetKind()
+					t.Logf("topology_step at=%s operation=%x step=%s membership=%d", time.Now().UTC().Format(time.RFC3339Nano),
+						id.RequestId, last, step.GetSource().GetTarget().GetMembershipVersion())
+				}
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	awaitChangeWithin(t, admins, id, 150*time.Second)
+}
+
+func awaitLargeServingRoute(t *testing.T, ctx context.Context, f *fixture, published *cluster.ShardRoute, key, value, revision []byte, store uint64) *cluster.ShardRoute {
+	t.Helper()
+	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	failures := make(map[uint64]error)
+	request := &cluster.GetRequest{Target: published.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	for deadline.Err() == nil {
+		for _, replica := range published.Replicas {
+			id := replica.Store.StoreId
+			if replica.Learner || (store != 0 && id != store) {
+				continue
+			}
+			call, stop := context.WithTimeout(deadline, time.Second)
+			read, err := f.setup[id].kv.Get(call, connect.NewRequest(request))
+			stop()
+			if err != nil {
+				failures[id] = err
+				continue
+			}
+			record := read.Msg.GetResponse().GetRecord()
+			if !bytes.Equal(record.GetKey(), key) || !bytes.Equal(record.GetValue(), value) || !bytes.Equal(record.GetRevision(), revision) {
+				t.Fatalf("serving Store %d changed the committed key, value or revision for %x", id, key)
+			}
+			route := proto.CloneOf(published)
+			route.LeaderReplicaId = replica.ReplicaId
+			t.Logf("serving_store=%d shard=%d membership=%d exact_revision=true", id, route.Target.ShardId, route.Target.MembershipVersion)
+			return route
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("no qualifying serving voter in published membership %v (required Store %d): %v", published, store, failures)
+	return nil
+}
+
+func scanLargeCheckpoint(t *testing.T, ctx context.Context, f *fixture, phase string, route *cluster.ShardRoute, first []byte, batch uint32, revisions [][]byte, keyAt, valueAt func(int) []byte) {
+	t.Helper()
+	rows := len(revisions)
+	scan := &cluster.ScanRequest{Target: route.Target, KeyspaceId: 1, Limit: batch,
 		PhysicalRange: &cluster.PhysicalKeyRange{Start: first, End: txnPhysical(keyAt(rows))},
 	}
 	var checked int
 	var digest = sha256.New()
 	for {
 		call, done := context.WithTimeout(ctx, 10*time.Second)
-		response, err := f.setup[leaderStore(current)].kv.Scan(call, connect.NewRequest(scan))
+		response, err := f.setup[leaderStore(route)].kv.Scan(call, connect.NewRequest(scan))
 		done()
 		if err != nil || len(response.Msg.Records) == 0 {
 			t.Fatalf("ordered recovery scan after %d records: %v", checked, err)
@@ -217,7 +443,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	if checked != rows {
 		t.Fatalf("verified %d records, want %d", checked, rows)
 	}
-	t.Logf("ordered_records=%d digest=%x exact_revisions=true", checked, digest.Sum(nil))
+	t.Logf("phase=%s ordered_records=%d digest=%x exact_revisions=true", phase, checked, digest.Sum(nil))
 }
 
 func applyLargeControl(t *testing.T, ctx context.Context, f *fixture, route *cluster.ShardRoute, request *cluster.ApplyRequest) (*cluster.ShardRoute, []byte) {
