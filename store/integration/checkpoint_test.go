@@ -30,6 +30,10 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	if mode != "catchup" && mode != "split" {
 		t.Fatal("set HITCH_COMPOSE_LARGE_CHECKPOINT_CASE to catchup or split")
 	}
+	probeMode := os.Getenv("HITCH_COMPOSE_LARGE_SPLIT_PROBE")
+	if probeMode != "" && (probeMode != "1" || mode != "split") {
+		t.Fatal("HITCH_COMPOSE_LARGE_SPLIT_PROBE=1 is only supported with the split case")
+	}
 	const minimum = 5 * (1 << 28) // 1.25 GiB encoded checkpoint or seed.
 	const valueSize, rows, batch = 512 << 10, 2716, 7
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
@@ -172,6 +176,8 @@ func TestLargeCheckpointCompose(t *testing.T) {
 		scanLargeCheckpoint(t, ctx, f, phase, route, first, batch, revisions, keyAt, valueAt)
 	}
 	var current *cluster.ShardRoute
+	var probes *largeSplitProbes
+	var publishedAt time.Time
 	switch mode {
 	case "catchup":
 		awaitSize(leaderStore(parent), "capture")
@@ -216,7 +222,14 @@ func TestLargeCheckpointCompose(t *testing.T) {
 		}
 		current = awaitLargeServingRoute(t, ctx, f, published, keyAt(0), valueAt(0), revisions[0], 4)
 	case "split":
-		pending := prepareLargeTransaction(t, ctx, f, parent, "pending")
+		var pending largeTransaction
+		if probeMode == "1" {
+			probes = startLargeSplitProbes(t, ctx, f, replayKey, replayRevision)
+		} else {
+			// The separate availability drill advances the live transaction
+			// clock under load and does not hold a primary open through it.
+			pending = prepareLargeTransaction(t, ctx, f, parent, "pending")
+		}
 		id := operationID(t, parent.Target.ClusterIncarnation)
 		phaseStarted = time.Now()
 		submitChange(t, admins, &cluster.SubmitTopologyChangeRequest{Id: id,
@@ -225,17 +238,23 @@ func TestLargeCheckpointCompose(t *testing.T) {
 			}},
 		})
 		awaitLargeChange(t, f, admins, id)
+		publishedAt = time.Now()
 		current = lookupPublished(t, f, first)
 		if parent.Target.ShardId == current.Target.ShardId || !bytes.Equal(current.Range.Start, first) {
 			t.Fatalf("large split did not publish the exact boundary: %v", current)
 		}
 		current = awaitLargeServingRoute(t, ctx, f, current, keyAt(0), valueAt(0), revisions[0], 0)
-		commitTS := pending.commit(t, ctx, f, current)
-		pending.verify(t, ctx, f, current, commitTS, nil)
-		t.Logf("split preserved the pending primary and both intents: committed at %d without a new prewrite", commitTS)
+		if pending.ref != nil {
+			commitTS := pending.commit(t, ctx, f, current)
+			pending.verify(t, ctx, f, current, commitTS, nil)
+			t.Logf("split preserved the pending primary and both intents: committed at %d without a new prewrite", commitTS)
+		}
 		awaitSize(leaderStore(current), "seed")
 	}
 	t.Logf("%s topology elapsed=%s", mode, time.Since(phaseStarted))
+	if probes != nil {
+		probes.finish(t, ctx, phaseStarted, publishedAt)
+	}
 	verify(mode, current)
 }
 
@@ -316,19 +335,20 @@ func (txn largeTransaction) verify(t *testing.T, ctx context.Context, f *fixture
 
 func recordLargeCheckpointSample(t *testing.T, id uint64, sample string) {
 	t.Helper()
-	var snapshots []string
+	var details []string
 	for line := range strings.SplitSeq(sample, "\n") {
 		if strings.HasPrefix(line, `hitch_store_snapshot_size_bytes{group="data",`) ||
 			strings.HasPrefix(line, `hitch_store_raft_checkpoint_duration_seconds_count{group="data",`) ||
-			strings.HasPrefix(line, `hitch_store_raft_checkpoint_duration_seconds_sum{group="data",`) {
-			snapshots = append(snapshots, line)
+			strings.HasPrefix(line, `hitch_store_raft_checkpoint_duration_seconds_sum{group="data",`) ||
+			strings.HasPrefix(line, "hitch_store_split_preflight_total{") {
+			details = append(details, line)
 		}
 	}
 	t.Logf("checkpoint_sample at=%s store=%d heap_objects_bytes=%d tarp_index_keys=%d tarp_cache_bytes=%d apply_lag=%d replication_lag=%d %s",
 		time.Now().UTC().Format(time.RFC3339Nano), id, metricValue(sample, "hitch_store_go_heap_objects_bytes"),
 		metricValue(sample, "hitch_store_tarp_index_keys"), metricValue(sample, "hitch_store_tarp_value_cache_bytes"),
 		metricValue(sample, "hitch_store_raft_max_apply_lag_entries"),
-		metricValue(sample, "hitch_store_raft_max_replication_lag_entries"), strings.Join(snapshots, " "))
+		metricValue(sample, "hitch_store_raft_max_replication_lag_entries"), strings.Join(details, " "))
 }
 
 func awaitLargeChange(t *testing.T, f *fixture, admins []endpoint, id *cluster.TopologyChangeId) {

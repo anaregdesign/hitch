@@ -135,6 +135,18 @@ HITCH_COMPOSE_LARGE_CHECKPOINT_ENV="$fixture_env" \
 Repeat with `HITCH_COMPOSE_LARGE_CHECKPOINT_CASE=split` on the second fixture.
 These are local topology drills, not a production capacity claim.
 
+To sample Gateway availability during the large split, also build `gateway-1`
+and set `HITCH_COMPOSE_LARGE_SPLIT_PROBE=1` for the split case. The test
+starts that Gateway without restarting the offline voter. It issues paced
+point reads and uniquely keyed conditional writes against the child range
+and an unaffected control range, with a 400 ms deadline per call and a
+200 ms pause between calls in each stream. This run measures live traffic
+instead of holding a prepared primary open through the split; run plain
+`split` separately for the pending-intent drill. Keep the verbose log: it records
+each attempt, maximum gaps between successful replies around the split,
+and readback of acknowledged and ambiguous writes. The gaps include probe
+cadence and client latency; they are not exact continuous downtime.
+
 ## Operations and recovery
 
 Use a fresh fixture with the Stores and Gateway 1 running to check operator-only

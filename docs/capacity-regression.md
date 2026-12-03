@@ -247,6 +247,39 @@ Store fixture rejected an old incarnation and truncated, corrupt, and
 oversized snapshot frames. These are not measurements of host failure or
 an SLO.
 
+### Client availability during a large split
+
+A separate two-online-voter run used the same 2,716 × 512 KiB dataset,
+one Gateway, and continuously paced point reads and small 1PC writes in
+the future child and in a range unaffected by the split. Each stream paused
+200 ms between calls and used a 400 ms deadline. There was no deliberately
+held intent in the measured run. The split produced a 1,424,186,527-byte
+seed; both online Stores reached 1,390,816 KiB of sampled staging usage,
+and shared VM free space stayed above 19 GiB.
+
+| Probe | Failed / attempted during split | Longest gap between successes |
+| --- | ---: | ---: |
+| Unaffected range Get | 0 / 179 | 0.441 s |
+| Child range Get | 30 / 129 | 17.146 s |
+| Unaffected range Apply | 13 / 124 | 2.913 s |
+| Child range Apply | 29 / 111 | 17.399 s |
+
+These are observed client gaps, not continuous downtime: they include
+the configured cadence, latency and any intervening failures. The full
+topology check took 37.54 s. The per-Store metrics observed 54 stale
+split preflight proofs before admission, consistent with applied-index
+changes while sizing under writes. This is separate from the gap after
+fencing. Not all failures were confined to the child: control writes
+timed out while control reads kept returning.
+
+All 198 acknowledged probe writes matched the exact returned revisions;
+the 42 error-returning writes were absent at reconciliation. The original
+2,716 records and committed 1PC and 2PC controls also matched. An initial
+attempt combined continued traffic with a deliberately pending primary;
+it reached a serving child but the primary had expired before the commit
+check, so it did not finish receipt reconciliation. The independent,
+unloaded pending-intent drill above is separate.
+
 The open qualification needs the same dataset before and after relocation
 to a fourth Store on independently hosted Linux with documented durable
 storage. Run each representative write/scan mix for at least one hour
@@ -278,6 +311,10 @@ The `stream-checkpoint-native-engine` capture covers the unresolved
 intent restore. To reproduce the large engine control, set
 `HITCH_MVCC_LARGE_CHECKPOINT=1` and run `TestLargePrimaryAndIntentRestoreBeforeResolution`
 in `store/internal/mvcc` with room for three copies of the large shard.
+The `capacity-large-split-probe` and `capacity-large-split-probe-r2` runs retain
+attempt times, RPC outcomes, topology counters, and the successful receipt
+verdict from the Gateway availability drill. Reproduce with
+`HITCH_COMPOSE_LARGE_SPLIT_PROBE=1` in the Compose `split` case.
 
 Use the [runner commands](../benchmarks/README.md) with
 `HITCH_WORKLOAD_DURATION=6s` at the recorded revision. For the control,
