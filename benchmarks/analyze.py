@@ -15,11 +15,7 @@ from urllib.request import build_opener, ProxyHandler
 
 
 OPENER = build_opener(ProxyHandler({}))
-EXPECTED_TARGETS = {
-    *(('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)),
-    *(('hitch-store', f'store-{i}:8443') for i in (1, 2, 3)),
-}
-STORE_TARGETS = sorted(target for target in EXPECTED_TARGETS if target[0] == 'hitch-store')
+STORE_TARGETS = tuple(('hitch-store', f'store-{i}:8443') for i in (1, 2, 3))
 WINDOW_MARKER = 'HITCH_WORKLOAD_WINDOW '
 COUNTER_SUFFIXES = ('_total', '_bucket', '_count', '_sum')
 
@@ -41,20 +37,29 @@ def target_of(labels):
     return labels.get('job'), labels.get('instance')
 
 
-def check_targets(base, results, timeout=30):
+def expected_targets(path):
+    if path == 'direct':
+        return set(STORE_TARGETS)
+    if path == 'gateway':
+        return set(STORE_TARGETS) | {('hitch-gateway', f'gateway-{i}:8443') for i in (1, 2)}
+    raise ValueError(f'unknown client path: {path}')
+
+
+def check_targets(base, results, path, timeout=30):
+    expected = expected_targets(path)
     end = time.monotonic() + timeout
     while True:
         try:
             targets = api(base, 'targets', state='active')['activeTargets']
             observed = {target_of(target['labels']) for target in targets if target['health'] == 'up'}
-            if len(targets) == len(EXPECTED_TARGETS) and observed == EXPECTED_TARGETS:
+            if len(targets) == len(expected) and observed == expected:
                 write_json(results / 'targets-ready.json', targets)
                 return
             last = [(target['scrapeUrl'], target['health'], target['lastError']) for target in targets]
         except (URLError, TimeoutError) as error:
             last = str(error)
         if time.monotonic() >= end:
-            raise ValueError(f'five authenticated scrape targets did not become ready: {last}')
+            raise ValueError(f'{path} authenticated scrape targets did not become ready: {last}')
         time.sleep(0.5)
 
 
@@ -91,7 +96,8 @@ def summarize_window(window, following, offset, indexed, health, scrape_duration
         raise ValueError(f'workload windows need a quiet interval: {window}')
 
     boundaries = {}
-    for target in sorted(EXPECTED_TARGETS):
+    path = window.get('path', 'gateway')
+    for target in sorted(expected_targets(path)):
         _, stamps, values = health[target]
         # Prometheus stamps the sample at scrape start. The baseline scrape
         # must finish before traffic starts, with room for clock alignment.
@@ -135,12 +141,13 @@ def summarize_window(window, following, offset, indexed, health, scrape_duration
                                'median': statistics.median(observed), 'max': max(observed)})
 
     check_histograms(deltas)
+    check_offers(window)
     return {
         'workload': window,
         'scrapes': [{'job': job, 'instance': instance, 'before': bounds[0], 'after': bounds[1],
                      'before_duration_seconds': scrape_durations[job, instance][bounds[0]]}
                     for (job, instance), bounds in boundaries.items()],
-        'gateway_rpc_accounting': check_gateway_rpcs(window, deltas),
+        'gateway_rpc_accounting': check_gateway_rpcs(window, deltas) if path == 'gateway' else None,
         'commit_path_counts': check_commit_paths(window, deltas),
         'counters': deltas,
         'gauges': gauges,
@@ -199,21 +206,39 @@ def check_gateway_rpcs(window, deltas):
     return accounting
 
 
+def check_offers(window):
+    if 'path' not in window:  # Older captures only report aggregate offers.
+        return
+    counts = window['operations'].values()
+    if (sum(stat['offered'] for stat in counts) != window['offered'] or
+            sum(stat['attempted'] for stat in counts) != window['attempted'] or
+            window['attempted'] + window['skipped_busy'] + window['skipped_late'] != window['offered'] or
+            any(stat['successful'] > stat['attempted'] or stat['attempted'] > stat['offered'] or
+                sum(stat['outcomes'].values()) != stat['attempted'] for stat in counts)):
+        raise ValueError(f'Offer accounting mismatch: {window["profile"]}')
+
+
 def check_commit_paths(window, deltas):
-    paths = {}
-    for row in deltas:
-        labels = row['labels']
-        if labels['__name__'] == 'hitch_gateway_apply_total':
-            outcomes = paths.setdefault(labels['mode'], {})
-            outcome = labels['outcome']
-            outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
+    path = window.get('path', 'gateway')
+    if path == 'direct':
+        events = window.get('sdk_events')
+        if not events:
+            raise ValueError(f'SDK observation missing: {window["profile"]}')
+        paths = {name.split('/', 1)[1]: sample['outcomes'] for name, sample in events.items()
+                 if name.startswith('apply/')}
+    else:
+        paths = {}
+        for row in deltas:
+            labels = row['labels']
+            if labels['__name__'] == 'hitch_gateway_apply_total':
+                outcomes = paths.setdefault(labels['mode'], {})
+                outcome = labels['outcome']
+                outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
     for mode in ('1pc', '2pc'):
-        successful = window['operations'].get(f'reservation_{mode}', {}).get('successful', 0)
-        if mode == '1pc':
-            successful += window['operations'].get('put_1pc', {}).get('successful', 0)
+        successful = sum(stat['successful'] for name, stat in window['operations'].items() if name.endswith('_' + mode))
         observed = paths.get(mode, {}).get('ok', 0)
         if successful != observed:
-            raise ValueError(f'{mode} SDK/Gateway successful count differs: {window["profile"]}')
+            raise ValueError(f'{mode} client and {path} instrumentation counts differ: {window["profile"]}')
     if window['profile'] in ('reservation-1pc', 'reservation-2pc', 'reservation-2pc-primary-group') and len(paths) != 1:
         raise ValueError(f'reservation control used unexpected commit paths: {window["profile"]}')
     return paths
@@ -254,8 +279,9 @@ def summarize_intent_drain(end, cutoff, intents, health, scrape_durations):
 
 def collect(base, results):
     windows = read_windows(results / 'workloads.log')
-    rtt, offset = server_offset(base)
-    duration = math.ceil(time.time() - windows[0]['started_unix_ms'] / 1000 + 12)
+    rtt, server_from_host = server_offset(base)
+    offset = 0 if windows[0].get('clock_domain') == 'compose_vm' else server_from_host
+    duration = math.ceil(time.time() + server_from_host - offset - windows[0]['started_unix_ms'] / 1000 + 12)
     query = ('{__name__=~"hitch_.*|up|scrape_duration_seconds|scrape_samples_scraped'
              '|process_cpu_seconds_total"}')
     data = api(base, 'query', query=f'{query}[{duration}s]')
@@ -275,8 +301,13 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False):
               if labels['__name__'] == 'up'}
     durations = {target_of(labels): dict(zip(stamps, values)) for labels, stamps, values in indexed
                  if labels['__name__'] == 'scrape_duration_seconds'}
-    if not EXPECTED_TARGETS <= health.keys() & durations.keys():
-        raise ValueError('Prometheus did not record scrape health and duration for all five targets')
+    streams = {(window.get('path', 'gateway'), window.get('clock_domain')) for window in windows}
+    if len(streams) != 1:
+        raise ValueError('Do not pool different client paths or clock domains in one capture')
+    path, _ = streams.pop()
+    expected = expected_targets(path)
+    if not expected <= health.keys() & durations.keys():
+        raise ValueError(f'Prometheus did not record scrape health and duration for all {len(expected)} targets')
     measured, invalid = {}, []
     for i, window in enumerate(windows):
         following = windows[i + 1] if i + 1 < len(windows) else None
@@ -298,7 +329,7 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False):
             next_write = window['started_unix_ms'] / 1000 + offset
     write_json(results / 'windows.json', list(measured.values()))
     write_json(results / 'invalid-windows.json', invalid)
-    print(f'Verified {len(measured)} of {len(windows)} workload windows with five live Prometheus targets.')
+    print(f'Verified {len(measured)} of {len(windows)} {path} windows with {len(expected)} live Prometheus targets.')
     if invalid and (not allow_partial or not measured):
         profiles = ', '.join(f'{window["profile"]}#{window["repetition"]}' for window in invalid)
         raise ValueError(f'Invalid Prometheus windows: {profiles}. See invalid-windows.json.')
@@ -309,6 +340,8 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     for action in ('ready', 'collect', 'summarize'):
         command = commands.add_parser(action)
+        if action == 'ready':
+            command.add_argument('--path', choices=('direct', 'gateway'), default='gateway')
         if action != 'summarize':
             command.add_argument('prometheus')
         else:
@@ -316,7 +349,7 @@ def main():
         command.add_argument('results', type=Path)
     args = parser.parse_args()
     if args.action == 'ready':
-        check_targets(args.prometheus, args.results)
+        check_targets(args.prometheus, args.results, args.path)
     elif args.action == 'collect':
         collect(args.prometheus, args.results)
     else:

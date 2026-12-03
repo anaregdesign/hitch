@@ -9,7 +9,6 @@ import (
 type workloadOffers struct {
 	scheduled int64
 	busy      int64
-	limited   int64
 }
 
 func workloadOfferCount(rate int64, duration time.Duration) int64 {
@@ -34,7 +33,7 @@ func latestWorkloadOffer(rate int64, elapsed time.Duration) int64 {
 	return seconds*rate + withinSecond/int64(time.Second)
 }
 
-func paceWorkload(ctx context.Context, started time.Time, duration time.Duration, rate int, jobs chan<- struct{}, allLimited func() bool) workloadOffers {
+func paceWorkload(ctx context.Context, started time.Time, duration time.Duration, rate int, jobs chan<- int64) workloadOffers {
 	perSecond := int64(rate)
 	end := started.Add(duration)
 	offers := workloadOffers{scheduled: workloadOfferCount(perSecond, duration)}
@@ -57,13 +56,9 @@ func paceWorkload(ctx context.Context, started time.Time, duration time.Duration
 			break
 		}
 		select {
-		case jobs <- struct{}{}:
+		case jobs <- slot:
 		default:
-			if allLimited() {
-				offers.limited++
-			} else {
-				offers.busy++
-			}
+			offers.busy++
 		}
 		next = slot + 1
 		if next < offers.scheduled {
@@ -108,20 +103,17 @@ func TestWorkloadOfferScheduleRespectsCap(t *testing.T) {
 
 func TestWorkloadPacingDiscardsPastSlots(t *testing.T) {
 	// Even a waiting worker must not receive a burst for the expired window.
-	jobs := make(chan struct{}, 10)
-	offers := paceWorkload(t.Context(), time.Now().Add(-time.Second), time.Second, 10, jobs, func() bool { return false })
-	if offers.scheduled != 10 || offers.busy != 0 || offers.limited != 0 || len(jobs) != 0 {
+	jobs := make(chan int64, 10)
+	offers := paceWorkload(t.Context(), time.Now().Add(-time.Second), time.Second, 10, jobs)
+	if offers.scheduled != 10 || offers.busy != 0 || len(jobs) != 0 {
 		t.Fatalf("expired slots were offered or miscounted: %+v, dispatched=%d", offers, len(jobs))
 	}
 }
 
 func TestWorkloadPacingCountsUnavailableWorkers(t *testing.T) {
-	for _, capped := range []bool{false, true} {
-		jobs := make(chan struct{}) // No worker is ready.
-		offers := paceWorkload(t.Context(), time.Now(), 300*time.Millisecond, 10, jobs, func() bool { return capped })
-		if offers.scheduled != 3 || offers.busy+offers.limited < 1 ||
-			(capped && offers.busy != 0) || (!capped && offers.limited != 0) {
-			t.Fatalf("unexpected count for capped=%t: %+v", capped, offers)
-		}
+	jobs := make(chan int64)
+	offers := paceWorkload(t.Context(), time.Now(), 300*time.Millisecond, 10, jobs)
+	if offers.scheduled != 3 || offers.busy < 1 {
+		t.Fatalf("unexpected count with no ready worker: %+v", offers)
 	}
 }

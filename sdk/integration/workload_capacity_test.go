@@ -1,0 +1,293 @@
+package integration
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"math/rand/v2"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
+	"google.golang.org/protobuf/proto"
+)
+
+func capacityProfiles() []workloadProfile {
+	puts := []workloadShare{{workloadPut, 100}}
+	return []workloadProfile{
+		{name: "update-uniform", workers: 8, mix: puts},
+		{name: "update-skew", workers: 8, hotPercent: 90, mix: puts},
+		{name: "overwrite-fixed", workers: 8, fixedKeys: 8, payload: 64 << 10, mix: puts},
+		{name: "ordered-queue", workers: 8, mix: []workloadShare{{workloadQueue, 100}}},
+		{name: "scan-under-write", workers: 8, mix: []workloadShare{{workloadPut, 75}, {workloadRangeScan, 25}}},
+		{name: "held-out-mix", workers: 8, hotPercent: 65, payload: 8 << 10,
+			mix: []workloadShare{{workloadPut, 60}, {workloadRangeScan, 25}, {workloadReserve2PC, 15}}},
+	}
+}
+
+func capacityDocument(profile workloadProfile, tenant, document int) []byte {
+	if profile.fixedKeys > 0 {
+		return workloadDocumentKey(tenant%profile.fixedKeys, 'o', 0)
+	}
+	return workloadDocumentKey(tenant, 'h', document)
+}
+
+func seedCapacity(t *testing.T, space kvKeyspace, profiles []workloadProfile) {
+	t.Helper()
+	done := make(map[string]bool)
+	for _, profile := range profiles {
+		if done[profile.name] || (profile.payload == 0 && profile.name != "ordered-queue") {
+			continue
+		}
+		done[profile.name] = true
+		for tenant := range workloadTenants {
+			documents := workloadTenantDocs
+			if profile.fixedKeys > 0 {
+				if tenant >= profile.fixedKeys {
+					break
+				}
+				documents = 1
+			}
+			for start := 0; start < documents; start += 24 {
+				request := new(kv.ApplyRequest)
+				for document := start; document < min(start+24, documents); document++ {
+					key := queueJobKey(tenant, uint64(document))
+					value := []byte("ready")
+					if profile.payload != 0 {
+						key = capacityDocument(profile, tenant, document)
+						value = workloadValue(rand.New(rand.NewPCG(uint64(tenant+1), uint64(document+1))), profile.payload)
+					}
+					request.Mutations = append(request.Mutations, baselinePut(key, value))
+				}
+				result, err := space.Apply(t.Context(), request)
+				if err != nil || result.GetApplied() == nil {
+					t.Fatalf("seed %s: %v, %v", profile.name, result, err)
+				}
+			}
+		}
+	}
+}
+
+func queueJobKey(tenant int, sequence uint64) []byte {
+	return binary.BigEndian.AppendUint64(workloadPrefix(tenant, 'q'), sequence)
+}
+
+func (w *workloadWorker) claim(ctx context.Context, tenant int) workloadCall {
+	prefix := workloadPrefix(tenant, 'q')
+	begin := time.Now()
+	page, err := w.space.Scan(ctx, &kv.ScanRequest{Limit: 1, Range: &kv.KeyRange{
+		Start: prefix, End: workloadPrefix(tenant, 'r'),
+	}})
+	outcome := w.noteRPC("Scan", begin, err)
+	if err != nil {
+		return workloadCall{outcome: outcome}
+	}
+	if len(page.GetRecords()) != 1 {
+		return workloadCall{outcome: workloadBadFixture}
+	}
+	job := page.Records[0]
+	if !bytes.HasPrefix(job.Key, prefix) || len(job.Key) != len(prefix)+8 || len(job.Revision) == 0 {
+		return workloadCall{outcome: workloadBadFixture}
+	}
+	serial := uint64(w.slot)
+	if w.slot < 0 {
+		serial = uint64(w.id)<<32 | uint64(w.attempt)
+	}
+	sequence := uint64(w.window+1)<<48 | serial
+	receipt := binary.BigEndian.AppendUint64(append(workloadPrefix(tenant, 'l'), w.nonce[:]...), sequence)
+	next := queueJobKey(tenant, sequence)
+	return w.applyMeasured(ctx, &kv.ApplyRequest{
+		Checks: []*kv.Check{{Key: job.Key, Condition: &kv.Check_Revision{Revision: job.Revision}}, {
+			Key: receipt, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
+		}},
+		Mutations: []*kv.Mutation{
+			{Key: job.Key, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}},
+			baselinePut(next, job.Value), baselinePut(receipt, job.Key),
+		},
+	}, receipt, job.Key, len(job.Key)+len(job.Value))
+}
+
+func (w *workloadWorker) scanDocuments(ctx context.Context, profile workloadProfile, tenant, document int) workloadCall {
+	width := workloadDocumentLen
+	key := func(document int) []byte { return workloadDocumentKey(tenant, 'd', document) }
+	if profile.payload != 0 {
+		width = profile.payload
+		key = func(document int) []byte { return capacityDocument(profile, tenant, document) }
+	}
+	count := workloadPageSize * workloadPages
+	first := document % (workloadTenantDocs - count + 1)
+	request := &kv.ScanRequest{Limit: workloadPageSize, Range: &kv.KeyRange{Start: key(first), End: key(first + count)}}
+	for page := range workloadPages {
+		begin := time.Now()
+		result, err := w.space.Scan(ctx, request)
+		outcome := w.noteRPC("Scan", begin, err)
+		if err != nil {
+			return workloadCall{outcome: outcome}
+		}
+		if len(result.GetRecords()) != workloadPageSize || (len(result.GetNextPageToken()) != 0) != (page+1 < workloadPages) {
+			return workloadCall{outcome: workloadBadFixture}
+		}
+		for i, record := range result.Records {
+			if !bytes.Equal(record.Key, key(first+page*workloadPageSize+i)) || len(record.Value) != width {
+				return workloadCall{outcome: workloadBadFixture}
+			}
+		}
+		request.PageToken = result.NextPageToken
+	}
+	return workloadCall{outcome: "ok", records: count, bytes: count * width}
+}
+
+type workloadObserver struct {
+	mu      sync.Mutex
+	active  bool
+	samples []workloadCall
+}
+
+func (o *workloadObserver) record(event sdk.Event) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.active {
+		o.samples = append(o.samples, workloadCall{
+			operation: string(event.Kind) + "/" + event.Operation, outcome: event.Outcome, latency: event.Duration,
+		})
+	}
+}
+
+func (o *workloadObserver) start() {
+	o.mu.Lock()
+	o.active = true
+	o.mu.Unlock()
+}
+
+func (o *workloadObserver) stop() []workloadCall {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.active = false
+	values := o.samples
+	o.samples = nil
+	return values
+}
+
+type workloadFixture struct {
+	path     string
+	origins  []string
+	spaces   []kvKeyspace
+	probes   []clusterv1connect.PlacementServiceClient
+	observer workloadObserver
+}
+
+func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
+	t.Helper()
+	path := os.Getenv("HITCH_WORKLOAD_PATH")
+	if path == "" {
+		path = "gateway"
+	}
+	stores := os.Getenv("HITCH_WORKLOAD_STORE_ORIGINS")
+	if stores == "" {
+		stores = "https://localhost:18441,https://localhost:18442,https://localhost:18443"
+	}
+	f := &workloadFixture{path: path, origins: strings.Split(stores, ",")}
+	if len(f.origins) != 3 {
+		t.Fatal("HITCH_WORKLOAD_STORE_ORIGINS requires three Catalog origins in Store ID order")
+	}
+	roots := loadRoots(t, dir)
+	admin := newFixtureTransport(roots, loadCertificate(t, filepath.Join(dir, "operator")))
+	t.Cleanup(admin.CloseIdleConnections)
+	for _, origin := range f.origins {
+		f.probes = append(f.probes, clusterv1connect.NewPlacementServiceClient(&http.Client{Transport: admin}, origin))
+	}
+	switch path {
+	case "direct":
+		seeds := make([]sdk.SeedStore, 0, len(f.origins))
+		for i, origin := range f.origins {
+			seeds = append(seeds, sdk.SeedStore{StoreID: uint64(i + 1), Origin: origin})
+		}
+		client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+			Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")), RootCAs: roots,
+		}, Observe: f.observer.record})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		space, err := client.Keyspace(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.spaces = []kvKeyspace{space}
+	case "gateway":
+		values := os.Getenv("HITCH_WORKLOAD_GATEWAY_ORIGINS")
+		if values == "" {
+			values = "https://localhost:18451,https://localhost:18452"
+		}
+		gateways := strings.Split(values, ",")
+		cert := loadCertificate(t, filepath.Join(dir, "client"))
+		for i := range gateways {
+			order := append(append([]string(nil), gateways[i:]...), gateways[:i]...)
+			f.spaces = append(f.spaces, keyspace(t, newGatewayClient(t, roots, cert, order...), 1))
+		}
+	default:
+		t.Fatalf("HITCH_WORKLOAD_PATH must be direct or gateway; got %q", path)
+	}
+	return f
+}
+
+type workloadLayout struct {
+	Catalog uint64                `json:"catalog_store"`
+	Routes  []*cluster.ShardRoute `json:"routes"`
+}
+
+func (l workloadLayout) equal(other workloadLayout) bool {
+	if l.Catalog != other.Catalog || len(l.Routes) != len(other.Routes) {
+		return false
+	}
+	for i, route := range l.Routes {
+		if !proto.Equal(route, other.Routes[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *workloadFixture) layout(t *testing.T) workloadLayout {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	layout := workloadLayout{}
+	for position, key := range []byte{0x24, 0xa4} {
+		physical := append(binary.BigEndian.AppendUint32(nil, 1), key)
+		for ctx.Err() == nil {
+			for i, client := range f.probes {
+				hop, stop := context.WithTimeout(ctx, 600*time.Millisecond)
+				reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physical}))
+				stop()
+				if err != nil || reply.Msg.GetRoute().GetLeaderReplicaId() == 0 {
+					continue
+				}
+				catalog := uint64(i + 1)
+				if layout.Catalog != 0 && layout.Catalog != catalog {
+					t.Fatal("Catalog changed leaders while sampling the layout")
+				}
+				layout.Catalog = catalog
+				layout.Routes = append(layout.Routes, reply.Msg.Route)
+				break
+			}
+			if len(layout.Routes) > position {
+				break
+			}
+			workloadQuiet(ctx, 50*time.Millisecond)
+		}
+	}
+	if len(layout.Routes) != 2 || layout.Routes[0].Target.ShardId == layout.Routes[1].Target.ShardId {
+		t.Fatalf("capacity fixture requires separately placed lower and upper workload keys: %+v", layout)
+	}
+	return layout
+}

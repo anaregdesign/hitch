@@ -3,16 +3,16 @@ global:
   scrape_timeout: 900ms
 
 scrape_configs:
-  - job_name: hitch-gateway
+  - job_name: hitch-store
     scheme: https
     tls_config: &operator
       ca_file: /etc/prometheus/pki/ca.pem
       cert_file: /etc/prometheus/pki/cert.pem
       key_file: /etc/prometheus/pki/key.pem
     static_configs:
-      - targets: [gateway-1:8443, gateway-2:8443]
-  - job_name: hitch-store
+      - targets: [store-1:8443, store-2:8443, store-3:8443]
+  - job_name: hitch-gateway
     scheme: https
     tls_config: *operator
     static_configs:
-      - targets: [store-1:8443, store-2:8443, store-3:8443]
+      - targets: [gateway-1:8443, gateway-2:8443]

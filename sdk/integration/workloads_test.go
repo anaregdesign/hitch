@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +30,7 @@ const (
 	workloadPageSize    = 16
 	workloadPages       = 2
 	workloadWriteLimit  = 4096
+	workloadOfferLimit  = 1_000_000
 )
 
 type workloadProfile struct {
@@ -41,12 +41,22 @@ type workloadProfile struct {
 	skew            bool
 	crossShardBatch bool
 	updateReadKeys  bool
+	hotPercent      int
+	fixedKeys       int
+	payload         int
 	mix             []workloadShare
 }
 
 type workloadShare struct {
 	Operation string `json:"operation"`
 	Percent   int    `json:"percent"`
+}
+
+func (p workloadProfile) hotShare() int {
+	if p.skew && p.hotPercent == 0 {
+		return 90
+	}
+	return p.hotPercent
 }
 
 const (
@@ -57,6 +67,8 @@ const (
 	workloadPut        = "put_1pc"
 	workloadReserve    = "reservation_1pc"
 	workloadReserve2PC = "reservation_2pc"
+	workloadQueue      = "queue_claim_1pc"
+	workloadRangeScan  = "range_scan"
 	workloadBadFixture = "fixture_mismatch"
 )
 
@@ -88,9 +100,12 @@ func TestComposeWorkloads(t *testing.T) {
 	if env == "" {
 		t.Skip("set HITCH_COMPOSE_WORKLOAD_ENV to a running three-Store and two-Gateway fixture")
 	}
-	duration := workloadDuration(t, "HITCH_WORKLOAD_DURATION", 6*time.Second, time.Second, time.Minute)
+	duration := workloadDuration(t, "HITCH_WORKLOAD_DURATION", 6*time.Second, time.Second, 2*time.Hour)
 	pause := workloadDuration(t, "HITCH_WORKLOAD_PAUSE", 3*time.Second, 3*time.Second, time.Minute)
 	offerRate := workloadOfferRate(t)
+	if (duration > time.Minute && offerRate == 0) || workloadOfferCount(int64(offerRate), duration) > workloadOfferLimit {
+		t.Fatalf("longer windows require pacing; at most %d paced offers per window", workloadOfferLimit)
+	}
 	repeats := 2
 	if raw := os.Getenv("HITCH_WORKLOAD_REPEATS"); raw != "" {
 		value, err := strconv.Atoi(raw)
@@ -102,6 +117,7 @@ func TestComposeWorkloads(t *testing.T) {
 	profiles := workloadProfiles()
 	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
 	if sequence != "" {
+		profiles = append(profiles, capacityProfiles()...)
 		var selected []workloadProfile
 		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
@@ -114,26 +130,28 @@ func TestComposeWorkloads(t *testing.T) {
 		profiles = selected
 	}
 	var nonce [8]byte
-	cryptorand.Read(nonce[:])
-	dir := filepath.Dir(env)
-	roots := loadRoots(t, dir)
-	certificate := loadCertificate(t, filepath.Join(dir, "client"))
-	first, second := "https://localhost:18451", "https://localhost:18452"
-	spaces := []kvKeyspace{
-		keyspace(t, newGatewayClient(t, roots, certificate, first, second), 1),
-		keyspace(t, newGatewayClient(t, roots, certificate, second, first), 1),
+	if _, err := cryptorand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
 	}
+	dir := filepath.Dir(env)
+	fixture := newWorkloadFixture(t, dir)
+	spaces := fixture.spaces
 	for _, space := range spaces {
 		for tenant := range 2 {
 			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
 		}
 	}
 	seedWorkload(t, spaces[0])
+	if slices.ContainsFunc(profiles, func(p workloadProfile) bool { return p.payload != 0 || p.name == "ordered-queue" }) {
+		seedCapacity(t, spaces[0], profiles)
+	}
+	layout := fixture.layout(t)
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
-		"keyspace": 1, "gateways": []string{first, second}, "tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
+		"keyspace": 1, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
+		"tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
 		"index_records_per_page": workloadPageSize, "duration_ms": duration.Milliseconds(), "quiet_ms": pause.Milliseconds(),
-		"repetitions": repeats, "offer_rate": offerRate, "write_limit_per_worker": workloadWriteLimit, "operation_timeout_ms": 6000,
+		"repetitions": repeats, "offer_rate": offerRate, "closed_loop_write_limit_per_worker": workloadWriteLimit, "operation_timeout_ms": 6000,
 	})
 	window := 0
 	// Alternate the default order. An explicit sequence can exercise carryover.
@@ -149,7 +167,7 @@ func TestComposeWorkloads(t *testing.T) {
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}
-				runWorkload(t, spaces, profile, repeat+1, duration, pause, nonce, window, offerRate)
+				runWorkload(t, fixture, profile, repeat+1, duration, pause, nonce, window, offerRate)
 				window++
 			})
 		}
@@ -157,6 +175,8 @@ func TestComposeWorkloads(t *testing.T) {
 	if !workloadQuiet(t.Context(), pause) {
 		t.Fatal(t.Context().Err())
 	}
+	endLayout := fixture.layout(t)
+	workloadEvent(t, "HITCH_WORKLOAD_LAYOUT", map[string]any{"final": endLayout, "changed": !layout.equal(endLayout)})
 }
 
 func workloadOfferRate(t *testing.T) int {
@@ -234,7 +254,11 @@ func seedWorkload(t *testing.T, space kvKeyspace) {
 }
 
 func workloadDocumentValue(rng *rand.Rand) []byte {
-	value := make([]byte, workloadDocumentLen)
+	return workloadValue(rng, workloadDocumentLen)
+}
+
+func workloadValue(rng *rand.Rand, length int) []byte {
+	value := make([]byte, length)
 	for offset := 0; offset < len(value); offset += 8 {
 		binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
 	}
@@ -257,6 +281,7 @@ type workloadWorker struct {
 	rpcs                []workloadCall
 	nonce               [8]byte
 	window, id, attempt int
+	slot                int64
 	writes              int
 }
 
@@ -277,7 +302,8 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 	defer cancel()
 	operation := workloadSelect(w.rng.IntN(100), profile.mix)
 	tenant, document := w.rng.IntN(workloadTenants), w.rng.IntN(workloadTenantDocs)
-	if profile.skew && w.rng.IntN(10) < 9 {
+	hot := profile.hotShare()
+	if hot > 0 && w.rng.IntN(100) < hot {
 		tenant, document = w.rng.IntN(2), w.rng.IntN(8)
 	}
 	var sample workloadCall
@@ -319,12 +345,25 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 		sample = w.index(ctx, tenant, operation == workloadHydrate)
 	case workloadPut:
 		w.writes++
-		sample = w.put(ctx, workloadDocumentKey(tenant, 'd', document))
+		key, length := workloadDocumentKey(tenant, 'd', document), workloadDocumentLen
+		if profile.payload != 0 {
+			key, length = capacityDocument(profile, tenant, document), profile.payload
+		}
+		sample = w.put(ctx, key, length)
+	case workloadQueue:
+		w.writes++
+		sample = w.claim(ctx, tenant)
+	case workloadRangeScan:
+		sample = w.scanDocuments(ctx, profile, tenant, document)
 	case workloadReserve, workloadReserve2PC:
 		w.writes++
 		if len(profile.mix) == 1 {
 			// Disjoint stock keys isolate the protocol difference in the paired control.
-			document = (document/profile.workers)*profile.workers + w.id
+			lane := w.id
+			if w.slot >= 0 {
+				lane = int(w.slot % int64(profile.workers))
+			}
+			document = (document/profile.workers)*profile.workers + lane
 			if profile.updateReadKeys {
 				// Keep the stock, document, and index on the primary side.
 				tenant &^= 1
@@ -336,8 +375,8 @@ func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 	w.operations = append(w.operations, sample)
 }
 
-func (w *workloadWorker) put(ctx context.Context, key []byte) workloadCall {
-	value := workloadDocumentValue(w.rng)
+func (w *workloadWorker) put(ctx context.Context, key []byte, length int) workloadCall {
+	value := workloadValue(w.rng, length)
 	started := time.Now()
 	response, err := w.space.Apply(ctx, &kv.ApplyRequest{Mutations: []*kv.Mutation{baselinePut(key, value)}})
 	outcome := w.noteRPC("Apply", started, err)
@@ -467,6 +506,10 @@ func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, cros
 		request.Mutations = append(request.Mutations, baselinePut(key, updated), baselinePut(index, key))
 		valueBytes += len(updated) + len(key)
 	}
+	return w.applyMeasured(ctx, request, receipt, value, valueBytes)
+}
+
+func (w *workloadWorker) applyMeasured(ctx context.Context, request *kv.ApplyRequest, receipt, value []byte, valueBytes int) workloadCall {
 	started := time.Now()
 	response, err := w.space.Apply(ctx, request)
 	outcome := w.noteRPC("Apply", started, err)
@@ -500,6 +543,8 @@ func (w *workloadWorker) reserve(ctx context.Context, tenant, document int, cros
 }
 
 type workloadTiming struct {
+	Path               string          `json:"path"`
+	Clock              string          `json:"clock_domain,omitempty"`
 	Profile            string          `json:"profile"`
 	Repetition         int             `json:"repetition"`
 	Workers            int             `json:"workers"`
@@ -508,6 +553,9 @@ type workloadTiming struct {
 	CrossShardBatch    bool            `json:"cross_shard_batch,omitempty"`
 	UpdatesReadKeys    bool            `json:"updates_read_keys,omitempty"`
 	Skewed             bool            `json:"skewed"`
+	HotPercent         int             `json:"hot_percent,omitempty"`
+	FixedKeys          int             `json:"fixed_keys,omitempty"`
+	Payload            int             `json:"put_value_bytes,omitempty"`
 	Mix                []workloadShare `json:"mix_percent"`
 	DurationMS         int64           `json:"requested_duration_ms"`
 	QuietMS            int64           `json:"quiet_ms"`
@@ -526,12 +574,14 @@ type workloadResult struct {
 	AttemptedPerSec float64                   `json:"attempted_per_sec"`
 	SkippedBusy     int64                     `json:"skipped_busy"`
 	SkippedLate     int64                     `json:"skipped_late"`
-	SkippedLimited  int64                     `json:"skipped_limited"`
 	Operations      map[string]*workloadStats `json:"operations"`
 	RPC             map[string]*workloadStats `json:"rpc"`
+	SDK             map[string]*workloadStats `json:"sdk_events,omitempty"`
 }
 
 type workloadStats struct {
+	Offered         int               `json:"offered"`
+	OfferedPerSec   float64           `json:"offered_per_sec"`
 	Attempted       int               `json:"attempted"`
 	Successful      int               `json:"successful"`
 	Outcomes        map[string]int    `json:"outcomes"`
@@ -596,12 +646,14 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 	return &workloadQuantile{P50: quantile(50), P95: quantile(95), P99: quantile(99)}
 }
 
-func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int) {
+func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int) {
 	t.Helper()
+	spaces := fixture.spaces
 	started := time.Now()
 	offeredUntil := started.Add(duration)
-	meta := workloadTiming{Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
-		CrossShardBatch: profile.crossShardBatch, UpdatesReadKeys: profile.updateReadKeys, Skewed: profile.skew, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+	meta := workloadTiming{Path: fixture.path, Clock: os.Getenv("HITCH_WORKLOAD_CLOCK"), Profile: profile.name, Repetition: repeat, Workers: profile.workers, BatchSize: profile.batch,
+		CrossShardBatch: profile.crossShardBatch, UpdatesReadKeys: profile.updateReadKeys, Skewed: profile.hotShare() != 0, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
+		HotPercent: profile.hotShare(), FixedKeys: profile.fixedKeys, Payload: profile.payload,
 		OfferRate: offerRate, StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
@@ -612,15 +664,15 @@ func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, rep
 	workloadEvent(t, "HITCH_WORKLOAD_START", meta)
 	ctx := t.Context()
 	completed := make(chan workloadWorker, profile.workers)
-	var jobs chan struct{}
+	var jobs chan int64
 	if offerRate > 0 {
-		jobs = make(chan struct{})
+		jobs = make(chan int64)
 	}
-	var writeLimited atomic.Int32
+	fixture.observer.start()
 	for id := range profile.workers {
 		worker := workloadWorker{
 			space: spaces[id%len(spaces)], rng: rand.New(rand.NewPCG(uint64(repeat), uint64(id+1))),
-			nonce: nonce, window: window, id: id,
+			nonce: nonce, window: window, id: id, slot: -1,
 		}
 		go func() {
 			invoke := func() {
@@ -632,15 +684,12 @@ func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, rep
 					invoke()
 				}
 			} else {
-				for range jobs {
+				for slot := range jobs {
 					if !time.Now().Before(offeredUntil) || ctx.Err() != nil {
 						break
 					}
+					worker.slot, worker.rng = slot, workloadSlotRNG(repeat, slot)
 					invoke()
-					if worker.writes == workloadWriteLimit {
-						writeLimited.Add(1)
-						break
-					}
 				}
 			}
 			completed <- worker
@@ -648,9 +697,7 @@ func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, rep
 	}
 	var offers workloadOffers
 	if jobs != nil {
-		offers = paceWorkload(ctx, started, duration, offerRate, jobs, func() bool {
-			return writeLimited.Load() == int32(profile.workers)
-		})
+		offers = paceWorkload(ctx, started, duration, offerRate, jobs)
 		close(jobs)
 	}
 	var operations, rpcs []workloadCall
@@ -659,21 +706,42 @@ func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, rep
 		worker := <-completed
 		operations = append(operations, worker.operations...)
 		rpcs = append(rpcs, worker.rpcs...)
-		if worker.writes == workloadWriteLimit {
+		if jobs == nil && worker.writes == workloadWriteLimit {
 			limited++
 		}
 	}
 	ended := time.Now()
 	elapsed := ended.Sub(started)
+	sdkCalls := fixture.observer.stop()
 	if jobs == nil {
 		offers.scheduled = int64(len(operations))
 	}
-	skippedLate := offers.scheduled - int64(len(operations)) - offers.busy - offers.limited
+	skippedLate := offers.scheduled - int64(len(operations)) - offers.busy
 	result := workloadResult{workloadTiming: meta, EndedUnixMS: ended.UnixMilli(), ElapsedMS: float64(elapsed) / float64(time.Millisecond),
 		LimitedWorkers: limited, Offered: offers.scheduled, Attempted: len(operations),
 		AttemptedPerSec: float64(len(operations)) / duration.Seconds(),
-		SkippedBusy:     offers.busy, SkippedLate: skippedLate, SkippedLimited: offers.limited,
-		Operations: summarizeWorkload(operations, elapsed), RPC: summarizeWorkload(rpcs, elapsed)}
+		SkippedBusy:     offers.busy, SkippedLate: skippedLate,
+		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
+		SDK: summarizeWorkload(sdkCalls, duration)}
+	if jobs == nil {
+		for _, stat := range result.Operations {
+			stat.Offered = stat.Attempted
+		}
+	} else {
+		for slot := range offers.scheduled {
+			op := workloadSelect(workloadSlotRNG(repeat, slot).IntN(100), profile.mix)
+			if result.Operations[op] == nil {
+				result.Operations[op] = &workloadStats{Outcomes: make(map[string]int)}
+			}
+			result.Operations[op].Offered++
+		}
+	}
+	for _, stat := range result.Operations {
+		stat.OfferedPerSec = float64(stat.Offered) / duration.Seconds()
+		if stat.Attempted > stat.Offered {
+			t.Errorf("attempted %d %v calls but only offered %d", stat.Attempted, stat.Outcomes, stat.Offered)
+		}
+	}
 	workloadEvent(t, "HITCH_WORKLOAD_WINDOW", result)
 	for name, stat := range result.Operations {
 		if stat.Outcomes[workloadBadFixture] > 0 {
@@ -683,6 +751,10 @@ func runWorkload(t *testing.T, spaces []kvKeyspace, profile workloadProfile, rep
 	if len(operations) == 0 {
 		t.Error("the window submitted no operations")
 	}
+}
+
+func workloadSlotRNG(repeat int, slot int64) *rand.Rand {
+	return rand.New(rand.NewPCG(uint64(repeat), uint64(slot+1)))
 }
 
 func workloadEvent(t *testing.T, name string, payload any) {

@@ -15,11 +15,20 @@ if [[ -n "$(find "$results" -mindepth 1 -maxdepth 1 -print)" ]]; then
 fi
 
 export GOWORK=off GOTOOLCHAIN=go1.26.11
-export HITCH_BENCHMARK_PROMETHEUS_CONFIG="$root/benchmarks/prometheus.yaml"
 export HITCH_WORKLOAD_PAUSE=${HITCH_WORKLOAD_PAUSE:-3s}
+export HITCH_WORKLOAD_PATH=${HITCH_WORKLOAD_PATH:-gateway}
+services=(store-1 store-2 store-3)
+ports=(18441 18442 18443)
+case "$HITCH_WORKLOAD_PATH" in
+    gateway) services+=(gateway-1 gateway-2); ports+=(18451 18452); credential=client ;;
+    direct) credential=coordinator ;;
+    *) echo 'HITCH_WORKLOAD_PATH must be direct or gateway' >&2; exit 2 ;;
+esac
+timeout=${HITCH_WORKLOAD_TEST_TIMEOUT:-15m}
 runtime=$(mktemp -d -t hitch-workloads)
 fixture=''
 stats_pid=''
+export HITCH_BENCHMARK_PROMETHEUS_CONFIG="$runtime/prometheus.yaml"
 compose() { sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/benchmark.yaml" "$@"; }
 cleanup() {
     if [[ -n "$stats_pid" ]]; then
@@ -34,6 +43,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ "$HITCH_WORKLOAD_PATH" == direct ]]; then
+    sed '/^  - job_name: hitch-gateway/,$d' benchmarks/prometheus.yaml >"$HITCH_BENCHMARK_PROMETHEUS_CONFIG"
+else
+    cp benchmarks/prometheus.yaml "$HITCH_BENCHMARK_PROMETHEUS_CONFIG"
+fi
 fixture=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)
 project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
 if [[ -n "${HITCH_BENCHMARK_SUBNET:-}" ]]; then
@@ -43,7 +57,7 @@ fi
 {
     git rev-parse HEAD
     git status --short
-    python3 - benchmarks/run.sh benchmarks/analyze.py sdk/integration/workloads_test.go <<'PY'
+    python3 - benchmarks/run.sh benchmarks/analyze.py sdk/integration/workload*_test.go <<'PY'
 import hashlib
 from pathlib import Path
 from sys import argv
@@ -63,16 +77,21 @@ PY
     docker version --format 'Docker Engine {{.Server.Version}}'
     docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
     docker compose version
+    printf 'path=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' "$HITCH_WORKLOAD_PATH" "$timeout"
 } >"$results/environment.txt"
 
-compose build store-1 gateway-1 >"$results/build.log" 2>&1 || { tail -60 "$results/build.log" >&2; exit 1; }
-compose up -d --no-build store-1 store-2 store-3 gateway-1 gateway-2 prometheus
+images=(store-1)
+if [[ "$HITCH_WORKLOAD_PATH" == gateway ]]; then images+=(gateway-1); fi
+compose build "${images[@]}" >"$results/build.log" 2>&1 || { tail -60 "$results/build.log" >&2; exit 1; }
+compose up -d --no-build "${services[@]}" prometheus
+compose images --format json >"$results/images.json"
+compose ps --format json >"$results/instances.ndjson"
 compose exec -T prometheus /bin/promtool check config /etc/prometheus/prometheus.yml >"$results/promtool.txt"
 prometheus="http://$(compose port prometheus 9090)"
-python3 benchmarks/analyze.py ready "$prometheus" "$results"
+python3 benchmarks/analyze.py ready --path "$HITCH_WORKLOAD_PATH" "$prometheus" "$results"
 
 pki=$(dirname "$fixture")
-for port in 18441 18442 18443 18451 18452; do
+for port in "${ports[@]}"; do
     endpoint="https://localhost:$port/metrics"
     body="$results/metrics-$port.txt"
     options=(--noproxy '*' --silent --show-error --max-time 5 --cacert "$pki/ca.pem")
@@ -96,7 +115,9 @@ for port in 18441 18442 18443 18451 18452; do
     fi
 done
 
-ids=$(compose ps -q store-1 store-2 store-3 gateway-1 gateway-2)
+arch=$(docker version --format '{{.Server.Arch}}')
+CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go -C sdk test -c -o "$runtime/hitch-workload" ./integration
+ids=$(compose ps -q "${services[@]}")
 (
     while true; do
         date -u '+%Y-%m-%dT%H:%M:%SZ'
@@ -106,8 +127,17 @@ ids=$(compose ps -q store-1 store-2 store-3 gateway-1 gateway-2)
 ) >"$results/resources.ndjson" 2>&1 &
 stats_pid=$!
 
-HITCH_COMPOSE_WORKLOAD_ENV="$fixture" go -C sdk test -count=1 -timeout=15m -v \
-    -run '^TestComposeWorkloads$' ./integration 2>&1 | tee "$results/workloads.log"
+docker run --rm --network "${project}_default" --cpus 2 --memory 2g \
+    --read-only --cap-drop ALL --security-opt no-new-privileges --user 0:0 \
+    -v "$runtime/hitch-workload:/hitch-workload:ro" -v "$pki/ca.pem:/fixture/ca.pem:ro" \
+    -v "$pki/operator:/fixture/operator:ro" -v "$pki/$credential:/fixture/$credential:ro" \
+    --env HITCH_COMPOSE_WORKLOAD_ENV=/fixture/benchmark.env --env HITCH_WORKLOAD_CLOCK=compose_vm \
+    --env HITCH_WORKLOAD_STORE_ORIGINS=https://store-1:8443,https://store-2:8443,https://store-3:8443 \
+    --env HITCH_WORKLOAD_GATEWAY_ORIGINS=https://gateway-1:8443,https://gateway-2:8443 \
+    --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
+    --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE \
+    --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
+    -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
 sleep 3
 python3 benchmarks/analyze.py collect "$prometheus" "$results"
 printf '%s\n' "$results"
