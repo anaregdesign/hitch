@@ -50,4 +50,7 @@ func TestSplitEstimateUsesSeedEncodingWithoutFencing(t *testing.T) {
 	if int(upperBound) != len(seed)+9 { // The estimate reserves a 10-byte rather than one-byte shard ID.
 		t.Fatalf("upper bound %d did not use the same encoded rows as the %d-byte seed", upperBound, len(seed))
 	}
+	if parent.Applied() != 2 || !proto.Equal(source, parent.Route()) {
+		t.Fatal("canonical seed comparison changed serving state")
+	}
 }

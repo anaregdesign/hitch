@@ -30,6 +30,7 @@ type splitSubmissionJournal struct {
 	db *tarp.DB
 }
 
+// This private contract returns terminal outcomes without mutable diagnostics.
 type splitSubmissionAuthority interface {
 	splitStatus(context.Context, *cluster.TopologyChangeId) (*cluster.TopologyChange, error)
 	submitSplit(context.Context, *cluster.SubmitTopologyChangeRequest) (*cluster.TopologyChange, error)

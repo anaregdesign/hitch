@@ -55,7 +55,13 @@ func (t *topology) planAutomaticSplit(request *cluster.SubmitTopologyChangeReque
 		if !proto.Equal(previous.intent, request) {
 			return nil, nil, ErrAlreadyExists
 		}
-		return t, proto.CloneOf(previous.status), nil
+		result := proto.CloneOf(previous.status)
+		if result.State == succeeded {
+			// The persisted ID and state record publication. Detail only
+			// describes remaining bootstrap work; the live status retains it.
+			result.Detail = ""
+		}
+		return t, result, nil
 	}
 	switch {
 	case !enabled:

@@ -39,7 +39,12 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 	operator := identity.Identity{Role: identity.OperatorRole, ID: "split-test"}
 	auth := context.WithValue(ctx, callerIdentityKey{}, coord)
 	keys := [][]byte{{'a', 0xff}, {'m', 0}}
+	values := [][]byte{{0xff, 0}, []byte("upper value")}
 	revisions := make([][]byte, len(keys))
+	matchesRecord := func(record *kv.Record, i int) bool {
+		return bytes.Equal(record.GetKey(), keys[i]) && bytes.Equal(record.GetValue(), values[i]) &&
+			bytes.Equal(record.GetRevision(), revisions[i])
+	}
 	getReq := func(key []byte, attempt string) *connect.Request[cluster.GetRequest] {
 		req := connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}})
 		if attempt != "" {
@@ -55,7 +60,7 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 				StartTs: start, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
 			},
 			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
-				Key: key, Operation: &kv.Mutation_PutValue{PutValue: key},
+				Key: key, Operation: &kv.Mutation_PutValue{PutValue: values[i]},
 			}}},
 		}
 		req := connect.NewRequest(msg)
@@ -76,8 +81,8 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 		for range 6 {
 			for i, key := range keys {
 				result, err := n.Get(auth, getReq(key, "first"))
-				if err != nil || !bytes.Equal(result.Msg.GetResponse().GetRecord().Revision, revisions[i]) {
-					t.Fatalf("leader read did not return the acknowledged revision: %v, %v", result, err)
+				if err != nil || !matchesRecord(result.Msg.GetResponse().GetRecord(), i) {
+					t.Fatalf("leader read did not return the acknowledged record: %v, %v", result, err)
 				}
 			}
 		}
@@ -121,9 +126,13 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 	if err := inspectionBarrier(ctx, nodes[2].localReplica(catalogGroupID)); err != nil {
 		t.Fatal(err)
 	}
-	beforeCatalog, _ := nodes[2].catalog.Applied()
+	beforeCatalog, err := nodes[2].catalog.Applied()
+	if err != nil {
+		t.Fatal(err)
+	}
 	data := n.localReplica(route.Target.ShardId).shardState
 	beforeShard := data.Applied()
+	beforeRoute := data.Route()
 	answer := assess(n)
 	rec := answer.Recommendation
 	if answer.Reason != "recommended" || rec == nil || !bytes.Equal(rec.Boundary, mvcc.PhysicalPosition(1, keys[1])) ||
@@ -131,10 +140,21 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 		rec.Windows[0].Retry.Writes == 0 || rec.PossibleChildLeaderStore != 2 {
 		t.Fatalf("expected a bounded read-only recommendation, got %+v: %+v", answer, rec)
 	}
-	afterCatalog, _ := nodes[2].catalog.Applied()
-	if beforeCatalog != afterCatalog || beforeShard != data.Applied() ||
-		!proto.Equal(nodes[2].catalog.Route(route.Target.ShardId), route) {
-		t.Fatalf("dry run wrote state: catalog %d -> %d, shard %d -> %d", beforeCatalog, afterCatalog, beforeShard, data.Applied())
+	for i, key := range keys {
+		result, err := n.Get(auth, getReq(key, "first"))
+		if err != nil || !matchesRecord(result.Msg.GetResponse().GetRecord(), i) {
+			t.Fatalf("dry run changed a value, revision or key: %v, %v", result, err)
+		}
+	}
+	afterCatalog, err := nodes[2].catalog.Applied()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterShard := data.Applied()
+	routes := nodes[2].catalog.Routes()
+	if beforeCatalog != afterCatalog || beforeShard != afterShard ||
+		len(routes) != 1 || !proto.Equal(routes[0], route) || !proto.Equal(data.Route(), beforeRoute) {
+		t.Fatalf("dry run wrote state: catalog %d -> %d, shard %d -> %d, routes %v", beforeCatalog, afterCatalog, beforeShard, afterShard, routes)
 	}
 	var metrics bytes.Buffer
 	n.splitSampler.writeMetrics(&metrics)
@@ -147,12 +167,12 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 	scan := &cluster.ScanRequest{Target: route.Target, KeyspaceId: 1, Limit: 1,
 		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)}}
 	page, err := n.Scan(auth, connect.NewRequest(scan))
-	if err != nil || !page.Msg.GetHasMore() || len(page.Msg.Records) != 1 || !bytes.Equal(page.Msg.Records[0].Revision, revisions[0]) {
+	if err != nil || !page.Msg.GetHasMore() || len(page.Msg.Records) != 1 || !matchesRecord(page.Msg.Records[0], 0) {
 		t.Fatalf("first Scan page changed: %v, %v", page, err)
 	}
 	scan.PhysicalAfterKey = mvcc.PhysicalPosition(1, page.Msg.Records[0].Key)
 	next, err := n.Scan(auth, connect.NewRequest(scan))
-	if err != nil || next.Msg.GetHasMore() || len(next.Msg.Records) != 1 || !bytes.Equal(next.Msg.Records[0].Revision, revisions[1]) {
+	if err != nil || next.Msg.GetHasMore() || len(next.Msg.Records) != 1 || !matchesRecord(next.Msg.Records[0], 1) {
 		t.Fatalf("resumed Scan page changed: %v, %v", next, err)
 	}
 	epoch, _ := localSplitEpoch(n.localReplica(route.Target.ShardId), route.Target)

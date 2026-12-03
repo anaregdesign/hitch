@@ -151,11 +151,13 @@ Use those measurements to set thresholds and budgets. Automatic replica
 moves and merges, unmeasured SLOs, and Flashlight-specific tuning are out of
 scope.
 
-The private admission and submission-journal models have no registered
-endpoint, controller, or execution setting. Wiring them requires replicated
-disablement and admission, a split-only credential, durable parent and child
-cooldowns, and a fresh safety check in the existing fence path. A successful
-dry run or a local recovery test does not qualify execution.
+The private admission and submission-journal models are test-only. They
+check replay of a publication result by ID and state while live bootstrap
+diagnostics change, without changing today's topology RPC or Catalog format.
+Execution still requires replicated disablement and admission, a split-only
+credential, durable parent and child cooldowns, and a fresh safety check in
+the existing fence path. A successful dry run or a local recovery test does
+not qualify execution.
 
 ### Timestamp ordering
 

@@ -114,6 +114,57 @@ func TestPrivateAutomaticAdmissionRemembersRejectionsAcrossCatalogRecovery(t *te
 	}
 }
 
+func TestPrivateAutomaticAdmissionReplaysPublicationDespiteLateVoterDiagnostics(t *testing.T) {
+	f := openTestCatalog(t)
+	request := requestSplit(1, f.machine.Route(2).Target, []byte{0, 0, 0, 1, 'm'})
+	if op, err := f.automaticSplit(request, testAutomaticBudget(), true, true); err != nil || op.GetState() != inProgress {
+		t.Fatalf("admission returned %v, %v", op, err)
+	}
+	if _, err := f.report(1, &cluster.TopologyStepId{Change: request.Id, Kind: fenceParent}); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := &cluster.TopologyStepId{Change: request.Id, Kind: bootstrapChild}
+	for _, voter := range []uint64{1, 2} {
+		if _, err := f.report(voter, bootstrap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := &cluster.TopologyChange{Id: request.Id, State: succeeded}
+	assertReplay := func(c *testCatalog) {
+		t.Helper()
+		index := c.index
+		if got, err := c.automaticSplit(request, automaticSplitBudget{}, false, false); err != nil || !proto.Equal(got, want) ||
+			c.index != index || len(c.machine.Routes()) != 2 {
+			t.Fatalf("exact publication replay wrote state or changed result: %v, %v", got, err)
+		}
+	}
+	live, err := f.machine.Operation(request.Id)
+	if err != nil || live.GetState() != succeeded || live.GetDetail() != splitOutstanding {
+		t.Fatalf("expected publication with an outstanding voter: %v, %v", live, err)
+	}
+	assertReplay(f)
+
+	if _, err := f.report(3, &cluster.TopologyStepId{Change: request.Id, Kind: DeferSplitBootstrapReport}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := openTestCatalog(t)
+	f.snapshotTo(recovered)
+	deferred, err := recovered.machine.Operation(request.Id)
+	if err != nil || deferred.GetState() != succeeded || deferred.GetDetail() == "" || deferred.GetDetail() == live.GetDetail() {
+		t.Fatalf("expected refreshed bootstrap diagnostics after recovery: %v, %v", deferred, err)
+	}
+	assertReplay(recovered)
+
+	if _, err := recovered.report(3, bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := recovered.machine.Operation(request.Id)
+	if err != nil || !proto.Equal(finished, want) {
+		t.Fatalf("late bootstrap did not clear the live diagnostic: %v, %v", finished, err)
+	}
+	assertReplay(recovered)
+}
+
 func TestPrivateAutomaticAdmissionSerializesCompetingIntents(t *testing.T) {
 	f := openTestCatalog(t)
 	target := f.machine.Route(2).Target
