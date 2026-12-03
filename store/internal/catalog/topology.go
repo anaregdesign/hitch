@@ -26,7 +26,17 @@ const (
 	failed         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
 
 	RejectSplitSeedReport = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED
-	splitSeedFailure      = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
+
+	// Open-enum values from placement.proto, usable with the published
+	// pb/v0.3.0 bindings until the next PB release.
+	DeferSplitWindowReport    = cluster.TopologyStepKind(8)
+	DeferSplitCapacityReport  = cluster.TopologyStepKind(9)
+	AwaitSplitFenceReport     = cluster.TopologyStepKind(10)
+	DeferSplitBootstrapReport = cluster.TopologyStepKind(11)
+
+	splitSeedFailure = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
+	splitFenced      = "parent fenced; waiting for a serving child quorum"
+	splitOutstanding = "ranges published; a voter has not finished child bootstrap"
 )
 
 var (
@@ -201,7 +211,7 @@ func (t *topology) splitStep(id *cluster.TopologyChangeId, request *cluster.Spli
 		(len(route.Range.End) != 0 && bytes.Compare(key, route.Range.End) >= 0) {
 		return nil, ErrInvalid
 	}
-	if t.busy(route.Target.ShardId, 0) {
+	if t.busy(route.Target.ShardId, 0) || t.splitStoresBusy(route) {
 		return nil, ErrBusy
 	}
 	if t.shardIDs == math.MaxUint64 || uint64(len(route.Replicas)) > math.MaxUint64-t.replicaIDs ||
@@ -287,6 +297,25 @@ func (op *operation) awaiting(storeID uint64) bool {
 	return replicaByStore(op.step.GetChild(), storeID) != nil && !slices.Contains(op.completed, storeID)
 }
 
+// Do not budget the same free space for multiple child installations on a
+// Store. A missed voter still needs that space after quorum publication.
+func (t *topology) splitStoresBusy(route *cluster.ShardRoute) bool {
+	for _, op := range t.operations {
+		child := op.step.GetChild()
+		if child == nil || (op.status.State != inProgress && !op.outstanding()) {
+			continue
+		}
+		for _, voter := range route.Replicas {
+			storeID := voter.GetStore().GetStoreId()
+			if replicaByStore(child, storeID) != nil &&
+				(op.step.Id.Kind == fenceParent || op.awaiting(storeID)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func replicaByID(route *cluster.ShardRoute, id uint64) *cluster.ShardReplica {
 	for _, replica := range route.GetReplicas() {
 		if replica.ReplicaId == id {
@@ -329,6 +358,9 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	if op == nil || op.step == nil {
 		return ErrNotFound
 	}
+	if IsSplitDeferral(report.Kind) {
+		return t.reportSplitDeferral(key, op, storeID, report.Kind)
+	}
 	if report.Kind == RejectSplitSeedReport {
 		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) {
 			return ErrUnauthorized
@@ -364,6 +396,7 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	switch report.Kind {
 	case fenceParent:
 		next.step.Id.Kind = bootstrapChild
+		next.status.Detail = splitFenced
 	case bootstrapChild:
 		if err := t.reportBootstrap(&next, storeID); err != nil {
 			return err
@@ -374,6 +407,48 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 		return ErrInvalid
 	}
 	t.operations[key] = &next
+	return nil
+}
+
+func IsSplitDeferral(kind cluster.TopologyStepKind) bool {
+	return kind >= DeferSplitWindowReport && kind <= DeferSplitBootstrapReport
+}
+
+func (t *topology) reportSplitDeferral(key [16]byte, op *operation, storeID uint64, kind cluster.TopologyStepKind) error {
+	if op.intent.GetSplitShard() == nil {
+		return ErrInvalid
+	}
+	var detail string
+	if kind == DeferSplitBootstrapReport {
+		if op.step.Id.Kind != bootstrapChild || !op.outstanding() || !op.awaiting(storeID) {
+			return nil // No longer waiting on this voter.
+		}
+		detail = "parent fenced; child bootstrap stalled on a voter; check its disk space and Store logs"
+		if op.status.State == succeeded {
+			detail = splitOutstanding + "; check disk space and Store logs"
+		}
+	} else {
+		if op.status.State != inProgress || op.step.Id.Kind != fenceParent {
+			return nil // A delayed diagnostic cannot undo durable progress.
+		}
+		if !op.mayReport(storeID) {
+			return ErrUnauthorized
+		}
+		switch kind {
+		case DeferSplitWindowReport:
+			detail = "pre-fence admission deferred; check parent leadership, apply lag and checkpoint pressure or choose a smaller seed"
+		case DeferSplitCapacityReport:
+			detail = "pre-fence capacity deferred; check free space, connectivity and apply lag on every assigned voter"
+		case AwaitSplitFenceReport:
+			detail = "fence outcome pending; reconciling parent Raft under the original operation ID"
+		}
+	}
+	if op.status.Detail != detail {
+		next := *op
+		next.status = proto.CloneOf(op.status)
+		next.status.Detail = detail
+		t.operations[key] = &next
+	}
 	return nil
 }
 
@@ -406,6 +481,9 @@ func (t *topology) reportBootstrap(op *operation, storeID uint64) error {
 	op.completed = append(op.completed, storeID)
 	slices.Sort(op.completed)
 	child := op.step.GetChild()
+	if len(op.completed) == len(child.Replicas) {
+		op.status.Detail = ""
+	}
 	if op.status.State == succeeded || len(op.completed) <= len(child.Replicas)/2 {
 		return nil
 	}
@@ -416,6 +494,9 @@ func (t *topology) reportBootstrap(op *operation, storeID uint64) error {
 	t.routes[child.Target.ShardId] = child
 	t.orderRoutes()
 	op.status.State = succeeded
+	if op.outstanding() {
+		op.status.Detail = splitOutstanding
+	}
 	return nil
 }
 
@@ -457,6 +538,10 @@ func (t *topology) retireBootstrap(shard, storeID uint64) {
 		next := *other
 		next.completed = append(slices.Clone(other.completed), storeID)
 		slices.Sort(next.completed)
+		if !next.outstanding() {
+			next.status = proto.CloneOf(other.status)
+			next.status.Detail = ""
+		}
 		t.operations[key] = &next
 	}
 }

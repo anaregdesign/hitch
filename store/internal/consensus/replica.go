@@ -43,6 +43,7 @@ var (
 	ErrReadBusy           = errors.New("too many pending Raft read barriers")
 	ErrCheckpointBusy     = errors.New("Raft checkpoint is not durable yet")
 	ErrCheckpointPressure = errors.New("Raft log retention budget reached; a new transferable checkpoint is required")
+	ErrProposalWindow     = errors.New("Raft proposals temporarily deferred for split admission")
 )
 
 type CheckpointPhase uint8
@@ -121,6 +122,7 @@ type Replica struct {
 	capture        <-chan checkpointResult
 	cancelCapture  context.CancelFunc
 	retryCaptureAt time.Time
+	proposalWindow *ProposalWindow
 }
 
 type groupFailure struct{ err error }
@@ -276,7 +278,7 @@ func (g *Replica) Close() error {
 }
 
 func (g *Replica) Propose(ctx context.Context, value []byte) ([]byte, error) {
-	return g.proposeCommand(ctx, 0, value)
+	return g.proposeCommand(ctx, 0, nil, value)
 }
 
 // ProposeIfTerm submits a command only under the leadership term that
@@ -285,15 +287,15 @@ func (g *Replica) ProposeIfTerm(ctx context.Context, term uint64, value []byte) 
 	if term == 0 {
 		return nil, ErrNotLeader
 	}
-	return g.proposeCommand(ctx, term, value)
+	return g.proposeCommand(ctx, term, nil, value)
 }
 
-func (g *Replica) proposeCommand(ctx context.Context, term uint64, value []byte) ([]byte, error) {
+func (g *Replica) proposeCommand(ctx context.Context, term uint64, window *ProposalWindow, value []byte) ([]byte, error) {
 	if len(value) > MaxCommandBytes {
 		return nil, ErrCommandSize
 	}
 	id, data := encodeProposal(value)
-	return g.propose(ctx, id, term, g.cfg.ProposalTiming != nil, func() error { return g.raw.Propose(data) })
+	return g.propose(ctx, id, term, window, g.cfg.ProposalTiming != nil, func() error { return g.raw.Propose(data) })
 }
 
 // QuorumReadBarrier waits for Raft's quorum-confirmed read index to be applied
@@ -360,11 +362,11 @@ func (g *Replica) Change(ctx context.Context, change *raftpb.ConfChangeV2) error
 	owned := proto.CloneOf(change)
 	id, data := encodeProposal(owned.GetContext())
 	owned.Context = data
-	_, err := g.propose(ctx, id, 0, false, func() error { return g.raw.ProposeConfChange(owned) })
+	_, err := g.propose(ctx, id, 0, nil, false, func() error { return g.raw.ProposeConfChange(owned) })
 	return err
 }
 
-func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, measure bool, submit func() error) ([]byte, error) {
+func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, window *ProposalWindow, measure bool, submit func() error) ([]byte, error) {
 	reply := make(chan proposalResult, 1)
 	var queued time.Time
 	if measure {
@@ -378,6 +380,10 @@ func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, measu
 		status := g.raw.BasicStatus()
 		if status.RaftState != raft.StateLeader || (term != 0 && status.GetTerm() != term) {
 			reply <- proposalResult{err: ErrNotLeader}
+			return
+		}
+		if g.activeProposalWindow(status.GetTerm()) != window {
+			reply <- proposalResult{err: ErrProposalWindow}
 			return
 		}
 		if g.retentionPressure() {
@@ -735,6 +741,9 @@ func (g *Replica) run() {
 	defer ticker.Stop()
 	defer close(g.done)
 	defer func() {
+		if g.proposalWindow != nil {
+			g.proposalWindow.cancel()
+		}
 		g.leader.Store(0)
 		if err := g.cfg.JournalMetrics.Close(g.journal.db); err != nil {
 			g.fail(err)
@@ -851,6 +860,10 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 		}
 		if ready.SoftState != nil {
 			old := g.leader.Swap(ready.Lead)
+			if ready.Lead != g.cfg.ID && g.proposalWindow != nil {
+				g.proposalWindow.cancel()
+				g.proposalWindow = nil
+			}
 			if ready.Lead != old {
 				if ready.Lead != 0 {
 					g.elections.Add(1)

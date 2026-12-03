@@ -26,15 +26,39 @@ upper child. The transferred range can return a retryable rejection during
 cutover. A Store that missed the split can bootstrap from the retained parent
 state after the child has started serving.
 
-The parent first sizes the canonical, encoded child seed against the 1 GiB limit.
-The count includes history and transaction metadata, not just live user values.
-If an intervening apply invalidates the proof, the Store retries without changing
-ownership. Try during a quieter window if this persists. An oversized split
-ends as `FAILED` without fencing either half. Retain the failed ID for diagnosis;
-look up the current route and submit a new ID with a higher boundary to transfer
-a smaller upper interval. Allow memory and disk headroom on every child voter.
-`hitch_store_split_preflight_total` reports admitted, oversized, stale and retry
-outcomes; use the Catalog operation detail for the durable failure reason.
+All assigned parent voters must be reachable and current before a split can
+fence. The leader checks their minimum filesystem reserve before opening a
+proposal window of at most 10 seconds. An applied Raft marker drains earlier
+work. New parent proposals, including writes and timestamped read fences, can
+return retryable unavailability during the window. Quorum reads that do not
+need a new fence, Raft traffic, and other shard groups can continue.
+
+The leader counts the canonical child seed, including history, intents, and
+transaction metadata, against the 2 GiB encoded cap. The fence validates the
+exact applied index; a stale proof cannot change ownership. To admit a
+fitting seed, check that every assigned Store applied the marker and still
+recognizes the source target and term. Require available disk for two copies
+of the encoded seed plus the 256 MiB filesystem reserve, beyond the live,
+retained and staged files already allocated. Check both the data and staging
+paths. Catalog disallows overlapping split installations on a Store; these
+checks do not reserve disk against other activity.
+
+`GetTopologyChange` remains `IN_PROGRESS` on a deferral. Inspect `detail` and
+Store logs for capacity, parent-window, or unresolved-fence diagnostics.
+Attempts pause for three seconds after a deferral. Free space or restore voter
+health, then reconcile under the same ID. A permanently absent parent voter
+prevents pre-fence admission; recover it before expecting that split to
+advance. An oversized seed becomes durably `FAILED` without fencing either
+half. For that terminal result, look up the current route and submit a new ID
+with a higher boundary to transfer a smaller upper interval.
+
+After fencing, a low-disk or unavailable voter resumes bootstrap under the
+same ID; publication still requires a child quorum. A `SUCCEEDED` operation
+can identify a voter still bootstrapping in `detail`. Use
+`hitch_store_split_preflight_total` for admitted, oversized, stale, capacity,
+unresolved-fence and other retry counts, and
+`hitch_store_raft_checkpoint_duration_seconds{phase="seed"}` for seed work.
+These are not availability bounds; measure from clients.
 
 Do not run topology changes with mixed Store builds. Historical fence entries
 remain replayable, but this safeguard cannot undo a split already fenced by an
@@ -239,14 +263,19 @@ review; age alone is not proof that a decision is unreachable.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-Do not roll between Store peer formats. The Store uses peer and bootstrap
-format 3 for the replicated read floor and pruning; the streamed shard
-journal encoding remains v2. Incompatible Store layouts are rejected before
-opening replicas. Use the source build to quiesce and cut the cluster,
-then restore into fresh volumes and a new incarnation on isolated
-networking. Verify ranges and guarded writes before opening ingress. Keep
-the source cut and binaries; never downgrade volumes in place or treat
-resuming the old incarnation as rollback of writes accepted after cutover.
+Do not roll between Store formats. The published v0.3.0 Store uses format 1
+for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
+1 GiB snapshot and seed cap. The streamed Store with split admission uses
+peer, bootstrap and assignment format 4; the streamed shard journal remains
+v2, and MVCC state v2 carries the replicated read floor. Neither the published
+Store nor earlier experimental formats can join the new peer protocol or
+open the other format's directories. The quiesced backup cut is a separate
+format (v1): use the matching source tools and settle pending topology and
+transactions before capture. Restore into fresh volumes and a new
+incarnation on isolated networking, then verify every range and a guarded
+write before opening ingress. Keep the source cut and binaries; never
+downgrade volumes in place or resume the old incarnation after the
+destination has accepted writes.
 
 ## Credential rotation
 

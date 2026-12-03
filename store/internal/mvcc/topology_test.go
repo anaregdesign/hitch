@@ -45,8 +45,9 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
 		Source: source, Assignment: &cluster.TopologyStep_Child{Child: child},
 	}
-	fenceCommand, err := parent.FenceSplitCommand(t.Context(), fence)
+	fenceProof, err := parent.ProveSplit(t.Context(), fence)
 	requireNoError(t, err)
+	fenceCommand := fenceProof.Command
 	applyTopologyTest(t, parent, 5, fenceCommand)
 	work, _, err := parent.RecoveryWork(t.Context(), nil, 1)
 	requireNoError(t, err)
@@ -132,12 +133,12 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
 		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, upper)},
 	}
-	fence, err := parent.FenceSplitCommand(t.Context(), &cluster.TopologyStep{
+	fence, err := parent.ProveSplit(t.Context(), &cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
 		Source: source, Assignment: &cluster.TopologyStep_Child{Child: child},
 	})
 	requireNoError(t, err)
-	applyTopologyTest(t, parent, 2, fence)
+	applyTopologyTest(t, parent, 2, fence.Command)
 	want, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
 	lowerWrite, err := ApplyCommand(singlePut(parent, 1, []byte{'a'}, []byte("unrelated"), 3, 4))
@@ -317,11 +318,14 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 		return parent, testSplitStep(parent, upper)
 	}
 	original, step := fixture(t, t.TempDir())
-	proof, err := original.FenceSplitCommand(t.Context(), step)
+	proof, err := original.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
-	applyTopologyTest(t, original, 6, proof)
+	applyTopologyTest(t, original, 6, proof.Command)
 	expected, err := original.SplitSeed(t.Context(), step.GetChild())
 	requireNoError(t, err)
+	if proof.SeedBytes != uint64(len(expected)) {
+		t.Fatalf("capacity check would budget %d bytes for a %d-byte seed", proof.SeedBytes, len(expected))
+	}
 	for _, tc := range []struct {
 		name  string
 		extra int
@@ -331,7 +335,7 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 			parent, work := fixture(t, dir)
 			admission, err := parent.proveSplit(t.Context(), work, len(expected)+tc.extra)
 			requireNoError(t, err)
-			outcome, err := parent.Apply(6, admission)
+			outcome, err := parent.Apply(6, admission.Command)
 			requireNoError(t, err)
 			if tc.extra >= 0 {
 				requireNoError(t, CheckOutcome(outcome))
@@ -351,7 +355,10 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 			requireNoError(t, err)
 			follower := openTestMachine(t, t.TempDir())
 			requireNoError(t, follower.Restore(6, image))
-			outcome, err = follower.Apply(7, proof) // Delayed admission for the same ID.
+			if found, err := follower.SplitOutcome(work); !found || !errors.Is(err, ErrSplitSeedTooLarge) {
+				t.Fatalf("reopened voter cannot report durable rejection: %v, %v", found, err)
+			}
+			outcome, err = follower.Apply(7, proof.Command) // Delayed admission for the same ID.
 			requireNoError(t, err)
 			if !errors.Is(CheckOutcome(outcome), ErrSplitSeedTooLarge) || !proto.Equal(follower.Route(), work.Source) {
 				t.Fatalf("failure was not retained across reopen and snapshot: %v, %v", CheckOutcome(outcome), follower.Route())
@@ -378,21 +385,21 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 func TestSplitProofInvalidatedByIntentWithoutVisibleMutation(t *testing.T) {
 	parent := openTestMachine(t, t.TempDir())
 	step := testSplitStep(parent, []byte("m"))
-	admit, err := parent.FenceSplitCommand(t.Context(), step)
+	admit, err := parent.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
 	oversized, err := parent.proveSplit(t.Context(), step, 1)
 	requireNoError(t, err)
 	applyPendingSplitIntent(t, parent, 1, 9)
-	for i, command := range [][]byte{admit, oversized} {
+	for i, command := range [][]byte{admit.Command, oversized.Command} {
 		outcome, err := parent.Apply(uint64(i+2), command)
 		requireNoError(t, err)
 		if !errors.Is(CheckOutcome(outcome), ErrStaleTarget) || !proto.Equal(parent.Route(), step.Source) {
 			t.Fatalf("stale proof changed ownership or was not rejected: %v", CheckOutcome(outcome))
 		}
 	}
-	current, err := parent.FenceSplitCommand(t.Context(), step)
+	current, err := parent.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
-	applyTopologyTest(t, parent, 4, current)
+	applyTopologyTest(t, parent, 4, current.Command)
 }
 
 func testSplitStep(parent *Machine, boundary []byte) *cluster.TopologyStep {

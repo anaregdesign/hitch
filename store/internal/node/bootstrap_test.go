@@ -101,20 +101,21 @@ func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
 }
 
 func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
-	cfg := testBootstrapConfig(t, nil)
-	path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
-	const legacy = `{"Format":1,"StoreID":1}`
-	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := OpenContext(t.Context(), cfg, nil); err == nil || !strings.Contains(err.Error(), "unsupported Store bootstrap layout format") {
-		t.Fatalf("legacy checkpoint layout was not rejected: %v", err)
-	}
-	if got := mustReadBootstrapFile(t, path); string(got) != legacy {
-		t.Fatalf("legacy layout changed on rejection: %q", got)
-	}
-	if _, err := os.Stat(filepath.Join(cfg.DataDir, "assignments")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy layout rejection opened assignments: %v", err)
+	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`} {
+		cfg := testBootstrapConfig(t, nil)
+		path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
+		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenContext(t.Context(), cfg, nil); err == nil || !strings.Contains(err.Error(), "unsupported Store bootstrap layout format") {
+			t.Fatalf("legacy checkpoint layout %s was not rejected: %v", legacy, err)
+		}
+		if got := mustReadBootstrapFile(t, path); string(got) != legacy {
+			t.Fatalf("legacy layout changed on rejection: %q", got)
+		}
+		if _, err := os.Stat(filepath.Join(cfg.DataDir, "assignments")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("legacy layout rejection opened assignments: %v", err)
+		}
 	}
 }
 

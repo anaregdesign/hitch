@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,8 +65,13 @@ func TestOnlineTopology(t *testing.T) {
 		}},
 	}
 	submitChange(t, admins, request)
+	awaitSplitDetail(t, admins, id, "pre-fence capacity deferred")
+	f.checkValue(parent, 1, key, "split boundary")
+	f.checkValue(parent, 1, beforeBoundary, "before split boundary")
+	f.compose("start", "store-3")
+	submitChange(t, admins, request) // Same ID after an unobserved reply.
 	awaitChange(t, admins, id)
-	child := f.lookup(physical, 3)
+	child := f.lookup(physical, 0)
 	if child.Target.ShardId == parent.Target.ShardId || !bytes.Equal(child.Range.Start, physical) {
 		t.Fatalf("published child = %v", child)
 	}
@@ -89,7 +95,6 @@ func TestOnlineTopology(t *testing.T) {
 	cutLeader := leaderStore(child)
 	f.compose("kill", fmt.Sprintf("store-%d", cutLeader))
 	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", cutLeader)) })
-	f.compose("start", "store-3")
 	child = f.lookup(physical, cutLeader)
 	f.checkValue(child, 1, key, "split boundary")
 	if status := f.status(child, original.Transaction); status.GetCommitted() == nil {
@@ -186,6 +191,29 @@ func submitChange(t *testing.T, peers []endpoint, request *cluster.SubmitTopolog
 func awaitChange(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId) {
 	t.Helper()
 	awaitChangeWithin(t, peers, id, 35*time.Second)
+}
+
+func awaitSplitDetail(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId, detail string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for ctx.Err() == nil {
+		for _, peer := range peers {
+			call, done := context.WithTimeout(ctx, 500*time.Millisecond)
+			response, err := peer.admin.GetTopologyChange(call, connect.NewRequest(&cluster.GetTopologyChangeRequest{Id: id}))
+			done()
+			if err == nil {
+				if op := response.Msg.GetOperation(); op.GetState() != cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS {
+					t.Fatalf("split changed ownership or failed before required admission: %v", op)
+				} else if strings.Contains(op.GetDetail(), detail) {
+					t.Logf("split admission detail: %s", op.GetDetail())
+					return
+				}
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("split did not report %q within the test deadline", detail)
 }
 
 func awaitChangeWithin(t *testing.T, peers []endpoint, id *cluster.TopologyChangeId, wait time.Duration) {

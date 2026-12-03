@@ -263,6 +263,14 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "remove_voter"
 	case catalog.RejectSplitSeedReport:
 		label = "reject_split_seed"
+	case catalog.DeferSplitWindowReport:
+		label = "defer_split_window"
+	case catalog.DeferSplitCapacityReport:
+		label = "defer_split_capacity"
+	case catalog.AwaitSplitFenceReport:
+		label = "await_split_fence"
+	case catalog.DeferSplitBootstrapReport:
+		label = "defer_split_bootstrap"
 	default:
 		return
 	}
@@ -271,7 +279,7 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 	o.mu.Unlock()
 }
 
-func (o *Operations) recordSplitPreflight(err error) {
+func (o *Operations) recordSplitPreflight(kind cluster.TopologyStepKind, err error) {
 	outcome := "retry"
 	switch {
 	case err == nil:
@@ -280,6 +288,10 @@ func (o *Operations) recordSplitPreflight(err error) {
 		outcome = "oversized"
 	case errors.Is(err, mvcc.ErrStaleTarget):
 		outcome = "stale"
+	case kind == catalog.DeferSplitCapacityReport:
+		outcome = "capacity"
+	case kind == catalog.AwaitSplitFenceReport:
+		outcome = "fence_unknown"
 	}
 	o.mu.Lock()
 	o.splitPreflight[outcome]++

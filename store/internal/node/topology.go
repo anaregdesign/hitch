@@ -178,6 +178,8 @@ func (n *Node) startTopology() {
 		timer := time.NewTicker(150 * time.Millisecond)
 		defer timer.Stop()
 		var completed *cluster.TopologyStepId
+		var retry *cluster.TopologyStepId
+		var retryAt time.Time
 		var refreshed time.Time
 		for {
 			select {
@@ -189,8 +191,11 @@ func (n *Node) startTopology() {
 			step, err := n.pollTopology(ctx, completed)
 			if err == nil {
 				completed = nil
-				if step != nil {
+				if step != nil && (!proto.Equal(retry, step.Id) || !time.Now().Before(retryAt)) {
 					completed = n.executeTopology(ctx, step)
+					if catalog.IsSplitDeferral(completed.GetKind()) {
+						retry, retryAt = step.Id, time.Now().Add(splitRetryDelay)
+					}
 				}
 			} else if connect.CodeOf(err) == connect.CodeFailedPrecondition ||
 				connect.CodeOf(err) == connect.CodeNotFound {
@@ -242,34 +247,7 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		if parent == nil || !parent.raft.IsLeader() {
 			return nil
 		}
-		// Sizing can outlast the poll deadline, but must stop on Store shutdown.
-		select {
-		case n.captureSlots <- struct{}{}:
-		default:
-			return nil
-		}
-		command, err := parent.shardState.FenceSplitCommand(n.ctx, step)
-		<-n.captureSlots
-		if err == nil {
-			proposal, cancel := context.WithTimeout(n.ctx, 4*time.Second)
-			outcome, proposalErr := parent.raft.Propose(proposal, command)
-			cancel()
-			err = proposalErr
-			if err == nil {
-				err = mvcc.CheckOutcome(outcome)
-			}
-		}
-		if n.operations != nil {
-			n.operations.recordSplitPreflight(err)
-		}
-		if errors.Is(err, mvcc.ErrSplitSeedTooLarge) {
-			report := proto.CloneOf(step.Id)
-			report.Kind = catalog.RejectSplitSeedReport
-			return report
-		}
-		if err == nil {
-			return step.Id
-		}
+		return n.splitFence(parent, step)
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD:
 		childRoute := step.GetChild()
 		if parent == nil || childRoute == nil {
@@ -280,10 +258,15 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 			var err error
 			child, err = n.installSplitSeed(parent, childRoute)
 			if err != nil {
-				return nil
+				report := proto.CloneOf(step.Id)
+				report.Kind = catalog.DeferSplitBootstrapReport
+				return report
 			}
 		}
-		if child.raft.QuorumReadBarrier(ctx) == nil {
+		call, cancel := context.WithTimeout(n.ctx, 4*time.Second)
+		err := child.raft.QuorumReadBarrier(call)
+		cancel()
+		if err == nil {
 			return step.Id
 		}
 	default:
@@ -316,7 +299,7 @@ func (n *Node) installSplitSeed(parent *raftReplica, route *cluster.ShardRoute) 
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, seed.Close()) }()
-	if err := checkpoint.CheckSpace(n.snapshotStaging, seed.Size); err != nil {
+	if err := n.checkSplitSpace(seed.Size); err != nil {
 		return nil, err
 	}
 	n.raftCheckpoint.size(raftShard, consensus.CheckpointSeed, seed.Size)

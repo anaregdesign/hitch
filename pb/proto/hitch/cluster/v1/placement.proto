@@ -98,7 +98,8 @@ enum TopologyChangeState {
 message TopologyChange {
   TopologyChangeId id = 1;
   TopologyChangeState state = 2;
-  // Operator-facing diagnostic for a terminal failure.
+  // Operator-facing diagnostic, including temporary split admission or
+  // bootstrap deferrals. Only state says whether the operation is terminal.
   string detail = 3;
 }
 
@@ -124,6 +125,11 @@ enum TopologyStepKind {
   TOPOLOGY_STEP_KIND_REMOVE_VOTER = 6;
   // Report only after the parent has durably rejected an oversized split seed.
   TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED = 7;
+  // Advisory reports do not advance or fail an operation.
+  TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW = 8;
+  TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY = 9;
+  TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE = 10;
+  TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP = 11;
 }
 
 message TopologyStepId {

@@ -89,10 +89,10 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	}
 	first := txnPhysical(keyAt(0))
 	parent := f.lookup(first, 0)
-	// A two-voter quorum keeps the split case within a disposable host's
-	// disk budget. The catch-up case restarts Store 3 after creating the gap.
-	f.compose("stop", "store-3")
-	parent = f.lookup(first, 3)
+	if mode == "catchup" {
+		f.compose("stop", "store-3")
+		parent = f.lookup(first, 3)
+	}
 	terminal := prepareLargeTransaction(t, ctx, f, parent, "terminal")
 	commitTS := terminal.commit(t, ctx, f, parent)
 	commitRevision := terminal.verify(t, ctx, f, parent, commitTS, nil)

@@ -45,7 +45,7 @@ type splitProbeSuccess struct {
 
 func startLargeSplitProbes(t *testing.T, ctx context.Context, f *fixture, upper, revision []byte) *largeSplitProbes {
 	t.Helper()
-	// Do not start the third voter stopped for the split drill.
+	// Do not recreate any of the running data services.
 	f.compose("up", "-d", "--no-build", "--no-deps", "gateway-1")
 	client := topologyGateway(t, f.env)
 	lower := []byte{0x60, 'r'}
@@ -63,6 +63,8 @@ func startLargeSplitProbes(t *testing.T, ctx context.Context, f *fixture, upper,
 		series: []splitProbeSeries{
 			{rangeName: "control", operation: "get", key: lower, value: []byte(splitProbeValue), revision: seed.GetApplied().GetRevision()},
 			{rangeName: "child", operation: "get", key: upper, value: []byte("receipt"), revision: revision},
+			{rangeName: "control", operation: "scan", key: lower, value: []byte(splitProbeValue), revision: seed.GetApplied().GetRevision()},
+			{rangeName: "child", operation: "scan", key: upper, value: []byte("receipt"), revision: revision},
 			{rangeName: "control", operation: "apply", key: []byte{0x60, 'w'}, value: []byte(splitProbeValue)},
 			{rangeName: "child", operation: "apply", key: []byte{0xa4, 'w'}, value: []byte(splitProbeValue)},
 		},
@@ -109,7 +111,8 @@ func (s *splitProbeSeries) run(ctx context.Context, client kvv1connect.KVService
 	attempt := splitProbeAttempt{key: s.key, started: time.Now(), outcome: "ok"}
 	call, cancel := context.WithTimeout(ctx, splitProbeDeadline)
 	defer cancel()
-	if s.operation == "get" {
+	switch s.operation {
+	case "get":
 		response, err := client.Get(call, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: s.key}))
 		if err != nil {
 			attempt.outcome = connect.CodeOf(err).String()
@@ -117,7 +120,17 @@ func (s *splitProbeSeries) run(ctx context.Context, client kvv1connect.KVService
 			!bytes.Equal(record.GetValue(), s.value) || !bytes.Equal(record.GetRevision(), s.revision) {
 			attempt.outcome = "record_mismatch"
 		}
-	} else {
+	case "scan":
+		response, err := client.Scan(call, connect.NewRequest(&kv.ScanRequest{KeyspaceId: 1, Limit: 1,
+			Range: &kv.KeyRange{Start: s.key, End: append(bytes.Clone(s.key), 0)},
+		}))
+		if err != nil {
+			attempt.outcome = connect.CodeOf(err).String()
+		} else if rows := response.Msg.GetRecords(); len(rows) != 1 || !bytes.Equal(rows[0].GetKey(), s.key) ||
+			!bytes.Equal(rows[0].GetValue(), s.value) || !bytes.Equal(rows[0].GetRevision(), s.revision) {
+			attempt.outcome = "record_mismatch"
+		}
+	case "apply":
 		attempt.key = binary.BigEndian.AppendUint32(bytes.Clone(s.key), seq)
 		response, err := client.Apply(call, connect.NewRequest(&kv.ApplyRequest{KeyspaceId: 1,
 			Checks:    []*kv.Check{{Key: attempt.key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},

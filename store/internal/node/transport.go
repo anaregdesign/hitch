@@ -82,6 +82,7 @@ type delivery struct {
 type storePeer struct {
 	storeID   uint64
 	origin    string
+	client    *http.Client
 	transport *http.Transport
 	raft      clusterv1connect.RaftTransportServiceClient
 	placement clusterv1connect.PlacementServiceClient
@@ -98,7 +99,7 @@ func newStorePeer(credentials *identity.Credentials, storeID uint64, origin stri
 	}
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
 	return &storePeer{
-		storeID: storeID, origin: origin, transport: transport,
+		storeID: storeID, origin: origin, client: client, transport: transport,
 		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
 		placement: clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
 		txn:       clusterv1connect.NewTransactionServiceClient(client, origin, opts...),

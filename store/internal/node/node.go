@@ -846,6 +846,7 @@ func (n *Node) Handler() http.Handler {
 	}))
 	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, raftLimits...))
 	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
+	mux.HandleFunc("POST "+splitCapacityPath, n.serveSplitCapacity)
 	mux.HandleFunc("GET "+backup.InspectionLayoutPath, n.inspectRestoreLayout)
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
 	errorWriter := connect.NewErrorWriter()
