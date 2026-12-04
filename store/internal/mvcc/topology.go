@@ -74,9 +74,9 @@ func (m *Machine) StepIndex(id *cluster.TopologyStepId) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	index, rejected, err := decodeStepMarker(data)
-	if rejected {
-		return 0, err
+	index, rejection, err := decodeStepMarker(data)
+	if rejection != 0 {
+		return 0, nil
 	}
 	return index, err
 }
@@ -110,6 +110,20 @@ func splitProofCommand(step *cluster.TopologyStep) ([]byte, error) {
 		return nil, err
 	}
 	return command(provedFenceSplit, make([]byte, splitProofBytes), work)
+}
+
+// ExpireSplit is proposed in the same drained window as a fence. The
+// canonical step hash is identical, so an earlier durable decision wins.
+func (m *Machine) ExpireSplit(step *cluster.TopologyStep) ([]byte, error) {
+	raw, err := splitProofCommand(step)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	binary.BigEndian.PutUint64(raw[2:], m.state.applied)
+	raw[2+16] = 2
+	return raw, nil
 }
 
 // SplitOutcome reads an exact prior decision without requiring a new write or
@@ -172,7 +186,7 @@ func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, 
 	}
 	if found, err := m.stepDecision(topologyKey(work.Id), hash); found || err != nil {
 		// Return the same command for both durable outcomes. No new scan is needed.
-		if errors.Is(err, ErrSplitSeedTooLarge) {
+		if errors.Is(err, ErrSplitSeedTooLarge) || errors.Is(err, ErrSplitExpired) {
 			err = nil
 		}
 		return nil, 0, err
@@ -421,14 +435,14 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 	var expected, change *cluster.ShardRoute
 	var child *cluster.ShardRoute
 	var generation, intents uint64
-	var reject bool
+	var rejection byte
 	switch kind {
 	case fenceSplit, provedFenceSplit:
 		if kind == provedFenceSplit {
-			if len(raw) < splitProofBytes || raw[16] > 1 {
+			if len(raw) < splitProofBytes || raw[16] > 2 {
 				return nil, errCorrupt
 			}
-			generation, intents, reject = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16] == 1
+			generation, intents, rejection = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16]
 			raw = raw[splitProofBytes:]
 		}
 		step := new(cluster.TopologyStep)
@@ -471,9 +485,9 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 		return nil, ErrStaleTarget
 	}
 	marker := binary.BigEndian.AppendUint64(hash[:], next.applied)
-	if reject {
-		batch.Put(markerKey, append(marker, 1))
-		return nil, durableFailure{ErrSplitSeedTooLarge}
+	if rejection != 0 {
+		batch.Put(markerKey, append(marker, rejection))
+		return nil, durableFailure{splitRejection(rejection)}
 	}
 	if child != nil {
 		if kind == fenceSplit {
@@ -495,15 +509,26 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 	return change, nil
 }
 
-func decodeStepMarker(record []byte) (index uint64, rejected bool, err error) {
+func splitRejection(reason byte) error {
+	switch reason {
+	case 1:
+		return ErrSplitSeedTooLarge
+	case 2:
+		return ErrSplitExpired
+	default:
+		return nil
+	}
+}
+
+func decodeStepMarker(record []byte) (index uint64, rejection byte, err error) {
 	switch {
 	case len(record) == stepMarkerBytes:
-	case len(record) == stepMarkerBytes+1 && record[stepMarkerBytes] == 1:
-		rejected = true
+	case len(record) == stepMarkerBytes+1 && splitRejection(record[stepMarkerBytes]) != nil:
+		rejection = record[stepMarkerBytes]
 	default:
-		return 0, false, errCorrupt
+		return 0, 0, errCorrupt
 	}
-	return binary.BigEndian.Uint64(record[sha256.Size:stepMarkerBytes]), rejected, nil
+	return binary.BigEndian.Uint64(record[sha256.Size:stepMarkerBytes]), rejection, nil
 }
 
 func (m *Machine) stepDecision(key []byte, hash [sha256.Size]byte) (bool, error) {
@@ -514,17 +539,14 @@ func (m *Machine) stepDecision(key []byte, hash [sha256.Size]byte) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	_, rejected, err := decodeStepMarker(record)
+	_, rejection, err := decodeStepMarker(record)
 	if err != nil {
 		return false, err
 	}
 	if !bytes.Equal(record[:sha256.Size], hash[:]) {
 		return false, ErrInvalid
 	}
-	if rejected {
-		return true, ErrSplitSeedTooLarge
-	}
-	return true, nil
+	return true, splitRejection(rejection)
 }
 
 func putRoute(batch *tarp.WriteBatch, route *cluster.ShardRoute) error {

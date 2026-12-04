@@ -41,6 +41,10 @@ type CheckpointPin struct {
 func (m *Machine) PinCheckpoint(index uint64) (*CheckpointPin, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.pinCheckpoint(index)
+}
+
+func (m *Machine) pinCheckpoint(index uint64) (*CheckpointPin, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
@@ -52,6 +56,18 @@ func (m *Machine) PinCheckpoint(index uint64) (*CheckpointPin, error) {
 		return nil, err
 	}
 	return &CheckpointPin{index: index, view: snapshot, machine: m, generation: m.generation}, nil
+}
+
+// CheckpointFits inspects the current encoded image without publishing a
+// checkpoint or keeping a second copy of the input.
+func (m *Machine) CheckpointFits(ctx context.Context) error {
+	m.mu.Lock()
+	pin, err := m.pinCheckpoint(m.state.applied)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return errors.Join(pin.Write(ctx, &seedSink{remaining: checkpoint.MaxBytes}), pin.Close())
 }
 
 func (p *CheckpointPin) Close() error { return p.view.Close() }

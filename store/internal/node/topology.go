@@ -34,6 +34,8 @@ func topologyError(err error) error {
 		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, catalog.ErrIncarnation), errors.Is(err, catalog.ErrBusy), errors.Is(err, catalog.ErrStale):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, catalog.ErrAutomaticBudget):
+		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		return proposalError(err)
 	}

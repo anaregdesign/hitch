@@ -29,12 +29,14 @@ const (
 
 	// Open-enum values from placement.proto, usable with the published
 	// pb/v0.3.0 bindings until the next PB release.
-	DeferSplitWindowReport    = cluster.TopologyStepKind(8)
-	DeferSplitCapacityReport  = cluster.TopologyStepKind(9)
-	AwaitSplitFenceReport     = cluster.TopologyStepKind(10)
-	DeferSplitBootstrapReport = cluster.TopologyStepKind(11)
+	DeferSplitWindowReport     = cluster.TopologyStepKind(8)
+	DeferSplitCapacityReport   = cluster.TopologyStepKind(9)
+	AwaitSplitFenceReport      = cluster.TopologyStepKind(10)
+	DeferSplitBootstrapReport  = cluster.TopologyStepKind(11)
+	ExpireAutomaticSplitReport = cluster.TopologyStepKind(12)
 
 	splitSeedFailure = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
+	splitExpired     = "automatic pre-fence window expired without a durable fence"
 	splitFenced      = "parent fenced; waiting for a serving child quorum"
 	splitOutstanding = "ranges published; a voter has not finished child bootstrap"
 )
@@ -59,6 +61,7 @@ type topology struct {
 	operations  map[[16]byte]*operation
 	ordered     []*cluster.ShardRoute
 	phase       *phaseSeal
+	automatic   *AutomaticPolicy
 }
 
 type operation struct {
@@ -66,6 +69,8 @@ type operation struct {
 	status    *cluster.TopologyChange
 	step      *cluster.TopologyStep
 	completed []uint64
+	automatic *automaticSplit
+	moveOf    *[16]byte
 }
 
 func newTopology(incarnation []byte) *topology {
@@ -134,6 +139,10 @@ func (t *topology) changeKey(id *cluster.TopologyChangeId) ([16]byte, error) {
 }
 
 func (t *topology) submit(request *cluster.SubmitTopologyChangeRequest) (*cluster.SubmitTopologyChangeResponse, error) {
+	return t.submitTopology(request, nil)
+}
+
+func (t *topology) submitTopology(request *cluster.SubmitTopologyChangeRequest, moveOf *[16]byte) (*cluster.SubmitTopologyChangeResponse, error) {
 	key, err := t.changeKey(request.Id)
 	if err != nil {
 		return nil, err
@@ -144,9 +153,17 @@ func (t *topology) submit(request *cluster.SubmitTopologyChangeRequest) (*cluste
 		}
 		return &cluster.SubmitTopologyChangeResponse{Operation: previous.status}, nil
 	}
+	if moveOf == nil && t.automatic != nil {
+		for _, other := range t.operations {
+			if other.automatic != nil && other.automatic.Move != nil && other.automatic.Move.ID == key {
+				return nil, ErrAlreadyExists
+			}
+		}
+	}
 	op := &operation{
 		intent: request,
 		status: &cluster.TopologyChange{Id: request.Id, State: inProgress},
+		moveOf: moveOf,
 	}
 	switch kind := request.Change.(type) {
 	case *cluster.SubmitTopologyChangeRequest_RegisterStore:
@@ -212,7 +229,7 @@ func (t *topology) splitStep(id *cluster.TopologyChangeId, request *cluster.Spli
 		(len(route.Range.End) != 0 && bytes.Compare(key, route.Range.End) >= 0) {
 		return nil, ErrInvalid
 	}
-	if t.busy(route.Target.ShardId, 0) || t.splitStoresBusy(route) {
+	if t.busy(route.Target.ShardId, 0) || t.splitStoresBusy(route) || t.automaticStoreBusy(route, nil, 0) {
 		return nil, ErrBusy
 	}
 	if t.shardIDs == math.MaxUint64 || uint64(len(route.Replicas)) > math.MaxUint64-t.replicaIDs ||
@@ -253,7 +270,8 @@ func (t *topology) moveStep(id *cluster.TopologyChangeId, request *cluster.MoveR
 	if destination == nil {
 		return nil, ErrStoreNotRegistered
 	}
-	if t.busy(route.Target.ShardId, outgoing.Store.StoreId) {
+	if t.busy(route.Target.ShardId, outgoing.Store.StoreId) ||
+		t.automaticStoreBusy(route, []uint64{destination.StoreId}, outgoing.Store.StoreId) {
 		return nil, ErrBusy
 	}
 	if t.replicaIDs == math.MaxUint64 || route.Target.MembershipVersion > math.MaxUint64-3 {
@@ -362,8 +380,9 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	if IsSplitDeferral(report.Kind) {
 		return t.reportSplitDeferral(key, op, storeID, report.Kind)
 	}
-	if report.Kind == RejectSplitSeedReport {
-		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) {
+	if report.Kind == RejectSplitSeedReport || report.Kind == ExpireAutomaticSplitReport {
+		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) ||
+			(report.Kind == ExpireAutomaticSplitReport && op.automatic == nil) {
 			return ErrUnauthorized
 		}
 		if op.status.State == failed {
@@ -375,6 +394,9 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 		next := *op
 		next.status = proto.CloneOf(op.status)
 		next.status.State, next.status.Detail = failed, splitSeedFailure
+		if report.Kind == ExpireAutomaticSplitReport {
+			next.status.Detail = splitExpired
+		}
 		t.operations[key] = &next
 		return nil
 	}
@@ -488,9 +510,7 @@ func (t *topology) reportBootstrap(op *operation, storeID uint64) error {
 	if op.status.State == succeeded || len(op.completed) <= len(child.Replicas)/2 {
 		return nil
 	}
-	parent := proto.CloneOf(op.step.Source)
-	parent.Target.RangeEpoch++
-	parent.Range.End = child.Range.Start
+	parent := publishedParent(op.step)
 	t.routes[parent.Target.ShardId] = parent
 	t.routes[child.Target.ShardId] = child
 	t.orderRoutes()

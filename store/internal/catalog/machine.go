@@ -24,6 +24,7 @@ const (
 	reconcileCommand        byte = 4
 	AllocateOnePhaseCommand byte = 5
 	phaseCommand            byte = 6
+	automaticCommand        byte = 7
 
 	MaxSnapshotBytes = 64 << 20
 )
@@ -184,6 +185,20 @@ func (c *Machine) Apply(index uint64, data []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+	case automaticCommand:
+		if c.topology == nil {
+			return nil, errors.New("catalog topology is uninitialized")
+		}
+		var input AutomaticCommandInput
+		if err := json.Unmarshal(data[1:], &input); err != nil {
+			return nil, err
+		}
+		next, result, err := c.topology.applyAutomatic(input)
+		nextTopology = next
+		outcome, err = controlOutcome(result, err)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errors.New("unsupported catalog command")
 	}
@@ -288,6 +303,10 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 			topology.phase.Certified < c.topology.phase.Certified) {
 		return errors.New("catalog snapshot would regress transaction admission")
 	}
+	if c.topology != nil && c.topology.automatic != nil &&
+		(topology.automatic == nil || topology.automatic.Revision < c.topology.automatic.Revision) {
+		return errors.New("catalog snapshot would regress automatic topology policy")
+	}
 	return c.persist(index, value, command, outcome, topology, true)
 }
 
@@ -332,7 +351,7 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > phaseCommand {
+	if len(data) != 17 || data[16] > automaticCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
@@ -367,6 +386,12 @@ func (c *Machine) applyTopology(command byte, data []byte) (*topology, []byte, e
 			return nil, nil, err
 		}
 		response, logicErr = t.submit(request)
+		if logicErr == nil && t.automatic != nil {
+			key, _ := t.changeKey(request.Id)
+			if c.topology.operations[key] == nil {
+				logicErr = t.checkAutomaticBytes(false)
+			}
+		}
 	case reconcileCommand:
 		request := new(cluster.ReconcileStoreRequest)
 		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, request); err != nil {

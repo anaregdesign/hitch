@@ -310,39 +310,46 @@ func chooseSplit(ctx context.Context, route *cluster.ShardRoute, leaderStore uin
 		if ctx.Err() != nil {
 			return splitChoice{}, splitUnavailable
 		}
-		choice := splitChoice{boundary: key, relief: 1}
-		for _, m := range models {
-			estimate, skip := m.estimate(key, p, seconds)
-			if skip != splitRecommended {
-				reason = max(reason, skip)
-				break
-			}
-			if estimate.AddedTwoPhase > *evidence.CatalogSpare {
-				reason = max(reason, splitSharedBottleneck)
-				break
-			}
-			choice.relief = min(choice.relief, estimate.Relief)
-			choice.windows = append(choice.windows, estimate)
-		}
-		if len(choice.windows) != len(models) || choice.relief <= best.relief {
+		choice, skip := evaluateSplit(key, models, p, evidence, leaderStore, seconds)
+		if skip != splitRecommended {
+			reason = max(reason, skip)
 			continue
 		}
-		for _, store := range evidence.Stores {
-			if store.StoreID != leaderStore && fitsSplitLeader(store.LeaderRoom, choice.windows) &&
-				(choice.storeID == 0 || store.StoreID < choice.storeID) {
-				choice.storeID = store.StoreID
-			}
+		if choice.relief > best.relief {
+			best = choice
 		}
-		if choice.storeID == 0 {
-			reason = max(reason, splitPlacement)
-			continue
-		}
-		best = choice
 	}
 	if best.storeID == 0 {
 		return splitChoice{}, reason
 	}
 	return best, splitRecommended
+}
+
+func evaluateSplit(key []byte, models []splitWindowModel, p splitPolicy, evidence splitEvidence,
+	leaderStore uint64, seconds float64,
+) (splitChoice, splitReason) {
+	choice := splitChoice{boundary: key, relief: 1}
+	for _, m := range models {
+		estimate, reason := m.estimate(key, p, seconds)
+		if reason != splitRecommended {
+			return splitChoice{}, reason
+		}
+		if estimate.AddedTwoPhase > *evidence.CatalogSpare {
+			return splitChoice{}, splitSharedBottleneck
+		}
+		choice.relief = min(choice.relief, estimate.Relief)
+		choice.windows = append(choice.windows, estimate)
+	}
+	for _, store := range evidence.Stores {
+		if store.StoreID != leaderStore && fitsSplitLeader(store.LeaderRoom, choice.windows) &&
+			(choice.storeID == 0 || store.StoreID < choice.storeID) {
+			choice.storeID = store.StoreID
+		}
+	}
+	if choice.storeID == 0 {
+		return splitChoice{}, splitPlacement
+	}
+	return choice, splitRecommended
 }
 
 func fitsSplitLeader(room splitRate, windows []splitWindowEstimate) bool {

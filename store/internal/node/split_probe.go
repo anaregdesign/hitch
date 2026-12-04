@@ -7,12 +7,14 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,10 +25,13 @@ const (
 )
 
 type splitProbeInput struct {
-	Target    *cluster.ShardTarget `json:"target"`
-	Catalog   bool                 `json:"catalog"`
-	MaxLag    uint64               `json:"max_lag"`
-	NeedBytes uint64               `json:"need_bytes"`
+	Target      *cluster.ShardTarget `json:"target"`
+	Catalog     bool                 `json:"catalog"`
+	MaxLag      uint64               `json:"max_lag"`
+	NeedBytes   uint64               `json:"need_bytes"`
+	Destination bool                 `json:"destination,omitempty"`
+	LeaderRoute *cluster.ShardRoute  `json:"leader_route,omitempty"`
+	Transfer    bool                 `json:"transfer,omitempty"`
 }
 
 type splitProbeResult struct {
@@ -68,18 +73,43 @@ func (n *Node) inspectSplitProbe(w http.ResponseWriter, r *http.Request) {
 	if !readSplitInspection(w, r, &input) {
 		return
 	}
-	if !validSplitProbeTarget(input.Target) || (input.Catalog && input.NeedBytes != 0) ||
-		(!input.Catalog && (input.NeedBytes == 0 || input.NeedBytes > 2*checkpoint.MaxBytes)) {
+	if !input.valid() {
 		http.Error(w, "invalid split probe target or size", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), splitProbeBudget)
+	ctx, cancel := context.WithTimeout(r.Context(), input.budget())
 	defer cancel()
+	stop := context.AfterFunc(n.ctx, cancel)
+	defer stop()
 	if input.Catalog {
 		writeInspection(w, n.splitCatalogProbe(ctx, input))
 		return
 	}
-	writeInspection(w, splitProbeResult{Reason: n.splitStoreProbe(input)})
+	writeInspection(w, splitProbeResult{Reason: n.splitStoreProbeContext(ctx, input)})
+}
+
+func (input splitProbeInput) valid() bool {
+	if input.Destination {
+		return input.Target == nil && input.LeaderRoute == nil && !input.Catalog && !input.Transfer && input.NeedBytes == 2*checkpoint.MaxBytes
+	}
+	if !validSplitProbeTarget(input.Target) {
+		return false
+	}
+	if input.Catalog {
+		return input.NeedBytes == 0 && input.LeaderRoute == nil && !input.Transfer
+	}
+	if input.LeaderRoute != nil {
+		return input.NeedBytes == 0 && proto.Equal(input.LeaderRoute.Target, input.Target) &&
+			len(input.LeaderRoute.Replicas) >= 3 && len(input.LeaderRoute.Replicas) <= maxSplitStoreCount
+	}
+	return !input.Transfer && input.NeedBytes > 0 && input.NeedBytes <= 2*checkpoint.MaxBytes
+}
+
+func (input splitProbeInput) budget() time.Duration {
+	if input.Transfer {
+		return splitAssessmentTimeout
+	}
+	return splitProbeBudget
 }
 
 func (n *Node) splitMaintenanceActive() bool {
@@ -110,9 +140,21 @@ func (n *Node) splitCatalogProbe(ctx context.Context, input splitProbeInput) spl
 	return splitProbeResult{Reason: splitRecommended, Route: route}
 }
 
-func (n *Node) splitStoreProbe(input splitProbeInput) splitReason {
-	if n.splitMaintenanceActive() || len(n.snapSlots) >= cap(n.snapSlots) || len(n.captureSlots) >= cap(n.captureSlots) {
+func (n *Node) splitStoreProbeContext(ctx context.Context, input splitProbeInput) splitReason {
+	if n.splitMaintenanceActive() || len(n.snapSlots) >= cap(n.snapSlots) ||
+		(cap(n.snapSendSlots) > 0 && len(n.snapSendSlots) >= cap(n.snapSendSlots)) ||
+		len(n.captureSlots) >= cap(n.captureSlots) {
 		return splitMaintenance
+	}
+	if input.Destination {
+		for _, local := range n.localReplicas() {
+			stats := local.raft.OperationalState()
+			if local.raft.Err() != nil || stats.Leader == 0 || stats.SnapshotInProgress ||
+				!withinSplitLag(stats.Committed, stats.Applied, input.MaxLag) {
+				return splitUnhealthy
+			}
+		}
+		return n.splitSpaceReason(input.NeedBytes)
 	}
 	local := n.localReplica(input.Target.ShardId)
 	if local == nil || !proto.Equal(local.shardState.Target(), input.Target) {
@@ -123,7 +165,43 @@ func (n *Node) splitStoreProbe(input splitProbeInput) splitReason {
 		!withinSplitLag(stats.Committed, stats.Applied, input.MaxLag) {
 		return splitUnhealthy
 	}
-	if err := n.checkSplitSpace(input.NeedBytes); err != nil {
+	if input.LeaderRoute != nil {
+		epoch, serving := localSplitEpoch(local, input.Target)
+		if !serving {
+			return splitNotLeader
+		}
+		if !proto.Equal(local.shardState.Bounds(), input.LeaderRoute.Range) ||
+			!splitLeaderHealthy(ctx, local, input.MaxLag, input.LeaderRoute) {
+			return splitUnhealthy
+		}
+		if input.Transfer {
+			select {
+			case n.captureSlots <- struct{}{}:
+				defer func() { <-n.captureSlots }()
+			default:
+				return splitMaintenance
+			}
+			if err := local.shardState.CheckpointFits(ctx); err != nil {
+				if errors.Is(err, mvcc.ErrSplitSeedTooLarge) {
+					return splitSeedSize
+				}
+				return splitUnavailable
+			}
+			if current, serving := localSplitEpoch(local, input.Target); !serving || current != epoch ||
+				!proto.Equal(local.shardState.Target(), input.Target) || n.splitMaintenanceActive() {
+				return splitStaleTarget
+			}
+			if !splitLeaderHealthy(ctx, local, input.MaxLag, input.LeaderRoute) {
+				return splitUnhealthy
+			}
+		}
+		return splitRecommended
+	}
+	return n.splitSpaceReason(input.NeedBytes)
+}
+
+func (n *Node) splitSpaceReason(required uint64) splitReason {
+	if err := n.checkSplitSpace(required); err != nil {
 		if errors.Is(err, checkpoint.ErrSpace) {
 			return splitHeadroom
 		}
@@ -137,7 +215,7 @@ func withinSplitLag(commit, index, allowed uint64) bool {
 }
 
 func splitLeaderHealthy(ctx context.Context, local *raftReplica, maxLag uint64, route *cluster.ShardRoute) bool {
-	if !local.raft.IsLeader() || local.raft.Err() != nil || local.raft.OperationalState().SnapshotInProgress ||
+	if local == nil || !local.raft.IsLeader() || local.raft.Err() != nil || local.raft.OperationalState().SnapshotInProgress ||
 		inspectionBarrier(ctx, local) != nil {
 		return false
 	}
@@ -185,27 +263,32 @@ func (n *Node) splitPublishedRoute(ctx context.Context, target *cluster.ShardTar
 
 func (n *Node) splitPlacementHeadroom(ctx context.Context, route *cluster.ShardRoute, required, lag uint64) splitReason {
 	input := splitProbeInput{Target: route.Target, MaxLag: lag, NeedBytes: required}
-	for _, replica := range route.Replicas {
-		id := replica.GetStore().GetStoreId()
-		if id == n.cfg.StoreID {
-			if reason := n.splitStoreProbe(input); reason != splitRecommended {
-				return reason
-			}
-			continue
-		}
-		peer := n.storePeer(id)
-		if peer == nil {
-			return splitUnavailable
-		}
-		if result := peer.splitProbe(ctx, input); result.Reason != splitRecommended {
-			return result.Reason
+	results := make([]splitReason, len(route.Replicas))
+	var probes sync.WaitGroup
+	for i, replica := range route.Replicas {
+		probes.Go(func() { results[i] = n.probeSplitStore(ctx, replica.GetStore().GetStoreId(), input) })
+	}
+	probes.Wait()
+	for _, reason := range results {
+		if reason != splitRecommended {
+			return reason
 		}
 	}
 	return splitRecommended
 }
 
+func (n *Node) probeSplitStore(ctx context.Context, id uint64, input splitProbeInput) splitReason {
+	if id == n.cfg.StoreID {
+		return n.splitStoreProbeContext(ctx, input)
+	}
+	if peer := n.storePeer(id); peer != nil {
+		return peer.splitProbe(ctx, input).Reason
+	}
+	return splitUnavailable
+}
+
 func (peer *storePeer) splitProbe(ctx context.Context, input splitProbeInput) splitProbeResult {
-	ctx, cancel := context.WithTimeout(ctx, splitProbeBudget)
+	ctx, cancel := context.WithTimeout(ctx, input.budget())
 	defer cancel()
 	unavailable := splitProbeResult{Reason: splitUnavailable}
 	body, err := json.Marshal(input)

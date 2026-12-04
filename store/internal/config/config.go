@@ -40,6 +40,8 @@ type Config struct {
 	BackupCutID           string
 	RestoreBackupDir      string
 	RecommendSplits       bool
+	ExecuteSplits         bool
+	SplitControllerTLS    identity.Files
 	ReclaimTransactions   bool
 }
 
@@ -61,11 +63,13 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	default:
 		return Config{}, errors.New("HITCH_STORE_RECLAIM_TRANSACTIONS must be true or false")
 	}
-	if mode, _ := valueOrDefault(lookup, "HITCH_STORE_TRAFFIC_SPLIT_MODE", "off"); mode != "off" {
-		if mode != "recommend" {
-			return Config{}, errors.New("HITCH_STORE_TRAFFIC_SPLIT_MODE must be off or recommend; automatic execution is unavailable")
-		}
+	switch mode, _ := valueOrDefault(lookup, "HITCH_STORE_TRAFFIC_SPLIT_MODE", "off"); mode {
+	case "off":
+	case "recommend", "execute":
 		cfg.RecommendSplits = true
+		cfg.ExecuteSplits = mode == "execute"
+	default:
+		return Config{}, errors.New("HITCH_STORE_TRAFFIC_SPLIT_MODE must be off, recommend, or execute")
 	}
 	if cfg.BackupCutID, _ = lookup("HITCH_STORE_BACKUP_CUT_ID"); cfg.BackupCutID != "" {
 		if err := backup.ValidateCutID(cfg.BackupCutID); err != nil {
@@ -95,6 +99,15 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, fmt.Errorf("%s must contain a path", item.name)
 		}
 		*item.value = value
+	}
+	cert, hasCert := lookup("HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE")
+	key, hasKey := lookup("HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE")
+	if hasCert || hasKey {
+		if !cfg.ExecuteSplits || strings.TrimSpace(cert) == "" || strings.TrimSpace(key) == "" ||
+			strings.ContainsRune(cert, 0) || strings.ContainsRune(key, 0) {
+			return Config{}, errors.New("split controller credentials require both CERT_FILE and KEY_FILE paths in execute mode")
+		}
+		cfg.SplitControllerTLS = identity.Files{CertFile: cert, KeyFile: key, CAFile: cfg.TLS.CAFile}
 	}
 
 	id, _ := lookup("HITCH_STORE_ID")

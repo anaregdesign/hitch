@@ -163,7 +163,10 @@ If the receiver has already durably applied the same authorized snapshot, it can
 
 An accepted split may defer new parent proposals during its bounded admission
 window. This does not change KV outcome, revision, or continuation semantics.
-Only the durable oversized-seed decision fails the split before fencing.
+Only a durable parent decision can fail an admitted split before fencing:
+the oversized-seed decision, or an expired pre-fence window for an
+automatic split. An expiry and a fence use the same exact step identity in
+parent Raft. A prior durable fence wins, even if its response was lost.
 The Catalog operation detail can report a transient deferral, an unresolved
 fence, or a voter still bootstrapping after publication; it is not proof of
 ownership. Resume by the original topology operation ID.
@@ -219,6 +222,16 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 
 For moves, only peers authorized by committed membership or an assigned learner bootstrap can receive peer traffic. A process that restarts with a retired replica must verify its assignment before rejoining. Qualification injects failure after each durable transition and reuses the original operation ID. [Hitch online placement issue](https://github.com/anaregdesign/hitch/issues/9)
+
+Automatic topology does not extend the public KV or operator Protobuf
+schemas. Its private mTLS control can only wake the Catalog's policy
+reconciler. An admitted move is bound to the exact published child, outgoing
+voter and destination in the split's plan. It uses the same membership
+protocol above after all voters finish child bootstrap and has its own
+operation ID. Operator status separates the fixed split decision from live
+bootstrap and relocation diagnostics. An unsuccessful relocation does not
+reassign ranges or reverse publication. See
+[automatic split execution and placement](operations.md#automatic-split-execution-and-placement).
 
 ## Administrative credential rotation
 

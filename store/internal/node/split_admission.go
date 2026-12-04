@@ -34,14 +34,16 @@ type splitCapacityRequest struct {
 	Term      uint64
 	Index     uint64
 	SeedBytes uint64
+	Automatic bool
+	MaxLag    uint64
 }
 
 func (n *Node) splitFence(parent *raftReplica, step *cluster.TopologyStep) *cluster.TopologyStepId {
-	report, err := n.admitSplit(parent, step)
+	report, err := n.admitSplit(parent, step, n.prepareAutomaticFence)
 	if n.operations != nil {
 		n.operations.recordSplitPreflight(report, err)
 	}
-	if err != nil && report != catalog.RejectSplitSeedReport && n.ctx.Err() == nil {
+	if err != nil && report != catalog.RejectSplitSeedReport && report != catalog.ExpireAutomaticSplitReport && n.ctx.Err() == nil {
 		log.Printf("Store %d split %x pre-fence reconciliation: %v", n.cfg.StoreID, step.Id.Change.RequestId, err)
 	}
 	id := proto.CloneOf(step.Id)
@@ -49,56 +51,109 @@ func (n *Node) splitFence(parent *raftReplica, step *cluster.TopologyStep) *clus
 	return id
 }
 
-func (n *Node) admitSplit(parent *raftReplica, step *cluster.TopologyStep) (cluster.TopologyStepKind, error) {
+func splitDecisionKind(step *cluster.TopologyStep, outcome error) cluster.TopologyStepKind {
+	switch {
+	case errors.Is(outcome, mvcc.ErrSplitSeedTooLarge):
+		return catalog.RejectSplitSeedReport
+	case errors.Is(outcome, mvcc.ErrSplitExpired):
+		return catalog.ExpireAutomaticSplitReport
+	case outcome == nil:
+		return step.Id.Kind
+	default:
+		return catalog.DeferSplitWindowReport
+	}
+}
+
+func (n *Node) admitSplit(parent *raftReplica, step *cluster.TopologyStep,
+	prepare func(context.Context, *raftReplica, *cluster.TopologyStep) (*splitFenceGuard, error),
+) (cluster.TopologyStepKind, error) {
 	if found, err := parent.shardState.SplitOutcome(step); err != nil || found {
-		switch {
-		case errors.Is(err, mvcc.ErrSplitSeedTooLarge):
-			return catalog.RejectSplitSeedReport, err
-		case err != nil:
+		return splitDecisionKind(step, err), err
+	}
+	var guard *splitFenceGuard
+	if prepare != nil {
+		ctx, cancel := context.WithTimeout(n.ctx, splitAssessmentTimeout)
+		var err error
+		guard, err = prepare(ctx, parent, step)
+		cancel()
+		if err != nil {
 			return catalog.DeferSplitWindowReport, err
-		default:
-			return step.Id.Kind, nil
 		}
 	}
-	if n.inspection.Load() {
-		return catalog.DeferSplitWindowReport, errors.New("Store is verifying an isolated restore")
+	check := splitCapacityRequest{Target: step.Source.Target}
+	if guard != nil {
+		check.Automatic, check.MaxLag = true, guard.lag
 	}
-	statusCtx, cancelStatus := context.WithTimeout(n.ctx, splitVoterBudget)
-	status, err := parent.raft.Status(statusCtx)
-	cancelStatus()
-	if err != nil {
-		return catalog.DeferSplitWindowReport, err
-	}
-	// Check reachability and the minimum reserve before pausing proposals.
-	// Inside the window, check the exact seed cost against the drained index.
-	if err := n.checkSplitVoters(n.ctx, step.Source.Replicas, splitCapacityRequest{
-		Target: step.Source.Target, Term: status.GetTerm(), Index: parent.raft.Applied(),
-	}); err != nil {
-		return catalog.DeferSplitCapacityReport, err
-	}
-	select {
-	case n.captureSlots <- struct{}{}:
-		defer func() { <-n.captureSlots }()
-	default:
-		return catalog.DeferSplitWindowReport, consensus.ErrCheckpointBusy
+	if !guard.expired() {
+		if guard != nil && !time.Now().Before(guard.freshTil) {
+			return catalog.DeferSplitWindowReport, errors.New("automatic split samples or capacity evidence are stale")
+		}
+		if n.inspection.Load() {
+			return catalog.DeferSplitWindowReport, errors.New("Store is verifying an isolated restore")
+		}
+		statusCtx, cancelStatus := context.WithTimeout(n.ctx, splitVoterBudget)
+		status, err := parent.raft.Status(statusCtx)
+		cancelStatus()
+		if err != nil {
+			return catalog.DeferSplitWindowReport, err
+		}
+		// Check reachability and the minimum reserve before pausing proposals.
+		// Inside the window, check the exact seed cost against the drained index.
+		check.Term, check.Index = status.GetTerm(), parent.raft.Applied()
+		if err := n.checkSplitVoters(n.ctx, step.Source.Replicas, check); err != nil {
+			return catalog.DeferSplitCapacityReport, err
+		}
+		select {
+		case n.captureSlots <- struct{}{}:
+			defer func() { <-n.captureSlots }()
+		default:
+			return catalog.DeferSplitWindowReport, consensus.ErrCheckpointBusy
+		}
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, splitWindowBudget)
 	defer cancel()
 	report := catalog.DeferSplitWindowReport
-	err = parent.raft.WithProposalWindow(ctx, func(window *consensus.ProposalWindow) error {
+	err := parent.raft.WithProposalWindow(ctx, func(window *consensus.ProposalWindow) error {
 		ctx := window.Context()
-		proof, err := parent.shardState.ProveSplit(ctx, step)
-		if err != nil {
+		if found, err := parent.shardState.SplitOutcome(step); found || err != nil {
+			report = splitDecisionKind(step, err)
 			return err
 		}
-		if proof.SeedBytes != 0 {
-			check := splitCapacityRequest{
-				Target: step.Source.Target, Term: window.Term(), Index: parent.raft.Applied(), SeedBytes: proof.SeedBytes,
+		var proof mvcc.SplitProof
+		if !guard.expired() {
+			if guard != nil {
+				if current, serving := localSplitEpoch(parent, check.Target); !serving || current != guard.epoch {
+					return errors.New("automatic split sample leadership changed")
+				}
 			}
+			var err error
+			proof, err = parent.shardState.ProveSplit(ctx, step)
+			if err != nil {
+				return err
+			}
+		}
+		if proof.SeedBytes != 0 {
+			if guard != nil && proof.SeedBytes > guard.maxSeed {
+				report = catalog.DeferSplitCapacityReport
+				return errors.New("exact child seed exceeds the measured automatic split budget")
+			}
+			check.Term, check.Index, check.SeedBytes = window.Term(), parent.raft.Applied(), proof.SeedBytes
 			if err := n.checkSplitVoters(ctx, step.Source.Replicas, check); err != nil {
 				report = catalog.DeferSplitCapacityReport
 				return err
 			}
+			if guard != nil {
+				if err := n.confirmAutomaticFence(ctx, step, guard); err != nil {
+					return err
+				}
+			}
+		}
+		if guard.expired() {
+			command, err := parent.shardState.ExpireSplit(step)
+			if err != nil {
+				return err
+			}
+			proof.Command = command
 		}
 		report = catalog.AwaitSplitFenceReport
 		outcome, err := window.Propose(proof.Command)
@@ -109,14 +164,8 @@ func (n *Node) admitSplit(parent *raftReplica, step *cluster.TopologyStep) (clus
 			}
 			return err
 		}
-		switch err = mvcc.CheckOutcome(outcome); {
-		case errors.Is(err, mvcc.ErrSplitSeedTooLarge):
-			report = catalog.RejectSplitSeedReport
-		case err == nil:
-			report = step.Id.Kind
-		default:
-			report = catalog.DeferSplitWindowReport
-		}
+		err = mvcc.CheckOutcome(outcome)
+		report = splitDecisionKind(step, err)
 		return err
 	})
 	return report, err
@@ -211,6 +260,9 @@ func (n *Node) checkSplitVoter(ctx context.Context, leaderStore uint64, check sp
 	if local == nil || local.shardState == nil {
 		return errors.New("parent replica is not available")
 	}
+	if check.Automatic && n.splitMaintenanceActive() {
+		return errors.New("Store maintenance conflicts with automatic split admission")
+	}
 	if local.raft.Applied() < check.Index {
 		if err := local.raft.QuorumReadBarrier(ctx); err != nil {
 			return err
@@ -223,6 +275,10 @@ func (n *Node) checkSplitVoter(ctx context.Context, leaderStore uint64, check sp
 	if local.raft.Applied() < check.Index || !proto.Equal(local.shardState.Target(), check.Target) ||
 		status.GetTerm() != check.Term || status.Lead == 0 || local.storeForReplica(status.Lead) != leaderStore {
 		return errors.New("parent target, leadership term or applied index not confirmed")
+	}
+	if check.Automatic && (local.raft.OperationalState().SnapshotInProgress ||
+		!withinSplitLag(status.GetCommit(), local.raft.Applied(), check.MaxLag)) {
+		return errors.New("automatic split voter is checkpointing or exceeds its apply lag budget")
 	}
 	// Available bytes already exclude the live parent, retained journals and
 	// in-progress stages. Allow a full seed and a coexisting child generation.

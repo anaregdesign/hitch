@@ -271,6 +271,8 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "await_split_fence"
 	case catalog.DeferSplitBootstrapReport:
 		label = "defer_split_bootstrap"
+	case catalog.ExpireAutomaticSplitReport:
+		label = "expire_automatic_split"
 	default:
 		return
 	}
@@ -286,6 +288,8 @@ func (o *Operations) recordSplitPreflight(kind cluster.TopologyStepKind, err err
 		outcome = "admitted"
 	case errors.Is(err, mvcc.ErrSplitSeedTooLarge):
 		outcome = "oversized"
+	case errors.Is(err, mvcc.ErrSplitExpired):
+		outcome = "expired"
 	case errors.Is(err, mvcc.ErrStaleTarget):
 		outcome = "stale"
 	case kind == catalog.DeferSplitCapacityReport:
@@ -295,6 +299,12 @@ func (o *Operations) recordSplitPreflight(kind cluster.TopologyStepKind, err err
 	}
 	o.mu.Lock()
 	o.splitPreflight[outcome]++
+	o.mu.Unlock()
+}
+
+func (o *Operations) recordAutomatic(reason string) {
+	o.mu.Lock()
+	o.automatic[reason]++
 	o.mu.Unlock()
 }
 
@@ -413,6 +423,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_split_preflight_total", "outcome", o.splitPreflight)
+	writeSortedCounters(&output, "hitch_store_automatic_topology_total", "reason", o.automatic)
 	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
 	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
 	for _, outcome := range slices.Sorted(maps.Keys(o.sort)) {

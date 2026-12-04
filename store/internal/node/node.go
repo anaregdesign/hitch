@@ -76,27 +76,31 @@ type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
-	cfg             config.Config
-	catalog         *catalog.Machine
-	credentials     *identity.Credentials
-	txnRecovery     recoveryState
-	ctx             context.Context
-	cancel          context.CancelFunc
-	worker          sync.WaitGroup
-	snapSlots       chan struct{}
-	snapSendSlots   chan struct{}
-	captureSlots    chan struct{}
-	snapshotStaging string
-	operations      *Operations
-	raftMetrics     raftProposalMetrics
-	raftCheckpoint  raftCheckpointMetrics
-	raftTransport   raftTransportMetrics
-	tarpMetrics     telemetry.Tarp
-	backupReady     bool
-	inspection      atomic.Bool
-	splitSampler    *splitSampler
-	splitAssessing  atomic.Bool
-	splitProbeBusy  atomic.Bool
+	cfg                      config.Config
+	catalog                  *catalog.Machine
+	credentials              *identity.Credentials
+	txnRecovery              recoveryState
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	worker                   sync.WaitGroup
+	snapSlots                chan struct{}
+	snapSendSlots            chan struct{}
+	captureSlots             chan struct{}
+	snapshotStaging          string
+	operations               *Operations
+	raftMetrics              raftProposalMetrics
+	raftCheckpoint           raftCheckpointMetrics
+	raftTransport            raftTransportMetrics
+	tarpMetrics              telemetry.Tarp
+	backupReady              bool
+	inspection               atomic.Bool
+	splitSampler             *splitSampler
+	splitAssessing           atomic.Bool
+	splitProbeBusy           atomic.Bool
+	automaticBusy            atomic.Bool
+	automaticPlacementCursor int
+	automaticSplitCursor     int
+	automaticNext            time.Time
 
 	mu         sync.RWMutex
 	replicas   map[uint64]*raftReplica
@@ -135,6 +139,13 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
+	var controller *identity.Credentials
+	if cfg.SplitControllerTLS.CertFile != "" {
+		controller, err = identity.Load(cfg.SplitControllerTLS, identity.SplitController(cfg.StoreID))
+		if err != nil {
+			return nil, fmt.Errorf("load automatic split controller credentials: %w", err)
+		}
+	}
 	restore, err := prepareBootstrap(startup, &cfg)
 	if err != nil {
 		return nil, err
@@ -203,6 +214,9 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	node.startTopology()
 	node.startRecovery()
 	node.backupReady = true
+	if controller != nil {
+		node.startAutomaticController(controller)
+	}
 	return node, nil
 }
 
@@ -853,6 +867,13 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
 	mux.HandleFunc("POST "+splitRecommendationPath, n.inspectSplitRecommendation)
 	mux.HandleFunc("POST "+splitProbePath, n.inspectSplitProbe)
+	mux.HandleFunc("GET "+automaticPolicyPath, n.serveAutomaticPolicy)
+	mux.HandleFunc("POST "+automaticPolicyPath, n.serveAutomaticPolicy)
+	mux.HandleFunc("POST "+automaticStatusPath, n.serveAutomaticStatus)
+	mux.HandleFunc("GET "+automaticStatusPath, n.serveAutomaticStatus)
+	mux.HandleFunc("POST "+automaticTickPath, n.serveAutomaticTick)
+	mux.HandleFunc("POST "+automaticAssessmentPath, n.serveAutomaticAssessment)
+	mux.HandleFunc("POST "+automaticFencePath, n.serveAutomaticFence)
 	mux.HandleFunc("POST "+phaseFloorPath, n.servePhaseFloor)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

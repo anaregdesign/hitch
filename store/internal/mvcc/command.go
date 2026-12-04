@@ -44,9 +44,10 @@ var (
 	ErrSplitSeedTooLarge = errors.New("encoded split seed exceeds its limit")
 	ErrReadTooOld        = errors.New("read timestamp precedes the retained MVCC history")
 	ErrPhaseSealed       = errors.New("transaction start precedes the admission floor")
+	ErrSplitExpired      = errors.New("automatic pre-fence admission expired")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.

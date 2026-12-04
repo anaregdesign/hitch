@@ -128,7 +128,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		return result.GetResponse().GetApplied().GetRevision()
 	}
 	write(1, []byte("before deferral"))
-	if kind, err := n.admitSplit(replica, step); kind != catalog.DeferSplitCapacityReport || err == nil ||
+	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || err == nil ||
 		!proto.Equal(machine.Target(), target) || !proto.Equal(machine.Bounds(), route.Range) {
 		t.Fatalf("a low-disk voter failed to defer without fencing: %v, %v", kind, err)
 	}
@@ -144,7 +144,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		wantDiskError = os.ErrNotExist
 	}
 	n.snapshotStaging = tight
-	if kind, err := n.admitSplit(replica, step); kind != catalog.DeferSplitCapacityReport || !errors.Is(err, wantDiskError) {
+	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || !errors.Is(err, wantDiskError) {
 		t.Fatalf("local staging failure was not detected before fencing: %v, %v", kind, err)
 	}
 	n.snapshotStaging = dir
@@ -157,7 +157,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	n.ctx = fenceCtx
 	func() {
 		defer close(workerReturned)
-		if kind, err := n.admitSplit(replica, step); kind != catalog.AwaitSplitFenceReport || !errors.Is(err, context.Canceled) {
+		if kind, err := n.admitSplit(replica, step, nil); kind != catalog.AwaitSplitFenceReport || !errors.Is(err, context.Canceled) {
 			t.Fatalf("a lost reply was not reconciled as an unknown fence outcome: %v, %v", kind, err)
 		}
 	}()
@@ -177,7 +177,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	if _, err := n.installSplitSeed(replica, child); !errors.Is(err, wantDiskError) {
 		t.Fatalf("expected a post-fence staging failure: %v", err)
 	}
-	if kind, err := n.admitSplit(replica, step); kind != step.Id.Kind || err != nil {
+	if kind, err := n.admitSplit(replica, step, nil); kind != step.Id.Kind || err != nil {
 		t.Fatalf("the new term could not recover the lost fence outcome despite low disk: %v, %v", kind, err)
 	}
 	if _, err := machine.PinCurrentRead(ctx, &cluster.GetRequest{

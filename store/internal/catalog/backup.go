@@ -57,7 +57,7 @@ func settledTopology(ctx context.Context, topology *topology, applied uint64) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if op.status.State == inProgress || (op.step != nil && op.outstanding()) {
+		if op.topologyActive() {
 			return errors.New("catalog still has unfinished topology work")
 		}
 	}

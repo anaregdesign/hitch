@@ -155,9 +155,82 @@ child-leader Store. Actual child leadership is not promised. Metrics
 physical keys or Keyspace IDs. Treat `missing_samples`, `unattributed_work`,
 `missing_evidence`, or failed probes as not assessable. Recommendation mode
 does not reserve, submit, or fence anything and does not change Scan or write
-acknowledgments. Automatic execution remains unavailable; the
-[scale and safety gates](specification.md#traffic-aware-shard-splitting) still
-apply.
+acknowledgments.
+
+### Automatic split execution and placement
+
+This is **unqualified source-candidate behavior**, not a feature of the
+published v0.3.0 artifacts. Use matching Store builds throughout the cluster;
+do not mix Raft peers or downgrade after a new command or record has been
+written. Use the documented [quiesced cut and restore](#quiesced-backup-and-restore)
+from the published format. Automatic policy, requests and cooldowns survive
+restart and Raft checkpoint in the same incarnation; a logical restore to a
+new incarnation starts with automation off and does not replay old plans.
+Keep automation off during isolated restore and verification.
+
+Configure `HITCH_STORE_TRAFFIC_SPLIT_MODE=execute` on the Catalog voters and
+all voters of ranges to be automatically split. A proposed destination must
+be registered and use `recommend` or `execute` so it can answer the health
+probe. On at least one registered `execute` Store, configure the separate
+controller client key pair from [startup settings](configuration.md).
+The controller asks a Catalog leader to reconcile; it cannot choose the
+boundary, supply measurements, register Stores, or submit manual changes.
+Rotate that startup-loaded client key pair by restarting its controller Store;
+it is not part of the Store server credential-rotation procedure.
+
+With operator mTLS on the Catalog leader, `GET /operator/topology/automatic-split/policy`
+returns the effective incarnation and current configuration (null before the
+first update). `POST` to the same path to opt in or refresh measurements.
+Synchronize the clocks on the measurement sources and Stores. The JSON body
+contains:
+
+| Field | Input |
+| --- | --- |
+| `expected_revision`, `enabled` | Compare-and-set against the returned revision (0 when unconfigured). Set `enabled` explicitly. A stale revision must be read back before retrying. |
+| `policy`, `evidence` | Use the measured `policy` above and up to 16 distinct `{ "target": ..., "evidence": ... }` entries. Refresh them before the 60-second evidence window expires, and replace entries when the route changes. Without fresh matching evidence, the controller does not start a split. |
+| `limits` | Positive `max_retained_operations`, `max_operation_bytes`, `max_shards`, `max_active`, `max_active_per_store`, `cooldown_seconds` and `pre_fence_timeout_seconds`. Set them for the measured deployment, including existing manual operations and reservations. The byte limit is separate from the hard 64 MiB Catalog checkpoint ceiling. |
+| `destination_stores` | Optional list of up to 16 distinct registered Store IDs eligible for split-bound placement. List only Stores in appropriate failure domains; Hitch checks identities and placement, not physical host independence. |
+
+The Catalog retains exact request IDs and outcomes, including pre-fence
+rejections. It charges unfinished and manual operations to the shared
+admission limits and will not reuse an oversized generation. The parent
+rechecks the original boundary against fresh samples and verifies the exact
+seed and all assigned voter resources inside the bounded proposal window.
+If the pre-fence deadline lapses, the parent can durably reject an unfenced
+operation without changing ownership; a previously applied fence always
+wins. A cooldown starts after rejection or complete child bootstrap and
+applies to the parent and child. Read-only recommendations still use the
+separate operator endpoint and are unaffected by the execute policy.
+
+When useful, the Catalog plans one actual child voter replacement on a less
+occupied eligible Store, keeping parent voters unchanged. After both ranges
+publish and **all** inherited child voters bootstrap, it checks the exact
+placement, both quorums, lag, and maintenance. It checks the current encoded
+child checkpoint and requires space for two maximum-sized checkpoint copies
+plus the reserve on current voters and the destination. These observations
+do not reserve space. The move then uses the existing learner catch-up,
+promotion, leadership handoff and source removal. If there is no useful
+destination at planning time, the split can still complete; a deferred move
+retries its original plan, and a changed parent or child supersedes that plan.
+Do not treat the movement of voters as a guarantee of workload relief.
+
+`GET /operator/topology/automatic-split/status` lists up to 16 results in
+request ID order; pass the returned hexadecimal `next` value as
+`?after=...`. `POST` with the original `TopologyChangeId` JSON
+(`cluster_incarnation` and `request_id` in base64) reads one split.
+`source_target` is the original target and `child_target` is the reserved
+bootstrap target, not a routing lookup. Use `decision` for the split outcome
+and `progress`, `placement_state`, `placement_note`, `move_step` and
+`move_decision` for reconciliation.
+The `hitch_store_automatic_topology_total{reason=...}` metric uses bounded
+labels. It never includes a key, Keyspace or operation ID.
+
+To stop new automation, `POST` only `enabled: false` and the current
+`expected_revision` to the policy endpoint. Read back the applied revision.
+Keep a controller and the Store topology workers running. Accepted splits
+and admitted moves continue reconciling; an unadmitted placement waits.
+Do not try to undo a published split. Drain accepted work before backup or
+maintenance.
 
 ## Gateway readiness
 
@@ -356,11 +429,14 @@ Do not roll between Store formats. The published v0.3.0 Store uses format 1
 for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
 1 GiB snapshot and seed cap. The streamed Store with split admission uses
 peer, bootstrap and assignment format 4; the streamed shard journal remains
-v2, and MVCC state v2 carries the replicated read floor. Neither the published
-Store nor earlier experimental formats can join the new peer protocol or
-open the other format's directories. The quiesced backup cut is a separate
-format (v1): use the matching source tools and settle pending topology and
-transactions before capture. Restore into fresh volumes and a new
+v2. MVCC state v2 carries the read floor; v3 also carries the transaction
+admission floor once installed, including on logical restore. Use matching
+candidate builds for compact terminal rows, automatic Catalog operations,
+and their shard dispositions. Neither the published Store nor earlier
+experimental formats can join the new peer protocol or open the other
+format's directories. The quiesced backup cut uses a separate format (v1):
+use the matching source tools and settle pending topology and transactions
+before capture. Restore into fresh volumes and a new
 incarnation on isolated networking, then verify every range and a guarded
 write before opening ingress. Keep the source cut and binaries; never
 downgrade volumes in place or resume the old incarnation after the
@@ -447,9 +523,11 @@ need measurement.
 
 ## Quiesced backup and restore
 
-1. Check [Store headroom](#store-capacity-preflight). Withdraw both Direct SDK
-   and public Gateway ingress, close or drain established client and
-   coordinator connections, and stop submitting topology changes. Start
+1. Check [Store headroom](#store-capacity-preflight). If automatic splitting
+   is configured, [disable admission](#automatic-split-execution-and-placement)
+   and drain accepted work. Withdraw both Direct SDK and public Gateway
+   ingress, close or drain established client and coordinator connections,
+   and stop submitting topology changes. Start
    every source Store with the same `HITCH_STORE_BACKUP_CUT_ID`, retaining
    its data directory and identity. The Store rejects coordinator mTLS calls
    to `Get`, `BatchGet`, `Scan`, `Apply`, `Prewrite`, `FinishPrimary`,
