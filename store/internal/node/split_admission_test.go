@@ -128,9 +128,12 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		return result.GetResponse().GetApplied().GetRevision()
 	}
 	write(1, []byte("before deferral"))
+	started := time.Now()
 	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || err == nil ||
 		!proto.Equal(machine.Target(), target) || !proto.Equal(machine.Bounds(), route.Range) {
 		t.Fatalf("a low-disk voter failed to defer without fencing: %v, %v", kind, err)
+	} else {
+		t.Logf("pre-fence remote refusal after %s: %v", time.Since(started).Round(time.Millisecond), err)
 	}
 	if seen[0].Load() == 0 || seen[0].Load() != seen[1].Load() {
 		t.Fatalf("did not confirm the same exact seed cost on both peers: %d / %d", seen[0].Load(), seen[1].Load())
@@ -146,6 +149,8 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	n.snapshotStaging = tight
 	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || !errors.Is(err, wantDiskError) {
 		t.Fatalf("local staging failure was not detected before fencing: %v, %v", kind, err)
+	} else {
+		t.Logf("pre-fence local refusal: %v", err)
 	}
 	n.snapshotStaging = dir
 	low.Store(false)
@@ -176,6 +181,8 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	n.snapshotStaging = tight
 	if _, err := n.installSplitSeed(replica, child); !errors.Is(err, wantDiskError) {
 		t.Fatalf("expected a post-fence staging failure: %v", err)
+	} else {
+		t.Logf("post-fence staging refusal: %v", err)
 	}
 	if kind, err := n.admitSplit(replica, step, nil); kind != step.Id.Kind || err != nil {
 		t.Fatalf("the new term could not recover the lost fence outcome despite low disk: %v, %v", kind, err)

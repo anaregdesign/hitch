@@ -331,6 +331,7 @@ type qualificationStore struct {
 	done               chan error
 	dropAdmissionReply atomic.Bool
 	pauseRaft          atomic.Bool
+	pauseRaftMessages  atomic.Bool
 }
 
 func openQualificationCluster(t *testing.T, mode string, reclaim bool, split string) *qualificationCluster {
@@ -416,8 +417,10 @@ func (f *qualificationCluster) start(id uint64) {
 	handler := p.node.Handler()
 	p.http = &http.Server{TLSConfig: p.credentials.ServerTLS(), ReadHeaderTimeout: time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if p.pauseRaft.Load() && (r.URL.Path == clusterv1connect.RaftTransportServiceSendMessagesProcedure ||
-				r.URL.Path == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure) {
+			pause := p.pauseRaft.Load()
+			if r.URL.Path == clusterv1connect.RaftTransportServiceSendMessagesProcedure &&
+				(pause || p.pauseRaftMessages.Load()) ||
+				r.URL.Path == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure && pause {
 				http.Error(w, "qualification fixture: destination peer temporarily unreachable", http.StatusServiceUnavailable)
 				return
 			}

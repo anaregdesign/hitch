@@ -210,12 +210,29 @@ func TestStreamedInstallRecoversBetweenJournalAndStatePublication(t *testing.T) 
 }
 
 func TestCanceledCaptureDiscardsStage(t *testing.T) {
-	ctx := t.Context()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = app.db.Close() })
 	started, finished := make(chan struct{}), make(chan struct{})
-	group, err := Open(Config{ID: 1, InitialVoters: []uint64{1}, Dir: root, SnapshotEvery: 1,
-		Apply: func(_ uint64, command []byte) ([]byte, error) { return command, nil },
-		PinCheckpoint: func(uint64) (CheckpointPin, error) {
+	var pause atomic.Bool
+	cfg := Config{ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(root, "raft"), SnapshotEvery: 1_000,
+		Apply: app.apply, RecoverApplied: app.applied,
+		PinCheckpoint: func(index uint64) (CheckpointPin, error) {
+			raw, err := app.snapshot(index)
+			if err != nil {
+				return nil, err
+			}
+			if !pause.Load() {
+				return checkpointTestPin{close: func() {}, write: func(_ context.Context, w io.Writer) error {
+					_, err := w.Write(raw)
+					return err
+				}}, nil
+			}
 			return checkpointTestPin{close: func() { close(finished) }, write: func(ctx context.Context, w io.Writer) error {
 				if _, err := w.Write(make([]byte, 128<<10)); err != nil {
 					return err
@@ -228,7 +245,8 @@ func TestCanceledCaptureDiscardsStage(t *testing.T) {
 		PrepareRestore: func(context.Context, uint64, io.Reader, [32]byte) (PreparedRestore, error) {
 			return nil, errors.New("unexpected restore")
 		},
-	})
+	}
+	group, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,11 +254,40 @@ func TestCanceledCaptureDiscardsStage(t *testing.T) {
 	if err := group.Campaign(ctx); err != nil {
 		t.Fatal(err)
 	}
+	waitForTest(t, ctx, "single voter leadership", group.IsLeader)
+	if _, err := group.Propose(ctx, []byte("prior durable snapshot")); err != nil {
+		t.Fatal(err)
+	}
+	prior := group.Applied()
+	waitForTest(t, ctx, "prior durable checkpoint", func() bool {
+		return group.EnsureCheckpoint(ctx, prior) == nil
+	})
+	if _, err := group.Propose(ctx, []byte("next capture input")); err != nil {
+		t.Fatal(err)
+	}
+	pause.Store(true)
+	want := group.Applied()
+	if err := group.EnsureCheckpoint(ctx, want); !errors.Is(err, ErrCheckpointBusy) {
+		t.Fatalf("capture did not start: %v", err)
+	}
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-ctx.Done():
 		t.Fatal("capture did not begin")
 	}
+	dir := filepath.Join(cfg.Dir, "snapshots")
+	files, err := filepath.Glob(filepath.Join(dir, ".staging-*"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("paused capture did not leave exactly one stage: %v, %v", files, err)
+	}
+	if info, err := os.Stat(files[0]); err != nil || info.Size() != 128<<10 {
+		t.Fatalf("capture was not interrupted after a partial write: %v, %v", info, err)
+	}
+	last := []byte("acknowledged during partial capture")
+	if _, err := group.Propose(ctx, last); err != nil {
+		t.Fatalf("paused capture stopped foreground apply: %v", err)
+	}
+	committed := group.Applied()
 	if err := group.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +296,19 @@ func TestCanceledCaptureDiscardsStage(t *testing.T) {
 	default:
 		t.Fatal("closing the replica left a capture pinned")
 	}
-	files, err := os.ReadDir(filepath.Join(root, "snapshots"))
-	if err != nil || len(files) != 0 {
-		t.Fatalf("partial artifact left after close: %v, %v", files, err)
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("closing the partial capture did not preserve only the prior artifact: %v, %v", entries, err)
+	}
+	cfg.RequireExisting = true
+	reopened, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	snapshot, err := reopened.storage.Snapshot()
+	if err != nil || snapshot.GetMetadata().GetIndex() != prior ||
+		reopened.Applied() != committed || app.value() != string(last) {
+		t.Fatalf("restart lost the prior checkpoint or committed suffix: %v, %v, index=%d, value=%q",
+			snapshot, err, reopened.Applied(), app.value())
 	}
 }
