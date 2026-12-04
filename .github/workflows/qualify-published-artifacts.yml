@@ -1,0 +1,110 @@
+name: Qualify published artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Published service tag with a checked-in qualification record
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      release:
+        description: Published service tag with a checked-in qualification record
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOWORK: "off"
+      GOENV: "off"
+      GOTOOLCHAIN: local
+      HITCH_MIGRATION_HELPER_IMAGE: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # Archive the exact, verified prior release's Compose fixture.
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: store/go.mod
+          cache: false
+      - name: Confirm release selection and fixture runner
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          if [[ ! "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Select a published vMAJOR.MINOR.PATCH service tag' >&2
+            exit 2
+          fi
+          record="$GITHUB_WORKSPACE/.github/qualification/releases/$RELEASE.json"
+          if [[ ! -f "$record" ]] || ! jq -e --arg release "$RELEASE" '.tag == $release' "$record" >/dev/null; then
+            echo "No matching qualification record for $RELEASE" >&2
+            exit 2
+          fi
+          printf 'QUALIFICATION_RECORD=%s\nQUALIFICATION_WORK=%s\n' "$record" "$RUNNER_TEMP/hitch-qualification" >>"$GITHUB_ENV"
+          printf 'Harness revision: %s\nRelease: %s\n' "$(git rev-parse HEAD)" "$RELEASE"
+          docker version --format '{{.Server.Os}}/{{.Server.Arch}} Docker {{.Server.Version}}'
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = linux/amd64
+          docker compose version
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          disk=$(df -Pk "$RUNNER_TEMP" "$docker_root")
+          printf '%s\n' "$disk"
+          if ! awk 'NR > 1 {if ($4 < 8388608) bad=1; n++} END {exit (n != 2 || bad)}' <<<"$disk"; then
+            echo 'Disposable fixtures require at least 8 GiB of free space on the runner and Docker filesystems' >&2
+            exit 1
+          fi
+      - name: Verify the public release pins and build the published SDK probe
+        run: |
+          bash .github/qualification/verify-published.sh "$QUALIFICATION_RECORD" "$QUALIFICATION_WORK"
+          store=$(jq -er .images.store.index "$QUALIFICATION_RECORD")
+          gateway=$(jq -er .images.gateway.index "$QUALIFICATION_RECORD")
+          printf 'QUALIFIED_STORE=ghcr.io/anaregdesign/hitch-store@%s\n' "$store" >>"$GITHUB_ENV"
+          printf 'QUALIFIED_GATEWAY=ghcr.io/anaregdesign/hitch-gateway@%s\n' "$gateway" >>"$GITHUB_ENV"
+      - name: Compose published writes, Store restart and Direct and Gateway readback
+        run: |
+          docker pull "$HITCH_MIGRATION_HELPER_IMAGE"
+          HITCH_RELEASE_STORE_IMAGE="$QUALIFIED_STORE" HITCH_RELEASE_GATEWAY_IMAGE="$QUALIFIED_GATEWAY" \
+            HITCH_RELEASE_HELPER_IMAGE="$HITCH_MIGRATION_HELPER_IMAGE" \
+            HITCH_RELEASE_SMOKE_BINARY="$QUALIFICATION_WORK/hitch-smoke" \
+            bash deploy/compose/release-smoke.sh
+      - name: Kind Store-only and two-Gateway profiles
+        run: |
+          tools="$RUNNER_TEMP/hitch-kind-tools"
+          mkdir "$tools"
+          curl --fail --silent --show-error --location --retry 4 \
+            https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64 --output "$tools/kind"
+          curl --fail --silent --show-error --location --retry 4 \
+            https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl --output "$tools/kubectl"
+          printf '%s  %s\n' aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8e0d "$tools/kind" \
+            6129359f4e1f3848a5572ccb0b26cf28b8ca08cef38c95a765b2f64a2c961a2f "$tools/kubectl" | sha256sum --check
+          chmod 0755 "$tools/kind" "$tools/kubectl"
+          export PATH="$tools:$PATH"
+          kind version
+          kubectl version --client
+          HITCH_KUBE_PROFILE=both HITCH_KUBE_STORE_IMAGE="$QUALIFIED_STORE" HITCH_KUBE_GATEWAY_IMAGE="$QUALIFIED_GATEWAY" \
+            HITCH_KIND_NODE_IMAGE=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 \
+            HITCH_KIND_SMOKE_BINARY="$QUALIFICATION_WORK/hitch-smoke" \
+            bash deploy/kubernetes/kind-smoke.sh
+      - name: Isolated migration from the pinned prior release
+        run: bash .github/qualification/rehearse-migration.sh "$QUALIFICATION_RECORD" "$QUALIFICATION_WORK"
+      - name: Record the qualification gate
+        run: |
+          revision=$(git rev-parse HEAD)
+          {
+            printf '### Published artifact qualification passed\n\n'
+            printf '%s\n\n' "Harness revision: \`$revision\`"
+            printf 'Compose restart/readback, both Kind profiles and isolated migration passed on Linux amd64.\n\n'
+            printf '```json\n'
+            cat "$QUALIFICATION_RECORD"
+            printf '```\n'
+          } >>"$GITHUB_STEP_SUMMARY"

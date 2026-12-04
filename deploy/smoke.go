@@ -68,6 +68,8 @@ func check() error {
 		return err
 	}
 	switch phase {
+	case "migration-read":
+		return readMigratedRecords(ctx, first, second)
 	case "write":
 		// The first transaction spans the default split at Keyspace 1 / 0x80.
 		if err := put(ctx, first, low, []*pb.Mutation{mutation(low, "lower"), mutation(high, "upper")}); err != nil {
@@ -78,7 +80,7 @@ func check() error {
 		}
 	case "read":
 	default:
-		return fmt.Errorf("HITCH_SMOKE_PHASE must be write, read or (direct only) leader")
+		return fmt.Errorf("HITCH_SMOKE_PHASE must be write, read, migration-read or (direct only) leader")
 	}
 	for _, item := range []struct {
 		space smokeKeyspace
@@ -94,6 +96,30 @@ func check() error {
 		}
 	}
 	fmt.Printf("verified %s run %q: acknowledged 1PC and 2PC values in both Keyspaces\n", phase, run)
+	return nil
+}
+
+func readMigratedRecords(ctx context.Context, first, second smokeKeyspace) error {
+	for _, record := range []struct {
+		space smokeKeyspace
+		key   []byte
+		want  string
+	}{
+		{first, []byte{0x48, 0x00, 0xff}, "written after restore"},
+		{first, []byte{0xc2, 'b'}, "source upper shard"},
+		{second, []byte{0x48, 0x00, 0xff}, "source namespace 2"},
+		{first, []byte{0x49, 'c'}, "legacy 2PC lower"},
+		{first, []byte{0xa5, 'c'}, "legacy 2PC upper"},
+	} {
+		reply, err := record.space.Get(ctx, &pb.GetRequest{Key: record.key})
+		if err != nil {
+			return fmt.Errorf("read migrated key %x: %w", record.key, err)
+		}
+		if !bytes.Equal(reply.GetRecord().GetValue(), []byte(record.want)) || len(reply.GetRecord().GetRevision()) == 0 {
+			return fmt.Errorf("migrated key %x differs: %v", record.key, reply)
+		}
+	}
+	fmt.Println("verified migration records")
 	return nil
 }
 

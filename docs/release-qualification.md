@@ -1,13 +1,80 @@
-# Hitch v0.1.0 qualification
+# Hitch release qualification
 
-## Release surface
+## Published-artifact gate
+
+Before announcing qualification for a published service release, run
+[Qualify published artifacts](../.github/workflows/qualify-published-artifacts.yml)
+on the reviewed harness revision with its `release` input set to the service
+tag (not the SDK version). For example, once the workflow is on `main`:
+
+```sh
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.3.0
+```
+
+The workflow can also be called from another workflow in this repository
+with `release: v0.3.0`. It runs only when dispatched or called; it cannot
+publish images, change tags, or create a release. Use the same input and
+harness revision to reproduce a result. Require a green **entire run** with
+the recorded commit and digests before marking the release qualified. A
+failed step identifies the gate that failed; an artifact that no longer
+resolves or matches is a failure, not a reason to build or pull a substitute.
+
+The checked-in [v0.3.0 record](../.github/qualification/releases/v0.3.0.json)
+pins the service and module tag revisions, SDK `v0.2.0` and PB `v0.3.0`
+archive and `go.mod` checksums, and the Store and Gateway OCI indexes and
+Linux `amd64` and `arm64` manifests. The verifier hashes the raw index,
+manifest and config bytes from public GHCR and checks each platform's service
+revision. It builds the shared client probe with `GOWORK=off` and fresh
+public Go module and build caches, with no source-module replacement.
+
+The isolated Linux `amd64` job exercises Compose writes and restart/readback
+over both ingress paths, the Store-only and two-Gateway Kind profiles, and
+the quiesced, format-1 migration from published service `v0.2.0`. The
+migration uses the old Store backup tool on copies of stopped source volumes
+and checks the original files remain unchanged. The new Store verifier must
+match all live ranges before the guarded write and reopening ingress. The
+published SDK and Gateway then read the migrated values after Stores restart
+without the cut mounted. The runner needs Docker Compose with `!reset` and
+`!override` support, free fixture ports, and at least 8 GiB of free space on
+the runner and Docker filesystems. This is a fixture requirement, not a
+production PVC or availability target.
+
+For a future release, add a reviewed record named for its exact published
+service tag. Record both architecture digests and the named supported
+migration source. The current migration harness covers the `v0.2.0` legacy
+Gateway coordinator and format-1 cut; extend it deliberately if the supported
+source or cut format changes. Preserve the [migration compatibility boundary](operations.md#move-from-v020-to-the-direct-sdk-architecture):
+new directories and a new incarnation, no mixed-version rolling upgrade.
+These jobs do not qualify physical-host HA or production capacity.
+
+To check the registry and Go pins without touching Docker, use installed Go,
+Git, `jq`, `curl` and OpenSSL and provide a new private scratch directory.
+Use a Go toolchain that satisfies the selected SDK's `go.mod`:
+
+```sh
+bash .github/qualification/verify-published.sh \
+  .github/qualification/releases/v0.3.0.json /path/to/new-private-scratch
+```
+
+The [hosted v0.3.0 run](https://github.com/anaregdesign/hitch/actions/runs/47146359920)
+passed the full gate on Linux `amd64` at harness wrapper revision
+`19408f8974038c622130be7184a9f4ca45832793`. See the
+[job log](https://github.com/anaregdesign/hitch/actions/runs/47146359920/job/144395340040)
+for the exact pins and results, including the three live migration digests.
+This is evidence for that revision and release pair, not a rerun of later
+harness changes. The earlier [verification-only run](https://github.com/anaregdesign/hitch/actions/runs/47066511461)
+at `81cf4d1ea8143a5d5b2cb99c3cc337981be32b20` remains separate evidence.
+
+## Hitch v0.1.0 qualification
+
+### Release surface
 
 - The Go SDK release is `github.com/anaregdesign/hitch/sdk@v0.1.0` and uses `github.com/anaregdesign/hitch/pb@v0.1.0`.
 - Gateway and Store use Connect and mTLS. Ship the matching `v0.1.0` service images with those module versions. v0 releases can change the wire contract and persisted formats, including between patch releases.
 - The [v0.1.0 release](https://github.com/anaregdesign/hitch/releases/tag/v0.1.0) records the source commit, tag-triggered workflow and image digests for `linux/amd64` and `linux/arm64`.
 - Deploy using the [Kubernetes reference](../deploy/kubernetes/README.md) or use the same [environment-only configuration](configuration.md) on other hosts.
 
-## Functional and fault tests
+### Functional and fault tests
 
 The one-Gateway Compose profile exercised `StoreKVService` on fixed ranges, maximum-size Apply, binary keys, namespace-qualified values, durability after a Store hosting a shard leader failed and restarted, and rejection of prior-incarnation and incomplete snapshots. The two-Gateway profile exercised SDK reads and failover, ordered pagination, empty values, batch ordering, stale views and Keyspace isolation. The Flashlight fixture separately covered one-time grant consumption, unique account reservation, recovery, and a guarded index lookup. The topology tests split a key range under reads, restarted a Store that missed replica bootstrap, and moved a voter and leadership to a fourth Store. The transaction tests resolved a prepared primary after its range split, exercised a concurrent reservation, and rolled back an abandoned cross-shard transaction.
 
@@ -24,7 +91,7 @@ All 38 acknowledged fault-period writes reconciled with their exact receipt and 
 
 The isolated kind smoke ran Kubernetes v1.37.0 with Linux arm64 images. Two Gateway Deployments served through one Service. One Gateway went offline while reads continued through the other ready endpoint. A Store Pod came back ready with its original PVC and all acknowledged data. The drill covered process and Pod faults on one node.
 
-## Operations and restore
+### Operations and restore
 
 On the operations fixture, Store metrics recorded a pending secondary, a leader election and transaction recovery. One Store and one Gateway rotated their leaf and trust bundle without restart. The test discarded a successful reply and recovered the active generation by repeating the same request. The TLS tests verified credential changes on new handshakes and disabled session resumption.
 
@@ -34,13 +101,13 @@ The three-Store, one-Gateway recovery drill began with an outstanding two-phase 
 
 The drill rejected a backup without a quorum and a repeat capture into a completed destination. With separate copies it rejected a manifest declaring format 49 and a catalog image with a changed byte length. The completed source cut remained usable. The Raft storage check verifies that an unsupported format marker is preserved after startup rejects it. See the [operations guide](operations.md) and [Compose recovery drill](../deploy/compose/README.md#operations-and-recovery).
 
-## Performance
+### Performance
 
 Qualify on an Apple M3 Max with macOS 26.7.3, Docker Engine 29.9.3, Compose v5.7.1 and a Linux arm64 VM reporting 16 CPUs and 15.59 GiB of memory. No per-container CPU or memory limits were applied. The three Stores used independent local Docker volumes. Both Gateways ran and the SDK used its preferred healthy endpoint. The fixture contains 512 nine-byte keys, 256 in each of the two initial ranges. A worker issues one request at a time. A 1PC request writes one key and a 2PC request writes the paired keys in opposite ranges. Uniform tests select all 256 key positions uniformly. Skew tests select 90% of operations from 16 hot positions and the remainder from the full range.
 
 Baseline mixes are 85/10/5 for read-heavy, 10/60/30 for write-heavy and 55/30/15 for mixed, in read/1PC/2PC order. They use eight workers and 256-byte values. The held-out write mix uses 30/25/45, 16 workers, uniform keys and 1 KiB values. The held-out read mix uses 70/15/15, four workers, skewed keys and 1 KiB values. Use a four-second submission window and drain outstanding requests before the next repetition. Run each mix three times with seeded requests.
 
-### Initial baseline
+#### Initial baseline
 
 The table shows the median of the three repetition rates and percentiles. Latency is in milliseconds for successful operations. Each latency cell contains p50/p95/p99. `TSO` is the median of per-window means from remote `AllocateTimestamp` RPCs. It omits co-located timestamp allocations on the catalog leader.
 
@@ -57,13 +124,13 @@ The table shows the median of the three repetition rates and percentiles. Latenc
 
 The initial benchmark reported 3,602 successes, 815 transaction conflicts, 16 unavailable responses and 12 unknown commit outcomes. No conditions were supplied in this workload. One mixed-skew repetition had no successful 2PC, so its 2PC latency percentiles are absent. The largest sampled Store used 92.8 MiB and 27.4% of one CPU. The largest sampled Gateway used 41.3 MiB and 4.8% of one CPU. Two physical ordering runs unlinked 1.15 MB. The largest sampled apply lag was four entries. Window-to-window variability on Docker Desktop limits conclusions about production capacity.
 
-### Candidate targets
+#### Candidate targets
 
 Evaluate bounded coalescing of concurrent timestamp allocations in one Raft proposal. The offer to batch applies only to overlapping arrivals. Every returned timestamp must be covered by a committed catalog entry. Keep the same transaction and read ordering, and rerun the fault suites. The target for this experiment is at least 15% higher successful throughput in two of the six baseline mixes, with no more than 20% regression in median 2PC p99 for either held-out mix. Compare outcome counts too. Treat small differences as inconclusive when the observed run ranges overlap.
 
 The fault qualification targets zero lost acknowledgements and zero partial commits. Use six seconds from fault injection to sustained read/write service and ten seconds from restore start to a verified read/write in these local fixtures. The recorded fault and restore runs met those limits.
 
-### Timestamp batching experiment
+#### Timestamp batching experiment
 
 The candidate shared a catalog Raft proposal among up to 64 concurrent requests with a 225 µs maximum collection window for the first arrival. It returned timestamps only after apply. The comparison below uses median successful throughput summed across operation classes within each repetition, 2PC p99, and mean successful allocation batch size. Both sides used the same Compose deployment and six baseline and two held-out scenarios.
 
@@ -80,7 +147,7 @@ The candidate shared a catalog Raft proposal among up to 64 concurrent requests 
 
 The candidate met the uniform throughput target and the selected 2PC tail thresholds, but two held-out read-mix repetitions had no successful 2PC and therefore contributed no latency sample. It returned 88 unknown commit outcomes, compared with 12 in the initial baseline. Store memory peaked at 168.3 MiB and 32.9% of one CPU in the candidate run. The held-out throughput and outcome regressions rule out shipping the candidate. The release keeps one scalar timestamp allocation per catalog proposal and adds local allocation metrics. Clock-model changes remain a separate evaluation with real-time read ordering as a requirement.
 
-### Release rerun
+#### Release rerun
 
 The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from shard leaders on the same Store as the catalog leader. Other units match the initial baseline.
 
@@ -97,7 +164,7 @@ The final code reran all eight mixes and all 24 windows. TSO now reports the med
 
 The release rerun recorded 3,651 successes and 849 transaction conflicts. It returned zero unavailable or unknown outcomes in these windows. Two mixed-skew repetitions had no successful 2PC. The largest sampled Store used 110.8 MiB and 28.0% of one CPU. The largest sampled Gateway used 47.0 MiB and 5.3% of one CPU. One observed ordering run unlinked 812,942 bytes, and sampled apply lag peaked at three entries. The high skew tails and scarce 2PC progress identify work for later releases.
 
-## Reproduce
+### Reproduce
 
 Use the `v0.1.0` checkout with Go 1.26.11 and Docker Compose on the development host. Each test suite starts from a fresh [Compose fixture](../deploy/compose/README.md). Start the three Stores and the listed Gateways before running the corresponding command. Stop each fixture before starting another one on the same ports.
 
