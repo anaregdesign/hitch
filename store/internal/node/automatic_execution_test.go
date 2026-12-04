@@ -166,6 +166,16 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	configure(true, measure(time.Now()))
 	f.installSplitWindows(originalOwner.Target, keys)
 	leader := catalogLeader()
+	serving := f.leader(originalOwner.Target.ShardId)
+	var delayed *qualificationStore
+	for _, peer := range f.stores[1:4] {
+		if peer != leader && peer != serving {
+			delayed = peer
+			break
+		}
+	}
+	f.pauseTopologyFor.Store(delayed.ID)
+	defer f.pauseTopologyFor.Store(0)
 	leader.dropAdmissionReply.Store(true)
 	var replyErr error
 	f.wait("admission with a discarded HTTP response", func() bool {
@@ -178,7 +188,19 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	if got := statuses(); len(got) != 1 || !proto.Equal(got[0].Decision.Id, splitID) || got[0].Placement == nil || got[0].Placement.Destination != 4 {
 		t.Fatalf("ambiguous response lost or changed the split plan: %+v", got)
 	}
+	f.wait("child quorum published before the last inherited voter bootstrapped", func() bool {
+		var out automaticTickResult
+		f.call(catalogLeader(), controller, http.MethodPost, automaticTickPath, tickInput, &out, http.StatusOK)
+		got := statuses()
+		if len(got) != 1 || got[0].MoveDecision != nil || !proto.Equal(got[0].Decision.Id, splitID) {
+			t.Fatalf("placement started before all inherited voters finished bootstrapping: %+v", got)
+		}
+		return got[0].Decision.State == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED &&
+			got[0].PlacementState == "waiting_for_bootstrap"
+	})
+	t.Logf("published with inherited Store %d delayed; no relocation admitted", delayed.ID)
 	configure(false, nil)
+	f.pauseTopologyFor.Store(0)
 
 	f.stop(leader)
 	if next := catalogLeader(); next == leader {
@@ -310,13 +332,86 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	}
 }
 
+func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
+	f := openQualificationCluster(t, "execute", false, "00000002")
+	current := func() *qualificationStore { return f.leader(catalogGroupID) }
+	original := current().node.catalog.Route(2)
+	keys := [][]byte{[]byte("alpha"), []byte("zulu")}
+	rcpts := make([]*cluster.ApplyRequest, len(keys))
+	records := make([]*kv.Record, len(keys))
+	for i, key := range keys {
+		value := []byte(fmt.Sprintf("intact-%d", i))
+		rcpts[i] = f.onePhase(original.Target, key, value)
+		records[i] = &kv.Record{Key: key, Value: value, Revision: f.apply(2, rcpts[i])}
+	}
+	policy, enabled := testSplitPolicy(), true
+	var configured catalog.AutomaticCommandResult
+	f.call(current(), f.operator, http.MethodPost, automaticPolicyPath, automaticPolicyUpdate{
+		Enabled: &enabled, Policy: &policy, Destinations: []uint64{1, 2, 3},
+		Limits: &catalog.AutomaticLimits{
+			Operations: 8, OperationBytes: 2 << 20, Shards: 8, Active: 1, PerStore: 1, CooldownSecs: 60, FenceSecs: 75,
+		},
+		Evidence: []automaticEvidence{{Target: original.Target, Evidence: testSplitEvidence(time.Now(), original)}},
+	}, &configured, http.StatusOK)
+	f.installSplitWindows(original.Target, keys)
+	id := catalog.AutomaticSplitID(original.Target, configured.Revision)
+	change := &cluster.TopologyChangeId{ClusterIncarnation: original.Target.ClusterIncarnation, RequestId: id[:]}
+	f.wait("split-only terminal decision with no useful eligible destination", func() bool {
+		var tick automaticTickResult
+		f.call(current(), f.controller, http.MethodPost, automaticTickPath,
+			automaticTickRequest{Incarnation: change.ClusterIncarnation}, &tick, http.StatusOK)
+		var status struct{ Operations []catalog.AutomaticStatus }
+		f.call(current(), f.operator, http.MethodGet, automaticStatusPath, nil, &status, http.StatusOK)
+		if len(status.Operations) == 0 {
+			return false
+		}
+		if len(status.Operations) != 1 || !proto.Equal(status.Operations[0].Decision.Id, change) ||
+			status.Operations[0].Placement != nil || status.Operations[0].MoveDecision != nil {
+			t.Fatalf("split planned an invalid or duplicate move to an existing voter: %+v", status)
+		}
+		return status.Operations[0].Decision.State == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
+	})
+	for i, key := range keys {
+		owner := current().node.catalog.Lookup(mvcc.PhysicalPosition(1, key))
+		var stores []uint64
+		for _, voter := range owner.Replicas {
+			if voter.Learner {
+				t.Fatalf("split-only group has a learner: %v", owner)
+			}
+			stores = append(stores, voter.Store.StoreId)
+		}
+		slices.Sort(stores)
+		if !slices.Equal(stores, []uint64{1, 2, 3}) ||
+			!mvcc.Contains(owner.Range, mvcc.PhysicalPosition(1, key)) ||
+			(i == 0) != (owner.Target.ShardId == original.Target.ShardId) {
+			t.Fatalf("split-only voters or ownership changed unexpectedly: %v", owner)
+		}
+		rcpts[i].Target = owner.Target
+		if got := f.apply(owner.Target.ShardId, rcpts[i]); !bytes.Equal(got, records[i].Revision) {
+			t.Fatalf("split-only replay changed the acknowledged revision: %x", got)
+		}
+		bounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)}
+		if i == 0 {
+			bounds.End = owner.Range.End
+		} else {
+			bounds.Start = owner.Range.Start
+		}
+		page := f.scan(&cluster.ScanRequest{Target: owner.Target, KeyspaceId: 1, Limit: 1, PhysicalRange: bounds})
+		if len(page.Records) != 1 || !proto.Equal(page.Records[0], records[i]) || page.HasMore {
+			t.Fatalf("split-only range did not return its exact page: %v", page)
+		}
+	}
+	t.Logf("split=%x succeeded with exactly the inherited voters on both ranges and no move", id)
+}
+
 type qualificationCluster struct {
-	t          *testing.T
-	ctx        context.Context
-	stores     [5]*qualificationStore
-	operator   *identity.Credentials
-	controller *identity.Credentials
-	writer     *identity.Credentials
+	t                *testing.T
+	ctx              context.Context
+	stores           [5]*qualificationStore
+	operator         *identity.Credentials
+	controller       *identity.Credentials
+	writer           *identity.Credentials
+	pauseTopologyFor atomic.Uint64
 }
 
 type qualificationStore struct {
@@ -427,6 +522,13 @@ func (f *qualificationCluster) start(id uint64) {
 	handler := p.node.Handler()
 	p.http = &http.Server{TLSConfig: p.credentials.ServerTLS(), ReadHeaderTimeout: time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if paused := f.pauseTopologyFor.Load(); paused != 0 && r.URL.Path == clusterv1connect.PlacementServiceReconcileStoreProcedure {
+				caller, err := identity.Peer(r.TLS)
+				if err == nil && caller == identity.Store(paused) {
+					http.Error(w, "qualification fixture: topology polling temporarily delayed", http.StatusServiceUnavailable)
+					return
+				}
+			}
 			pause := p.pauseRaft.Load()
 			if r.URL.Path == clusterv1connect.RaftTransportServiceSendMessagesProcedure &&
 				(pause || p.pauseRaftMessages.Load()) ||
