@@ -124,6 +124,9 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	if restored.Applied() != 0 {
 		t.Fatal("restored application did not start with a fresh Raft index")
 	}
+	if restored.PhaseFloor() != 6 {
+		t.Fatalf("fresh logical incarnation did not seal starts through the source cut: %d", restored.PhaseFloor())
+	}
 	snapshot, err := restored.db.Snapshot()
 	requireNoError(t, err)
 	persisted, err := loadPrimary(t.Context(), snapshot, txn)
