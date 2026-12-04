@@ -190,7 +190,7 @@ export GOTOOLCHAIN=go1.26.11
 go -C store test -count=1 -v -run 'Test(PhaseFloorRequires|CertifiedTerminalHistory|TransactionPhaseFloor|BackupRetains)' ./internal/catalog ./internal/mvcc
 fixture_env=$(GOWORK=off go run ./deploy/compose/pki.go)
 HITCH_NATIVE_PKI_DIR="$(dirname "$fixture_env")" \
-  go -C store test -count=1 -v -run 'Test(TerminalHistoryWorkerWaits|AutomaticSplitControllerPublishes)' ./internal/node
+  go -C store test -race -count=1 -timeout 4m -v -run 'Test(TerminalHistoryWorkerWaits|TerminalHistoryPreservesPinnedRead|AutomaticSplitControllerPublishes)' ./internal/node
 go -C store test -count=1 -v -run 'Test(TrafficSplitRecommendation|SplitChecksAllVoters|RecoveryTerminalStatus|TxnRouteHint)' ./internal/node
 ```
 
@@ -198,9 +198,12 @@ In the first group, check all current-generation acknowledgements, distinguish
 the MVCC read floor from the transaction phase floor across storage boundaries,
 and compare exact 1PC and 2PC outcomes including the pinned cross-shard read.
 The native suites add real Store/Catalog RPCs, certification before retirement,
-controller authentication, stale evidence and staging pressure rejection, a
-discarded admission reply, leadership change and reopen, disable and explicit
-resume, the applied child voter set, and ordered Scan continuation and ACKs.
+and a read pinned before secondary resolution that uses the peer to recover
+the compacted primary decision. They also cover controller authentication,
+stale evidence, staging pressure and conflicting manual work, a discarded
+admission reply, leadership change and reopen, disable before relocation and
+while a learner is disconnected, the applied child voter set, and ordered
+Scan continuation and ACKs.
 Demand windows are injected in the native controller test; they are not a
 workload measurement.
 

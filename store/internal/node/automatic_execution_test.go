@@ -29,7 +29,7 @@ import (
 )
 
 func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
-	f := openQualificationCluster(t, "execute", false)
+	f := openQualificationCluster(t, "execute", false, "00000002")
 	catalogLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 	originalOwner := catalogLeader().node.catalog.Route(2)
 	incarnation := originalOwner.Target.ClusterIncarnation
@@ -66,6 +66,15 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	}
 	if _, err := f.admin(catalogLeader(), operator).SubmitTopologyChange(f.ctx, connect.NewRequest(registration)); err != nil {
 		t.Fatal(err)
+	}
+	arbitraryMove := &cluster.SubmitTopologyChangeRequest{
+		Id: &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{5}, 16)},
+		Change: &cluster.SubmitTopologyChangeRequest_MoveReplica{MoveReplica: &cluster.MoveReplica{
+			Target: originalOwner.Target, SourceReplicaId: originalOwner.Replicas[0].ReplicaId, DestinationStoreId: 4,
+		}},
+	}
+	if _, err := f.admin(catalogLeader(), controller).SubmitTopologyChange(f.ctx, connect.NewRequest(arbitraryMove)); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("reconcile-only role can submit an unrelated move: %v", err)
 	}
 	keys := [][]byte{[]byte("alpha"), []byte("zulu")}
 	requests := make([]*cluster.ApplyRequest, len(keys))
@@ -133,6 +142,28 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 		t.Fatalf("assigned Store staging pressure admitted work: %v", got)
 	}
 
+	other := catalogLeader().node.catalog.Route(3)
+	manual := &cluster.SubmitTopologyChangeRequest{
+		Id: &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{6}, 16)},
+		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
+			Target: other.Target, PhysicalSplitKey: mvcc.PhysicalPosition(2, []byte("manual")),
+		}},
+	}
+	blocker := f.stores[catalogLeader().ID%3+1].node
+	blocker.inspection.Store(true)
+	if _, err := f.admin(catalogLeader(), operator).SubmitTopologyChange(f.ctx, connect.NewRequest(manual)); err != nil {
+		t.Fatal(err)
+	}
+	tick("topology_busy")
+	if got := statuses(); len(got) != 0 {
+		t.Fatalf("conflicting manual work admitted automation: %v", got)
+	}
+	blocker.inspection.Store(false)
+	f.wait("manual sibling split drained", func() bool {
+		_, err := catalogLeader().node.catalog.SplitInspectionRoute(f.ctx, originalOwner.Target)
+		return err == nil
+	})
+	configure(true, measure(time.Now()))
 	f.installSplitWindows(originalOwner.Target, keys)
 	leader := catalogLeader()
 	leader.dropAdmissionReply.Store(true)
@@ -174,6 +205,34 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 		t.Fatalf("split did not publish the exact adjacent ranges: parent=%v child=%v", parent, child)
 	}
 	configure(true, nil) // Resume only the recorded placement, not fresh split admission.
+	destination := f.stores[4]
+	for range cap(destination.node.snapSlots) {
+		destination.node.snapSlots <- struct{}{}
+	}
+	f.wait("placement preflight sees destination staging pressure", func() bool {
+		var out automaticTickResult
+		f.call(catalogLeader(), controller, http.MethodPost, automaticTickPath, tickInput, &out, http.StatusOK)
+		got := statuses()
+		if len(got) != 1 || got[0].MoveDecision != nil || !proto.Equal(got[0].Decision, disabled.Decision) {
+			t.Fatalf("resource pressure changed the published decision or admitted relocation: %v", got)
+		}
+		return got[0].PlacementNote == catalog.PlacementUnhealthy
+	})
+	for range cap(destination.node.snapSlots) {
+		<-destination.node.snapSlots
+	}
+	destination.pauseRaft.Store(true)
+	f.wait("bound placement is admitted but cannot catch up its learner", func() bool {
+		var out automaticTickResult
+		f.call(catalogLeader(), controller, http.MethodPost, automaticTickPath, tickInput, &out, http.StatusOK)
+		got := statuses()
+		if len(got) != 1 || !proto.Equal(got[0].Decision, disabled.Decision) || got[0].PlacementState == "moved" {
+			t.Fatalf("unexpected movement while the learner is disconnected: %v", got)
+		}
+		return got[0].MoveDecision != nil
+	})
+	configure(false, nil)
+	destination.pauseRaft.Store(false)
 	var moved catalog.AutomaticStatus
 	f.wait("the same split's bound relocation", func() bool {
 		var out automaticTickResult
@@ -271,9 +330,10 @@ type qualificationStore struct {
 	http               *http.Server
 	done               chan error
 	dropAdmissionReply atomic.Bool
+	pauseRaft          atomic.Bool
 }
 
-func openQualificationCluster(t *testing.T, mode string, reclaim bool) *qualificationCluster {
+func openQualificationCluster(t *testing.T, mode string, reclaim bool, split string) *qualificationCluster {
 	t.Helper()
 	dir := os.Getenv("HITCH_NATIVE_PKI_DIR")
 	if dir == "" {
@@ -316,7 +376,7 @@ func openQualificationCluster(t *testing.T, mode string, reclaim bool) *qualific
 	seeds := fmt.Sprintf("1=%s,2=%s,3=%s", seed[1], seed[2], seed[3])
 	for _, peer := range f.stores[1:] {
 		peer.cfg = testBootstrapConfig(t, map[string]string{
-			"HITCH_STORE_SEEDS": seeds, "HITCH_STORE_SPLITS": "00000002", "HITCH_STORE_TRAFFIC_SPLIT_MODE": mode,
+			"HITCH_STORE_SEEDS": seeds, "HITCH_STORE_SPLITS": split, "HITCH_STORE_TRAFFIC_SPLIT_MODE": mode,
 			"HITCH_STORE_RECLAIM_TRANSACTIONS": fmt.Sprint(reclaim),
 		})
 		peer.cfg.StoreID, peer.cfg.ListenAddr = peer.ID, peer.listener.Addr().String()
@@ -356,6 +416,11 @@ func (f *qualificationCluster) start(id uint64) {
 	handler := p.node.Handler()
 	p.http = &http.Server{TLSConfig: p.credentials.ServerTLS(), ReadHeaderTimeout: time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if p.pauseRaft.Load() && (r.URL.Path == clusterv1connect.RaftTransportServiceSendMessagesProcedure ||
+				r.URL.Path == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure) {
+				http.Error(w, "qualification fixture: destination peer temporarily unreachable", http.StatusServiceUnavailable)
+				return
+			}
 			if r.URL.Path != automaticTickPath || !p.dropAdmissionReply.Load() {
 				handler.ServeHTTP(w, r)
 				return
