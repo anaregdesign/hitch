@@ -99,6 +99,7 @@ func generate() error {
 		{dir: "coordinator-2", role: "coordinator", id: "gateway-2"},
 		{dir: "client", role: "client", id: "test-client"},
 		{dir: "operator", role: "operator", id: "test-operator"},
+		{dir: "split-controller-1", role: "split-controller", id: "1"},
 	} {
 		dest := filepath.Join(pkiDir, instance.dir)
 		leaf := &x509.Certificate{
