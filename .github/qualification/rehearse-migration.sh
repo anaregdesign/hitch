@@ -8,12 +8,17 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 : "${HITCH_MIGRATION_HELPER_IMAGE:?set the pinned qualification helper image}"
 [[ "$HITCH_MIGRATION_HELPER_IMAGE" =~ ^alpine:3\.24@sha256:[0-9a-f]{64}$ ]] ||
     fail 'The helper image must be pinned by digest'
-record=$1
 work=$2
 helpers=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$helpers/../.." && pwd)
-source_revision=$(jq -er '.migration | select(.tag == "v0.2.0") |
-    .revision | select(test("^[0-9a-f]{40}$"))' "$record")
+record="$work/verified-release.json"
+resolved=$(bash "$helpers/resolve-release.sh" "$1") || fail "Invalid qualification record: $1"
+if [[ ! -f "$record" ]] || ! cmp -s "$record" - <<<"$resolved"; then
+    fail 'Run public pin verification for this exact release record before migration'
+fi
+HITCH_MIGRATION_SOURCE_TAG=$(jq -er .migration.tag "$record")
+export HITCH_MIGRATION_SOURCE_TAG
+source_revision=$(jq -er .migration.revision "$record")
 export HITCH_MIGRATION_SOURCE_STORE_IMAGE HITCH_MIGRATION_SOURCE_GATEWAY_IMAGE
 export HITCH_RELEASE_STORE_IMAGE HITCH_RELEASE_GATEWAY_IMAGE
 image_ref() {
@@ -74,6 +79,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cd "$root"
+printf 'Migration source: %s (%s); destination: %s (%s)\n' \
+    "$HITCH_MIGRATION_SOURCE_TAG" "$source_revision" "$(jq -er .tag "$record")" "$(jq -er .revision "$record")"
 git archive "$source_revision" deploy/compose/ | tar -xf - -C "$runtime/legacy"
 HITCH_COMPOSE_BACKUP_SOURCE_ENV=$(TMPDIR="$runtime" go run "$HITCH_MIGRATION_SOURCE_COMPOSE/pki.go")
 HITCH_COMPOSE_BACKUP_RESTORE_ENV=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)

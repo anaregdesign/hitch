@@ -65,9 +65,11 @@ jobs:
           fi
       - name: Verify the public release pins and build the published SDK probe
         run: |
+          bash .github/qualification/test-release-record.sh
           bash .github/qualification/verify-published.sh "$QUALIFICATION_RECORD" "$QUALIFICATION_WORK"
-          store=$(jq -er .images.store.index "$QUALIFICATION_RECORD")
-          gateway=$(jq -er .images.gateway.index "$QUALIFICATION_RECORD")
+          verified="$QUALIFICATION_WORK/verified-release.json"
+          store=$(jq -er .images.store.index "$verified")
+          gateway=$(jq -er .images.gateway.index "$verified")
           printf 'QUALIFIED_STORE=ghcr.io/anaregdesign/hitch-store@%s\n' "$store" >>"$GITHUB_ENV"
           printf 'QUALIFIED_GATEWAY=ghcr.io/anaregdesign/hitch-gateway@%s\n' "$gateway" >>"$GITHUB_ENV"
       - name: Compose published writes, Store restart and Direct and Gateway readback
@@ -105,6 +107,6 @@ jobs:
             printf '%s\n\n' "Harness revision: \`$revision\`"
             printf 'Compose restart/readback, both Kind profiles and isolated migration passed on Linux amd64.\n\n'
             printf '```json\n'
-            cat "$QUALIFICATION_RECORD"
+            cat "$QUALIFICATION_WORK/verified-release.json"
             printf '```\n'
           } >>"$GITHUB_STEP_SUMMARY"

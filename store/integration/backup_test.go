@@ -60,8 +60,17 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 		compose = func(ctx context.Context, env string, options []string, args ...string) (string, error) {
 			return runComposeCommand(ctx, migrationWrapper, env, options, args...)
 		}
-		sourceCert = "gateway"
-		sourceIdentity = identity.Identity{Role: identity.GatewayRole, ID: "test-gateway"}
+		sourceTag := os.Getenv("HITCH_MIGRATION_SOURCE_TAG")
+		switch sourceTag {
+		case "v0.2.0":
+			sourceCert = "gateway"
+			sourceIdentity = identity.Identity{Role: identity.GatewayRole, ID: "test-gateway"}
+		case "v0.3.0":
+			// The v0.3.0 Stores use the coordinator credential, not the Gateway leaf.
+		default:
+			t.Fatalf("unsupported published migration source %q", sourceTag)
+		}
+		t.Logf("published migration source %s uses %s identity %s for Store RPCs", sourceTag, sourceIdentity.Role, sourceIdentity.ID)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
@@ -160,7 +169,7 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 		t.Fatalf("source coordinator during backup cut returned %v", err)
 	}
 	if published {
-		t.Log("source split terminated, abandoned primary rolled back, and the legacy coordinator was fenced")
+		t.Log("source split terminated, abandoned primary rolled back, and the source coordinator was fenced")
 		awaitMigrationDrain(t, ctx, sourceEnv)
 	}
 	cut("stop", "gateway-1", "store-1", "store-2", "store-3")
