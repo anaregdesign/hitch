@@ -504,6 +504,34 @@ func (f *qualificationCluster) admin(p *qualificationStore, credential *identity
 	return clusterv1connect.NewTopologyAdminServiceClient(f.client(p, credential), p.origin)
 }
 
+func qualificationChangeID(incarnation []byte, id byte) *cluster.TopologyChangeId {
+	return &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{id}, 16)}
+}
+
+func (f *qualificationCluster) topology(request *cluster.SubmitTopologyChangeRequest) {
+	f.t.Helper()
+	leader := f.leader(catalogGroupID)
+	if _, err := f.admin(leader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(request)); err != nil {
+		f.t.Fatalf("submit topology operation: %v", err)
+	}
+	f.wait(fmt.Sprintf("topology operation %x", request.Id.RequestId), func() bool {
+		leader := f.leader(catalogGroupID)
+		operation, err := leader.node.catalog.Operation(request.Id)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		switch operation.State {
+		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED:
+			return true
+		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS:
+			return false
+		default:
+			f.t.Fatalf("topology operation did not succeed: %v", operation)
+			return false
+		}
+	})
+}
+
 func (f *qualificationCluster) exchange(p *qualificationStore, credentials *identity.Credentials, method, path string, input any) (int, []byte, error) {
 	raw, err := json.Marshal(input)
 	if err != nil {

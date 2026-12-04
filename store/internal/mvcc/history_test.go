@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -94,6 +95,9 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 	m := openTestMachine(t, filepath.Join(t.TempDir(), "overwrites"))
 	const keys, rounds, valueBytes = 8, 24, 16 << 10
 	values := make([]byte, valueBytes)
+	var first *cluster.ApplyRequest
+	var receipt []byte
+	var applyTimes []time.Duration
 	for round := range rounds {
 		values[0] = byte(round)
 		ts := uint64(2*round + 1)
@@ -103,8 +107,14 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 		}
 		command, err := ApplyCommand(request)
 		requireNoError(t, err)
-		if result, err := DecodeApply(applyHistoryTest(t, m, command)); err != nil || result.GetResponse().GetApplied() == nil {
+		start := time.Now()
+		outcome := applyHistoryTest(t, m, command)
+		applyTimes = append(applyTimes, time.Since(start))
+		if result, err := DecodeApply(outcome); err != nil || result.GetResponse().GetApplied() == nil {
 			t.Fatalf("overwrite %d: %v, %v", round, result, err)
+		}
+		if round == 0 {
+			first, receipt = proto.CloneOf(request), outcome
 		}
 	}
 	sample := func() MaintenanceStats {
@@ -114,7 +124,32 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 		requireNoError(t, pin.Close())
 		return m.MaintenanceStats()
 	}
+	measureReads := func() []time.Duration {
+		t.Helper()
+		var elapsed []time.Duration
+		for i := range keys * 4 {
+			query := getRequest(m, 1, []byte{byte(i % keys)})
+			start := time.Now()
+			pin, err := m.PinCurrentRead(t.Context(), query)
+			requireNoError(t, err)
+			got, err := pin.Get(t.Context(), query)
+			requireNoError(t, errors.Join(err, pin.Close()))
+			elapsed = append(elapsed, time.Since(start))
+			if record := got.GetResponse().GetRecord(); !bytes.Equal(record.GetValue(), values) ||
+				!bytes.Equal(record.GetRevision(), Revision(m.target.ClusterIncarnation, 2*rounds)) {
+				t.Fatalf("read at step %d changed an acknowledged value or revision: %x", i, record.GetRevision())
+			}
+		}
+		return elapsed
+	}
+	logTimes := func(phase string, values []time.Duration) {
+		slices.Sort(values)
+		t.Logf("%s samples=%d p50=%s p95=%s max=%s", phase,
+			len(values), values[(len(values)-1)*50/100], values[(len(values)-1)*95/100], values[len(values)-1])
+	}
 	before := sample()
+	logTimes("foreground apply during churn", applyTimes)
+	logTimes("point reads before prune", measureReads())
 	raiseHistoryFloor(t, m, 2*rounds+1)
 	page, err := m.PlanHistory(t.Context(), nil)
 	requireNoError(t, err)
@@ -146,30 +181,62 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 			break
 		}
 	}
+	versionsPruned := sample()
+	version := slices.Index(RecordFamilies[:], "version")
+	primary := slices.Index(RecordFamilies[:], "primary")
+	if versionsPruned.ReadFloor != 2*rounds+1 || versionsPruned.Mutations != before.Mutations ||
+		before.Families.Usage[version].Records != keys*rounds || versionsPruned.Families.Usage[version].Records != keys ||
+		pruned != before.Families.Usage[version].Bytes-versionsPruned.Families.Usage[version].Bytes || batches < 2 ||
+		before.Families.Usage[primary] != versionsPruned.Families.Usage[primary] {
+		t.Fatalf("version pruning changed live evidence: before=%+v after=%+v reclaimed=%d batches=%d", before, versionsPruned, pruned, batches)
+	}
+	// Drive the state-machine half of retirement after sealing. The native
+	// Store qualification covers Catalog certification before invoking it.
+	const through = 2 * rounds
+	seal, err := PhaseSealCommand(m.Target(), through)
+	requireNoError(t, err)
+	applyHistoryTest(t, m, seal)
+	var terminalBytes uint64
+	cursor = nil
+	for {
+		page, err := m.PlanTerminalHistory(t.Context(), through, cursor)
+		requireNoError(t, err)
+		if len(page.Command) != 0 {
+			deleted, err := PrunedHistoryBytes(applyHistoryTest(t, m, page.Command))
+			requireNoError(t, err)
+			terminalBytes += deleted
+		}
+		cursor = page.Before
+		if cursor == nil {
+			break
+		}
+	}
+	terminalPruned := sample()
+	compactStart := time.Now()
 	_, err = m.CompactKeyOrder(t.Context())
 	requireNoError(t, err)
 	after := sample()
-	version := slices.Index(RecordFamilies[:], "version")
-	primary := slices.Index(RecordFamilies[:], "primary")
-	if after.ReadFloor != 2*rounds+1 || after.Mutations != before.Mutations ||
-		before.Families.Usage[version].Records != keys*rounds || after.Families.Usage[version].Records != keys ||
-		pruned != before.Families.Usage[version].Bytes-after.Families.Usage[version].Bytes || batches < 2 ||
-		before.Families.Usage[primary] != after.Families.Usage[primary] ||
+	if terminalBytes == 0 || after.PhaseFloor != through || after.Families.Usage[primary].Records != rounds ||
+		after.Families.Usage[primary].Bytes >= before.Families.Usage[primary].Bytes ||
+		after.Families.Usage != terminalPruned.Families.Usage ||
 		after.Storage.SelectedDataBytes*2 >= before.Storage.SelectedDataBytes {
-		t.Fatalf("compaction did not remove only obsolete data: before=%+v after=%+v reclaimed=%d batches=%d", before, after, pruned, batches)
+		t.Fatalf("retirement/compaction did not retain compact exact receipts: before=%+v after=%+v terminal_reclaimed=%d", before, after, terminalBytes)
 	}
-	query := getRequest(m, 1, []byte{0})
-	pin, err := m.PinCurrentRead(t.Context(), query)
-	requireNoError(t, err)
-	defer pin.Close()
-	read, err := pin.Get(t.Context(), query)
-	requireNoError(t, err)
-	if record := read.GetResponse().GetRecord(); len(record.GetValue()) != valueBytes || record.Value[0] != rounds-1 ||
-		!bytes.Equal(record.GetRevision(), Revision(m.target.ClusterIncarnation, 2*rounds)) {
-		t.Fatalf("compacted latest value or revision changed: %v", record.GetRevision())
+	t.Logf("fixed_keys=%d rounds=%d value_bytes=%d read_floor=%d sealed_through=%d version_bytes_reclaimed=%d terminal_bytes_reclaimed=%d selected_bytes_before=%d selected_bytes_pruned=%d selected_bytes_compacted=%d compact_elapsed=%s",
+		keys, rounds, valueBytes, after.ReadFloor, after.PhaseFloor, pruned, terminalBytes, before.Storage.SelectedDataBytes,
+		terminalPruned.Storage.SelectedDataBytes, after.Storage.SelectedDataBytes, time.Since(compactStart).Round(time.Millisecond))
+	for i, name := range RecordFamilies {
+		original, kept := before.Families.Usage[i], after.Families.Usage[i]
+		t.Logf("family=%s before_records=%d before_bytes=%d after_records=%d after_bytes=%d",
+			name, original.Records, original.Bytes, kept.Records, kept.Bytes)
 	}
-	t.Logf("fixed_keys=%d obsolete_encoded_bytes=%d selected_bytes_before=%d selected_bytes_after=%d primary_records=%d",
-		keys, pruned, before.Storage.SelectedDataBytes, after.Storage.SelectedDataBytes, after.Families.Usage[primary].Records)
+	logTimes("point reads after compact", measureReads())
+	first.Target = m.Target()
+	firstCommand, err := ApplyCommand(first)
+	requireNoError(t, err)
+	if got := applyHistoryTest(t, m, firstCommand); !bytes.Equal(got, receipt) {
+		t.Fatal("terminal compaction changed the exact oldest acknowledgement")
+	}
 }
 
 func applyHistoryTest(t *testing.T, m *Machine, command []byte) []byte {

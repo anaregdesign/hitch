@@ -128,6 +128,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 		t.Fatal("fixture did not create the redundant rows before retirement")
 	}
 	primaryBytes, secondaryBytes := len(row(primary, primaryKey(txn))), len(row(secondary, decidedKey(txn, s)))
+	rollbackBytes, completedBytes := len(row(secondary, rollbackFence)), len(row(primary, recoveryMarker))
 	for _, m := range []*Machine{primary, secondary} {
 		page, err := m.PlanTerminalHistory(ctx, through, nil)
 		requireNoError(t, err)
@@ -152,6 +153,9 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	if got := len(row(secondary, decidedKey(txn, s))); got == 0 || got >= secondaryBytes {
 		t.Fatalf("per-key commit was not compacted and retained: %d -> %d", secondaryBytes, got)
 	}
+	t.Logf("sealed_through=%d exact_primary_value_bytes=%d->%d exact_committed_fence_value_bytes=%d->%d removed_rollback_fence_value_bytes=%d removed_completed_marker_value_bytes=%d",
+		through, primaryBytes, len(row(primary, primaryKey(txn))), secondaryBytes, len(row(secondary, decidedKey(txn, s))),
+		rollbackBytes, completedBytes)
 
 	for _, replay := range []struct {
 		owner   *Machine
