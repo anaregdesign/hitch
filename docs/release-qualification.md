@@ -205,7 +205,8 @@ Demand windows are injected in the native controller test; they are not a
 workload measurement.
 
 Follow with the [disposable Compose topology and recovery suites](../deploy/compose/README.md)
-and [both-path fault parity](#fault-parity). Use a new fixture for each suite.
+and `deploy/compose/qualify-faults.sh both <new-evidence-dir>`. Use a new
+fixture for each suite.
 For local capacity comparisons, start both paths and each topology-treatment
 arm from matching data and record topology, offered rate, terminal and
 ambiguous outcomes, and receipt readback. A single Docker VM or loopback

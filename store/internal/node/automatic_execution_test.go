@@ -81,6 +81,16 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	if !first.GetHasMore() || len(first.Records) != 1 || !proto.Equal(first.Records[0], records[0]) {
 		t.Fatalf("first page before split: %v", first)
 	}
+	// Lose a Catalog leader without invalidating the serving shard's windows.
+	if serving := f.leader(originalOwner.Target.ShardId); serving == catalogLeader() {
+		next := serving.ID%3 + 1
+		if err := serving.node.localReplica(catalogGroupID).raft.TransferLeader(f.ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		f.wait("independent Catalog leadership", func() bool {
+			return f.stores[next].node.localReplica(catalogGroupID).raft.IsLeader()
+		})
+	}
 	boundary := mvcc.PhysicalPosition(1, keys[1])
 
 	policy := testSplitPolicy()
@@ -208,8 +218,10 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	if err != nil || !slices.Equal(sortedIDs(raft.Progress), voterIDs) || raft.Progress[newVoter].IsLearner {
 		t.Fatalf("Catalog voter set is not the applied Raft configuration: %v, %v", raft, err)
 	}
-	if err := local.raft.TransferLeader(f.ctx, newVoter); err != nil {
-		t.Fatal(err)
+	if childLeader.ID != 4 {
+		if err := local.raft.TransferLeader(f.ctx, newVoter); err != nil {
+			t.Fatal(err)
+		}
 	}
 	f.wait("the new voter serves from its recovered state", func() bool {
 		r := f.stores[4].node.localReplica(finalChild.Target.ShardId)
@@ -480,7 +492,7 @@ func (f *qualificationCluster) apply(group uint64, request *cluster.ApplyRequest
 	if err != nil || result.Msg.GetResponse().GetApplied() == nil {
 		f.t.Fatalf("Store apply: %v, %v", result, err)
 	}
-	return result.Msg.Response.GetApplied().Revision
+	return result.Msg.GetResponse().GetApplied().Revision
 }
 
 func (f *qualificationCluster) scan(request *cluster.ScanRequest) *cluster.ScanResponse {
