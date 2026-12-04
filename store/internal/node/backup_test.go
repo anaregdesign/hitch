@@ -51,6 +51,20 @@ func TestStreamingRestoreResumesBeforeRaft(t *testing.T) {
 	}
 	mustWriteRestoreFile(t, change, original)
 
+	if err := os.Remove(change); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backup.Load(t.Context(), source); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verified cut with a missing shard: %v", err)
+	}
+	for _, invalid := range [][]byte{original[:len(original)-1], append(bytes.Clone(original), 0)} {
+		mustWriteRestoreFile(t, change, invalid)
+		if _, err := backup.Load(t.Context(), source); err == nil || !strings.Contains(err.Error(), "unexpected size") {
+			t.Fatalf("verified cut with a %d-byte size mismatch: %v", len(invalid)-len(original), err)
+		}
+	}
+	mustWriteRestoreFile(t, change, original)
+
 	prepared := cfg
 	if _, err := prepareBootstrap(t.Context(), &prepared); err != nil {
 		t.Fatal(err)

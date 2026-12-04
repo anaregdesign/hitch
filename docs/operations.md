@@ -645,6 +645,16 @@ with those Go settings and `HITCH_TEST_RESTORE_MIB_PER_SHARD` set to `8` or
 `64`. These measurements use synthetic cuts, count logical file bytes rather
 than allocated filesystem blocks and do not establish a production envelope.
 
+For an end-to-end envelope check, `TestFormatOneCaptureQualification` runs
+the capture tool's code against three sealed disposable Stores, loads the
+cut, and restores and verifies all three live ranges. Set
+`HITCH_TEST_CAPTURE_MIB_PER_SHARD` to `8` or `64`, use the same Go memory
+settings, and supply disposable test certificates via `HITCH_NATIVE_PKI_DIR`
+from `deploy/compose/pki.go`. The fixture checks a 96 MiB sampled heap budget
+and at most one staging generation per Store. It logs free space and
+process RSS separately; neither the fixture budgets nor those local
+measurements prescribe production sizing.
+
 A separate isolated Linux/arm64 fixture used the published v0.2.0 Store and
 Gateway to take a 9,301-byte cut. All three live range digests matched (one
 record each). A Direct SDK probe rejected a source revision, then applied a

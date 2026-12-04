@@ -336,6 +336,15 @@ type qualificationStore struct {
 
 func openQualificationCluster(t *testing.T, mode string, reclaim bool, split string) *qualificationCluster {
 	t.Helper()
+	f := newQualificationCluster(t, mode, reclaim, split)
+	for id := uint64(1); id <= 3; id++ {
+		f.start(id)
+	}
+	return f
+}
+
+func newQualificationCluster(t *testing.T, mode string, reclaim bool, split string) *qualificationCluster {
+	t.Helper()
 	dir := os.Getenv("HITCH_NATIVE_PKI_DIR")
 	if dir == "" {
 		t.Skip("set HITCH_NATIVE_PKI_DIR to a disposable deploy/compose/pki.go fixture")
@@ -376,10 +385,14 @@ func openQualificationCluster(t *testing.T, mode string, reclaim bool, split str
 	}
 	seeds := fmt.Sprintf("1=%s,2=%s,3=%s", seed[1], seed[2], seed[3])
 	for _, peer := range f.stores[1:] {
-		peer.cfg = testBootstrapConfig(t, map[string]string{
-			"HITCH_STORE_SEEDS": seeds, "HITCH_STORE_SPLITS": split, "HITCH_STORE_TRAFFIC_SPLIT_MODE": mode,
+		values := map[string]string{
+			"HITCH_STORE_SEEDS": seeds, "HITCH_STORE_TRAFFIC_SPLIT_MODE": mode,
 			"HITCH_STORE_RECLAIM_TRANSACTIONS": fmt.Sprint(reclaim),
-		})
+		}
+		if split != "" {
+			values["HITCH_STORE_SPLITS"] = split
+		}
+		peer.cfg = testBootstrapConfig(t, values)
 		peer.cfg.StoreID, peer.cfg.ListenAddr = peer.ID, peer.listener.Addr().String()
 		if peer.ID == 4 {
 			peer.cfg.Bootstrap, peer.cfg.Incarnation, peer.cfg.InitialSplits = false, nil, nil
@@ -392,9 +405,6 @@ func openQualificationCluster(t *testing.T, mode string, reclaim bool, split str
 				client.CloseIdleConnections()
 			}
 		})
-	}
-	for id := uint64(1); id <= 3; id++ {
-		f.start(id)
 	}
 	return f
 }
