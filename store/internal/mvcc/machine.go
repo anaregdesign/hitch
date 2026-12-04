@@ -24,8 +24,9 @@ var (
 )
 
 const (
-	stateVersion  = 2
-	maxRecordSize = 8 << 20
+	readFloorStateVersion  = 2
+	phaseFloorStateVersion = 3
+	maxRecordSize          = 8 << 20
 )
 
 type state struct {
@@ -40,9 +41,9 @@ type state struct {
 }
 
 func (s state) encode() []byte {
-	version := byte(stateVersion)
+	version := byte(readFloorStateVersion)
 	if s.phaseFloor != 0 {
-		version = 3
+		version = phaseFloorStateVersion
 	}
 	result := binary.BigEndian.AppendUint64([]byte{version}, s.applied)
 	result = binary.BigEndian.AppendUint64(result, s.readFence)
@@ -50,33 +51,33 @@ func (s state) encode() []byte {
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
 	result = binary.BigEndian.AppendUint64(result, s.readFloor)
-	if version == 3 {
+	if version == phaseFloorStateVersion {
 		result = binary.BigEndian.AppendUint64(result, s.phaseFloor)
 	}
 	return append(result, s.lastOutcome...)
 }
 
 func decodeState(raw []byte) (state, error) {
-	if len(raw) < 41 || raw[0] < 1 || raw[0] > 3 {
+	if len(raw) < 41 || raw[0] < 1 || raw[0] > phaseFloorStateVersion {
 		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
 	}
 	var floor, phaseFloor uint64
 	outcome := raw[41:]
-	if raw[0] >= stateVersion {
+	if raw[0] >= readFloorStateVersion {
 		if len(outcome) < 8 {
 			return state{}, errCorrupt
 		}
-		if raw[0] == 3 {
-			if len(outcome) < 8 {
-				return state{}, errCorrupt
-			}
-			phaseFloor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
-			if phaseFloor == 0 {
-				return state{}, errCorrupt
-			}
-		}
 		floor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
 		if floor > binary.BigEndian.Uint64(raw[9:]) {
+			return state{}, errCorrupt
+		}
+	}
+	if raw[0] == phaseFloorStateVersion {
+		if len(outcome) < 8 {
+			return state{}, errCorrupt
+		}
+		phaseFloor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
+		if phaseFloor == 0 {
 			return state{}, errCorrupt
 		}
 	}

@@ -183,7 +183,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	cmd, err = PrewriteCommand(late)
 	requireNoError(t, err)
 	apply(secondary, cmd, ErrTxnConflict)
-	cmd, err = ApplyCommand(singlePut(primary, 1, []byte("unused"), []byte("late"), through, through+1))
+	cmd, err = ApplyCommand(singlePut(primary, 1, []byte("other"), []byte("late"), through, through+1))
 	requireNoError(t, err)
 	apply(primary, cmd, ErrPhaseSealed)
 	if status, err := primary.TerminalPrimary(ctx, primary.Target(), late.Transaction); err != nil || status != nil {
