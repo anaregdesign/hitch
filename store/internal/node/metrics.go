@@ -483,6 +483,7 @@ func (o *Operations) renderMetrics() []byte {
 		fmt.Fprintf(&output, "%s %g\n", name, time.Duration(usage.Utime.Nano()+usage.Stime.Nano()).Seconds())
 	}
 	o.node.raftMetrics.write(&output)
+	o.node.raftReadyPersist.write(&output)
 	o.node.raftCheckpoint.write(&output)
 	o.node.raftTransport.write(&output)
 	writeTarpCommitMetrics(&output, o.node.tarpMetrics.Snapshot())

@@ -879,6 +879,61 @@ func TestUncommittedJournalEntryIsNotAppliedOnRestart(t *testing.T) {
 	}
 }
 
+func TestReadyPersistenceTimingRecordsOneSamplePerJournalAttempt(t *testing.T) {
+	type sample struct {
+		kind ReadyPersistKind
+		ok   bool
+	}
+	var observed []sample
+	j, _, _, err := openJournal(Config{
+		ID: 1, Dir: filepath.Join(t.TempDir(), "raft"), InitialVoters: []uint64{1},
+		ReadyPersistTiming: func(kind ReadyPersistKind, _ time.Duration, ok bool) {
+			observed = append(observed, sample{kind, ok})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.db.Close()
+
+	if err := j.saveReady(raft.Ready{Messages: []*raftpb.Message{{}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.saveReady(raft.Ready{
+		Entries:   []*raftpb.Entry{{Term: new(uint64(1)), Index: new(uint64(1))}},
+		HardState: &raftpb.HardState{Term: new(uint64(1)), Vote: new(uint64(1))},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.saveReady(raft.Ready{HardState: &raftpb.HardState{Term: new(uint64(1)), Commit: new(uint64(1))}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.saveApplied(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.saveReady(raft.Ready{
+		Snapshot: &raftpb.Snapshot{
+			Data: []byte("checkpoint"),
+			Metadata: &raftpb.SnapshotMetadata{
+				Term: new(uint64(1)), Index: new(uint64(2)), ConfState: &raftpb.ConfState{Voters: []uint64{1}},
+			},
+		},
+		Entries: []*raftpb.Entry{{Term: new(uint64(1)), Index: new(uint64(3))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.saveReady(raft.Ready{Entries: []*raftpb.Entry{{Index: new(uint64(5))}}}); err == nil {
+		t.Fatal("journal accepted an entry after a gap")
+	}
+	want := []sample{
+		{ReadyPersistEntries, true}, {ReadyPersistHardState, true},
+		{ReadyPersistSnapshot, true}, {ReadyPersistEntries, false},
+	}
+	if !slices.Equal(observed, want) {
+		t.Fatalf("Ready persistence samples = %+v, want %+v", observed, want)
+	}
+}
+
 func TestRejectUnsupportedJournalBeforeUpdatingRecords(t *testing.T) {
 	cfg := Config{ID: 1, Dir: t.TempDir(), InitialVoters: []uint64{1}}
 	j, _, _, err := openJournal(cfg)

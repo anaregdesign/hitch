@@ -46,8 +46,9 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	group, err := consensus.Open(consensus.Config{
 		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
 		Apply: clock.Apply, RecoverApplied: clock.Applied,
-		ProposalTiming: instance.raftMetrics.observer(raftCatalog),
-		JournalMetrics: instance.tarpMetrics.Database("catalog", "journal"),
+		ProposalTiming:     instance.raftMetrics.observer(raftCatalog),
+		ReadyPersistTiming: instance.raftReadyPersist.observer(raftCatalog),
+		JournalMetrics:     instance.tarpMetrics.Database("catalog", "journal"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,11 +83,12 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
+		`hitch_store_raft_ready_persist_duration_seconds_count{group="catalog",kind="entries",outcome="ok"} `,
 		`hitch_store_tarp_commit_duration_seconds_count{group="catalog",database="journal",phase="current_publication",path="append",outcome="committed"} `,
 		`hitch_store_tarp_commit_duration_seconds_count{group="catalog",database="state",phase="data_sync",path="append",outcome="committed"} `,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("missing real Tarp phase metric %q", want)
+			t.Errorf("missing journal or Tarp metric %q", want)
 		}
 	}
 	t.Run("one-phase pair uses one proposal and requires coordinator admission", func(t *testing.T) {
@@ -118,8 +120,9 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		group, err := consensus.Open(consensus.Config{
 			ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft-data"),
 			Apply: data.Apply, RecoverApplied: func() (uint64, error) { return data.Applied(), nil },
-			ProposalTiming: instance.raftMetrics.observer(raftShard),
-			JournalMetrics: instance.tarpMetrics.Database("data", "journal"),
+			ProposalTiming:     instance.raftMetrics.observer(raftShard),
+			ReadyPersistTiming: instance.raftReadyPersist.observer(raftShard),
+			JournalMetrics:     instance.tarpMetrics.Database("data", "journal"),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -192,6 +195,9 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		}
 		if strings.Contains(body, `hitch_store_read_snapshot_duration_seconds_count{operation="scan",outcome="invalid_argument"}`) {
 			t.Error("failed read fence unexpectedly counted a snapshot read")
+		}
+		if !strings.Contains(body, `hitch_store_raft_ready_persist_duration_seconds_count{group="data",kind="entries",outcome="ok"} `) {
+			t.Error("data-shard journal appends were not observed")
 		}
 		for _, phase := range []string{"fence", "snapshot"} {
 			if strings.Contains(body, `hitch_store_read_`+phase+`_duration_seconds_count{operation="scan",outcome="unavailable"}`) {

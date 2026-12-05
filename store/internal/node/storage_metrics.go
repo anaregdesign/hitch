@@ -24,6 +24,7 @@ const (
 
 var raftGroups = [raftGroupRoles]string{"catalog", "data"}
 var raftProposalPhases = [...]string{"queue", "commit", "apply"}
+var raftStorageOutcomes = [...]string{"ok", "error"}
 
 type raftProposalMetrics struct {
 	mu     sync.Mutex
@@ -57,15 +58,55 @@ func (m *raftProposalMetrics) write(output *bytes.Buffer) {
 	}
 }
 
+var raftReadyPersistKinds = [...]string{
+	consensus.ReadyPersistHardState: "hard_state",
+	consensus.ReadyPersistEntries:   "entries",
+	consensus.ReadyPersistSnapshot:  "snapshot",
+}
+
+type raftReadyPersistMetrics struct {
+	mu    sync.Mutex
+	kinds [raftGroupRoles][len(raftReadyPersistKinds)][len(raftStorageOutcomes)]durationMetric
+}
+
+func (m *raftReadyPersistMetrics) observer(group raftGroupRole) func(consensus.ReadyPersistKind, time.Duration, bool) {
+	return func(kind consensus.ReadyPersistKind, elapsed time.Duration, ok bool) {
+		outcome := 0
+		if !ok {
+			outcome = 1
+		}
+		m.mu.Lock()
+		m.kinds[group][kind][outcome].add(elapsed)
+		m.mu.Unlock()
+	}
+}
+
+func (m *raftReadyPersistMetrics) write(output *bytes.Buffer) {
+	const name = "hitch_store_raft_ready_persist_duration_seconds"
+	m.mu.Lock()
+	kinds := m.kinds
+	m.mu.Unlock()
+	writeType(output, name, "histogram")
+	for group, groupName := range raftGroups {
+		for kind, kindName := range raftReadyPersistKinds {
+			for outcome, outcomeName := range raftStorageOutcomes {
+				if metric := &kinds[group][kind][outcome]; metric.count != 0 {
+					labels := fmt.Sprintf("group=%q,kind=%q,outcome=%q", groupName, kindName, outcomeName)
+					writeHistogram(output, name, labels, metric)
+				}
+			}
+		}
+	}
+}
+
 var raftCheckpointPhases = [...]string{
 	consensus.CheckpointCapture: "capture", consensus.CheckpointPersist: "persist",
 	consensus.CheckpointSend: "send", consensus.CheckpointInstall: "install", consensus.CheckpointSeed: "seed",
 }
-var raftCheckpointOutcomes = [...]string{"ok", "error"}
 
 type raftCheckpointMetrics struct {
 	mu     sync.Mutex
-	phases [raftGroupRoles][len(raftCheckpointPhases)][len(raftCheckpointOutcomes)]durationMetric
+	phases [raftGroupRoles][len(raftCheckpointPhases)][len(raftStorageOutcomes)]durationMetric
 	sizes  [raftGroupRoles][len(raftCheckpointPhases)]uint64
 }
 
@@ -96,7 +137,7 @@ func (m *raftCheckpointMetrics) write(output *bytes.Buffer) {
 	writeType(output, name, "histogram")
 	for group, groupName := range raftGroups {
 		for phase, phaseName := range raftCheckpointPhases {
-			for outcome, outcomeName := range raftCheckpointOutcomes {
+			for outcome, outcomeName := range raftStorageOutcomes {
 				metric := &phases[group][phase][outcome]
 				if metric.count != 0 {
 					labels := fmt.Sprintf("group=%q,phase=%q,outcome=%q", groupName, phaseName, outcomeName)

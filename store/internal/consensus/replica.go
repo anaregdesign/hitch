@@ -56,6 +56,14 @@ const (
 	CheckpointSeed
 )
 
+type ReadyPersistKind uint8
+
+const (
+	ReadyPersistHardState ReadyPersistKind = iota
+	ReadyPersistEntries
+	ReadyPersistSnapshot
+)
+
 // Config binds a Raft replica to its durable application state. Apply receives
 // every committed entry index, including nil commands for no-ops and membership
 // changes. Commands are immutable. Apply must durably commit effects and their
@@ -85,6 +93,9 @@ type Config struct {
 	// ProposalTiming receives queue, durable commit, and application durations
 	// for a successfully applied command submitted by this replica.
 	ProposalTiming func(queue, commit, apply time.Duration)
+	// ReadyPersistTiming observes actual journal work, not read-only or
+	// message-only Ready batches.
+	ReadyPersistTiming func(kind ReadyPersistKind, elapsed time.Duration, ok bool)
 	// CheckpointTiming observes each attempted phase of a local checkpoint.
 	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
 }
