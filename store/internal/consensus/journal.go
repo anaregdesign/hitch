@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
@@ -47,6 +48,7 @@ type journal struct {
 	snapshotDir string
 	state       diskState
 	version     byte
+	timing      func(ReadyPersistKind, time.Duration, bool)
 }
 
 type logStorage struct {
@@ -89,7 +91,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 			err = errors.Join(err, cfg.JournalMetrics.Close(db))
 		}
 	}()
-	j := &journal{db: db, snapshotDir: snapshotDir, version: journalVersion}
+	j := &journal{db: db, snapshotDir: snapshotDir, version: journalVersion, timing: cfg.ReadyPersistTiming}
 	if cfg.PinCheckpoint != nil {
 		j.version = streamedJournalVersion
 	}
@@ -224,13 +226,25 @@ func (j *journal) loadSnapshot() (*raftpb.Snapshot, error) {
 	return &raftpb.Snapshot{Metadata: meta, Data: data}, nil
 }
 
-func (j *journal) saveReady(ready raft.Ready) error {
-	if raft.IsEmptyHardState(ready.HardState) && raft.IsEmptySnap(ready.Snapshot) && len(ready.Entries) == 0 {
+func (j *journal) saveReady(ready raft.Ready) (err error) {
+	snapshot := !raft.IsEmptySnap(ready.Snapshot)
+	if raft.IsEmptyHardState(ready.HardState) && !snapshot && len(ready.Entries) == 0 {
 		return nil
+	}
+	if observe := j.timing; observe != nil {
+		kind := ReadyPersistHardState
+		switch {
+		case snapshot:
+			kind = ReadyPersistSnapshot
+		case len(ready.Entries) != 0:
+			kind = ReadyPersistEntries
+		}
+		start := time.Now()
+		defer func() { observe(kind, time.Since(start), err == nil) }()
 	}
 	next := j.state
 	batch := &tarp.WriteBatch{}
-	if !raft.IsEmptySnap(ready.Snapshot) {
+	if snapshot {
 		if err := j.setSnapshot(&next, ready.Snapshot); err != nil {
 			return err
 		}

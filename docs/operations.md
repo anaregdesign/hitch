@@ -276,6 +276,7 @@ be correlated with a change in its series.
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
 | Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
+| Raft Ready journal persistence on every replica | `hitch_store_raft_ready_persist_duration_seconds` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
@@ -312,11 +313,22 @@ read fence and MVCC read snapshot capture. The snapshot phase includes MVCC proc
 and any primary status lookup needed by a visible intent. Raft proposal phases
 cover queueing until admission, waiting until the committed entry is durably
 recorded, and applying it to the state machine and recording applied progress.
-The histogram records completed local proposals. Compare the commit phase
-with outbound peer queue residence by message, capacity rejections, and
+The histogram records completed local proposals. Raft Ready journal timings
+record one observation per nonempty persistence attempt, on leaders and
+followers, by `group`, `kind`, and `outcome`. A Ready with a snapshot uses
+`kind="snapshot"`; otherwise one with entries uses `kind="entries"` even
+when it also changes hard state. `kind="hard_state"` covers hard-state-only
+writes, including commit-index, term or vote updates. The timer includes
+journal encoding and writes but not separate applied-index writes,
+checkpoint staging outside the journal, peer delivery, or state machine
+application. Message-only and read-only Ready batches do not count.
+Use these counts and durations alongside the proposal commit phase,
+outbound peer queue residence by message, capacity rejections, and
 the elapsed `SendMessages` RPC by batch. The RPC includes peer processing,
 and receiver admission records each contiguous group of messages accepted
-for processing. The attempted-message counter includes successful and failed
+for processing. These samples have different denominators and can overlap;
+do not subtract journal or transport percentiles from proposal percentiles.
+The attempted-message counter includes successful and failed
 batches. The standby counter counts original batches sent through the standby
 dispatcher. Membership retries also contribute to the regular send metrics.
 These peer metrics cover regular Raft messages and exclude snapshot transfer.

@@ -89,6 +89,7 @@ type Node struct {
 	snapshotStaging          string
 	operations               *Operations
 	raftMetrics              raftProposalMetrics
+	raftReadyPersist         raftReadyPersistMetrics
 	raftCheckpoint           raftCheckpointMetrics
 	raftTransport            raftTransportMetrics
 	tarpMetrics              telemetry.Tarp
@@ -353,10 +354,11 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
 		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
 		Apply: n.catalog.Apply, Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
-		SnapshotLimit:    maxCatalogSnapshot,
-		ProposalTiming:   n.raftMetrics.observer(raftCatalog),
-		CheckpointTiming: n.raftCheckpoint.observer(raftCatalog),
-		JournalMetrics:   n.tarpMetrics.Database("catalog", "journal"),
+		SnapshotLimit:      maxCatalogSnapshot,
+		ProposalTiming:     n.raftMetrics.observer(raftCatalog),
+		ReadyPersistTiming: n.raftReadyPersist.observer(raftCatalog),
+		CheckpointTiming:   n.raftCheckpoint.observer(raftCatalog),
+		JournalMetrics:     n.tarpMetrics.Database("catalog", "journal"),
 	})
 	if err != nil {
 		return fmt.Errorf("open catalog Raft replica: %w", err)
@@ -665,11 +667,12 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 			}
 			return staged, nil
 		},
-		RecoverApplied:   func() (uint64, error) { return data.Applied(), nil },
-		ProposalTiming:   n.raftMetrics.observer(raftShard),
-		CheckpointTiming: n.raftCheckpoint.observer(raftShard),
-		CheckpointSize:   func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
-		JournalMetrics:   n.tarpMetrics.Database("data", "journal"),
+		RecoverApplied:     func() (uint64, error) { return data.Applied(), nil },
+		ProposalTiming:     n.raftMetrics.observer(raftShard),
+		ReadyPersistTiming: n.raftReadyPersist.observer(raftShard),
+		CheckpointTiming:   n.raftCheckpoint.observer(raftShard),
+		CheckpointSize:     func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
+		JournalMetrics:     n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open Raft replica for shard %d: %w", id, err)
