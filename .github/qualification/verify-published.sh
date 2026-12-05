@@ -3,26 +3,14 @@ set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# == 2 ]] || fail 'usage: verify-published.sh RELEASE_RECORD NEW_WORK_DIR'
-record=$1
-root=$(cd "$(dirname "$0")/../.." && pwd)
-
-jq -e '
-  def version: test("^v[0-9]+\\.[0-9]+\\.[0-9]+$");
-  def revision: test("^[0-9a-f]{40}$");
-  def digest: test("^sha256:[0-9a-f]{64}$");
-  def checksum: test("^h1:[A-Za-z0-9+/]{43}=$");
-  def module_record: (.version | version) and (.revision | revision)
-    and (.sum | checksum) and (.go_mod_sum | checksum);
-  def image: [.index, .["linux/amd64"], .["linux/arm64"]] | all(digest);
-  (.tag | version) and (.revision | revision) and
-  (.modules.sdk | module_record) and (.modules.pb | module_record) and
-  (.images.store | image) and (.images.gateway | image) and
-  (.migration.tag == "v0.2.0") and (.migration.revision | revision) and
-  (.migration.images.store | image) and (.migration.images.gateway | image)
-' "$record" >/dev/null || fail "Invalid qualification record: $record"
+helpers=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$helpers/../.." && pwd)
+resolved=$(bash "$helpers/resolve-release.sh" "$1") || fail "Invalid qualification record: $1"
 
 mkdir -m 700 -- "$2"
 work=$(cd "$2" && pwd)
+record="$work/requested-release.json"
+printf '%s\n' "$resolved" >"$record"
 
 verify_tag() {
     local ref="refs/tags/$1" expected=$2 refs actual
@@ -133,3 +121,4 @@ GOOS="$(go env GOHOSTOS)" GOARCH="$(go env GOHOSTARCH)" \
     go -C "$work/client" build -trimpath -o "$work/hitch-smoke" smoke.go
 chmod 0755 "$work/hitch-smoke"
 go version -m "$work/hitch-smoke"
+mv "$record" "$work/verified-release.json"

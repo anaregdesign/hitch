@@ -29,7 +29,8 @@ public Go module and build caches, with no source-module replacement.
 
 The isolated Linux `amd64` job exercises Compose writes and restart/readback
 over both ingress paths, the Store-only and two-Gateway Kind profiles, and
-the quiesced, format-1 migration from published service `v0.2.0`. The
+quiesced, format-1 migration from the pinned source release. For the
+historical v0.3.0 gate, that source is v0.2.0. The
 migration uses the old Store backup tool on copies of stopped source volumes
 and checks the original files remain unchanged. The new Store verifier must
 match all live ranges before the guarded write and reopening ingress. The
@@ -39,27 +40,42 @@ without the cut mounted. The runner needs Docker Compose with `!reset` and
 the runner and Docker filesystems. This is a fixture requirement, not a
 production PVC or availability target.
 
-For a future release, add a reviewed record named for its exact published
-service tag. Record both architecture digests and the named supported
-migration source. The current migration harness covers the `v0.2.0` legacy
-Gateway coordinator and format-1 cut; extend it deliberately if the supported
-source or cut format changes. Preserve the [migration compatibility boundary](operations.md#move-from-v020-to-the-direct-sdk-architecture):
-new directories and a new incarnation, no mixed-version rolling upgrade.
-These jobs do not qualify physical-host HA or production capacity.
+Once the next release is published, add a reviewed record named for its exact
+service tag with its tag revision, actual Store/Gateway index and platform
+digests, and actual SDK/PB versions, revisions and checksums. Set
+`"migration": {"tag": "v0.3.0"}`. This selects the existing v0.3.0 record's
+service revision and image pins; inline overrides, other source versions and
+self-migrations are rejected. The workflow verifies both releases' public pins
+and binds the fixture to the same verified record. Do not edit the historical
+v0.2.0 to v0.3.0 record or add a placeholder target record.
+
+Each source uses the Compose layout and PKI generator archived from its exact
+revision. The legacy v0.2.0 Store accepts the Gateway identity for coordinator
+RPCs; v0.3.0 uses the separate coordinator identity. The old Store tool produces
+a format-1 cut in both cases. Restore into new directories with a new
+incarnation; neither volume reuse nor a mixed-version rolling upgrade is
+qualified. A source-built destination can test compatibility but does not pass
+the published gate. These jobs do not qualify physical-host HA or production
+capacity.
 
 To check the registry and Go pins without touching Docker, use installed Go,
 Git, `jq`, `curl` and OpenSSL and provide a new private scratch directory.
 Use a Go toolchain that satisfies the selected SDK's `go.mod`:
 
 ```sh
+bash .github/qualification/test-release-record.sh
 bash .github/qualification/verify-published.sh \
   .github/qualification/releases/v0.3.0.json /path/to/new-private-scratch
 ```
 
-The [historical v0.3.0 acceptance run](https://github.com/anaregdesign/hitch/actions/runs/47066511461)
-passed at [verification-only revision `81cf4d1`](https://github.com/anaregdesign/hitch/tree/81cf4d1ea8143a5d5b2cb99c3cc337981be32b20).
-It is evidence for those immutable release artifacts, not a run of this
-maintained workflow. The published tags and assets are unchanged.
+The [hosted v0.3.0 run](https://github.com/anaregdesign/hitch/actions/runs/47146359920)
+passed the full gate on Linux `amd64` at harness wrapper revision
+`19408f8974038c622130be7184a9f4ca45832793`. See the
+[job log](https://github.com/anaregdesign/hitch/actions/runs/47146359920/job/144395340040)
+for the exact pins and results, including the three live migration digests.
+This is evidence for that revision and release pair, not a rerun of later
+harness changes. The earlier [verification-only run](https://github.com/anaregdesign/hitch/actions/runs/47066511461)
+at `81cf4d1ea8143a5d5b2cb99c3cc337981be32b20` remains separate evidence.
 
 ## Hitch v0.1.0 qualification
 

@@ -22,20 +22,20 @@ func writeMigrationTransaction(t *testing.T, ctx context.Context, f *fixture, pu
 	t.Helper()
 	low, high := []byte{0x49, 'c'}, []byte{0xa5, 'c'}
 	if f.lookup(txnPhysical(low), 0).Target.ShardId == f.lookup(txnPhysical(high), 0).Target.ShardId {
-		t.Fatal("legacy 2PC fixture does not span different shards")
+		t.Fatal("source 2PC fixture does not span different shards")
 	}
 	reply, err := public.Apply(ctx, connect.NewRequest(&kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{
 		{Key: low, Operation: &kv.Mutation_PutValue{PutValue: []byte("legacy 2PC lower")}},
 		{Key: high, Operation: &kv.Mutation_PutValue{PutValue: []byte("legacy 2PC upper")}},
 	}}))
 	if err != nil || len(reply.Msg.GetApplied().GetRevision()) == 0 {
-		t.Fatalf("legacy Gateway cross-shard write: %v, %v", reply, err)
+		t.Fatalf("source Gateway cross-shard write: %v, %v", reply, err)
 	}
 	revision := reply.Msg.GetApplied().GetRevision()
 	lower, upper := transactionGet(t, ctx, public, 1, low), transactionGet(t, ctx, public, 1, high)
 	if !bytes.Equal(lower.GetRevision(), revision) || !bytes.Equal(upper.GetRevision(), revision) ||
 		string(lower.GetValue()) != "legacy 2PC lower" || string(upper.GetValue()) != "legacy 2PC upper" {
-		t.Fatalf("acknowledged legacy 2PC did not settle to both values: %v, %v", lower, upper)
+		t.Fatalf("acknowledged source 2PC did not settle to both values: %v, %v", lower, upper)
 	}
 	t.Log("published Gateway acknowledged 1PC writes and both members of a cross-shard 2PC")
 }
