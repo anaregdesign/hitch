@@ -25,16 +25,6 @@ const (
 	succeeded      = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
 	failed         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
 
-	RejectSplitSeedReport = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED
-
-	// Open-enum values from placement.proto, usable with the published
-	// pb/v0.3.0 bindings until the next PB release.
-	DeferSplitWindowReport     = cluster.TopologyStepKind(8)
-	DeferSplitCapacityReport   = cluster.TopologyStepKind(9)
-	AwaitSplitFenceReport      = cluster.TopologyStepKind(10)
-	DeferSplitBootstrapReport  = cluster.TopologyStepKind(11)
-	ExpireAutomaticSplitReport = cluster.TopologyStepKind(12)
-
 	splitSeedFailure = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
 	splitExpired     = "automatic pre-fence window expired without a durable fence"
 	splitFenced      = "parent fenced; waiting for a serving child quorum"
@@ -380,9 +370,11 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	if IsSplitDeferral(report.Kind) {
 		return t.reportSplitDeferral(key, op, storeID, report.Kind)
 	}
-	if report.Kind == RejectSplitSeedReport || report.Kind == ExpireAutomaticSplitReport {
-		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) ||
-			(report.Kind == ExpireAutomaticSplitReport && op.automatic == nil) {
+	switch report.Kind {
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT:
+		expired := report.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT
+		if op.intent.GetSplitShard() == nil || !op.mayReport(storeID) || (expired && op.automatic == nil) {
 			return ErrUnauthorized
 		}
 		if op.status.State == failed {
@@ -394,7 +386,7 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 		next := *op
 		next.status = proto.CloneOf(op.status)
 		next.status.State, next.status.Detail = failed, splitSeedFailure
-		if report.Kind == ExpireAutomaticSplitReport {
+		if expired {
 			next.status.Detail = splitExpired
 		}
 		t.operations[key] = &next
@@ -434,7 +426,15 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 }
 
 func IsSplitDeferral(kind cluster.TopologyStepKind) bool {
-	return kind >= DeferSplitWindowReport && kind <= DeferSplitBootstrapReport
+	switch kind {
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *topology) reportSplitDeferral(key [16]byte, op *operation, storeID uint64, kind cluster.TopologyStepKind) error {
@@ -442,7 +442,7 @@ func (t *topology) reportSplitDeferral(key [16]byte, op *operation, storeID uint
 		return ErrInvalid
 	}
 	var detail string
-	if kind == DeferSplitBootstrapReport {
+	if kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP {
 		if op.step.Id.Kind != bootstrapChild || !op.outstanding() || !op.awaiting(storeID) {
 			return nil // No longer waiting on this voter.
 		}
@@ -458,11 +458,11 @@ func (t *topology) reportSplitDeferral(key [16]byte, op *operation, storeID uint
 			return ErrUnauthorized
 		}
 		switch kind {
-		case DeferSplitWindowReport:
+		case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW:
 			detail = "pre-fence admission deferred; check parent leadership, apply lag and checkpoint pressure or choose a smaller seed"
-		case DeferSplitCapacityReport:
+		case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY:
 			detail = "pre-fence capacity deferred; check free space, connectivity and apply lag on every assigned voter"
-		case AwaitSplitFenceReport:
+		case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE:
 			detail = "fence outcome pending; reconciling parent Raft under the original operation ID"
 		}
 	}

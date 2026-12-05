@@ -201,7 +201,7 @@ func TestOversizedSplitReportIsTerminalAcrossCatalogSnapshot(t *testing.T) {
 	if err != nil || step == nil {
 		t.Fatalf("split assignment: %v, %v", step, err)
 	}
-	report := &cluster.TopologyStepId{Change: request.Id, Kind: RejectSplitSeedReport}
+	report := &cluster.TopologyStepId{Change: request.Id, Kind: cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED}
 	if next, err := f.report(1, report); err != nil || next != nil {
 		t.Fatalf("failed split still had work: %v, %v", next, err)
 	}
@@ -237,7 +237,7 @@ func TestSplitDeferralsPreserveOwnershipAndSurviveCatalogSnapshot(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	report(f, 1, DeferSplitCapacityReport)
+	report(f, 1, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY)
 	restored := openTestCatalog(t)
 	f.snapshotTo(restored)
 	before, err := restored.submit(request)
@@ -246,8 +246,8 @@ func TestSplitDeferralsPreserveOwnershipAndSurviveCatalogSnapshot(t *testing.T) 
 		t.Fatalf("pre-fence deferral changed route or durable status: %v, %v", before, err)
 	}
 	report(restored, 2, fenceParent)
-	report(restored, 1, DeferSplitCapacityReport) // Late response after a different leader fenced.
-	report(restored, 3, DeferSplitBootstrapReport)
+	report(restored, 1, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY) // Late response after a different leader fenced.
+	report(restored, 3, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP)
 	fenced, err := restored.submit(request)
 	if err != nil || fenced.GetState() != inProgress || !strings.Contains(fenced.GetDetail(), "child bootstrap stalled") ||
 		!proto.Equal(restored.machine.Lookup(boundary), parent) {
@@ -261,7 +261,7 @@ func TestSplitDeferralsPreserveOwnershipAndSurviveCatalogSnapshot(t *testing.T) 
 		t.Fatalf("did not preserve unfinished bootstrap after publication: %v, %v", published, err)
 	}
 	report(restored, 3, bootstrapChild)
-	report(restored, 3, DeferSplitBootstrapReport)
+	report(restored, 3, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP)
 	complete, err := restored.submit(request)
 	if err != nil || complete.GetState() != succeeded || complete.GetDetail() != "" {
 		t.Fatalf("stale storage report undid successful replay: %v, %v", complete, err)

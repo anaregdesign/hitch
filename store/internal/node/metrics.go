@@ -17,7 +17,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/tarp"
 )
@@ -261,17 +260,17 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "transfer_leadership"
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER:
 		label = "remove_voter"
-	case catalog.RejectSplitSeedReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED:
 		label = "reject_split_seed"
-	case catalog.DeferSplitWindowReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW:
 		label = "defer_split_window"
-	case catalog.DeferSplitCapacityReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY:
 		label = "defer_split_capacity"
-	case catalog.AwaitSplitFenceReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE:
 		label = "await_split_fence"
-	case catalog.DeferSplitBootstrapReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP:
 		label = "defer_split_bootstrap"
-	case catalog.ExpireAutomaticSplitReport:
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT:
 		label = "expire_automatic_split"
 	default:
 		return
@@ -292,9 +291,9 @@ func (o *Operations) recordSplitPreflight(kind cluster.TopologyStepKind, err err
 		outcome = "expired"
 	case errors.Is(err, mvcc.ErrStaleTarget):
 		outcome = "stale"
-	case kind == catalog.DeferSplitCapacityReport:
+	case kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY:
 		outcome = "capacity"
-	case kind == catalog.AwaitSplitFenceReport:
+	case kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE:
 		outcome = "fence_unknown"
 	}
 	o.mu.Lock()

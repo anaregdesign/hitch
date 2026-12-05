@@ -15,7 +15,6 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
@@ -129,7 +128,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	}
 	write(1, []byte("before deferral"))
 	started := time.Now()
-	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || err == nil ||
+	if kind, err := n.admitSplit(replica, step, nil); kind != cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY || err == nil ||
 		!proto.Equal(machine.Target(), target) || !proto.Equal(machine.Bounds(), route.Range) {
 		t.Fatalf("a low-disk voter failed to defer without fencing: %v, %v", kind, err)
 	} else {
@@ -147,7 +146,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		wantDiskError = os.ErrNotExist
 	}
 	n.snapshotStaging = tight
-	if kind, err := n.admitSplit(replica, step, nil); kind != catalog.DeferSplitCapacityReport || !errors.Is(err, wantDiskError) {
+	if kind, err := n.admitSplit(replica, step, nil); kind != cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY || !errors.Is(err, wantDiskError) {
 		t.Fatalf("local staging failure was not detected before fencing: %v, %v", kind, err)
 	} else {
 		t.Logf("pre-fence local refusal: %v", err)
@@ -162,7 +161,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	n.ctx = fenceCtx
 	func() {
 		defer close(workerReturned)
-		if kind, err := n.admitSplit(replica, step, nil); kind != catalog.AwaitSplitFenceReport || !errors.Is(err, context.Canceled) {
+		if kind, err := n.admitSplit(replica, step, nil); kind != cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE || !errors.Is(err, context.Canceled) {
 			t.Fatalf("a lost reply was not reconciled as an unknown fence outcome: %v, %v", kind, err)
 		}
 	}()

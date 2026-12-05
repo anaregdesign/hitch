@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -402,6 +403,67 @@ func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
 		}
 	}
 	t.Logf("split=%x succeeded with exactly the inherited voters on both ranges and no move", id)
+}
+
+func TestAutomaticSplitExpiresWithoutFencing(t *testing.T) {
+	f := openQualificationCluster(t, "execute", false, "00000002")
+	leader := f.leader(catalogGroupID)
+	parent := leader.node.catalog.Route(2)
+	boundary := mvcc.PhysicalPosition(1, []byte("m"))
+	policy, enabled := testSplitPolicy(), true
+	var configured catalog.AutomaticCommandResult
+	f.call(leader, f.operator, http.MethodPost, automaticPolicyPath, automaticPolicyUpdate{
+		Enabled: &enabled, Policy: &policy,
+		Limits: &catalog.AutomaticLimits{
+			Operations: 8, OperationBytes: 2 << 20, Shards: 8, Active: 1, PerStore: 1, CooldownSecs: 60, FenceSecs: 1,
+		},
+		Evidence: []automaticEvidence{{Target: parent.Target, Evidence: testSplitEvidence(time.Now(), parent)}},
+	}, &configured, http.StatusOK)
+	id := catalog.AutomaticSplitID(parent.Target, configured.Revision)
+	change := &cluster.TopologyChangeId{ClusterIncarnation: parent.Target.ClusterIncarnation, RequestId: id[:]}
+	// Start with an expired assignment without racing a live fence deadline.
+	command, err := catalog.AutomaticCommand(catalog.AutomaticCommandInput{
+		Action: catalog.AdmitAutomaticSplit, Now: time.Now().Unix() - 2,
+		Revision: configured.Revision, ID: id, Target: parent.Target, Boundary: boundary,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, err := leader.node.localReplica(catalogGroupID).raft.Propose(f.ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.DecodeAutomatic(applied); err != nil {
+		t.Fatal(err)
+	}
+	f.wait("terminal automatic split expiry", func() bool {
+		current := f.leader(catalogGroupID).node.catalog
+		status, err := current.AutomaticStatus(change)
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch status.Decision.GetState() {
+		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS:
+			return false
+		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED:
+			if strings.Contains(status.Decision.GetDetail(), "expired without a durable fence") &&
+				proto.Equal(current.Lookup(boundary), parent) {
+				return true
+			}
+		}
+		t.Fatalf("unexpected split result or ownership after expiry: %+v", status)
+		return false
+	})
+	key, value := []byte("zulu"), []byte("still owned by parent")
+	revision := f.apply(parent.Target.ShardId, f.onePhase(parent.Target, key, value))
+	page := f.scan(&cluster.ScanRequest{
+		Target: parent.Target, KeyspaceId: 1, Limit: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: boundary, End: mvcc.PhysicalPosition(2, nil)},
+	})
+	want := &kv.Record{Key: key, Value: value, Revision: revision}
+	if page.HasMore || len(page.Records) != 1 || !proto.Equal(page.Records[0], want) {
+		t.Fatalf("parent did not serve the exact acknowledged write after expiry: %v", page)
+	}
 }
 
 type qualificationCluster struct {

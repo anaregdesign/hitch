@@ -382,6 +382,53 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 	}
 }
 
+func TestSplitExpiryAndFenceRetainFirstDurableOutcome(t *testing.T) {
+	for _, expiryFirst := range []bool{true, false} {
+		name := "fence first"
+		if expiryFirst {
+			name = "expiry first"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			parent := openTestMachine(t, dir)
+			key := []byte("m")
+			applyTestPut(t, parent, 1, 1, key, []byte("upper"), 1)
+			step := testSplitStep(parent, key)
+			fence, err := parent.ProveSplit(t.Context(), step)
+			requireNoError(t, err)
+			expiry, err := parent.ExpireSplit(step)
+			requireNoError(t, err)
+			first, late := fence.Command, expiry
+			var want error
+			if expiryFirst {
+				first, late, want = expiry, fence.Command, ErrSplitExpired
+			}
+			result, err := parent.Apply(2, first)
+			requireNoError(t, err)
+			if err := CheckOutcome(result); !errors.Is(err, want) {
+				t.Fatalf("first proposal returned %v, want %v", err, want)
+			}
+			requireNoError(t, parent.Close())
+			parent = openTestMachine(t, dir)
+			image, err := parent.Snapshot(2)
+			requireNoError(t, err)
+			follower := openTestMachine(t, t.TempDir())
+			requireNoError(t, follower.Restore(2, image))
+			if found, err := follower.SplitOutcome(step); !found || !errors.Is(err, want) {
+				t.Fatalf("durable outcome after reopen and snapshot: found=%t, outcome=%v, want=%v", found, err, want)
+			}
+			result, err = follower.Apply(3, late)
+			requireNoError(t, err)
+			if err := CheckOutcome(result); !errors.Is(err, want) {
+				t.Fatalf("late proposal returned %v, want the first outcome %v", err, want)
+			}
+			if route := follower.Route(); proto.Equal(route, step.Source) != expiryFirst {
+				t.Fatalf("late proposal changed the winning ownership: %v", route)
+			}
+		})
+	}
+}
+
 func TestSplitProofInvalidatedByIntentWithoutVisibleMutation(t *testing.T) {
 	parent := openTestMachine(t, t.TempDir())
 	step := testSplitStep(parent, []byte("m"))
