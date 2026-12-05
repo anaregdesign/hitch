@@ -1,0 +1,8 @@
+--- a/store/internal/node/automatic_execution_test.go
++++ b/store/internal/node/automatic_execution_test.go
+@@ -476,0 +477 @@
++	observeRequest   func(*http.Request)
+@@ -586,0 +588,3 @@
++			if f.observeRequest != nil {
++				f.observeRequest(r)
++			}

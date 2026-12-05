@@ -1,0 +1,140 @@
+--- a/store/internal/consensus/replica.go
++++ b/store/internal/consensus/replica.go
+@@ -89,0 +90,2 @@
++
++	CatalogDiagnostic func(CatalogDiagnosticEvent)
+@@ -401,0 +404,6 @@
++		if g.cfg.CatalogDiagnostic != nil && !pending.accepted.IsZero() {
++			label, _ := ctx.Value(CatalogDiagnosticRequestKey{}).(string)
++			g.recordCatalogDiagnostic(CatalogDiagnosticEvent{
++				Phase: "accepted", Term: status.GetTerm(), Proposal: id, Label: label,
++			}, pending.accepted, pending.accepted)
++		}
+@@ -518,0 +527,6 @@
++	}
++	if g.cfg.CatalogDiagnostic != nil && message.GetType() == raftpb.MsgAppResp && !message.GetReject() {
++		now := time.Now()
++		g.recordCatalogDiagnostic(CatalogDiagnosticEvent{
++			Phase: "app_response_received", Term: message.GetTerm(), Last: message.GetIndex(), Other: message.GetFrom(),
++		}, now, now)
+@@ -830,0 +845,4 @@
++		var readyStarted time.Time
++		if g.cfg.CatalogDiagnostic != nil && (len(ready.Entries) > 0 || !raft.IsEmptyHardState(ready.HardState)) {
++			readyStarted = time.Now()
++		}
+@@ -833,0 +852,16 @@
++		if !readyStarted.IsZero() {
++			ended := time.Now()
++			event := CatalogDiagnosticEvent{Phase: "save_ready", Commit: ready.HardState.GetCommit(), PreviousCommit: g.committed.Load()}
++			if len(ready.Entries) != 0 {
++				event.First = ready.Entries[0].GetIndex()
++				event.Last = ready.Entries[len(ready.Entries)-1].GetIndex()
++				for _, entry := range ready.Entries {
++					if id, _, err := decodeProposal(entry.GetData()); err == nil && id != (proposalID{}) {
++						g.recordCatalogDiagnostic(CatalogDiagnosticEvent{
++							Phase: "append_durable", Proposal: id, Term: entry.GetTerm(), First: entry.GetIndex(), Last: entry.GetIndex(),
++						}, readyStarted, ended)
++					}
++				}
++			}
++			g.recordCatalogDiagnostic(event, readyStarted, ended)
++		}
+@@ -878,0 +913,14 @@
++				if g.cfg.CatalogDiagnostic != nil {
++					event := CatalogDiagnosticEvent{Term: message.GetTerm(), Other: message.GetTo()}
++					switch {
++					case message.GetType() == raftpb.MsgApp && len(message.GetEntries()) != 0:
++						entries := message.GetEntries()
++						event.Phase, event.First, event.Last = "app_dispatched", entries[0].GetIndex(), entries[len(entries)-1].GetIndex()
++					case message.GetType() == raftpb.MsgAppResp && !message.GetReject():
++						event.Phase, event.Last = "app_response_dispatched", message.GetIndex()
++					}
++					if event.Phase != "" {
++						now := time.Now()
++						g.recordCatalogDiagnostic(event, now, now)
++					}
++				}
+@@ -982,0 +1031,4 @@
++		var started time.Time
++		if g.cfg.CatalogDiagnostic != nil {
++			started = time.Now()
++		}
+@@ -986,0 +1039,9 @@
++		if !started.IsZero() {
++			event := CatalogDiagnosticEvent{
++				Phase: "catalog_apply", First: index, Last: index, Term: entry.GetTerm(), Proposal: id,
++			}
++			if len(command) == 1 && len(value) == 8 {
++				event.Receipt = value
++			}
++			g.recordCatalogDiagnostic(event, started, time.Now())
++		}
+@@ -987,0 +1049,4 @@
++	var saveAppliedStarted time.Time
++	if g.cfg.CatalogDiagnostic != nil {
++		saveAppliedStarted = time.Now()
++	}
+@@ -990,0 +1056,5 @@
++	if !saveAppliedStarted.IsZero() {
++		g.recordCatalogDiagnostic(CatalogDiagnosticEvent{
++			Phase: "save_applied", First: index, Last: index, Term: entry.GetTerm(), Proposal: id,
++		}, saveAppliedStarted, time.Now())
++	}
+--- a/store/internal/node/node.go
++++ b/store/internal/node/node.go
+@@ -353 +353,2 @@
+-		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
++		CatalogDiagnostic: catalogDiagnostic,
++		ID:                n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
+@@ -1027 +1028,3 @@
+-func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
++var catalogDiagnostic func(consensus.CatalogDiagnosticEvent)
++
++func (n *Node) AllocateTimestamp(ctx context.Context, request *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+@@ -1030,0 +1034,5 @@
++	if catalogDiagnostic != nil {
++		if label := request.Header().Get("X-Hitch-Diagnostic-Probe"); label != "" {
++			ctx = context.WithValue(ctx, consensus.CatalogDiagnosticRequestKey{}, label)
++		}
++	}
+--- a/store/internal/node/catalog_timestamp_diagnosis_test.go
++++ b/store/internal/node/catalog_timestamp_diagnosis_test.go
+@@ -24,0 +25 @@
++	"github.com/anaregdesign/hitch/store/internal/consensus"
+@@ -32,0 +34,14 @@
++	var traceMu sync.Mutex
++	var trace []consensus.CatalogDiagnosticEvent
++	catalogDiagnostic = func(event consensus.CatalogDiagnosticEvent) {
++		event.Receipt = bytes.Clone(event.Receipt)
++		traceMu.Lock()
++		trace = append(trace, event)
++		traceMu.Unlock()
++	}
++	t.Cleanup(func() {
++		catalogDiagnostic = nil
++		for _, e := range trace {
++			diagLog(t, "trace", e)
++		}
++	})
+--- /dev/null
++++ b/store/internal/consensus/catalog_diagnostic.go
+@@ -0,0 +1,19 @@
++package consensus
++
++import "time"
++
++type CatalogDiagnosticRequestKey struct{}
++
++type CatalogDiagnosticEvent struct {
++	Phase, Label                    string
++	Store, Term, First, Last, Other uint64
++	Commit, PreviousCommit          uint64
++	Proposal                        [16]byte
++	Receipt                         []byte
++	BeginNS, EndNS                  int64
++}
++
++func (g *Replica) recordCatalogDiagnostic(event CatalogDiagnosticEvent, start, end time.Time) {
++	event.Store, event.BeginNS, event.EndNS = g.cfg.ID, start.UnixNano(), end.UnixNano()
++	g.cfg.CatalogDiagnostic(event)
++}
