@@ -247,6 +247,67 @@ func TestTermFencedProposalCannotApplyInLaterLeadership(t *testing.T) {
 	}
 }
 
+func TestProposalWindowDoesNotBlockRaftAndExpires(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var applied atomic.Uint64
+	group, err := Open(Config{
+		ID: 1, InitialVoters: []uint64{1}, Dir: t.TempDir(), Tick: 10 * time.Millisecond,
+		Apply: func(index uint64, command []byte) ([]byte, error) {
+			applied.Store(index)
+			return command, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "single voter leadership", group.IsLeader)
+
+	windowCtx, end := context.WithCancel(ctx)
+	defer end()
+	entered := make(chan *ProposalWindow, 1)
+	release := make(chan struct{})
+	defer close(release)
+	finished := make(chan error, 1)
+	go func() {
+		finished <- group.WithProposalWindow(windowCtx, func(w *ProposalWindow) error {
+			entered <- w
+			<-release
+			_, err := w.Propose([]byte("late fence"))
+			return err
+		})
+	}()
+	var window *ProposalWindow
+	select {
+	case window = <-entered:
+	case err := <-finished:
+		t.Fatalf("admission window failed to open: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	index := applied.Load()
+	if _, err := group.Propose(ctx, []byte("foreground")); !errors.Is(err, ErrProposalWindow) {
+		t.Fatalf("foreground proposal was not deferred: %v", err)
+	}
+	if err := group.QuorumReadBarrier(ctx); err != nil || applied.Load() != index {
+		t.Fatalf("window blocked a quorum read or allowed unrelated apply: %v", err)
+	}
+	if got, err := window.Propose([]byte("fence")); err != nil || string(got) != "fence" {
+		t.Fatalf("window did not allow its own proposal: %q, %v", got, err)
+	}
+	end()
+	if got, err := group.Propose(ctx, []byte("foreground resumed")); err != nil || string(got) != "foreground resumed" {
+		t.Fatalf("context expiry did not release foreground writes: %q, %v", got, err)
+	}
+	if _, err := window.Propose([]byte("late fence")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled window admitted a fence: %v", err)
+	}
+}
+
 func TestAuthenticatedPeerCannotStepAfterRemoval(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

@@ -46,7 +46,7 @@ type Replica interface {
 }
 
 // twoPhaseApply coordinates two-phase commit for a public Apply request.
-type twoPhaseApply func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
+type twoPhaseApply func(context.Context, *pb.ApplyRequest, bool) (*pb.ApplyResponse, error)
 
 type Coordinator struct {
 	routes        routes

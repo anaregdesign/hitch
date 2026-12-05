@@ -48,6 +48,8 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 		{name: "noncanonical ID", env: map[string]string{"HITCH_STORE_ID": "01"}, match: "HITCH_STORE_ID"},
 		{name: "not an origin", env: map[string]string{"HITCH_STORE_SEEDS": "1=https://a/admin,2=https://b,3=https://c"}, match: "HTTPS origin"},
 		{name: "duplicate origin", env: map[string]string{"HITCH_STORE_SEEDS": "1=https://A:443/,2=https://a,3=https://c"}, match: "duplicate seed origin"},
+		{name: "unknown split mode", env: map[string]string{"HITCH_STORE_TRAFFIC_SPLIT_MODE": "automatic"}, match: "must be off, recommend, or execute"},
+		{name: "controller without execute", env: map[string]string{"HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE": "/test/controller.pem", "HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE": "/test/controller-key.pem"}, match: "in execute mode"},
 		{name: "bootstrap without local seed", env: map[string]string{"HITCH_STORE_BOOTSTRAP": "true"}, match: "include the local Store"},
 		{name: "bootstrap without incarnation", env: map[string]string{"HITCH_STORE_ID": "1", "HITCH_STORE_BOOTSTRAP": "true"}, match: "HITCH_CLUSTER_INCARNATION"},
 		{
@@ -70,6 +72,21 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 				t.Fatalf("got error %v, want %q", err, tc.match)
 			}
 		})
+	}
+}
+
+func TestTrafficSplitRecommendationRequiresOptIn(t *testing.T) {
+	env := commonEnv()
+	if cfg, err := Parse(nil, lookup(env)); err != nil || cfg.RecommendSplits {
+		t.Fatalf("default collector was not off: %+v, %v", cfg, err)
+	}
+	env["HITCH_STORE_TRAFFIC_SPLIT_MODE"] = "recommend"
+	if cfg, err := Parse(nil, lookup(env)); err != nil || !cfg.RecommendSplits {
+		t.Fatalf("expected read-only recommendation mode: %+v, %v", cfg, err)
+	}
+	env["HITCH_STORE_TRAFFIC_SPLIT_MODE"] = "execute"
+	if cfg, err := Parse(nil, lookup(env)); err != nil || !cfg.RecommendSplits || !cfg.ExecuteSplits {
+		t.Fatalf("expected explicit execute capability without controller credentials: %+v, %v", cfg, err)
 	}
 }
 

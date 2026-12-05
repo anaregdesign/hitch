@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,16 +110,21 @@ func (o *Operations) startRequest(operation string) (time.Time, func()) {
 	}
 }
 
-func (o *Operations) startTimestampRequest(path string) func(error) {
+func (o *Operations) startTimestampRequest(ctx context.Context, path string) func(error) {
 	if o == nil {
 		return func(error) {}
 	}
 	start := time.Now()
 	o.timestampInflight.Add(1)
-	finish := o.beginForeground()
+	var finish func()
+	if ctx.Value(maintenanceTimestamp{}) == nil {
+		finish = o.beginForeground()
+	}
 	return func(err error) {
 		o.recordDuration(o.timestamp, path, rpcOutcome(nil, err), time.Since(start))
-		finish()
+		if finish != nil {
+			finish()
+		}
 		o.timestampInflight.Add(-1)
 	}
 }
@@ -257,6 +263,16 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "remove_voter"
 	case catalog.RejectSplitSeedReport:
 		label = "reject_split_seed"
+	case catalog.DeferSplitWindowReport:
+		label = "defer_split_window"
+	case catalog.DeferSplitCapacityReport:
+		label = "defer_split_capacity"
+	case catalog.AwaitSplitFenceReport:
+		label = "await_split_fence"
+	case catalog.DeferSplitBootstrapReport:
+		label = "defer_split_bootstrap"
+	case catalog.ExpireAutomaticSplitReport:
+		label = "expire_automatic_split"
 	default:
 		return
 	}
@@ -265,18 +281,30 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 	o.mu.Unlock()
 }
 
-func (o *Operations) recordSplitPreflight(err error) {
+func (o *Operations) recordSplitPreflight(kind cluster.TopologyStepKind, err error) {
 	outcome := "retry"
 	switch {
 	case err == nil:
 		outcome = "admitted"
 	case errors.Is(err, mvcc.ErrSplitSeedTooLarge):
 		outcome = "oversized"
+	case errors.Is(err, mvcc.ErrSplitExpired):
+		outcome = "expired"
 	case errors.Is(err, mvcc.ErrStaleTarget):
 		outcome = "stale"
+	case kind == catalog.DeferSplitCapacityReport:
+		outcome = "capacity"
+	case kind == catalog.AwaitSplitFenceReport:
+		outcome = "fence_unknown"
 	}
 	o.mu.Lock()
 	o.splitPreflight[outcome]++
+	o.mu.Unlock()
+}
+
+func (o *Operations) recordAutomatic(reason string) {
+	o.mu.Lock()
+	o.automatic[reason]++
 	o.mu.Unlock()
 }
 
@@ -322,6 +350,10 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
+	var indexKeys, cacheBytes uint64
+	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
+	var minPhase, maxPhase uint64
+	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
 	for _, replica := range o.node.localReplicas() {
 		if replica.raft == nil {
 			continue
@@ -346,6 +378,27 @@ func (o *Operations) renderMetrics() []byte {
 			selected += disk.Storage.SelectedDataBytes
 			obsolete += disk.Storage.ObsoletePutBytes
 			segments += disk.Storage.SelectedSegments
+			indexKeys += disk.Storage.LiveKeys
+			cacheBytes += disk.Storage.ValueCache.UsedBytes
+			if floorSamples == 0 || disk.ReadFloor < minFloor {
+				minFloor = disk.ReadFloor
+			}
+			maxFloor = max(maxFloor, disk.ReadFloor)
+			if floorSamples == 0 || disk.PhaseFloor < minPhase {
+				minPhase = disk.PhaseFloor
+			}
+			maxPhase = max(maxPhase, disk.PhaseFloor)
+			floorSamples++
+			if disk.Families.Applied != 0 {
+				familySamples++
+				if stats.Applied > disk.Families.Applied {
+					maxFamilyLag = max(maxFamilyLag, stats.Applied-disk.Families.Applied)
+				}
+				for i, usage := range disk.Families.Usage {
+					families[i].Records += usage.Records
+					families[i].Bytes += usage.Bytes
+				}
+			}
 		}
 	}
 	o.mu.Lock()
@@ -370,6 +423,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_split_preflight_total", "outcome", o.splitPreflight)
+	writeSortedCounters(&output, "hitch_store_automatic_topology_total", "reason", o.automatic)
 	writeSortedCounters(&output, "hitch_store_maintenance_deferred_total", "reason", o.deferrals)
 	writeType(&output, "hitch_store_maintenance_duration_seconds", "histogram")
 	for _, outcome := range slices.Sorted(maps.Keys(o.sort)) {
@@ -377,6 +431,8 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	writeScalar(&output, "hitch_store_maintenance_unlinked_bytes_total", "counter", o.unlinked)
 	writeScalar(&output, "hitch_store_maintenance_pinned_retired_bytes", "gauge", o.retained)
+	writeScalar(&output, "hitch_store_mvcc_history_pruned_bytes_total", "counter", o.historyReclaimed)
+	writeScalar(&output, "hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total", "counter", o.terminalReclaimed)
 	writeScalar(&output, "hitch_store_raft_elections_observed_total", "counter", o.raftElections)
 	writeScalar(&output, "hitch_store_raft_leader_losses_total", "counter", o.raftLosses)
 	o.mu.Unlock()
@@ -390,6 +446,30 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_tarp_selected_bytes", "gauge", selected)
 	writeScalar(&output, "hitch_store_tarp_obsolete_bytes", "gauge", obsolete)
 	writeScalar(&output, "hitch_store_tarp_selected_segments", "gauge", segments)
+	writeScalar(&output, "hitch_store_tarp_index_keys", "gauge", indexKeys)
+	writeScalar(&output, "hitch_store_tarp_value_cache_bytes", "gauge", cacheBytes)
+	writeType(&output, "hitch_store_mvcc_read_floor", "gauge")
+	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "min", minFloor)
+	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "max", maxFloor)
+	writeType(&output, "hitch_store_mvcc_phase_floor", "gauge")
+	fmt.Fprintf(&output, "hitch_store_mvcc_phase_floor{aggregate=%q} %d\n", "min", minPhase)
+	fmt.Fprintf(&output, "hitch_store_mvcc_phase_floor{aggregate=%q} %d\n", "max", maxPhase)
+	if o.node.catalog != nil {
+		floor := o.node.catalog.PhaseFloor()
+		writeScalar(&output, "hitch_store_catalog_phase_floor_proposed", "gauge", floor.Through)
+		writeScalar(&output, "hitch_store_catalog_phase_floor_certified", "gauge", floor.Certified)
+	}
+	writeScalar(&output, "hitch_store_mvcc_checkpoint_sampled_replicas", "gauge", familySamples)
+	writeScalar(&output, "hitch_store_mvcc_checkpoint_sample_max_lag_entries", "gauge", maxFamilyLag)
+	writeType(&output, "hitch_store_mvcc_checkpoint_records", "gauge")
+	writeType(&output, "hitch_store_mvcc_checkpoint_bytes", "gauge")
+	for i, family := range mvcc.RecordFamilies {
+		fmt.Fprintf(&output, "hitch_store_mvcc_checkpoint_records{family=%q} %d\n", family, families[i].Records)
+		fmt.Fprintf(&output, "hitch_store_mvcc_checkpoint_bytes{family=%q} %d\n", family, families[i].Bytes)
+	}
+	heap := [...]metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(heap[:])
+	writeScalar(&output, "hitch_store_go_heap_objects_bytes", "gauge", heap[0].Value.Uint64())
 	if free, err := filesystemFree(o.node.cfg.DataDir); err == nil {
 		writeScalar(&output, "hitch_store_disk_available_bytes", "gauge", free)
 	}
@@ -419,6 +499,9 @@ func (o *Operations) renderMetrics() []byte {
 		activeSort = 1
 	}
 	writeScalar(&output, "hitch_store_maintenance_active", "gauge", activeSort)
+	if sampler := o.node.splitSampler; sampler != nil {
+		sampler.writeMetrics(&output)
+	}
 	return output.Bytes()
 }
 

@@ -30,8 +30,15 @@ Set `HITCH_CLUSTER_INCARNATION` to the 32 hexadecimal digits of a new
 cluster incarnation. Preserve it for the lifetime of the cluster. Set
 `HITCH_KUBE_NAMESPACE` to an existing namespace, or use the default `hitch`.
 The Stores' PVCs use the cluster's default StorageClass. Set
-`HITCH_KUBE_STORE_SIZE` to change the default 1 GiB request and
+`HITCH_KUBE_STORE_SIZE` to replace the default `1Gi` fixture request and
 `HITCH_KUBE_CLUSTER_DOMAIN` if DNS uses a suffix other than `cluster.local`.
+
+The PVC request is not a storage budget. The v0.3.0 Store's 1 GiB encoded
+snapshot/seed limit is separate. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
+to size each claim for live and retained records, journal/checkpoint files,
+staging and overlapping Tarp generations. Check actual usable space on each
+mounted filesystem and its backing storage before topology or recovery work;
+changing a render input does not expand an already bound claim.
 
 Prepare the TLS Secrets below. Each Store Secret contains `cert.pem`, `key.pem`
 and `ca.pem` and its certificate supports client and server authentication.
@@ -55,6 +62,13 @@ must reach and authenticate all Catalog-advertised Store origins. The Gateway
 Service is an in-cluster origin for public `hitch://client/<id>` certificates.
 For external Gateway access, use a TCP endpoint that passes client TLS through
 and include its DNS name in both Gateway certificates.
+
+For a restore, keep the headless peer Service reachable by the Stores but
+isolate every advertised Store origin from ordinary SDK and Gateway
+coordinators. Do not rely on Gateway readiness, DNS changes, or Service
+removal to close established connections. Follow the
+[isolated restore gate](../../docs/operations.md#quiesced-backup-and-restore)
+before exposing either ingress path.
 
 ```sh
 export HITCH_CLUSTER_INCARNATION="$(openssl rand -hex 16)"

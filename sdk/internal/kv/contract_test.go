@@ -129,7 +129,7 @@ func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
 		},
 		Mutations: []*pb.Mutation{{Key: []byte("b"), Operation: &pb.Mutation_PutValue{}}},
 	}
-	h := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}}, applyTwoPhase: func(_ context.Context, received *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+	h := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}}, applyTwoPhase: func(_ context.Context, received *pb.ApplyRequest, _ bool) (*pb.ApplyResponse, error) {
 		if !proto.Equal(received, input) {
 			t.Fatalf("request changed during routing: %v", received)
 		}

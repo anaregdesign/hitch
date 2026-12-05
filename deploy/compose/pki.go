@@ -62,6 +62,10 @@ func generate() error {
 	if err != nil {
 		return err
 	}
+	issuer, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return err
+	}
 	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
 	if err := os.WriteFile(filepath.Join(pkiDir, "ca.pem"), caPEM, 0o644); err != nil {
 		return err
@@ -99,6 +103,7 @@ func generate() error {
 		{dir: "coordinator-2", role: "coordinator", id: "gateway-2"},
 		{dir: "client", role: "client", id: "test-client"},
 		{dir: "operator", role: "operator", id: "test-operator"},
+		{dir: "split-controller-1", role: "split-controller", id: "1"},
 	} {
 		dest := filepath.Join(pkiDir, instance.dir)
 		leaf := &x509.Certificate{
@@ -115,13 +120,13 @@ func generate() error {
 			leaf.DNSNames = []string{instance.dir, "localhost"}
 			leaf.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
 		}
-		if err := writeCredentials(dest, ca, caKey, caPEM, leaf); err != nil {
+		if err := writeCredentials(dest, issuer, caKey, caPEM, leaf); err != nil {
 			return err
 		}
 		if instance.dir == "gateway-1" || instance.dir == "coordinator-1" || instance.dir == "store-1" {
 			next := *leaf
 			next.SerialNumber = big.NewInt(int64(index + 201))
-			if err := writeCredentials(dest+"-next", ca, caKey, caPEM, &next); err != nil {
+			if err := writeCredentials(dest+"-next", issuer, caKey, caPEM, &next); err != nil {
 				return err
 			}
 		}

@@ -186,7 +186,9 @@ func (q *parityFixture) topology(t *testing.T, ctx context.Context) {
 	f.change(ctx, child, &cluster.SubmitTopologyChangeRequest{Change: &cluster.SubmitTopologyChangeRequest_MoveReplica{
 		MoveReplica: &cluster.MoveReplica{Target: child.Target, SourceReplicaId: child.LeaderReplicaId, DestinationStoreId: 4},
 	}})
-	moved := f.shardRoute(ctx, boundary)
+	// If the move removed the Catalog leader's local replica, its route has
+	// no leader hint. The scan and point read below still require it to serve.
+	_, moved := f.lookupPlacement(ctx, boundary, false)
 	var replacement bool
 	for _, replica := range moved.Replicas {
 		if replica.ReplicaId == child.LeaderReplicaId || replica.Learner {

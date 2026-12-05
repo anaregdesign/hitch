@@ -2,13 +2,18 @@ package mvcc
 
 import (
 	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"math"
+	"os"
 	"path/filepath"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
@@ -147,8 +152,30 @@ func TestConsensusNoOpAdvancesIndexWithoutChangingReadView(t *testing.T) {
 }
 
 func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
+	testPrimaryAndIntentRestoreBeforeResolution(t, 0)
+}
+
+func TestLargePrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
+	if os.Getenv("HITCH_MVCC_LARGE_CHECKPOINT") != "1" {
+		t.Skip("set HITCH_MVCC_LARGE_CHECKPOINT=1 with room for three copies of the large shard")
+	}
+	testPrimaryAndIntentRestoreBeforeResolution(t, 5*(1<<28))
+}
+
+func testPrimaryAndIntentRestoreBeforeResolution(t *testing.T, minimum uint64) {
+	t.Helper()
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "source"))
-	txn := transaction(machine, 1, []byte("p"), 1)
+	var base uint64
+	if minimum != 0 {
+		value := bytes.Repeat([]byte{0xa7}, MaxValueBytes)
+		for i := uint64(0); i <= minimum/uint64(len(value)); i++ {
+			applyTestPut(t, machine, i+1, 2, binary.BigEndian.AppendUint64(nil, i), value, 2*i+1)
+		}
+		base = machine.Applied()
+	}
+	txn := transaction(machine, 1, []byte("p"), 2*base+1)
+	commitTS := txn.StartTs + 2
+	floor := commitTS + 1
 	prepare := &cluster.PrewriteRequest{
 		Target: machine.target, Transaction: txn,
 		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("p"), []byte("s")}},
@@ -158,55 +185,89 @@ func TestPrimaryAndIntentRestoreBeforeResolution(t *testing.T) {
 	}
 	prepareCommand, err := PrewriteCommand(prepare)
 	requireNoError(t, err)
-	outcome, err := machine.Apply(1, prepareCommand)
+	outcome, err := machine.Apply(base+1, prepareCommand)
 	requireNoError(t, err)
 	prepared, err := DecodePrewrite(outcome)
 	requireNoError(t, err)
-	if prepared.GetPrepared().GetMinCommitTs() != 2 {
+	if prepared.GetPrepared().GetMinCommitTs() != txn.StartTs+1 {
 		t.Fatalf("unexpected prepared lower bound: %v", prepared)
 	}
-	snapshot, err := machine.Snapshot(2)
+	raiseHistoryFloor(t, machine, floor)
+	index := machine.Applied()
+	stageDir := t.TempDir()
+	pinCheckpoint, err := machine.PinCheckpoint(index)
 	requireNoError(t, err)
+	snapshot, err := checkpoint.Stage(t.Context(), stageDir, checkpoint.MaxBytes, func(w io.Writer) error {
+		return pinCheckpoint.Write(t.Context(), w)
+	})
+	requireNoError(t, errors.Join(err, pinCheckpoint.Close()))
+	t.Cleanup(func() { requireNoError(t, snapshot.Close()) })
+	if snapshot.Size < minimum {
+		t.Fatalf("encoded checkpoint was %d bytes, need at least %d", snapshot.Size, minimum)
+	}
+	t.Logf("encoded checkpoint %d bytes at applied index %d", snapshot.Size, index)
+	file, err := snapshot.Open()
+	requireNoError(t, err)
+	t.Cleanup(func() { requireNoError(t, file.Close()) })
 	restoreDir := filepath.Join(t.TempDir(), "restore")
 	restored := openTestMachine(t, restoreDir)
-	if err := restored.Restore(2, snapshot[:len(snapshot)-1]); err == nil || restored.Applied() != 0 {
-		t.Fatalf("truncated snapshot replaced active state: %v", err)
+	if minimum == 0 {
+		truncated := io.NewSectionReader(file, 0, int64(snapshot.Size)-1)
+		if err := restored.RestoreFrom(t.Context(), index, truncated, snapshot.Sum); err == nil || restored.Applied() != 0 {
+			t.Fatalf("truncated snapshot replaced active state: %v", err)
+		}
 	}
-	requireNoError(t, restored.Restore(2, snapshot))
+	requireNoError(t, restored.RestoreFrom(t.Context(), index, file, snapshot.Sum))
 	requireNoError(t, restored.Close())
 	restored = openTestMachine(t, restoreDir)
+	if _, err := restored.PinFencedRead(floor - 1); !errors.Is(err, ErrReadTooOld) {
+		t.Fatalf("snapshot did not retain the read floor: %v", err)
+	}
 	query := getRequest(restored, 1, []byte("s"))
-	pin := pinTestRead(t, restored, 3, 4, query)
+	pin := pinTestRead(t, restored, index+1, floor, query)
 	var blocked *PendingIntentError
 	if _, err := pin.Get(t.Context(), query); !errors.As(err, &blocked) || !proto.Equal(blocked.Transaction, txn) {
 		t.Fatalf("restored intent did not block read: %v", err)
 	}
 	commit := &cluster.FinishPrimaryRequest{
 		Target: restored.target, Transaction: txn,
-		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 3}},
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: commitTS}},
 	}
 	commitCommand, err := FinishPrimaryCommand(commit, false)
 	requireNoError(t, err)
-	outcome, err = restored.Apply(4, commitCommand)
+	outcome, err = restored.Apply(index+2, commitCommand)
 	requireNoError(t, err)
 	terminal, err := DecodeFinishPrimary(outcome)
 	requireNoError(t, err)
-	if terminal.GetStatus().GetCommitted().GetCommitTs() != 3 {
+	if terminal.GetStatus().GetCommitted().GetCommitTs() != commitTS {
 		t.Fatal("prepared primary did not survive restore")
 	}
 	resolve, err := ResolveCommand(&cluster.ResolveLocksRequest{
 		Target: restored.target, Transaction: txn, Keys: [][]byte{[]byte("s")},
 	}, terminal.Status)
 	requireNoError(t, err)
-	outcome, err = restored.Apply(5, resolve)
+	outcome, err = restored.Apply(index+3, resolve)
 	requireNoError(t, err)
 	_, err = DecodeResolve(outcome)
 	requireNoError(t, err)
-	pin = pinTestRead(t, restored, 6, 5, query)
+	historical, err := pin.Get(WithPrimaryResolver(t.Context(), func(context.Context, *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+		return terminal.Status, nil
+	}), query)
+	requireNoError(t, err)
+	if string(historical.GetResponse().GetRecord().GetValue()) != "secondary" {
+		t.Fatal("a pin on a locally resolved intent could no longer read the terminal primary")
+	}
+	outcome = applyHistoryTest(t, restored, prepareCommand)
+	replay, err := DecodePrewrite(outcome)
+	requireNoError(t, err)
+	if !proto.Equal(replay, prepared) {
+		t.Fatal("delayed prewrite lost the resolved participant's exact answer")
+	}
+	pin = pinTestRead(t, restored, index+5, floor+1, query)
 	resolved, err := pin.Get(t.Context(), query)
 	requireNoError(t, err)
 	if record := resolved.GetResponse().GetRecord(); string(record.GetValue()) != "secondary" ||
-		!bytes.Equal(record.GetRevision(), Revision(txn.ClusterIncarnation, 3)) {
+		!bytes.Equal(record.GetRevision(), Revision(txn.ClusterIncarnation, commitTS)) {
 		t.Fatalf("resolved record: %v", record)
 	}
 }

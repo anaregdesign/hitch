@@ -1,18 +1,20 @@
 package mvcc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -30,12 +32,17 @@ type BackupState struct {
 	ImageDigest
 	Index        uint64
 	MaxTimestamp uint64
-	Image        []byte
 }
 
-// ReadBackup exports visible records from an initialized stopped replica.
+func backupStorageOptions() tarp.Options {
+	return tarp.Options{
+		MaxRecordBytes: maxRecordSize, BTreeMemoryBudgetBytes: 16 << 20, ValueCacheBudgetBytes: 16 << 20,
+	}
+}
+
+// WriteBackup exports visible records from an initialized stopped replica.
 // The source retains its full local MVCC and transaction history.
-func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ BackupState, err error) {
+func WriteBackup(ctx context.Context, dir string, route *cluster.ShardRoute, w io.Writer) (_ BackupState, err error) {
 	current, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
 	if err != nil {
 		return BackupState{}, err
@@ -43,7 +50,7 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 	if !validGeneration(string(current)) {
 		return BackupState{}, errors.New("invalid MVCC generation at backup cut")
 	}
-	db, err := tarp.OpenExisting(ctx, filepath.Join(dir, string(current)), storageOptions())
+	db, err := tarp.OpenExisting(ctx, filepath.Join(dir, string(current)), backupStorageOptions())
 	if err != nil {
 		return BackupState{}, err
 	}
@@ -80,19 +87,33 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 	if err := settledSnapshot(ctx, snapshot, route.Range); err != nil {
 		return BackupState{}, err
 	}
-	result := BackupState{
-		Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit), Image: []byte(backupMagic),
+	if _, err := io.WriteString(w, backupMagic); err != nil {
+		return BackupState{}, err
 	}
+	result := BackupState{Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit, applied.phaseFloor)}
 	sum := sha256.New()
-	if err := visitBackupRecords(ctx, snapshot, route.Range, func(address []byte, version version) {
+	if err := visitBackupRecords(ctx, snapshot, route.Range, func(address []byte, version version) error {
 		result.MaxTimestamp = max(result.MaxTimestamp, version.timestamp)
 		if version.timestamp == 0 || version.deleted {
-			return
+			return nil
 		}
 		result.Records++
 		digestRecord(sum, address, version.value)
-		result.Image = binary.BigEndian.AppendUint64(appendField(append(result.Image, indexFamily), address), version.timestamp)
-		result.Image = appendField(result.Image, version.value)
+		var header [5]byte
+		header[0] = indexFamily
+		binary.BigEndian.PutUint32(header[1:], uint32(len(address)))
+		if _, err := w.Write(header[:]); err != nil {
+			return err
+		}
+		if _, err := w.Write(address); err != nil {
+			return err
+		}
+		var timestamp [8]byte
+		binary.BigEndian.PutUint64(timestamp[:], version.timestamp)
+		if _, err := w.Write(timestamp[:]); err != nil {
+			return err
+		}
+		return writeSizedField(w, version.value)
 	}); err != nil {
 		return BackupState{}, err
 	}
@@ -110,13 +131,18 @@ func ReadBackup(ctx context.Context, dir string, route *cluster.ShardRoute) (_ B
 		result.Decisions++
 		digestField(sum, entry.Key)
 		digestField(sum, entry.Value)
-		result.Image = appendField(appendField(append(result.Image, primaryFamily), entry.Key), entry.Value)
+		if _, err := w.Write([]byte{primaryFamily}); err != nil {
+			return BackupState{}, err
+		}
+		if err := writeSnapshotRecord(w, entry.Key, entry.Value); err != nil {
+			return BackupState{}, err
+		}
 	}
 	copy(result.DecisionHash[:], sum.Sum(nil))
-	return result, nil
+	return result, ctx.Err()
 }
 
-func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cluster.PhysicalKeyRange, visit func([]byte, version)) error {
+func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cluster.PhysicalKeyRange, visit func([]byte, version) error) error {
 	lower, upper := []byte{indexFamily}, []byte{indexFamily + 1}
 	if len(bounds.Start) != 0 {
 		lower = append(lower, bounds.Start...)
@@ -136,7 +162,9 @@ func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cl
 		if err != nil {
 			return err
 		}
-		visit(address, version)
+		if err := visit(address, version); err != nil {
+			return err
+		}
 	}
 	return ctx.Err()
 }
@@ -179,11 +207,12 @@ func (m *Machine) InspectDigest(ctx context.Context, target *cluster.ShardTarget
 		return digest, 0, err
 	}
 	sum := sha256.New()
-	err = visitBackupRecords(ctx, snapshot, bounds, func(address []byte, version version) {
+	err = visitBackupRecords(ctx, snapshot, bounds, func(address []byte, version version) error {
 		if version.timestamp != 0 && !version.deleted {
 			digest.Records++
 			digestRecord(sum, address, version.value)
 		}
+		return nil
 	})
 	copy(digest.SHA256[:], sum.Sum(nil))
 	return digest, index, err
@@ -216,103 +245,189 @@ func digestRecord(digest io.Writer, address, value []byte) {
 }
 
 // BackupDigest verifies the ordered logical content and range of an image.
-func BackupDigest(raw []byte, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords io.Writer) (result ImageDigest, err error) {
-	sum, decisions := sha256.New(), sha256.New()
-	records := io.MultiWriter(sum, clusterRecords)
-	err = walkBackup(raw, bounds, floor, func(address []byte, _ uint64, value []byte) {
-		result.Records++
-		digestRecord(records, address, value)
-	}, func(key, value []byte) {
-		result.Decisions++
-		digestField(decisions, key)
-		digestField(decisions, value)
-	})
-	copy(result.LogicalHash[:], sum.Sum(nil))
-	copy(result.DecisionHash[:], decisions.Sum(nil))
-	return result, err
+func BackupDigest(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords hash.Hash) (ImageDigest, error) {
+	return walkBackup(ctx, input, bounds, floor, clusterRecords, nil, nil)
 }
 
-// RestoreSeed converts a shard backup image to the bootstrap state of a fresh
-// shard Raft group. Its new incarnation determines every public revision.
-func RestoreSeed(raw []byte, route *cluster.ShardRoute, floor uint64) ([]byte, error) {
+// PrepareBackup builds a fresh database directly from logical rows. The caller
+// must verify the image's byte length and SHA-256 before publishing it.
+func (m *Machine) PrepareBackup(ctx context.Context, input io.Reader, route *cluster.ShardRoute, floor uint64, digest [32]byte, expected ImageDigest) (*PreparedRestore, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if validateTarget(route.GetTarget()) != nil || validateRange(route.GetRange()) != nil {
 		return nil, ErrInvalid
 	}
-	target, err := deterministic.Marshal(route.Target)
+	staged := &PreparedRestore{machine: m, route: route, digest: digest}
+	m.mu.Lock()
+	already, err := staged.checkLocked()
+	m.mu.Unlock()
+	if err != nil || already {
+		return staged, err
+	}
+	if err := checkpoint.CheckSpace(m.dir, 0); err != nil {
+		return nil, err
+	}
+	err = staged.stage(ctx, backupStorageOptions(), func(db *tarp.DB, dir string) (state, error) {
+		return loadBackup(ctx, db, dir, input, route, floor, expected)
+	})
 	if err != nil {
 		return nil, err
+	}
+	return staged, nil
+}
+
+func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, route *cluster.ShardRoute, floor uint64, expected ImageDigest) (state, error) {
+	target, err := deterministic.Marshal(route.Target)
+	if err != nil {
+		return state{}, err
 	}
 	bounds, err := deterministic.Marshal(route.Range)
 	if err != nil {
-		return nil, err
+		return state{}, err
 	}
-	type row struct{ key, value []byte }
-	rows := []row{{key: targetKey, value: target}, {key: rangeKey, value: bounds}}
-	state := state{readFence: floor}
-	if err := walkBackup(raw, route.Range, floor, func(address []byte, timestamp uint64, value []byte) {
-		state.mutations++
-		state.lastCommit = max(state.lastCommit, timestamp)
+	batch := restoreBatch{db: db, dir: dir}
+	if err := batch.put(targetKey, target); err != nil {
+		return state{}, err
+	}
+	if err := batch.put(rangeKey, bounds); err != nil {
+		return state{}, err
+	}
+	// Logical cuts contain latest values, not the predecessor's history.
+	next := state{readFence: floor, readFloor: floor, phaseFloor: floor}
+	versionValue := []byte{0}
+	actual, err := walkBackup(ctx, input, route.Range, floor, nil, func(address []byte, timestamp uint64, value []byte) error {
+		next.mutations++
+		next.lastCommit = max(next.lastCommit, timestamp)
 		keyspace := binary.BigEndian.Uint32(address)
-		rows = append(rows,
-			row{key: addressKey(indexFamily, keyspace, address[4:]), value: []byte{1}},
-			row{key: keyedTimestamp(versionFamily, keyspace, address[4:], timestamp), value: append([]byte{0}, value...)},
-		)
-	}, func(key, value []byte) {
+		if err := batch.put(addressKey(indexFamily, keyspace, address[4:]), []byte{1}); err != nil {
+			return err
+		}
+		versionValue = append(versionValue[:1], value...)
+		return batch.put(keyedTimestamp(versionFamily, keyspace, address[4:], timestamp), versionValue)
+	}, func(key, value []byte) error {
 		// Preserve the exact terminal record and original transaction
 		// incarnation. Fresh timestamps fence its key from future RPCs.
-		rows = append(rows, row{key: key, value: value})
-	}); err != nil {
-		return nil, err
+		return batch.put(key, value)
+	})
+	if err != nil {
+		return state{}, err
 	}
-	rows = append(rows, row{key: stateKey, value: state.encode()})
-	slices.SortFunc(rows, func(a, b row) int { return bytes.Compare(a.key, b.key) })
-	seed := binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)
-	for _, row := range rows {
-		seed = appendField(appendField(seed, row.key), row.value)
+	if actual != expected {
+		return state{}, errors.New("logical backup has unexpected record or decision content")
 	}
-	return seed, nil
+	if err := batch.put(stateKey, next.encode()); err != nil {
+		return state{}, err
+	}
+	return next, batch.flush()
 }
 
-func walkBackup(raw []byte, bounds *cluster.PhysicalKeyRange, floor uint64, visit func([]byte, uint64, []byte), decision func([]byte, []byte)) error {
-	if !bytes.HasPrefix(raw, []byte(backupMagic)) {
-		return errors.New("unsupported logical shard backup format")
+func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords hash.Hash, visit func([]byte, uint64, []byte) error, decision func([]byte, []byte) error) (ImageDigest, error) {
+	var result ImageDigest
+	reader := bufio.NewReaderSize(input, 64<<10)
+	var header [len(backupMagic)]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil || string(header[:]) != backupMagic {
+		return result, errors.Join(errors.New("unsupported logical shard backup format"), err)
 	}
-	var previous []byte
-	var previousDecision []byte
-	raw = raw[len(backupMagic):]
-	for len(raw) > 0 {
-		family := raw[0]
+	records, decisions := sha256.New(), sha256.New()
+	var key, value, previous []byte
+	var decided bool
+	for {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		family, err := reader.ReadByte()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return result, err
+		}
 		if family == primaryFamily {
-			key, tail, ok := readField(raw[1:])
-			value, remaining, valueOK := readField(tail)
-			if !ok || !valueOK || bytes.Compare(previousDecision, key) >= 0 || len(value) > maxRecordSize-48-len(key) {
-				return errors.New("invalid or unordered terminal decision in logical backup")
+			if !decided {
+				previous, decided = previous[:0], true
+			}
+			key, err = readBackupField(reader, key, 2*MaxKeyBytes+15)
+			if err != nil || bytes.Compare(previous, key) >= 0 {
+				return result, errors.Join(errors.New("invalid or unordered terminal decision in logical backup"), err)
+			}
+			value, err = readBackupField(reader, value, maxRecordSize-48-len(key))
+			if err != nil {
+				return result, err
 			}
 			timestamp, err := validateDecision(key, value, bounds)
 			if err != nil || timestamp > floor {
-				return errors.Join(errors.New("terminal decision is outside the backup cut"), err)
+				return result, errors.Join(errors.New("terminal decision is outside the backup cut"), err)
 			}
-			decision(key, value)
-			previousDecision, raw = key, remaining
+			result.Decisions++
+			digestRecord(decisions, key, value)
+			if decision != nil {
+				if err := decision(key, value); err != nil {
+					return result, err
+				}
+			}
+			previous = append(previous[:0], key...)
 			continue
 		}
-		if family != indexFamily || previousDecision != nil {
-			return errors.New("invalid logical backup record family")
+		if family != indexFamily || decided {
+			return result, errors.New("invalid logical backup record family")
 		}
-		address, tail, ok := readField(raw[1:])
-		if !ok || len(tail) < 8 || len(address) < 5 || !ValidPhysicalPosition(address) ||
-			!Contains(bounds, address) || bytes.Compare(previous, address) >= 0 {
-			return errors.New("logical backup key is invalid, unordered, or outside its range")
+		key, err = readBackupField(reader, key, 4+MaxKeyBytes)
+		if err != nil || len(key) < 5 || !ValidPhysicalPosition(key) ||
+			!Contains(bounds, key) || bytes.Compare(previous, key) >= 0 {
+			return result, errors.Join(errors.New("logical backup key is invalid, unordered, or outside its range"), err)
 		}
-		timestamp := binary.BigEndian.Uint64(tail)
-		value, remaining, ok := readField(tail[8:])
-		if !ok || timestamp == 0 || timestamp > floor || len(value) > MaxValueBytes {
-			return errors.New("logical backup record has invalid commit timestamp or value")
+		var rawTimestamp [8]byte
+		if err := readBackupBytes(reader, rawTimestamp[:]); err != nil {
+			return result, err
 		}
-		visit(address, timestamp, value)
-		previous, raw = address, remaining
+		timestamp := binary.BigEndian.Uint64(rawTimestamp[:])
+		if timestamp == 0 || timestamp > floor {
+			return result, errors.New("logical backup record has invalid commit timestamp")
+		}
+		value, err = readBackupField(reader, value, MaxValueBytes)
+		if err != nil {
+			return result, err
+		}
+		result.Records++
+		digestRecord(records, key, value)
+		if clusterRecords != nil {
+			digestRecord(clusterRecords, key, value)
+		}
+		if visit != nil {
+			if err := visit(key, timestamp, value); err != nil {
+				return result, err
+			}
+		}
+		previous = append(previous[:0], key...)
 	}
-	return nil
+	copy(result.LogicalHash[:], records.Sum(nil))
+	copy(result.DecisionHash[:], decisions.Sum(nil))
+	return result, ctx.Err()
+}
+
+func readBackupField(r io.Reader, buffer []byte, limit int) ([]byte, error) {
+	var length [4]byte
+	if err := readBackupBytes(r, length[:]); err != nil {
+		return nil, err
+	}
+	size := binary.BigEndian.Uint32(length[:])
+	if uint64(size) > uint64(limit) {
+		return nil, errors.New("invalid logical backup field length")
+	}
+	if int(size) > cap(buffer) {
+		buffer = make([]byte, int(size))
+	}
+	buffer = buffer[:int(size)]
+	return buffer, readBackupBytes(r, buffer)
+}
+
+func readBackupBytes(r io.Reader, buffer []byte) error {
+	_, err := io.ReadFull(r, buffer)
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func validateDecision(key, value []byte, bounds *cluster.PhysicalKeyRange) (uint64, error) {

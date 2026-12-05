@@ -103,8 +103,9 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build store-4
 The fourth Store discovers the cluster from the seeds and exposes its port at `https://localhost:18444`. Present `operator/cert.pem` and `operator/key.pem` to the catalog topology RPCs. Register Store ID 4 with its in-cluster origin `https://store-4:8443` before requesting a replica move.
 
 Run the online topology suite with a fresh fixture and both Gateways running.
-The suite starts Store 4 as needed. It exercises split recovery after a missed
-bootstrap and replica relocation while sending public read traffic.
+The suite starts Store 4 as needed. It verifies pre-fence deferral with a
+voter down, identical-ID reconciliation after restart, the Scan continuation
+across a split, and replica relocation while sending public read traffic.
 
 ```sh
 HITCH_COMPOSE_TOPOLOGY_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestOnlineTopology ./integration
@@ -118,6 +119,38 @@ transaction.
 ```sh
 HITCH_COMPOSE_TXN_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -run TestPercolatorCompose ./integration
 ```
+
+For a large checkpoint drill, use a fresh, disposable Store-only fixture for
+each case. Leave room for several copies of a 1.33 GiB logical dataset in the
+Store data and journal volumes. On Docker Desktop check free space inside the
+VM, not only on the host. `catchup` stops a voter during fill, verifies data
+with a quorum that needs that voter, then replaces a voter with a new Store 4
+learner and verifies that Store 4 serves. `split` verifies a seed above 1.25 GiB
+with all assigned voters online for admission, then commits a transaction
+prepared on the parent without prewriting again. Both cases
+compare all ordered data and revisions, verify terminal primary decisions,
+and sample per-Store checkpoint metrics.
+
+```sh
+HITCH_COMPOSE_LARGE_CHECKPOINT_ENV="$fixture_env" \
+  HITCH_COMPOSE_LARGE_CHECKPOINT_CASE=catchup \
+  GOWORK=off GOTOOLCHAIN=go1.26.11 go -C store test -count=1 -timeout 13m -v -run '^TestLargeCheckpointCompose$' ./integration
+```
+
+Repeat with `HITCH_COMPOSE_LARGE_CHECKPOINT_CASE=split` on the second fixture.
+These are local topology drills, not a production capacity claim.
+
+To sample Gateway availability during the large split, also build `gateway-1`
+and set `HITCH_COMPOSE_LARGE_SPLIT_PROBE=1` for the split case. The test
+starts that Gateway without recreating the Stores. It issues paced point
+reads, single-record Scans and uniquely keyed conditional writes against the
+child range and an unaffected control range, with a 400 ms deadline per call and a
+200 ms pause between calls in each stream. This run measures live traffic
+instead of holding a prepared primary open through the split; run plain
+`split` separately for the pending-intent drill. Keep the verbose log: it records
+each attempt, maximum gaps between successful replies around the split,
+and readback of acknowledged and ambiguous writes. The gaps include probe
+cadence and client latency; they are not exact continuous downtime.
 
 ## Operations and recovery
 

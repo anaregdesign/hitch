@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
 type catalogFixture struct {
@@ -85,6 +88,59 @@ func newFixtureRouter(t *testing.T, servers ...*httptest.Server) *Router {
 	}
 	t.Cleanup(router.Close)
 	return router
+}
+
+type workloadReadFixture struct {
+	clusterv1connect.UnimplementedStoreKVServiceHandler
+	get func(*connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error)
+}
+
+func (s workloadReadFixture) Get(_ context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
+	return s.get(req)
+}
+
+func TestReplicaWorkloadAttemptSeparatesRoutingFromAmbiguousReadRetry(t *testing.T) {
+	redirect := connect.NewError(connect.CodeFailedPrecondition, errors.New("not leader"))
+	detail, err := connect.NewErrorDetail(&cluster.RoutingFailure{Reason: cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER})
+	if err != nil {
+		t.Fatal(err)
+	}
+	redirect.AddDetail(detail)
+	route := testRoute(2, 1, "workload-test", nil, nil)
+	route.Replicas = route.Replicas[1:2]
+	route.LeaderReplicaId = 1
+	attempts := make(chan string, 4)
+	var calls atomic.Int32
+	store := workloadReadFixture{get: func(req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
+		attempts <- req.Header().Get("Hitch-Workload-Attempt")
+		switch calls.Add(1) {
+		case 1:
+			return nil, redirect
+		case 2:
+			return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("ambiguous read"))
+		default:
+			return connect.NewResponse(&cluster.GetResponse{Response: &pb.GetResponse{}}), nil
+		}
+	}}
+	mux := http.NewServeMux()
+	mux.Handle(clusterv1connect.NewPlacementServiceHandler(&catalogFixture{lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+		return route, nil
+	}}))
+	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(store))
+	server := httptest.NewTLSServer(mux)
+	t.Cleanup(server.Close)
+	route.Replicas[0].Store.Origin = server.URL
+	h := kv.New(newFixtureRouter(t, server), "workload-test")
+	if _, err := h.Get(t.Context(), &pb.GetRequest{KeyspaceId: 1, Key: []byte("work")}); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]string, len(attempts))
+	for i := range got {
+		got[i] = <-attempts
+	}
+	if !slices.Equal(got, []string{"first", "first", "retry"}) {
+		t.Fatalf("read workload attribution = %v", got)
+	}
 }
 
 func TestRefreshReplacesOverlappingRouteAndInvalidatesOldIncarnation(t *testing.T) {

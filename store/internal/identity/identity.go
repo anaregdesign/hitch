@@ -12,11 +12,12 @@ import (
 type Role string
 
 const (
-	StoreRole       Role = "store"
-	GatewayRole     Role = "gateway"
-	CoordinatorRole Role = "coordinator"
-	OperatorRole    Role = "operator"
-	ClientRole      Role = "client"
+	StoreRole           Role = "store"
+	GatewayRole         Role = "gateway"
+	CoordinatorRole     Role = "coordinator"
+	OperatorRole        Role = "operator"
+	ClientRole          Role = "client"
+	SplitControllerRole Role = "split-controller"
 )
 
 type Identity struct {
@@ -28,12 +29,27 @@ func Store(id uint64) Identity {
 	return Identity{Role: StoreRole, ID: strconv.FormatUint(id, 10)}
 }
 
+func SplitController(id uint64) Identity {
+	return Identity{Role: SplitControllerRole, ID: strconv.FormatUint(id, 10)}
+}
+
 func (i Identity) StoreID() (uint64, bool) {
 	if i.Role != StoreRole {
 		return 0, false
 	}
-	id, err := strconv.ParseUint(i.ID, 10, 64)
-	return id, err == nil && id != 0 && i.ID == strconv.FormatUint(id, 10)
+	return numericID(i.ID)
+}
+
+func (i Identity) SplitControllerStoreID() (uint64, bool) {
+	if i.Role != SplitControllerRole {
+		return 0, false
+	}
+	return numericID(i.ID)
+}
+
+func numericID(text string) (uint64, bool) {
+	id, err := strconv.ParseUint(text, 10, 64)
+	return id, err == nil && id != 0 && text == strconv.FormatUint(id, 10)
 }
 
 func (i Identity) String() string {
@@ -78,6 +94,9 @@ func (i Identity) valid() bool {
 	switch i.Role {
 	case StoreRole:
 		_, ok := i.StoreID()
+		return ok
+	case SplitControllerRole:
+		_, ok := i.SplitControllerStoreID()
 		return ok
 	case GatewayRole, CoordinatorRole, OperatorRole, ClientRole:
 		return validName(i.ID)

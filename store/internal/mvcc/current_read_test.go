@@ -173,9 +173,9 @@ func TestCurrentReadRejectsOldTargetAndMovedRange(t *testing.T) {
 			Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, moved)},
 		}},
 	}
-	command, err := machine.FenceSplitCommand(t.Context(), step)
+	proof, err := machine.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
-	applyTopologyTest(t, machine, 2, command)
+	applyTopologyTest(t, machine, 2, proof.Command)
 	if pin, err := machine.PinCurrentRead(t.Context(), oldRequest); pin != nil || !errors.Is(err, ErrStaleTarget) {
 		t.Fatalf("parent accepted the pre-split target: %v, %v", pin, err)
 	}

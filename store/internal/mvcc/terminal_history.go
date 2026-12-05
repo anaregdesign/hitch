@@ -1,0 +1,345 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+const (
+	compactPrimaryVersion = 2
+	maxTerminalChanges    = 8
+)
+
+func PhaseSealCommand(target *cluster.ShardTarget, through uint64) ([]byte, error) {
+	if through == 0 || validateTarget(target) != nil {
+		return nil, ErrInvalid
+	}
+	return command(sealPhases, binary.BigEndian.AppendUint64(nil, through), target)
+}
+
+func (m *Machine) PhaseFloor() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.phaseFloor
+}
+
+func (m *Machine) applyPhaseSeal(next *state, raw []byte) error {
+	if len(raw) < 8 {
+		return errCorrupt
+	}
+	through := binary.BigEndian.Uint64(raw)
+	target := new(cluster.ShardTarget)
+	if err := unmarshalCommand(raw[8:], target); err != nil {
+		return err
+	}
+	if err := checkTarget(target, m.target); err != nil {
+		return err
+	}
+	if through == 0 {
+		return ErrInvalid
+	}
+	if through <= next.phaseFloor {
+		return nil
+	}
+	// Conservative drain: do not seal even if the remaining work might all
+	// be newer. This check is in the same apply order as prewrites and moves.
+	if next.intents != 0 {
+		return ErrPending
+	}
+	view, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer view.Close()
+	for _, err := range view.KeysRange(context.Background(),
+		workBound(m.bounds.Start, workFamily), workBound(m.bounds.End, workFamily+1)) {
+		if err != nil {
+			return err
+		}
+		return ErrPending
+	}
+	next.phaseFloor = through
+	return nil
+}
+
+type keyDecision struct {
+	commit, minimum uint64
+	hash            [32]byte
+}
+
+func decodeKeyDecision(raw []byte) (keyDecision, error) {
+	var d keyDecision
+	if len(raw) == 49 && raw[0] == 1 {
+		d.commit, d.minimum = binary.BigEndian.Uint64(raw[1:]), binary.BigEndian.Uint64(raw[9:])
+		copy(d.hash[:], raw[17:])
+		return d, nil
+	}
+	if len(raw) == 0 || raw[0] != 2 {
+		return d, errCorrupt
+	}
+	var n, k int
+	d.commit, n = binary.Uvarint(raw[1:])
+	if n <= 0 {
+		return d, errCorrupt
+	}
+	d.minimum, k = binary.Uvarint(raw[1+n:])
+	if k <= 0 || len(raw)-1-n-k != len(d.hash) || d.commit == 0 || d.minimum == 0 {
+		return d, errCorrupt
+	}
+	copy(d.hash[:], raw[1+n+k:])
+	return d, nil
+}
+
+func encodeCompactPrimary(p *primaryRecord) ([]byte, error) {
+	raw := []byte{compactPrimaryVersion, p.mode}
+	if p.mode == onePhaseMode {
+		raw = append(raw, p.requestHash[:]...)
+	}
+	for _, field := range []proto.Message{p.txn, p.status} {
+		data, err := deterministic.Marshal(field)
+		if err != nil {
+			return nil, err
+		}
+		raw = appendField(raw, data)
+	}
+	if p.mode == twoPhaseMode && p.status.GetCommitted() != nil {
+		// Prepared replays still compare the exact normalized manifest.
+		return deterministic.MarshalAppend(raw, p.manifest)
+	}
+	return raw, nil
+}
+
+func decodeCompactPrimary(raw []byte) (*primaryRecord, error) {
+	if len(raw) < 2 || raw[1] > twoPhaseMode {
+		return nil, errCorrupt
+	}
+	p := &primaryRecord{mode: raw[1], txn: new(cluster.TxnRef), status: new(cluster.PrimaryStatus)}
+	raw = raw[2:]
+	if p.mode == onePhaseMode {
+		if len(raw) < len(p.requestHash) {
+			return nil, errCorrupt
+		}
+		copy(p.requestHash[:], raw)
+		raw = raw[len(p.requestHash):]
+	}
+	for _, field := range []proto.Message{p.txn, p.status} {
+		value, tail, ok := readField(raw)
+		if !ok || proto.Unmarshal(value, field) != nil {
+			return nil, errCorrupt
+		}
+		raw = tail
+	}
+	if p.status.GetCommitted() == nil && p.status.GetRolledBack() == nil {
+		return nil, errCorrupt
+	}
+	if p.mode == twoPhaseMode && p.status.GetCommitted() != nil {
+		p.manifest = new(cluster.PrimaryPrewrite)
+		if err := proto.Unmarshal(raw, p.manifest); err != nil || len(p.manifest.ParticipantKeys) == 0 {
+			return nil, errCorrupt
+		}
+	} else if len(raw) != 0 {
+		return nil, errCorrupt
+	}
+	return p, nil
+}
+
+type terminalRewrite struct {
+	original int
+	compact  []byte // nil means the row has no remaining semantic use.
+	changed  bool
+}
+
+func planTerminalRow(ctx context.Context, view *tarp.Snapshot, key []byte) (terminalRewrite, error) {
+	raw, err := lookup(ctx, view, key)
+	if err != nil || raw == nil {
+		return terminalRewrite{}, err
+	}
+	r := terminalRewrite{original: len(raw)}
+	switch key[0] {
+	case decidedFamily:
+		d, err := decodeKeyDecision(raw)
+		if err != nil {
+			return r, err
+		}
+		if d.commit != 0 {
+			r.compact = append(binary.AppendUvarint(binary.AppendUvarint([]byte{2}, d.commit), d.minimum), d.hash[:]...)
+		}
+	case primaryFamily:
+		p, err := decodePrimary(raw)
+		if err != nil || !bytes.Equal(key, primaryKey(p.txn)) {
+			return r, errors.Join(err, errCorrupt)
+		}
+		if raw[0] == compactPrimaryVersion || (p.status.GetCommitted() == nil && p.status.GetRolledBack() == nil) {
+			return r, nil
+		}
+		work, err := lookup(ctx, view, workKey(p.txn))
+		if err != nil || work != nil {
+			return r, err
+		}
+		r.compact, err = encodeCompactPrimary(p)
+		if err != nil {
+			return r, err
+		}
+	case resolvedFamily:
+		if !bytes.Equal(raw, []byte{1}) {
+			return r, errCorrupt
+		}
+	default:
+		return r, errCorrupt
+	}
+	r.changed = len(r.compact) < r.original
+	return r, nil
+}
+
+// PlanTerminalHistory scans one bounded page under a pinned view, using a
+// certified Catalog floor. Apply rechecks each candidate in its current view.
+func (m *Machine) PlanTerminalHistory(ctx context.Context, floor uint64, after []byte) (_ HistoryPage, err error) {
+	m.mu.Lock()
+	if m.db == nil || floor == 0 || floor > m.state.phaseFloor {
+		m.mu.Unlock()
+		return HistoryPage{}, ErrInvalid
+	}
+	target, bounds := m.target, m.bounds
+	view, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	defer func() { err = errors.Join(err, view.Close()) }()
+	var candidates, last []byte
+	var scanned, changed, valueBytes int
+	var more bool
+scan:
+	for _, family := range [...]byte{decidedFamily, primaryFamily, resolvedFamily} {
+		lower := splitSeedBound(family, family, bounds.Start)
+		upper := splitSeedBound(family, family+1, bounds.End)
+		if bytes.Compare(after, upper) >= 0 {
+			continue
+		}
+		if bytes.Compare(after, lower) >= 0 {
+			lower = append(bytes.Clone(after), 0)
+		}
+		for key, err := range view.KeysRange(ctx, lower, upper) {
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			if scanned == maxHistoryPageRows || changed == maxTerminalChanges || valueBytes >= maxRecordSize ||
+				len(candidates)+4+len(key) > maxHistoryKeyBytes {
+				more = true
+				break scan
+			}
+			if err := terminalKeyInRange(key, bounds); err != nil {
+				return HistoryPage{}, err
+			}
+			scanned++
+			last = append(last[:0], key...)
+			if binary.BigEndian.Uint64(key[len(key)-8:]) > floor {
+				continue
+			}
+			r, err := planTerminalRow(ctx, view, key)
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			valueBytes += r.original
+			if r.changed {
+				candidates = appendField(candidates, key)
+				changed++
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return HistoryPage{}, err
+	}
+	var page HistoryPage
+	if more {
+		page.Before = last
+	}
+	if changed != 0 {
+		header, err := deterministic.Marshal(target)
+		if err != nil {
+			return HistoryPage{}, err
+		}
+		page.Command = appendField(binary.BigEndian.AppendUint64([]byte{commandVersion, pruneTerminal}, floor), header)
+		page.Command = append(page.Command, candidates...)
+	}
+	return page, nil
+}
+
+func terminalKeyInRange(key []byte, bounds *cluster.PhysicalKeyRange) error {
+	if len(key) < 16 || len(key) > 2*MaxKeyBytes+15 ||
+		(key[0] != primaryFamily && key[0] != decidedFamily && key[0] != resolvedFamily) ||
+		binary.BigEndian.Uint64(key[len(key)-8:]) == 0 {
+		return ErrInvalid
+	}
+	address, err := physicalRecordKey(key)
+	if err != nil || !Contains(bounds, address) {
+		return ErrWrongShard
+	}
+	return nil
+}
+
+func (m *Machine) applyTerminalPrune(batch *tarp.WriteBatch, next *state, data []byte) (*wrapperspb.UInt64Value, error) {
+	if len(data) < 8 {
+		return nil, errCorrupt
+	}
+	floor := binary.BigEndian.Uint64(data)
+	header, raw, ok := readField(data[8:])
+	if !ok || len(raw) == 0 || len(raw) > maxHistoryKeyBytes || floor == 0 || floor > next.phaseFloor {
+		return nil, ErrInvalid
+	}
+	target := new(cluster.ShardTarget)
+	if err := unmarshalCommand(header, target); err != nil {
+		return nil, err
+	}
+	if err := checkTarget(target, m.target); err != nil {
+		return nil, err
+	}
+	view, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer view.Close()
+	var previous []byte
+	var reclaimed uint64
+	var valueBytes int
+	for count := 0; len(raw) != 0; count++ {
+		key, rest, ok := readField(raw)
+		raw = rest
+		if !ok || count >= maxTerminalChanges || (previous != nil && bytes.Compare(previous, key) >= 0) {
+			return nil, ErrInvalid
+		}
+		if err := terminalKeyInRange(key, m.bounds); err != nil {
+			return nil, err
+		}
+		if binary.BigEndian.Uint64(key[len(key)-8:]) > floor {
+			return nil, ErrInvalid
+		}
+		previous = key
+		if valueBytes >= maxRecordSize {
+			break // An intervening apply grew a candidate; revisit next sweep.
+		}
+		r, err := planTerminalRow(context.Background(), view, key)
+		if err != nil {
+			return nil, err
+		}
+		valueBytes += r.original
+		if !r.changed {
+			continue
+		}
+		reclaimed += uint64(r.original - len(r.compact))
+		if r.compact == nil {
+			batch.Delete(key)
+			reclaimed += uint64(8 + len(key))
+		} else {
+			batch.Put(key, r.compact)
+		}
+	}
+	return wrapperspb.UInt64(reclaimed), nil
+}

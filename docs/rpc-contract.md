@@ -131,6 +131,8 @@ Reject a target for a different cluster incarnation with `FailedPrecondition`. F
 
 A routed Store request supplies the shard identity and epoch. The Store checks its applied state before serving a read or accepting a write. A typed routing rejection allows the same internal phase to be rerouted when the Store proves that phase did not take effect. It carries no verdict about other phases of the public transaction. Refresh the shard route on stale epochs and reroute to a verified member on leader changes. `StoreKVService` Get, BatchGet and 1PC Apply accept the public request with its logical keys. The Store validates each resulting physical key against its applied ownership. For 1PC, a mismatched public and transaction Keyspace ID returns `InvalidArgument` before any effects.
 
+Timestamped read fences are ordered with each shard's replicated MVCC read floor. A fence below the floor cannot read from pruned history: the Store tries one fresh Catalog allocation under the original request deadline or returns a retryable failure. Reads already pinned before the floor advance continue on their immutable view. Pruning does not change public revisions, read-view generations, or the retention contract for transaction decisions. The floor follows the shard through checkpoints, splits and moves; a logical restore starts at the cut timestamp in its new incarnation.
+
 For a Store Scan, let `P` be the selected ID’s four-byte prefix. Translate a present logical bound `b` to `P || b`. Translate an omitted lower bound to `P` and an omitted upper bound to the next ID’s prefix. For ID `0xffffffff`, the omitted upper bound is positive infinity. Look up the resulting lower position and intersect the physical interval with the current owner’s range. Pass this intersection in `physical_range`, with the original `keyspace_id`. A four-byte prefix alone is a valid internal boundary. Store verifies the whole interval lies within the selected Keyspace and the applied shard range, and returns logical record keys.
 
 To continue after a delivered record, pass its physical key in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
@@ -155,9 +157,19 @@ deadline. Retired pending messages release queue capacity when a replacement
 replica begins sending, while already-sent messages retain their charge and
 order until the active RPC completes.
 
-An incoming Raft snapshot stream starts with one header followed by nonempty chunks of at most 1 MiB. The header includes the Raft snapshot message (including the sender term and membership state) without the bulk snapshot data. Stage the transfer and verify its declared byte length and digest before installation. Before staging chunks, match the header identities and snapshot index and term to the inner message and verify authorization against the Raft state and local replica lifecycle. Revalidate lifecycle and membership at acceptance. Install the result atomically once Raft accepts it and report success after durable installation of that snapshot. A failed or interrupted stream leaves the current state available for recovery.
+An incoming Raft snapshot stream starts with one header followed by nonempty chunks of at most 1 MiB. Wire version 4 frames carry the sender term, index, membership, encoded length and SHA-256 digest; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify length and digest, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
 
-If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. Apply per-frame limits to the encoded message, including the Protobuf wrapper around the 1 MiB data chunk. [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
+If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
+
+An accepted split may defer new parent proposals during its bounded admission
+window. This does not change KV outcome, revision, or continuation semantics.
+Only a durable parent decision can fail an admitted split before fencing:
+the oversized-seed decision, or an expired pre-fence window for an
+automatic split. An expiry and a fence use the same exact step identity in
+parent Raft. A prior durable fence wins, even if its response was lost.
+The Catalog operation detail can report a transient deferral, an unresolved
+fence, or a voter still bootstrapping after publication; it is not proof of
+ownership. Resume by the original topology operation ID.
 
 Store KV Apply is the 1PC path. The transaction reference carries one Keyspace ID, the start timestamp, cluster incarnation, logical primary key and stable coordinator identity. Write sets, manifests and resolution lists carry raw logical keys in that Keyspace. Use the original Keyspace ID and logical primary key for every status lookup, including after split or relocation. The primary verifies coordinator operations against mTLS. Prewrite carries the original indexes of local checks. FinishPrimary serializes decisions on the primary owner. Only the recorded coordinator may commit a pending transaction or request coordinator rollback. A matching authenticated coordinator may fence a missing transaction with a durable rollback before a delayed 1PC or primary prewrite arrives. Store recovery uses the explicit expiry mode. Reject missing or unknown rollback modes. GetPrimaryStatus reads the primary at a linearizable point. ResolveLocks consults its decision before updating local keys.
 
@@ -177,6 +189,16 @@ target and ownership before using it. If the hint fails, look up the current
 route on the catalog and group the remaining keys under that route.
 
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
+
+With opt-in transaction retirement, a replicated allocator seal prevents an
+old start from creating new work once the shard has drained. An unknown
+sealed 1PC start returns `Unavailable`; a prewrite that would create a new
+intent for a sealed start conflicts. Neither result defines the outcome of an
+earlier ambiguous dispatch. Exact accepted phases and terminal status stay
+replayable. After certification the shard may omit a per-key rollback marker:
+the seal prevents that prewrite, and an authenticated replay of primary
+rollback remains a no-op on a key without the intent. Missing primary status
+remains unknown, not rollback or success.
 
 ### Placement and topology
 
@@ -200,6 +222,16 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 
 For moves, only peers authorized by committed membership or an assigned learner bootstrap can receive peer traffic. A process that restarts with a retired replica must verify its assignment before rejoining. Qualification injects failure after each durable transition and reuses the original operation ID. [Hitch online placement issue](https://github.com/anaregdesign/hitch/issues/9)
+
+Automatic topology does not extend the public KV or operator Protobuf
+schemas. Its private mTLS control can only wake the Catalog's policy
+reconciler. An admitted move is bound to the exact published child, outgoing
+voter and destination in the split's plan. It uses the same membership
+protocol above after all voters finish child bootstrap and has its own
+operation ID. Operator status separates the fixed split decision from live
+bootstrap and relocation diagnostics. An unsuccessful relocation does not
+reassign ranges or reverse publication. See
+[automatic split execution and placement](operations.md#automatic-split-execution-and-placement).
 
 ## Administrative credential rotation
 

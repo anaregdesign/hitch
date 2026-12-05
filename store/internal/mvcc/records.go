@@ -90,6 +90,9 @@ func loadPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnR
 }
 
 func decodePrimary(raw []byte) (*primaryRecord, error) {
+	if len(raw) != 0 && raw[0] == compactPrimaryVersion {
+		return decodeCompactPrimary(raw)
+	}
 	if len(raw) < 42 || raw[0] != 1 || raw[1] > twoPhaseMode {
 		return nil, errCorrupt
 	}
@@ -169,14 +172,14 @@ func decidedIntent(snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, has
 	if err != nil || raw == nil {
 		return 0, err
 	}
-	if len(raw) != 49 || raw[0] != 1 {
-		return 0, errCorrupt
+	d, err := decodeKeyDecision(raw)
+	if err != nil {
+		return 0, err
 	}
-	ts := binary.BigEndian.Uint64(raw[1:])
-	if ts == 0 || !bytes.Equal(hash[:], raw[17:]) {
+	if d.commit == 0 || hash != d.hash {
 		return 0, ErrTxnConflict
 	}
-	return binary.BigEndian.Uint64(raw[9:]), nil
+	return d.minimum, nil
 }
 
 func committedStatus(timestamp uint64) *cluster.PrimaryStatus {

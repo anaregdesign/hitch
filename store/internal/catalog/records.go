@@ -20,6 +20,8 @@ const (
 	routeFamily
 	storeFamily
 	operationFamily
+	phaseFamily
+	automaticFamily
 )
 
 type catalogRow struct {
@@ -32,6 +34,8 @@ type operationRecord struct {
 	Status    []byte
 	Step      []byte
 	Completed []uint64
+	Automatic *automaticSplit `json:",omitempty"`
+	MoveOf    *[16]byte       `json:",omitempty"`
 }
 
 func marshalOperation(op *operation) ([]byte, error) {
@@ -47,7 +51,10 @@ func marshalOperation(op *operation) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(operationRecord{Intent: intent, Status: status, Step: step, Completed: op.completed})
+	return json.Marshal(operationRecord{
+		Intent: intent, Status: status, Step: step, Completed: op.completed,
+		Automatic: op.automatic, MoveOf: op.moveOf,
+	})
 }
 
 func unmarshalOperation(data []byte) (*operation, error) {
@@ -55,7 +62,10 @@ func unmarshalOperation(data []byte) (*operation, error) {
 	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, err
 	}
-	op := &operation{intent: new(cluster.SubmitTopologyChangeRequest), status: new(cluster.TopologyChange), completed: record.Completed}
+	op := &operation{
+		intent: new(cluster.SubmitTopologyChangeRequest), status: new(cluster.TopologyChange),
+		completed: record.Completed, automatic: record.Automatic, moveOf: record.MoveOf,
+	}
 	if err := proto.Unmarshal(record.Intent, op.intent); err != nil {
 		return nil, err
 	}
@@ -75,11 +85,45 @@ func topologyRows(t, previous *topology) ([]catalogRow, error) {
 	if t == nil {
 		return nil, nil
 	}
+	rows, err := topologyLayoutRows(t, previous)
+	if err != nil {
+		return nil, err
+	}
+	requestIDs := slices.SortedFunc(maps.Keys(t.operations), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
+	for _, id := range requestIDs {
+		op := t.operations[id]
+		if previous != nil && previous.operations[id] == op {
+			continue
+		}
+		value, err := marshalOperation(op)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{append([]byte{topologyPrefix[0], operationFamily}, id[:]...), value})
+	}
+	return rows, nil
+}
+
+func topologyLayoutRows(t, previous *topology) ([]catalogRow, error) {
 	var rows []catalogRow
 	if previous == nil || previous.shardIDs != t.shardIDs || previous.replicaIDs != t.replicaIDs {
 		raw := binary.BigEndian.AppendUint64(nil, t.shardIDs)
 		raw = binary.BigEndian.AppendUint64(raw, t.replicaIDs)
 		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], metaFamily}, append(raw, t.incarnation...)})
+	}
+	if t.phase != nil && (previous == nil || t.phase != previous.phase) {
+		raw, err := json.Marshal(t.phase)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], phaseFamily}, raw})
+	}
+	if t.automatic != nil && (previous == nil || t.automatic != previous.automatic) {
+		raw, err := json.Marshal(t.automatic)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], automaticFamily}, raw})
 	}
 	for _, id := range slices.Sorted(maps.Keys(t.routes)) {
 		route := t.routes[id]
@@ -102,18 +146,6 @@ func topologyRows(t, previous *topology) ([]catalogRow, error) {
 			return nil, err
 		}
 		rows = append(rows, catalogRow{topologyIDKey(storeFamily, id), value})
-	}
-	requestIDs := slices.SortedFunc(maps.Keys(t.operations), func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	for _, id := range requestIDs {
-		op := t.operations[id]
-		if previous != nil && previous.operations[id] == op {
-			continue
-		}
-		value, err := marshalOperation(op)
-		if err != nil {
-			return nil, err
-		}
-		rows = append(rows, catalogRow{append([]byte{topologyPrefix[0], operationFamily}, id[:]...), value})
 	}
 	return rows, nil
 }
@@ -179,6 +211,12 @@ func (t *topology) loadRow(row catalogRow) error {
 			t.operations[id] = op
 			return nil
 		}
+	case row.key[1] == phaseFamily && len(row.key) == 2 && t.phase == nil:
+		t.phase = new(phaseSeal)
+		return json.Unmarshal(row.value, t.phase)
+	case row.key[1] == automaticFamily && len(row.key) == 2 && t.automatic == nil:
+		t.automatic = new(AutomaticPolicy)
+		return json.Unmarshal(row.value, t.automatic)
 	}
 	return fmt.Errorf("invalid or duplicate catalog topology key %x", row.key)
 }
@@ -217,7 +255,7 @@ func (t *topology) validate() error {
 			return fmt.Errorf("invalid persisted register operation")
 		}
 	}
-	return nil
+	return t.validateAutomatic()
 }
 
 func (t *topology) validateRoute(route *cluster.ShardRoute) error {

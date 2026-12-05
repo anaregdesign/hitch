@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +15,9 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/config"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
 type conditionFailureStore struct {
@@ -79,5 +84,88 @@ func TestForegroundCancelsPhysicalOrderingAndForcesADeferral(t *testing.T) {
 	}
 	if ops.deferrals["foreground"] != 1 {
 		t.Fatal("foreground deferral was not observable")
+	}
+}
+
+type historyClock struct {
+	clusterv1connect.UnimplementedPlacementServiceHandler
+	incarnation []byte
+	next        atomic.Uint64
+}
+
+func (c *historyClock) AllocateTimestamp(context.Context, *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+	return connect.NewResponse(&cluster.AllocateTimestampResponse{
+		ClusterIncarnation: c.incarnation, Timestamp: c.next.Add(1),
+	}), nil
+}
+
+func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	defer stop()
+	dir := t.TempDir()
+	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("history fixture")}
+	clock := &historyClock{incarnation: target.ClusterIncarnation}
+	clock.next.Store(5)
+	_, handler := clusterv1connect.NewPlacementServiceHandler(clock)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	peer := &storePeer{storeID: 2, placement: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL)}
+	machine, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer machine.Close()
+	group, err := consensus.Open(consensus.Config{
+		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+		Apply: machine.Apply, RecoverApplied: func() (uint64, error) { return machine.Applied(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	campaignForMetricsTest(t, ctx, group)
+	replica := &raftReplica{raft: group, shardState: machine, replicaID: 1}
+	instance := &Node{
+		ctx: ctx, cfg: config.Config{StoreID: 1, DataDir: dir, Incarnation: target.ClusterIncarnation},
+		seedStores: []*storePeer{peer}, replicas: map[uint64]*raftReplica{2: replica},
+	}
+	ops := instance.StartMaintenance(MaintenanceOptions{Interval: -1})
+	instance.operations = ops
+	key := []byte("overwritten")
+	for _, start := range []uint64{1, 3} {
+		command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
+			Target: target, ProposedCommitTs: start + 1,
+			Transaction: &cluster.TxnRef{
+				StartTs: start, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
+			},
+			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
+				Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte{byte(start)}},
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := group.Propose(ctx, command)
+		if err != nil || mvcc.CheckOutcome(result) != nil {
+			t.Fatalf("seed overwrite: %x, %v", result, err)
+		}
+	}
+	ops.started = time.Now().Add(-2 * maintenanceIdlePeriod)
+	sweep, err := ops.pruneShard(replica, machine.MaintenanceStats(), historySweep{})
+	if err != nil || !sweep.complete || machine.MaintenanceStats().ReadFloor != 6 || ops.historyReclaimed == 0 {
+		t.Fatalf("idle maintenance failed: %+v, %v with %d bytes reclaimed", sweep, err, ops.historyReclaimed)
+	}
+	// Deliver an allocation reserved before the floor reached this shard.
+	clock.next.Store(4)
+	query := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	pin, err := instance.readWithFence(ctx, replica, query, "get")
+	if err != nil {
+		t.Fatalf("fresh allocation did not replace the delayed one: %v", err)
+	}
+	defer pin.Close()
+	got, err := pin.Get(ctx, query)
+	if err != nil || string(got.GetResponse().GetRecord().GetValue()) != "\x03" ||
+		ops.localReadFallbacks[rpcMetricKey{"get", "history_floor"}] != 1 {
+		t.Fatalf("delayed read did not return the retained version: %v, %v", got, err)
 	}
 }

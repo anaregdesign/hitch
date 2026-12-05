@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	formatVersion = 1
-	sealName      = "BACKUP-CUT.json"
-	manifestName  = "manifest.json"
-	catalogName   = "catalog.bin"
+	formatVersion    = 1
+	sealName         = "BACKUP-CUT.json"
+	manifestName     = "manifest.json"
+	catalogName      = "catalog.bin"
+	maxMetadataBytes = 128 << 20
 )
 
 type LocalReplica struct {
@@ -133,7 +134,8 @@ func readJSON(path string, value any) error {
 		return err
 	}
 	defer file.Close()
-	decoder := json.NewDecoder(io.LimitReader(file, 128<<20))
+	input := &io.LimitedReader{R: file, N: maxMetadataBytes + 1}
+	decoder := json.NewDecoder(input)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
 		return err
@@ -141,6 +143,9 @@ func readJSON(path string, value any) error {
 	var trailing json.RawMessage
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return errors.New("backup metadata contains trailing data")
+	}
+	if input.N == 0 {
+		return errors.New("backup metadata exceeds its size limit")
 	}
 	return nil
 }

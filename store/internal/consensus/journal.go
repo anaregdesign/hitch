@@ -9,18 +9,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
 
-const journalVersion = 1
+const (
+	journalVersion         = 1
+	streamedJournalVersion = 2
+)
 
 var journalKey = []byte{0}
 
@@ -32,6 +37,7 @@ type diskState struct {
 	ConfState   []byte
 	Snapshot    []byte
 	SnapshotSum []byte
+	SnapshotLen uint64
 	EverMember  bool
 }
 
@@ -40,6 +46,7 @@ type journal struct {
 	db          *tarp.DB
 	snapshotDir string
 	state       diskState
+	version     byte
 }
 
 type logStorage struct {
@@ -82,7 +89,10 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 			err = errors.Join(err, cfg.JournalMetrics.Close(db))
 		}
 	}()
-	j := &journal{db: db, snapshotDir: snapshotDir}
+	j := &journal{db: db, snapshotDir: snapshotDir, version: journalVersion}
+	if cfg.PinCheckpoint != nil {
+		j.version = streamedJournalVersion
+	}
 	storage = &logStorage{MemoryStorage: raft.NewMemoryStorage(), conf: &raftpb.ConfState{}}
 	data, err := db.Get(journalKey)
 	switch {
@@ -108,7 +118,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	case err != nil:
 		return nil, nil, nil, err
 	}
-	if len(data) == 0 || data[0] != journalVersion {
+	if len(data) == 0 || data[0] != j.version {
 		return nil, nil, nil, errors.New("unsupported Raft journal format")
 	}
 	if err := json.Unmarshal(data[1:], &j.state); err != nil {
@@ -157,7 +167,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 			return nil, nil, nil, err
 		}
 	}
-	j.pruneSnapshots()
+	j.pruneSnapshots(true)
 	return j, storage, installed, nil
 }
 
@@ -181,6 +191,27 @@ func (j *journal) loadSnapshot() (*raftpb.Snapshot, error) {
 	}
 	if meta.GetIndex() == 0 || meta.GetTerm() == 0 || meta.GetConfState() == nil {
 		return nil, errors.New("invalid persisted Raft snapshot metadata")
+	}
+	if j.version == streamedJournalVersion {
+		d := checkpoint.Descriptor{Size: j.state.SnapshotLen, Sum: [32]byte(j.state.SnapshotSum)}
+		if d.Size == 0 || d.Size > checkpoint.MaxBytes {
+			return nil, checkpoint.ErrSize
+		}
+		file, err := j.openArtifact(d)
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.New()
+		if _, err := io.Copy(digest, file); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+		if err := file.Close(); err != nil {
+			return nil, err
+		}
+		if [32]byte(digest.Sum(nil)) != d.Sum {
+			return nil, errors.New("Raft snapshot digest mismatch")
+		}
+		return &raftpb.Snapshot{Metadata: meta, Data: d.Encode()}, nil
 	}
 	data, err := os.ReadFile(j.snapshotPath(j.state.SnapshotSum))
 	if err != nil {
@@ -274,7 +305,7 @@ func (j *journal) compact(snapshot *raftpb.Snapshot) error {
 	if err := j.write(batch, next); err != nil {
 		return err
 	}
-	j.pruneSnapshots()
+	j.pruneSnapshots(false)
 	return nil
 }
 
@@ -297,7 +328,7 @@ func (j *journal) write(batch *tarp.WriteBatch, next diskState) error {
 	if err != nil {
 		return err
 	}
-	batch.Put(journalKey, append([]byte{journalVersion}, data...))
+	batch.Put(journalKey, append([]byte{j.version}, data...))
 	if err := j.db.Apply(batch); err != nil {
 		return fmt.Errorf("persist Raft journal: %w", err)
 	}
@@ -310,13 +341,32 @@ func (j *journal) setSnapshot(next *diskState, snapshot *raftpb.Snapshot) error 
 	if err != nil {
 		return err
 	}
+	next.Snapshot = metadata
+	if j.version == streamedJournalVersion {
+		d, err := checkpoint.Decode(snapshot.GetData())
+		if err != nil {
+			return err
+		}
+		file, err := j.openArtifact(d)
+		if err != nil {
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+		next.SnapshotSum, next.SnapshotLen = d.Sum[:], d.Size
+		return nil
+	}
 	sum := sha256.Sum256(snapshot.GetData())
 	if err := j.stageSnapshot(j.snapshotPath(sum[:]), snapshot.GetData()); err != nil {
 		return err
 	}
-	next.Snapshot = metadata
 	next.SnapshotSum = sum[:]
 	return nil
+}
+
+func (j *journal) openArtifact(d checkpoint.Descriptor) (*os.File, error) {
+	return checkpoint.Open(j.snapshotPath(d.Sum[:]), d.Size)
 }
 
 func (j *journal) snapshotPath(sum []byte) string {
@@ -343,7 +393,7 @@ func (j *journal) stageSnapshot(path string, data []byte) error {
 	return syncDirectory(j.snapshotDir)
 }
 
-func (j *journal) pruneSnapshots() {
+func (j *journal) pruneSnapshots(startup bool) {
 	current := hex.EncodeToString(j.state.SnapshotSum)
 	entries, _ := os.ReadDir(j.snapshotDir)
 	for _, entry := range entries {
@@ -352,7 +402,7 @@ func (j *journal) pruneSnapshots() {
 			continue
 		}
 		sum, err := hex.DecodeString(name)
-		if strings.HasPrefix(name, ".staging-") || err == nil && len(sum) == sha256.Size {
+		if (startup && strings.HasPrefix(name, ".staging-")) || err == nil && len(sum) == sha256.Size {
 			_ = os.Remove(filepath.Join(j.snapshotDir, name))
 		}
 	}

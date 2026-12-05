@@ -2,26 +2,54 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
-func (n *Node) stageRestoreSeed(index int, record *replicaAssignment) error {
-	if n.restoring == nil {
-		return nil
+// Stage every application generation before opening any Raft replica. INITIALIZED
+// is written only after the catalog, assignments and journals are also durable.
+func (n *Node) stageRestore(ctx context.Context, cut *backup.Verified, routes []*cluster.ShardRoute) error {
+	for i, route := range routes {
+		id := route.Target.ShardId
+		if err := n.stageRestoreShard(ctx, cut, i, route); err != nil {
+			return fmt.Errorf("stage restored shard %d: %w", id, err)
+		}
 	}
-	seed, err := mvcc.RestoreSeed(n.restoring.Images[index], record.Initial, n.restoring.Manifest.Timestamp)
+	return ctx.Err()
+}
+
+func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, index int, route *cluster.ShardRoute) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id := route.Target.ShardId
+	dir := filepath.Join(n.cfg.DataDir, fmt.Sprintf("state-%d", id))
+	record, err := n.loadAssignment(id)
 	if err != nil {
 		return err
 	}
-	digest := sha256.Sum256(seed)
-	record.Seed = digest[:]
-	return stageFile(n.seedPath(record), seed)
+	if record != nil {
+		if len(record.Seed) != 0 {
+			// A legacy restore using the same Store format may already have staged a seed.
+			return nil
+		}
+		if _, err := os.Stat(filepath.Join(dir, "CURRENT")); err != nil {
+			return err
+		}
+	}
+	data, err := mvcc.Open(dir, route.Target, route.Range, n.tarpMetrics.Database("data", "state"))
+	if err != nil {
+		return err
+	}
+	return errors.Join(cut.RestoreShard(ctx, index, data, route), data.Close())
 }
 
 func (n *Node) sealBackup() error {

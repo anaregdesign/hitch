@@ -73,6 +73,7 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 	call func(context.Context, *cluster.ShardRoute, Replica) (*R, error),
 ) (*R, error) {
 	lookup := routes.Lookup
+	var retry bool
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := lookup(ctx, position)
 		lookup = routes.Refresh
@@ -88,7 +89,7 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			answer, err := call(hop, route, store)
+			answer, err := call(withWorkloadAttempt(hop, retry), route, store)
 			cancel()
 			if err == nil {
 				if answer == nil {
@@ -109,9 +110,11 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 					break
 				}
 				if failure.Code == CodeUnavailable || failure.Code == CodeDeadlineExceeded {
+					retry = true
 					continue
 				}
 				if failure.Code == CodeFailedPrecondition && failure.Reason == pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
+					retry = true
 					break
 				}
 			}

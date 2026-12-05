@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -309,10 +311,10 @@ func (f *fixture) checkRaftIdentity(route *cluster.ShardRoute) {
 	if _, err := stream.CloseAndReceive(); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		f.t.Fatalf("snapshot from old incarnation returned %v", err)
 	}
-	f.checkIncompleteSnapshot(ctx, test, route)
+	f.checkFailedSnapshots(ctx, test, route)
 }
 
-func (f *fixture) checkIncompleteSnapshot(ctx context.Context, test endpoint, route *cluster.ShardRoute) {
+func (f *fixture) checkFailedSnapshots(ctx context.Context, test endpoint, route *cluster.ShardRoute) {
 	f.t.Helper()
 	conf := &raftpb.ConfState{}
 	for _, replica := range route.Replicas {
@@ -329,18 +331,29 @@ func (f *fixture) checkIncompleteSnapshot(ctx context.Context, test endpoint, ro
 	header := &cluster.SnapshotHeader{
 		Shard:  route.Target,
 		Source: &cluster.RaftPeer{StoreId: 2, ReplicaId: 2}, Target: &cluster.RaftPeer{StoreId: 1, ReplicaId: 1},
-		LastIncludedIndex: 1, LastIncludedTerm: 1, RaftMessage: wire,
-		SizeBytes: 2, PayloadSha256: make([]byte, 32), FormatVersion: 1,
+		LastIncludedIndex: 1, LastIncludedTerm: 1, RaftMessage: append([]byte{0, 3}, wire...),
+		SizeBytes: 2, PayloadSha256: make([]byte, 32), FormatVersion: 3,
 	}
-	stream := test.raft.InstallSnapshot(ctx)
-	if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: header}}); err != nil {
-		f.t.Fatal(err)
-	}
-	if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Data{Data: []byte{1}}}); err != nil {
-		f.t.Fatal(err)
-	}
-	if _, err := stream.CloseAndReceive(); connect.CodeOf(err) != connect.CodeDataLoss {
-		f.t.Fatalf("incomplete snapshot returned %v", err)
+	for _, trial := range []struct {
+		name string
+		data []byte
+		code connect.Code
+	}{
+		{"incomplete", []byte{1}, connect.CodeDataLoss},
+		{"wrong digest", []byte{1, 2}, connect.CodeDataLoss},
+		{"oversized frame", make([]byte, 2<<20), connect.CodeResourceExhausted},
+	} {
+		stream := test.raft.InstallSnapshot(ctx)
+		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: header}}); err != nil {
+			f.t.Fatal(err)
+		}
+		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Data{Data: trial.data}}); err != nil &&
+			!errors.Is(err, io.EOF) {
+			f.t.Fatal(err)
+		}
+		if _, err := stream.CloseAndReceive(); connect.CodeOf(err) != trial.code {
+			f.t.Fatalf("%s snapshot returned %v", trial.name, err)
+		}
 	}
 }
 

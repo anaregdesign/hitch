@@ -2,16 +2,63 @@ package mvcc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestBackupDigestRequiresCompleteOrderedRecords(t *testing.T) {
+	first, second := PhysicalPosition(1, []byte{0}), PhysicalPosition(1, []byte{0, 0xff})
+	bounds := &cluster.PhysicalKeyRange{Start: first, End: PhysicalPosition(2, nil)}
+	record := func(key []byte) []byte {
+		raw := binary.BigEndian.AppendUint64(appendField([]byte{'i'}, key), 1)
+		return appendField(raw, []byte("value"))
+	}
+	header := []byte(backupMagic)
+	image := append(append(bytes.Clone(header), record(first)...), record(second)...)
+	clusterHash := sha256.New()
+	result, err := BackupDigest(t.Context(), iotest.OneByteReader(bytes.NewReader(image)), bounds, 1, clusterHash)
+	requireNoError(t, err)
+	if result.Records != 2 || result.LogicalHash != [32]byte(clusterHash.Sum(nil)) {
+		t.Fatalf("unexpected ordered digest: %+v", result)
+	}
+	for _, invalid := range []struct {
+		name string
+		rows []byte
+	}{
+		{"duplicate key", append(record(first), record(first)...)},
+		{"out of order", append(record(second), record(first)...)},
+		{"exclusive upper bound", record(PhysicalPosition(2, []byte("outside")))},
+		{"oversized field", binary.BigEndian.AppendUint32([]byte{'i'}, math.MaxUint32)},
+		{"trailing family", append(record(first), 0xff)},
+		{"empty terminal decision", append(record(first), 'p', 0, 0, 0, 0)},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			raw := append(bytes.Clone(header), invalid.rows...)
+			if _, err := BackupDigest(t.Context(), bytes.NewReader(raw), bounds, 1, nil); err == nil {
+				t.Fatal("invalid image accepted")
+			}
+		})
+	}
+	for prefix := len(header) + 1; prefix < len(image); prefix++ {
+		if prefix == len(header)+len(record(first)) {
+			continue // The first complete row is itself a valid image.
+		}
+		if _, err := BackupDigest(t.Context(), bytes.NewReader(image[:prefix]), bounds, 1, nil); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncation at %d: want unexpected EOF, got %v", prefix, err)
+		}
+	}
+}
 
 func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	sourceDir := filepath.Join(t.TempDir(), "source")
@@ -32,7 +79,7 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(outcome))
 	requireNoError(t, source.Close())
-	if _, err := ReadBackup(t.Context(), sourceDir, route); err == nil {
+	if _, err := WriteBackup(t.Context(), sourceDir, route, io.Discard); err == nil {
 		t.Fatal("backup accepted an unresolved primary intent")
 	}
 
@@ -46,12 +93,13 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(outcome))
 	requireNoError(t, source.Close())
-	cut, err := ReadBackup(t.Context(), sourceDir, route)
+	var image bytes.Buffer
+	cut, err := WriteBackup(t.Context(), sourceDir, route, &image)
 	requireNoError(t, err)
 	if cut.Records != 2 || cut.Decisions != 3 || cut.Index != 4 || cut.MaxTimestamp != 6 {
 		t.Fatalf("backup cut omitted live values or terminal results: %+v", cut.ImageDigest)
 	}
-	digest, err := BackupDigest(cut.Image, route.Range, 6, io.Discard)
+	digest, err := BackupDigest(t.Context(), bytes.NewReader(image.Bytes()), route.Range, 6, nil)
 	requireNoError(t, err)
 	if digest != cut.ImageDigest {
 		t.Fatal("backup verification did not reproduce the logical and decision digests")
@@ -63,11 +111,21 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	targetDir := filepath.Join(t.TempDir(), "target")
 	restored, err := Open(targetDir, next.Target, next.Range, telemetry.TarpDatabase{})
 	requireNoError(t, err)
-	seed, err := RestoreSeed(cut.Image, next, 6)
+	staged, err := restored.PrepareBackup(t.Context(), bytes.NewReader(image.Bytes()), next, 6, sha256.Sum256(image.Bytes()), digest)
 	requireNoError(t, err)
-	requireNoError(t, restored.Restore(0, seed))
+	t.Cleanup(func() { requireNoError(t, staged.Close()) })
+	before, err := restored.PinFencedRead(5)
+	requireNoError(t, err)
+	requireNoError(t, before.Close())
+	requireNoError(t, staged.Publish())
+	if _, err := restored.PinFencedRead(5); !errors.Is(err, ErrReadTooOld) {
+		t.Fatalf("logical restore admitted a timestamp older than its available history: %v", err)
+	}
 	if restored.Applied() != 0 {
 		t.Fatal("restored application did not start with a fresh Raft index")
+	}
+	if restored.PhaseFloor() != 6 {
+		t.Fatalf("fresh logical incarnation did not seal starts through the source cut: %d", restored.PhaseFloor())
 	}
 	snapshot, err := restored.db.Snapshot()
 	requireNoError(t, err)
@@ -97,7 +155,7 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	}
 	requireNoError(t, pin.Close())
 	requireNoError(t, restored.Close())
-	roundTrip, err := ReadBackup(t.Context(), targetDir, next)
+	roundTrip, err := WriteBackup(t.Context(), targetDir, next, io.Discard)
 	requireNoError(t, err)
 	if roundTrip.ImageDigest != digest {
 		t.Fatal("restored shard differs in content or retained decisions")

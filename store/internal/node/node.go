@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
@@ -37,7 +39,7 @@ const (
 	catalogGroupID   = 1
 	maxPublic        = 4 * 1024 * 1024
 	maxInternal      = 8 * 1024 * 1024
-	assignmentFormat = 1
+	assignmentFormat = storeCompatibility
 )
 
 // raftReplica is a local member of a Raft group. Only shard replicas have MVCC state.
@@ -74,22 +76,31 @@ type Node struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 
-	cfg            config.Config
-	catalog        *catalog.Machine
-	credentials    *identity.Credentials
-	txnRecovery    recoveryState
-	ctx            context.Context
-	cancel         context.CancelFunc
-	worker         sync.WaitGroup
-	snapSlots      chan struct{}
-	operations     *Operations
-	raftMetrics    raftProposalMetrics
-	raftCheckpoint raftCheckpointMetrics
-	raftTransport  raftTransportMetrics
-	tarpMetrics    telemetry.Tarp
-	restoring      *backup.Verified
-	backupReady    bool
-	inspection     atomic.Bool
+	cfg                      config.Config
+	catalog                  *catalog.Machine
+	credentials              *identity.Credentials
+	txnRecovery              recoveryState
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	worker                   sync.WaitGroup
+	snapSlots                chan struct{}
+	snapSendSlots            chan struct{}
+	captureSlots             chan struct{}
+	snapshotStaging          string
+	operations               *Operations
+	raftMetrics              raftProposalMetrics
+	raftCheckpoint           raftCheckpointMetrics
+	raftTransport            raftTransportMetrics
+	tarpMetrics              telemetry.Tarp
+	backupReady              bool
+	inspection               atomic.Bool
+	splitSampler             *splitSampler
+	splitAssessing           atomic.Bool
+	splitProbeBusy           atomic.Bool
+	automaticBusy            atomic.Bool
+	automaticPlacementCursor int
+	automaticSplitCursor     int
+	automaticNext            time.Time
 
 	mu         sync.RWMutex
 	replicas   map[uint64]*raftReplica
@@ -113,7 +124,7 @@ type replicaAssignment struct {
 	ReplicaID uint64
 	Initial   *cluster.ShardRoute
 	Observed  *cluster.ShardRoute
-	Seed      []byte // SHA-256 of the staged split seed or restore seed.
+	Seed      []byte // SHA-256 of the staged seed file, when present.
 	Bootstrap bool   // True for replicas provisioned at cluster creation.
 	Joining   bool
 	Ready     bool
@@ -128,18 +139,29 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
-	restore, err := prepareBootstrap(&cfg)
+	var controller *identity.Credentials
+	if cfg.SplitControllerTLS.CertFile != "" {
+		controller, err = identity.Load(cfg.SplitControllerTLS, identity.SplitController(cfg.StoreID))
+		if err != nil {
+			return nil, fmt.Errorf("load automatic split controller credentials: %w", err)
+		}
+	}
+	restore, err := prepareBootstrap(startup, &cfg)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
+	staging := filepath.Join(cfg.DataDir, "checkpoint-staging")
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &Node{
 		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
-		restoring: restore,
+		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
+	}
+	if cfg.RecommendSplits {
+		node.splitSampler = newSplitSampler(time.Now, splitWindowDuration)
 	}
 	defer func() {
 		if err != nil {
@@ -158,18 +180,20 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	if err != nil {
 		return nil, fmt.Errorf("open replica assignments: %w", err)
 	}
-	if err := backup.ClearSeal(cfg.DataDir); err != nil {
-		return nil, err
-	}
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
+	if err := backup.ClearSeal(cfg.DataDir); err != nil {
+		return nil, err
+	}
+	if err := cleanCheckpointStages(staging); err != nil {
+		return nil, err
+	}
 	if cfg.Bootstrap {
-		if err := node.bootstrap(); err != nil {
+		if err := node.bootstrap(startup, restore); err != nil {
 			return nil, err
 		}
 	}
-	node.restoring = nil
 	for item, err := range node.assignments.ScanPrefix(startup, replicaAssignmentPrefix) {
 		if err != nil {
 			return nil, err
@@ -190,6 +214,9 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	node.startTopology()
 	node.startRecovery()
 	node.backupReady = true
+	if controller != nil {
+		node.startAutomaticController(controller)
+	}
 	return node, nil
 }
 
@@ -256,7 +283,7 @@ func (n *Node) discoverIncarnation(ctx context.Context) ([]byte, error) {
 	return nil, errors.New("no authenticated catalog seed returned a cluster incarnation")
 }
 
-func (n *Node) bootstrap() error {
+func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 	markerPath := filepath.Join(n.cfg.DataDir, initializedName)
 	_, markerErr := os.Stat(markerPath)
 	marked := markerErr == nil
@@ -271,17 +298,6 @@ func (n *Node) bootstrap() error {
 	}{n.cfg.StoreID, n.cfg.Incarnation, n.cfg.SeedStores, n.cfg.InitialSplits})
 	if err != nil {
 		return err
-	}
-	n.catalog, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
-	if err != nil {
-		return fmt.Errorf("open catalog: %w", err)
-	}
-	reopening, err := n.catalog.Bootstrapped()
-	if err != nil {
-		return err
-	}
-	if marked && !reopening {
-		return errors.New("initialized Store has no catalog bootstrap marker")
 	}
 	voters := sortedIDs(n.cfg.SeedStores)
 	endpoints := make([]*cluster.StoreEndpoint, 0, len(voters))
@@ -302,11 +318,27 @@ func (n *Node) bootstrap() error {
 		}
 		routes = append(routes, n.initialRoute(uint64(i+2), bounds, replicas))
 	}
+	if restore != nil && !marked {
+		if err := n.stageRestore(ctx, restore, routes); err != nil {
+			return err
+		}
+	}
+	n.catalog, err = catalog.Open(filepath.Join(n.cfg.DataDir, "catalog"), identity, marked, n.tarpMetrics.Database("catalog", "state"))
+	if err != nil {
+		return fmt.Errorf("open catalog: %w", err)
+	}
+	reopening, err := n.catalog.Bootstrapped()
+	if err != nil {
+		return err
+	}
+	if marked && !reopening {
+		return errors.New("initialized Store has no catalog bootstrap marker")
+	}
 	if err := n.catalog.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
 		return err
 	}
-	if n.restoring != nil && !reopening {
-		if err := n.catalog.BootstrapTimestamp(n.restoring.Manifest.Timestamp); err != nil {
+	if restore != nil && !reopening {
+		if err := n.catalog.BootstrapTimestamp(restore.Manifest.Timestamp); err != nil {
 			return err
 		}
 	}
@@ -321,6 +353,7 @@ func (n *Node) bootstrap() error {
 		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
 		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
 		Apply: n.catalog.Apply, Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
+		SnapshotLimit:    maxCatalogSnapshot,
 		ProposalTiming:   n.raftMetrics.observer(raftCatalog),
 		CheckpointTiming: n.raftCheckpoint.observer(raftCatalog),
 		JournalMetrics:   n.tarpMetrics.Database("catalog", "journal"),
@@ -331,7 +364,7 @@ func (n *Node) bootstrap() error {
 	n.mu.Lock()
 	n.replicas[catalogGroupID] = local
 	n.mu.Unlock()
-	for index, route := range routes {
+	for _, route := range routes {
 		id := route.Target.ShardId
 		record, err := n.loadAssignment(id)
 		if err != nil {
@@ -341,9 +374,6 @@ func (n *Node) bootstrap() error {
 			record = &replicaAssignment{
 				Format: assignmentFormat, ReplicaID: n.cfg.StoreID,
 				Initial: route, Observed: route, Bootstrap: true, Ready: reopening,
-			}
-			if err := n.stageRestoreSeed(index, record); err != nil {
-				return fmt.Errorf("seed restored shard %d: %w", id, err)
 			}
 			if err := n.saveAssignment(record); err != nil {
 				return err
@@ -502,7 +532,7 @@ func findReplicaAssignment(route *cluster.ShardRoute, storeID uint64) *cluster.S
 	return nil
 }
 
-func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, joining bool) (*raftReplica, error) {
+func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded *checkpoint.Artifact, joining bool) (*raftReplica, error) {
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
 	if err := n.updateRoutePeers(route); err != nil {
@@ -511,19 +541,27 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, join
 	id := route.Target.ShardId
 	replica := findReplicaAssignment(route, n.cfg.StoreID)
 	if id == catalogGroupID || replica == nil || joining != replica.Learner ||
-		(joining && len(seeded) != 0) || (!joining && len(seeded) == 0) {
+		(joining && seeded != nil) || (!joining && seeded == nil) {
 		return nil, errors.New("replica is not assigned as a joining learner or seeded child")
 	}
-	if !joining {
-		if len(seeded) > mvcc.MaxSplitSeedBytes {
+	var digest [32]byte
+	if seeded != nil {
+		if seeded.Size > mvcc.MaxSplitSeedBytes {
 			return nil, mvcc.ErrSplitSeedTooLarge
 		}
-		seedRoute, err := mvcc.SnapshotRoute(seeded)
-		if err != nil || !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {
+		file, err := seeded.Open()
+		if err != nil {
+			return nil, err
+		}
+		seedRoute, err := mvcc.SnapshotRouteFrom(file)
+		if err = errors.Join(err, file.Close()); err != nil {
+			return nil, err
+		}
+		if !proto.Equal(seedRoute.Target, route.Target) || !proto.Equal(seedRoute.Range, route.Range) {
 			return nil, errors.New("split seed does not match the assigned range")
 		}
+		digest = seeded.Sum
 	}
-	digest := sha256.Sum256(seeded)
 	record, err := n.loadAssignment(id)
 	if err != nil {
 		return nil, err
@@ -545,9 +583,9 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded []byte, join
 			Format: assignmentFormat, ReplicaID: replica.ReplicaId,
 			Initial: proto.CloneOf(route), Observed: proto.CloneOf(route), Joining: joining,
 		}
-		if len(seeded) != 0 {
+		if seeded != nil {
 			record.Seed = digest[:]
-			if err := stageFile(n.seedPath(record), seeded); err != nil {
+			if err := seeded.Commit(n.seedPath(record)); err != nil {
 				return nil, err
 			}
 		}
@@ -591,15 +629,12 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		}
 	}()
 	if len(record.Seed) != 0 && !record.Ready {
-		seed, err := os.ReadFile(n.seedPath(record))
+		seed, err := os.Open(n.seedPath(record))
 		if err != nil {
 			return nil, err
 		}
-		sum := sha256.Sum256(seed)
-		if !bytes.Equal(sum[:], record.Seed) {
-			return nil, errors.New("staged shard seed does not match the durable replica assignment")
-		}
-		if err := data.Restore(0, seed); err != nil {
+		err = data.RestoreFrom(n.ctx, 0, seed, [32]byte(record.Seed))
+		if err = errors.Join(err, seed.Close()); err != nil {
 			return nil, fmt.Errorf("restore staged shard seed: %w", err)
 		}
 	}
@@ -621,10 +656,19 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
-		Apply: data.Apply, Snapshot: data.Snapshot, Restore: data.Restore,
+		Apply: data.Apply, CaptureSlots: n.captureSlots,
+		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) { return data.PinCheckpoint(index) },
+		PrepareRestore: func(ctx context.Context, index uint64, r io.Reader, digest [32]byte) (consensus.PreparedRestore, error) {
+			staged, err := data.PrepareRestore(ctx, index, r, digest)
+			if err != nil {
+				return nil, err
+			}
+			return staged, nil
+		},
 		RecoverApplied:   func() (uint64, error) { return data.Applied(), nil },
 		ProposalTiming:   n.raftMetrics.observer(raftShard),
 		CheckpointTiming: n.raftCheckpoint.observer(raftShard),
+		CheckpointSize:   func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
 		JournalMetrics:   n.tarpMetrics.Database("data", "journal"),
 	})
 	if err != nil {
@@ -751,10 +795,6 @@ func decodeAssignment(data []byte) (*replicaAssignment, error) {
 	return &record, nil
 }
 
-func stageFile(path string, payload []byte) error {
-	return publishFile(path, payload, os.Rename)
-}
-
 func publishFile(path string, payload []byte, publish func(string, string) error) error {
 	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".pending-*")
 	if err != nil {
@@ -814,10 +854,27 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
-	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, limits...))
+	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
+		if spec.Procedure == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure {
+			return []connect.HandlerOption{connect.WithReadMaxBytes(snapshotFrame)}
+		}
+		return nil
+	}))
+	mux.Handle(clusterv1connect.NewRaftTransportServiceHandler(n, raftLimits...))
 	mux.Handle(adminv1connect.NewCredentialAdminServiceHandler(n, limits...))
+	mux.HandleFunc("POST "+splitCapacityPath, n.serveSplitCapacity)
 	mux.HandleFunc("GET "+backup.InspectionLayoutPath, n.inspectRestoreLayout)
 	mux.HandleFunc("POST "+backup.InspectionDigestPath, n.inspectRestoreDigest)
+	mux.HandleFunc("POST "+splitRecommendationPath, n.inspectSplitRecommendation)
+	mux.HandleFunc("POST "+splitProbePath, n.inspectSplitProbe)
+	mux.HandleFunc("GET "+automaticPolicyPath, n.serveAutomaticPolicy)
+	mux.HandleFunc("POST "+automaticPolicyPath, n.serveAutomaticPolicy)
+	mux.HandleFunc("POST "+automaticStatusPath, n.serveAutomaticStatus)
+	mux.HandleFunc("GET "+automaticStatusPath, n.serveAutomaticStatus)
+	mux.HandleFunc("POST "+automaticTickPath, n.serveAutomaticTick)
+	mux.HandleFunc("POST "+automaticAssessmentPath, n.serveAutomaticAssessment)
+	mux.HandleFunc("POST "+automaticFencePath, n.serveAutomaticFence)
+	mux.HandleFunc("POST "+phaseFloorPath, n.servePhaseFloor)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)
@@ -929,7 +986,7 @@ func (n *Node) allocate(ctx context.Context) (uint64, error) {
 }
 
 func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err error) {
-	finish := n.operations.startTimestampRequest("peer")
+	finish := n.operations.startTimestampRequest(ctx, "peer")
 	defer func() { finish(err) }()
 	resp, err := peer.placement.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
 	if err != nil {
@@ -942,7 +999,7 @@ func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err
 }
 
 func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
-	finish := n.operations.startTimestampRequest("local")
+	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
 	result, err := n.proposeTimestamp(ctx, catalog.AllocateCommand)
 	if err != nil {
@@ -984,7 +1041,7 @@ func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Reques
 	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
-	finish := n.operations.startTimestampRequest("local")
+	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
 	result, err := n.proposeTimestamp(ctx, catalog.AllocateOnePhaseCommand)
 	if err != nil {

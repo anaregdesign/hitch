@@ -16,6 +16,7 @@ const maxTopologyCommand = 128 << 10
 var topologyErrors = []error{
 	nil, ErrInvalid, ErrIncarnation, ErrAlreadyExists, ErrNotFound,
 	ErrStoreNotRegistered, ErrBusy, ErrStale, ErrUnauthorized, ErrExhausted,
+	ErrAutomaticDisabled, ErrAutomaticBudget, ErrAutomaticCooldown,
 }
 
 // BootstrapTopology installs the provisioned data map before any metadata Raft

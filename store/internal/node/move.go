@@ -97,12 +97,21 @@ func (n *Node) moveReplica(ctx context.Context, step *cluster.TopologyStep, loca
 		return false
 	}
 	planned.Target.MembershipVersion++
-	command, err := mvcc.SetTargetCommand(step.Source.Target, planned.Target, step.Id)
-	if err != nil || !proposeTopology(ctx, local, command) {
+	index, err := local.shardState.StepIndex(step.Id)
+	if err != nil {
 		return false
 	}
-	if stage == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER && local.raft.ForceSnapshot(ctx) != nil {
-		return false
+	if index == 0 {
+		command, err := mvcc.SetTargetCommand(step.Source.Target, planned.Target, step.Id)
+		if err != nil || !proposeTopology(ctx, local, command) {
+			return false
+		}
+	}
+	if stage == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER {
+		index, err = local.shardState.StepIndex(step.Id)
+		if err != nil || local.raft.EnsureCheckpoint(ctx, index) != nil {
+			return false
+		}
 	}
 	return n.ObserveRoute(planned) == nil
 }

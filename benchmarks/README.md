@@ -1,8 +1,10 @@
 # Hitch workload benchmarks
 
 Run the suite from the repository root with Go, Docker Compose, Python 3.9+
-and `curl` on the development workstation. The fixture starts three Stores,
-two Gateways and Prometheus. It uses the Compose fixture's local Store and
+and `curl` on the development workstation. The fixture starts three Stores
+and Prometheus, plus two Gateways for the default `gateway` path. Set
+`HITCH_WORKLOAD_PATH=direct` to use the coordinator SDK without either Gateway.
+It uses the Compose fixture's local Store and
 Gateway ports, so run one fixture at a time. Each run builds from the checkout,
 creates its own volumes and deletes those volumes when it exits. Prometheus
 exposes a temporary port on loopback.
@@ -12,19 +14,20 @@ HITCH_WORKLOAD_DURATION=8s HITCH_WORKLOAD_REPEATS=2 HITCH_WORKLOAD_PAUSE=3s \
   ./benchmarks/run.sh /tmp/hitch-workloads
 ```
 
-Use a new or empty results directory. The default workload runs every profile.
-Set `HITCH_WORKLOAD_PROFILES` to a comma-separated sequence for a focused run.
+Use a new or empty results directory. The default workload runs the baseline
+profiles. Set `HITCH_WORKLOAD_PROFILES` to a comma-separated sequence for a focused run.
 Explicit sequences keep their order on each repetition. The
-Go test has a 15-minute overall timeout. Limit the product of profile count,
-duration and repetitions for longer investigations. If the Docker daemon's
+Go test has a 15-minute overall timeout by default. Override it with
+`HITCH_WORKLOAD_TEST_TIMEOUT` for longer investigations. If the Docker daemon's
 default address pool is full, `HITCH_BENCHMARK_SUBNET` accepts an unused Docker
 network CIDR.
 
 The SDK seeds two key ranges with 16 tenants, document values, smaller
 summary values, ordered index entries and reservation stock. Workers use the
-public Connect API over mTLS. By default each idle worker immediately starts
-another operation. Per-operation rates use the drained window, which includes
-in-flight completions after the end of the offer interval. The run alternates
+public API over mTLS or reach the Stores directly over coordinator mTLS. Both
+drivers run on the same Compose network in a two-CPU, 2 GiB container.
+By default each idle worker immediately starts another operation. The
+run alternates
 the default profile order between repetitions.
 
 Set `HITCH_WORKLOAD_OFFER_RATE` to a positive integer to cap the number of
@@ -38,12 +41,25 @@ HITCH_WORKLOAD_PROFILES=index-list,index-hydrate HITCH_WORKLOAD_OFFER_RATE=20 \
 
 The offer schedule spaces slots evenly over the window. Each slot can start
 one operation on an idle worker, including multi-RPC operations such as index
-hydration. A busy slot is counted and discarded. Delayed or expired slots
-never accumulate in a request queue. Each window reports its offered count,
-actual attempts, and aggregate `attempted_per_sec` over the offer interval.
-The `skipped_busy`, `skipped_late`, and `skipped_limited` counts distinguish
-worker saturation, elapsed slots, and the per-worker write cap. In the default
-closed-loop workload every attempted operation counts as offered.
+hydration. Its PCG seed is `(repetition, slot + 1)` so two client paths make
+the same operation, tenant, document, and payload draws regardless of worker
+scheduling or skipped slots. Queue heads and unique receipt identities
+depend on each run. A busy, delayed, or expired slot is counted and discarded.
+Each operation reports offered, attempted, and successful rates over the
+offer interval; outcomes and latency include completions during the drain.
+The default closed-loop workload counts each attempt as an offer and retains
+its per-worker write cap. Windows over one minute require pacing; there is
+an overall budget of one million paced offers per window.
+
+For queue claims and reservations whose unique receipt could not be confirmed
+within the original call deadline, the driver checks the same receipt once
+more after all timed windows and the final quiet interval. It records
+`HITCH_WORKLOAD_RECEIPT` observations separately in `workloads.log`, with a
+shared 15-second budget for up to 128 receipts. A matching receipt confirms
+the effect, not an acknowledged response; missing or unavailable receipts
+remain unknown. Blind overwrites have no unique receipt. The driver neither
+retries the writes nor adds readback successes to the timed rates. The
+collector stops counting passive intent drain when these follow-up reads start.
 
 | Profiles | Workload |
 | --- | --- |
@@ -58,6 +74,111 @@ closed-loop workload every attempted operation counts as offered.
 | `mixed-index-skew` | Sixteen workers interleaving two-page ordered index reads, point reads, batches and both commit paths on hot tenants. |
 | `mixed-index-overlap` | The same operation mix, with cross-shard reservations also updating the requested document and its index entry. |
 
+For capacity regression, select all eight profiles explicitly and use a
+fresh fixture for each client path:
+
+```sh
+export HITCH_WORKLOAD_PROFILES=update-uniform,update-skew,overwrite-fixed,ordered-queue,reservation-1pc,reservation-2pc,scan-under-write,held-out-mix
+export HITCH_WORKLOAD_DURATION=8s HITCH_WORKLOAD_REPEATS=2
+export HITCH_WORKLOAD_OFFER_RATE=60 HITCH_WORKLOAD_PAUSE=4s
+HITCH_WORKLOAD_PATH=direct ./benchmarks/run.sh /tmp/hitch-capacity-direct
+HITCH_WORKLOAD_PATH=gateway ./benchmarks/run.sh /tmp/hitch-capacity-gateway
+```
+
+The update profiles overwrite existing 1 KiB records, uniformly or with 90%
+of draws on 16 hot records. `overwrite-fixed` repeatedly writes 64 KiB to
+eight keys. `ordered-queue` scans the first ready job, then uses a revision
+check to claim it, keep a receipt, and append another ready job on one shard.
+`scan-under-write` mixes 25% ordered document scans with 75% updates to the
+same documents. `held-out-mix` uses 65% hot draws with 8 KiB documents,
+60% overwrites, 25% scans, and 15% cross-shard reservations.
+
+The workload warms connections and seeds the same dataset before the first
+quiet interval. It captures the actual Catalog and shard layout at the
+start and end; compare those placements and per-window election counters
+before comparing latencies. The Catalog can omit a data-shard leader hint,
+including after moving its local replica. The recorded membership still
+applies, but a missing hint is not evidence that the leader stayed the
+same. Confirm actual leaders separately for matched comparisons. Do not
+combine different placements, clock domains or changed layouts into a
+single envelope. The runner captures
+source, service image IDs, Docker host resources, and the actual offer counts.
+The Compose result is a local regression, not a production SLO. For hour-long
+windows use one paced profile at a time (for example
+`HITCH_WORKLOAD_DURATION=1h HITCH_WORKLOAD_REPEATS=1` with
+`HITCH_WORKLOAD_TEST_TIMEOUT=65m`). That only changes the duration; measuring
+a production-like envelope still requires a separately provisioned multi-host
+Linux cluster with durable storage and advertised origins reachable by the
+driver. The Go driver accepts `HITCH_WORKLOAD_STORE_ORIGINS` (three Catalog
+origins in ID order) and `HITCH_WORKLOAD_GATEWAY_ORIGINS` for such a fixture.
+
+For an independently provisioned experiment, do not use `run.sh`: it creates
+the local Compose cluster. Run only on a dedicated test cluster; the Go
+driver seeds and writes Keyspace 1. Set `HITCH_COMPOSE_WORKLOAD_ENV` to a
+fixture marker path beside `ca.pem` and the `operator`, `coordinator`
+(Direct) or `client` (Gateway) credential directories. Supply the actual
+reachable origins and keep the three Catalog voters in Store ID order.
+The advertised replica origins must also be reachable from the driver.
+
+Configure a dedicated, one-second Prometheus scrape for the selected Stores
+(including the fourth when testing relocation) and any Gateways used by the
+driver. Keep job labels `hitch-store` and `hitch-gateway`, and write their exact
+`instance` labels in `targets.json` in the results directory. For example, a
+Direct run after relocation can use:
+
+```json
+{"hitch-store":["store1.lab:8443","store2.lab:8443","store3.lab:8443","store4.lab:8443"]}
+```
+
+For Gateway runs also include `"hitch-gateway": ["gateway1.lab:8443"]`
+with the actual endpoints. Run the driver and collector in the same clock
+domain, leave `HITCH_WORKLOAD_CLOCK` unset outside the local Compose runner,
+and keep the same target inventory with the raw capture. In a shell with
+`pipefail` enabled, `results` pointing to that directory, and `prometheus`
+pointing to the collector endpoint, the run sequence is:
+
+```sh
+python3 benchmarks/analyze.py ready --path "$HITCH_WORKLOAD_PATH" "$prometheus" "$results"
+GOWORK=off GOTOOLCHAIN=go1.26.11 go -C sdk test -count=1 -v -timeout 65m \
+  -run '^TestComposeWorkloads$' ./integration | tee "$results/workloads.log"
+python3 benchmarks/analyze.py collect "$prometheus" "$results"
+```
+
+Set the paced offer rate, one representative profile, and the window
+duration before running the test. Record the machine and durable device
+configuration, resource limits, source and image IDs, and starting data and
+leader placement separately from the workload artifacts. Fault drills need
+separate results: this collector intentionally rejects scrape outages and
+counter resets in regular workload windows.
+
+### Same-data topology comparison
+
+The driver normally seeds on every invocation. To compare three Stores
+against the same data after split and relocation, prepare separate arms
+from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restore):
+
+1. On a clean dedicated source, run the Go command above with
+   `HITCH_WORKLOAD_DATA_MODE=seed-only` and the superset of profiles to be
+   measured. It seeds Keyspace 1 and exits before timed windows; keep its
+   config log and omit the collector for this invocation. Any additional
+   size-fixture data must not replace the seeded workload keys.
+2. Settle the source, take the cut, and restore each arm in fresh directories
+   and a new incarnation. Keep ingress isolated until live verification of
+   the cut succeeds. For the four-Store arm, split and move a voter using
+   the [operator runbook](../docs/operations.md#online-shard-placement).
+   Look up the actual source first. With the default layout, physical
+   boundary `00000001a4` keeps the driver's `0xa4` key band together in the
+   new child. Keep both workload bands intact. Verify the moved membership
+   and that the ordered workload keys and values still match the cut.
+   Compare exact revisions before and after the topology change within
+   that arm, not across different incarnations.
+3. Use `HITCH_WORKLOAD_DATA_MODE=preseeded` for both measurement arms with
+   the same profile, pacing, warm-up and drain. This mode checks an initial
+   document in both bands but does not reseed or certify the entire dataset.
+   Record the cut, verified contents, actual leader placements and scrape
+   inventory per arm. Start fresh arms for another comparison rather than
+   treating the data left by a timed write window as the common baseline.
+
 Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
 reads after a transaction burst. The collector reports observed time from the
 last SDK completion to the first pair of consecutive zero intent samples on
@@ -67,10 +188,11 @@ profile or the end of the run.
 
 The runner checks operator access and verifies that client and anonymous
 requests cannot scrape the endpoints. Prometheus then scrapes all Stores and
-Gateways over mTLS every second. It preserves the raw sample matrix in
+any running Gateways over mTLS every second. It preserves the raw sample matrix in
 `prometheus-samples.json.gz` and writes aligned counter deltas and gauge
 summaries to `windows.json`. The collector checks scrape health, histogram
-counts, and Gateway request accounting against the SDK. `workloads.log`
+counts, and commit path accounting. For Direct it uses SDK observation events
+and does not require Gateway metrics. `workloads.log`
 contains per-operation outcomes, throughput and exact SDK latency quantiles.
 `resources.ndjson` contains separate Docker resource samples.
 
@@ -98,7 +220,9 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
 sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
 ```
 
-The [benchmark report](../docs/workload-benchmark.md) records the initial
+The [local capacity regression](../docs/capacity-regression.md) records
+the paced Direct and Gateway captures and what remains unqualified. The
+[benchmark report](../docs/workload-benchmark.md) records the initial
 measurements and follow-up Issues. Follow-up reports cover
 [point reads and transaction recovery](../docs/performance-cycle-1.md),
 [1PC timestamp reservation](../docs/performance-cycle-2.md),

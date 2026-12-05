@@ -68,6 +68,9 @@ func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluste
 		}
 		return retryResult(), nil
 	}
+	if txn.StartTs <= next.phaseFloor {
+		return nil, ErrPhaseSealed
+	}
 	record := primaryRecord{mode: onePhaseMode, txn: txn, requestHash: hash, status: abortedStatus()}
 	if req.ProposedCommitTs <= next.readFence {
 		return retryResult(), storePrimary(batch, record)

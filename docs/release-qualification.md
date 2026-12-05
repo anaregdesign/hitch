@@ -29,7 +29,8 @@ public Go module and build caches, with no source-module replacement.
 
 The isolated Linux `amd64` job exercises Compose writes and restart/readback
 over both ingress paths, the Store-only and two-Gateway Kind profiles, and
-the quiesced, format-1 migration from published service `v0.2.0`. The
+quiesced, format-1 migration from the pinned source release. For the
+historical v0.3.0 gate, that source is v0.2.0. The
 migration uses the old Store backup tool on copies of stopped source volumes
 and checks the original files remain unchanged. The new Store verifier must
 match all live ranges before the guarded write and reopening ingress. The
@@ -189,3 +190,44 @@ Use the `v0.1.0` checkout with Go 1.26.11 and Docker Compose on the development 
 | Performance baseline and held-out workloads | `HITCH_COMPOSE_BENCH_ENV` | `-run '^TestComposeBaseline$'` in `sdk` |
 
 Use `GOWORK=off GOTOOLCHAIN=go1.26.11` for module-specific tests. For Kubernetes, run `./deploy/kubernetes/kind-smoke.sh` with Docker, kind, kubectl, Go and OpenSSL. To smoke-test the published artifacts, export the Store and Gateway digest references from the release as `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE`, then run `./deploy/compose/release-smoke.sh`. It pulls the OCI images using a fresh Docker client configuration, checks both platforms, fetches the tagged SDK in a clean Go module, writes and reads over mTLS, and verifies all values after restart.
+
+### Local phase retirement and automatic topology candidate
+
+These are source-candidate checks, not part of the published v0.3.0 gate. Run
+from the candidate checkout with Go 1.26.11 and record the commit and verbose
+results. The native tests use independent temporary Store directories,
+ephemeral loopback listeners and disposable fixture certificates. Leave at
+least two maximum checkpoints plus the staging reserve free on each test
+filesystem for the automatic move preflight. Do not use a deployed cluster
+or reuse the fixture's trust root.
+
+```sh
+export GOTOOLCHAIN=go1.26.11
+go -C store test -count=1 -v -run 'Test(PhaseFloorRequires|CertifiedTerminalHistory|TransactionPhaseFloor|BackupRetains)' ./internal/catalog ./internal/mvcc
+fixture_env=$(GOWORK=off go run ./deploy/compose/pki.go)
+HITCH_NATIVE_PKI_DIR="$(dirname "$fixture_env")" \
+  go -C store test -race -count=1 -timeout 4m -v -run 'Test(TerminalHistoryWorkerWaits|TerminalHistoryPreservesPinnedRead|AutomaticSplitControllerPublishes)' ./internal/node
+go -C store test -count=1 -v -run 'Test(TrafficSplitRecommendation|SplitChecksAllVoters|RecoveryTerminalStatus|TxnRouteHint)' ./internal/node
+```
+
+In the first group, check all current-generation acknowledgements, distinguish
+the MVCC read floor from the transaction phase floor across storage boundaries,
+and compare exact 1PC and 2PC outcomes including the pinned cross-shard read.
+The native suites add real Store/Catalog RPCs, certification before retirement,
+and a read pinned before secondary resolution that uses the peer to recover
+the compacted primary decision. They also cover controller authentication,
+stale evidence, staging pressure and conflicting manual work, a discarded
+admission reply, leadership change and reopen, disable before relocation and
+while a learner is disconnected, the applied child voter set, and ordered
+Scan continuation and ACKs.
+Demand windows are injected in the native controller test; they are not a
+workload measurement.
+
+Follow with the [disposable Compose topology and recovery suites](../deploy/compose/README.md)
+and `deploy/compose/qualify-faults.sh both <new-evidence-dir>`. Use a new
+fixture for each suite.
+For local capacity comparisons, start both paths and each topology-treatment
+arm from matching data and record topology, offered rate, terminal and
+ambiguous outcomes, and receipt readback. A single Docker VM or loopback
+cluster is not evidence for the independent-host, one-hour or near-limit
+restore requirements in [capacity regression](capacity-regression.md).

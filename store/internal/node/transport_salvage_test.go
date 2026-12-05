@@ -61,7 +61,7 @@ func TestRaftPeerSalvagesValidGroupAfterRetirement(t *testing.T) {
 				return next(ctx, req)
 			}
 		})))
-	payload, err := proto.Marshal(&raftpb.Message{
+	payload, err := marshalPeerMessage(&raftpb.Message{
 		Type: raftpb.MsgHeartbeat.Enum(), Term: proto.Uint64(1), From: proto.Uint64(source), To: proto.Uint64(target),
 	})
 	if err != nil {

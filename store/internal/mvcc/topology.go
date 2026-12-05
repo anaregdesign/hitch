@@ -10,6 +10,7 @@ import (
 	"math"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -17,7 +18,7 @@ import (
 var seedKey = []byte{0, 6}
 
 const (
-	MaxSplitSeedBytes = 1 << 30
+	MaxSplitSeedBytes = checkpoint.MaxBytes
 	splitProofBytes   = 8 + 8 + 1
 	stepMarkerBytes   = sha256.Size + 8
 )
@@ -73,9 +74,9 @@ func (m *Machine) StepIndex(id *cluster.TopologyStepId) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	index, rejected, err := decodeStepMarker(data)
-	if rejected {
-		return 0, err
+	index, rejection, err := decodeStepMarker(data)
+	if rejection != 0 {
+		return 0, nil
 	}
 	return index, err
 }
@@ -92,42 +93,86 @@ func splitWork(step *cluster.TopologyStep) (*cluster.TopologyStep, error) {
 	}, nil
 }
 
-// FenceSplitCommand counts the exact encoded seed outside the apply lock.
-// The applied index is a conservative replicated generation for all seed inputs.
-func (m *Machine) FenceSplitCommand(ctx context.Context, step *cluster.TopologyStep) ([]byte, error) {
+type SplitProof struct {
+	Command   []byte
+	SeedBytes uint64 // Zero for an oversized seed or when replaying a durable outcome.
+}
+
+// ProveSplit counts the exact encoded seed outside the apply lock. The
+// applied index is a conservative replicated generation for all seed inputs.
+func (m *Machine) ProveSplit(ctx context.Context, step *cluster.TopologyStep) (SplitProof, error) {
 	return m.proveSplit(ctx, step, MaxSplitSeedBytes)
 }
 
-func (m *Machine) proveSplit(ctx context.Context, step *cluster.TopologyStep, limit int) ([]byte, error) {
+func splitProofCommand(step *cluster.TopologyStep) ([]byte, error) {
 	work, err := splitWork(step)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := command(provedFenceSplit, make([]byte, splitProofBytes), work)
+	return command(provedFenceSplit, make([]byte, splitProofBytes), work)
+}
+
+// ExpireSplit is proposed in the same drained window as a fence. The
+// canonical step hash is identical, so an earlier durable decision wins.
+func (m *Machine) ExpireSplit(step *cluster.TopologyStep) ([]byte, error) {
+	raw, err := splitProofCommand(step)
 	if err != nil {
 		return nil, err
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	binary.BigEndian.PutUint64(raw[2:], m.state.applied)
+	raw[2+16] = 2
+	return raw, nil
+}
+
+// SplitOutcome reads an exact prior decision without requiring a new write or
+// rechecking capacity. In particular a fenced split must report its progress
+// even if a voter no longer has room for a seed.
+func (m *Machine) SplitOutcome(step *cluster.TopologyStep) (bool, error) {
+	raw, err := splitProofCommand(step)
+	if err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return false, tarp.ErrClosed
+	}
+	return m.stepDecision(topologyKey(step.Id), sha256.Sum256(raw[2+splitProofBytes:]))
+}
+
+func (m *Machine) proveSplit(ctx context.Context, step *cluster.TopologyStep, limit int) (SplitProof, error) {
+	raw, err := splitProofCommand(step)
+	if err != nil {
+		return SplitProof{}, err
+	}
 	proof, body := raw[2:2+splitProofBytes], raw[2+splitProofBytes:]
+	work := new(cluster.TopologyStep)
 	if err := unmarshalCommand(body, work); err != nil {
-		return nil, err
+		return SplitProof{}, err
 	}
 	seed, generation, err := m.pinSplitPlan(ctx, work, sha256.Sum256(body))
 	if err != nil {
-		return nil, err
+		return SplitProof{}, err
 	}
+	result := SplitProof{Command: raw}
 	if seed == nil {
-		return raw, nil // The command will return the durable decision before comparing the proof.
+		return result, nil // The command returns the durable decision before comparing the proof.
 	}
-	intents, err := seed.encode(ctx, &seedSink{remaining: limit})
+	sink := &seedSink{remaining: limit}
+	intents, err := seed.encode(ctx, sink)
 	if err != nil && !errors.Is(err, ErrSplitSeedTooLarge) {
-		return nil, err
+		return SplitProof{}, err
 	}
 	binary.BigEndian.PutUint64(proof, generation)
 	binary.BigEndian.PutUint64(proof[8:], intents)
 	if errors.Is(err, ErrSplitSeedTooLarge) {
 		proof[16] = 1
+	} else {
+		result.SeedBytes = uint64(limit - sink.remaining)
 	}
-	return raw, nil
+	return result, nil
 }
 
 func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, hash [sha256.Size]byte) (*splitSeed, uint64, error) {
@@ -141,7 +186,7 @@ func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, 
 	}
 	if found, err := m.stepDecision(topologyKey(work.Id), hash); found || err != nil {
 		// Return the same command for both durable outcomes. No new scan is needed.
-		if errors.Is(err, ErrSplitSeedTooLarge) {
+		if errors.Is(err, ErrSplitSeedTooLarge) || errors.Is(err, ErrSplitExpired) {
 			err = nil
 		}
 		return nil, 0, err
@@ -190,6 +235,16 @@ func (m *Machine) SplitSeed(ctx context.Context, child *cluster.ShardRoute) ([]b
 		return nil, err
 	}
 	return seed.export(ctx)
+}
+
+// WriteSplitSeed exports the deterministic child image without buffering it.
+func (m *Machine) WriteSplitSeed(ctx context.Context, child *cluster.ShardRoute, w io.Writer) error {
+	seed, err := m.captureSplitSeed(ctx, child)
+	if err != nil {
+		return err
+	}
+	_, err = seed.encode(ctx, &seedSink{dst: w, remaining: MaxSplitSeedBytes})
+	return err
 }
 
 type splitSeed struct {
@@ -276,21 +331,8 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 	if _, err := w.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)); err != nil {
 		return 0, err
 	}
-	var length [4]byte
-	writeRecord := func(key, value []byte) error {
-		for _, field := range [...][]byte{key, value} {
-			binary.BigEndian.PutUint32(length[:], uint32(len(field)))
-			if _, err := w.Write(length[:]); err != nil {
-				return err
-			}
-			if _, err := w.Write(field); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
 	for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, s.state}} {
-		if err := writeRecord(row[0], row[1]); err != nil {
+		if err := writeSnapshotRecord(w, row[0], row[1]); err != nil {
 			return 0, err
 		}
 	}
@@ -307,7 +349,7 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 			if err != nil || !Contains(s.route.Range, key) {
 				return 0, errCorrupt
 			}
-			if err := writeRecord(entry.Key, entry.Value); err != nil {
+			if err := writeSnapshotRecord(w, entry.Key, entry.Value); err != nil {
 				return 0, err
 			}
 			if family == intentFamily {
@@ -393,14 +435,14 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 	var expected, change *cluster.ShardRoute
 	var child *cluster.ShardRoute
 	var generation, intents uint64
-	var reject bool
+	var rejection byte
 	switch kind {
 	case fenceSplit, provedFenceSplit:
 		if kind == provedFenceSplit {
-			if len(raw) < splitProofBytes || raw[16] > 1 {
+			if len(raw) < splitProofBytes || raw[16] > 2 {
 				return nil, errCorrupt
 			}
-			generation, intents, reject = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16] == 1
+			generation, intents, rejection = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16]
 			raw = raw[splitProofBytes:]
 		}
 		step := new(cluster.TopologyStep)
@@ -443,9 +485,9 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 		return nil, ErrStaleTarget
 	}
 	marker := binary.BigEndian.AppendUint64(hash[:], next.applied)
-	if reject {
-		batch.Put(markerKey, append(marker, 1))
-		return nil, durableFailure{ErrSplitSeedTooLarge}
+	if rejection != 0 {
+		batch.Put(markerKey, append(marker, rejection))
+		return nil, durableFailure{splitRejection(rejection)}
 	}
 	if child != nil {
 		if kind == fenceSplit {
@@ -467,15 +509,26 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 	return change, nil
 }
 
-func decodeStepMarker(record []byte) (index uint64, rejected bool, err error) {
+func splitRejection(reason byte) error {
+	switch reason {
+	case 1:
+		return ErrSplitSeedTooLarge
+	case 2:
+		return ErrSplitExpired
+	default:
+		return nil
+	}
+}
+
+func decodeStepMarker(record []byte) (index uint64, rejection byte, err error) {
 	switch {
 	case len(record) == stepMarkerBytes:
-	case len(record) == stepMarkerBytes+1 && record[stepMarkerBytes] == 1:
-		rejected = true
+	case len(record) == stepMarkerBytes+1 && splitRejection(record[stepMarkerBytes]) != nil:
+		rejection = record[stepMarkerBytes]
 	default:
-		return 0, false, errCorrupt
+		return 0, 0, errCorrupt
 	}
-	return binary.BigEndian.Uint64(record[sha256.Size:stepMarkerBytes]), rejected, nil
+	return binary.BigEndian.Uint64(record[sha256.Size:stepMarkerBytes]), rejection, nil
 }
 
 func (m *Machine) stepDecision(key []byte, hash [sha256.Size]byte) (bool, error) {
@@ -486,17 +539,14 @@ func (m *Machine) stepDecision(key []byte, hash [sha256.Size]byte) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	_, rejected, err := decodeStepMarker(record)
+	_, rejection, err := decodeStepMarker(record)
 	if err != nil {
 		return false, err
 	}
 	if !bytes.Equal(record[:sha256.Size], hash[:]) {
 		return false, ErrInvalid
 	}
-	if rejected {
-		return true, ErrSplitSeedTooLarge
-	}
-	return true, nil
+	return true, splitRejection(rejection)
 }
 
 func putRoute(batch *tarp.WriteBatch, route *cluster.ShardRoute) error {

@@ -57,7 +57,7 @@ func settledTopology(ctx context.Context, topology *topology, applied uint64) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if op.status.State == inProgress || (op.step != nil && op.outstanding()) {
+		if op.topologyActive() {
 			return errors.New("catalog still has unfinished topology work")
 		}
 	}
@@ -96,5 +96,9 @@ func (c *Machine) BootstrapTimestamp(floor uint64) error {
 	if c.applied != 0 || c.topology == nil || (c.timestampHighWater != 0 && c.timestampHighWater != floor) {
 		return errors.New("timestamp floor requires a fresh catalog")
 	}
-	return c.persist(0, floor, 0, nil, c.topology, false)
+	next := *c.topology
+	if floor != 0 {
+		next.phase = &phaseSeal{PhaseFloor: PhaseFloor{Through: floor, Certified: floor}}
+	}
+	return c.persist(0, floor, 0, nil, &next, false)
 }

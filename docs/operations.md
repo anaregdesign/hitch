@@ -26,15 +26,44 @@ upper child. The transferred range can return a retryable rejection during
 cutover. A Store that missed the split can bootstrap from the retained parent
 state after the child has started serving.
 
-The parent first sizes the canonical, encoded child seed against the 1 GiB limit.
-The count includes history and transaction metadata, not just live user values.
-If an intervening apply invalidates the proof, the Store retries without changing
-ownership. Try during a quieter window if this persists. An oversized split
-ends as `FAILED` without fencing either half. Retain the failed ID for diagnosis;
-look up the current route and submit a new ID with a higher boundary to transfer
-a smaller upper interval. Allow memory and disk headroom on every child voter.
-`hitch_store_split_preflight_total` reports admitted, oversized, stale and retry
-outcomes; use the Catalog operation detail for the durable failure reason.
+Check [Store headroom](#store-capacity-preflight) on every assigned voter.
+On the published v0.3.0 Store an intervening apply can invalidate the 1 GiB
+seed proof under load. If that repeats, try during a quieter window.
+
+On the streamed Store, all assigned parent voters must be reachable and
+current before a split can fence. The leader checks their minimum filesystem
+reserve before opening a proposal window of at most 10 seconds. An applied
+Raft marker drains earlier work. New parent proposals, including writes and
+timestamped read fences, can return retryable unavailability during the
+window. Quorum reads that do not need a new fence, Raft traffic, and other
+shard groups can continue.
+
+The leader counts the canonical child seed, including history, intents, and
+transaction metadata, against the 2 GiB encoded cap. The fence validates the
+exact applied index; a stale proof cannot change ownership. To admit a
+fitting seed, check that every assigned Store applied the marker and still
+recognizes the source target and term. Require available disk for two copies
+of the encoded seed plus the 256 MiB filesystem reserve, beyond the live,
+retained and staged files already allocated. Check both the data and staging
+paths. Catalog disallows overlapping split installations on a Store; these
+checks do not reserve disk against other activity.
+
+`GetTopologyChange` remains `IN_PROGRESS` on a deferral. Inspect `detail` and
+Store logs for capacity, parent-window, or unresolved-fence diagnostics.
+Attempts pause for three seconds after a deferral. Free space or restore voter
+health, then reconcile under the same ID. A permanently absent parent voter
+prevents pre-fence admission; recover it before expecting that split to
+advance. An oversized seed becomes durably `FAILED` without fencing either
+half. For that terminal result, look up the current route and submit a new ID
+with a higher boundary to transfer a smaller upper interval.
+
+After fencing, a low-disk or unavailable voter resumes bootstrap under the
+same ID; publication still requires a child quorum. A `SUCCEEDED` operation
+can identify a voter still bootstrapping in `detail`. Use
+`hitch_store_split_preflight_total` for admitted, oversized, stale, capacity,
+unresolved-fence and other retry counts, and
+`hitch_store_raft_checkpoint_duration_seconds{phase="seed"}` for seed work.
+These are not availability bounds; measure from clients.
 
 Do not run topology changes with mixed Store builds. Historical fence entries
 remain replayable, but this safeguard cannot undo a split already fenced by an
@@ -58,6 +87,150 @@ data directories while restarting members during a change. The Store binds
 each data directory to its original incarnation and refuses mismatched data.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
+
+### Traffic-based split recommendations
+
+`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` (default) does not collect range work.
+Set it to `recommend` on the catalog voters and the current range's assigned
+Stores to collect samples and run read-only assessments. Run matching builds
+of the SDK and Gateway. Their coordinator attaches `Hitch-Workload-Attempt`
+only to internal KV and prewrite calls. Routing rejections before serving do
+not count as data work; later ambiguous attempts and 1PC retries are separate
+from first attempts. Unmarked clients are unattributed, not first attempts.
+This is not deduplication of a new public call made by an application or
+authentication of a coordinator's assertion. Peer traffic, replay and lock
+recovery are not samples.
+
+The serving leader uses the three most recent complete 30-second windows.
+Samples are in memory, are scoped to one leadership and target generation, and
+are discarded as candidates after a leadership change, split or move. Each
+Store tracks at most 16 active sampled shards, four windows per shard (including
+the incomplete one) and 256 uniformly sampled first attempts per window.
+Assessment requires at least 32 samples per window and work above the measured
+clearing floor in each third of every window. Physical endpoints over 512 bytes count as unattributed work, not
+truncated boundaries. Retry and unattributed work has its own totals and cannot
+contribute to split demand. The limits bound telemetry, not supported KV input.
+
+Look up the current `ShardTarget` and contact the serving leader with operator
+mTLS: `POST /operator/topology/split-recommendation`. The bounded JSON body has
+`target` (`cluster_incarnation` as base64, `shard_id`, `range_epoch`,
+`membership_version` as numbers), `policy` and `evidence`:
+
+| Object | Fields |
+| --- | --- |
+| `policy` | `shard_ceiling` (positive per-second work limits), `trigger` and `clear` (`trigger > clear > 0`, in fractions of the limiting ceiling), `min_side_fraction` and `min_relief_fraction` (`0 < fraction <= 0.5`), `max_unattributed_fraction` (`0 <= fraction < 1`), `max_added_2pc_per_second`, `max_added_participants_per_second`, `max_replica_lag_entries`, `max_seed_bytes`. Zero cost limits permit no observed conversions or added participants. |
+| `evidence` | `measured_at` (RFC 3339, less than 60 seconds old), `catalog_spare_2pc_per_second` (zero if saturated), and `stores` with exactly one entry per assigned Store: `store_id`, `shared_headroom` (boolean), `extra_leader_room` (nonnegative per-second rate). |
+| Work rate | `read_keys_per_second`, `write_keys_per_second`, `bytes_per_second`, `scan_keys_examined_per_second`. |
+
+Supply thresholds from matched measurements on the intended placement:
+estimate the single-shard work limits at the desired tail latency; use the
+worst repeat for shared Catalog or Store capacity and the extra leader load
+that each voter can host. Include current Catalog timestamp/commit pressure,
+Store disk/CPU pressure, replication lag, seed sizing and staging overlap in
+that evidence. The [20 and 60 offers/s captures](capacity-regression.md) show
+why a single rate is not a default: similar rates produced very different
+Catalog tails and 2PC headroom across placements. No calibrated production
+thresholds ship with the feature.
+
+The assessment charges work crossing the boundary to both sides, rejects a
+sampled `BatchGet` that would cease to fit, and estimates new 2PCs and additional
+participants. Scan work includes invisible index entries and page lookahead,
+not just returned records; pages whose requested range crosses the candidate
+are not credited as separable. Bytes are work proxies, not disk I/O. The
+highest-ranked feasible-by-work candidate is sized once; if the seed or space
+budget fails, the assessment defers rather than sizing successive alternatives.
+It requires a current Catalog route without conflicting topology work,
+healthy replication, and a live space and staging check on **every** assigned
+Store. An active backup or isolated restore blocks assessment. The space
+check requires twice the encoded child estimate plus the
+[checkpoint reserve](#checkpoint-budgets-and-format). It is not a reservation.
+
+The JSON result has a bounded `reason`. A `recommended` result includes the
+base64 physical boundary, the sample cutoff, rates for each window, approximate
+encoded sizes (not physical disk usage or reclaimed space), and one possible
+child-leader Store. Actual child leadership is not promised. Metrics
+`hitch_store_traffic_split_observations_total`,
+`hitch_store_traffic_split_capacity_drops_total`, and
+`hitch_store_traffic_split_assessments_total` have only fixed labels, never
+physical keys or Keyspace IDs. Treat `missing_samples`, `unattributed_work`,
+`missing_evidence`, or failed probes as not assessable. Recommendation mode
+does not reserve, submit, or fence anything and does not change Scan or write
+acknowledgments.
+
+### Automatic split execution and placement
+
+This is **unqualified source-candidate behavior**, not a feature of the
+published v0.3.0 artifacts. Use matching Store builds throughout the cluster;
+do not mix Raft peers or downgrade after a new command or record has been
+written. Use the documented [quiesced cut and restore](#quiesced-backup-and-restore)
+from the published format. Automatic policy, requests and cooldowns survive
+restart and Raft checkpoint in the same incarnation; a logical restore to a
+new incarnation starts with automation off and does not replay old plans.
+Keep automation off during isolated restore and verification.
+
+Configure `HITCH_STORE_TRAFFIC_SPLIT_MODE=execute` on the Catalog voters and
+all voters of ranges to be automatically split. A proposed destination must
+be registered and use `recommend` or `execute` so it can answer the health
+probe. On at least one registered `execute` Store, configure the separate
+controller client key pair from [startup settings](configuration.md).
+The controller asks a Catalog leader to reconcile; it cannot choose the
+boundary, supply measurements, register Stores, or submit manual changes.
+Rotate that startup-loaded client key pair by restarting its controller Store;
+it is not part of the Store server credential-rotation procedure.
+
+With operator mTLS on the Catalog leader, `GET /operator/topology/automatic-split/policy`
+returns the effective incarnation and current configuration (null before the
+first update). `POST` to the same path to opt in or refresh measurements.
+Synchronize the clocks on the measurement sources and Stores. The JSON body
+contains:
+
+| Field | Input |
+| --- | --- |
+| `expected_revision`, `enabled` | Compare-and-set against the returned revision (0 when unconfigured). Set `enabled` explicitly. A stale revision must be read back before retrying. |
+| `policy`, `evidence` | Use the measured `policy` above and up to 16 distinct `{ "target": ..., "evidence": ... }` entries. Refresh them before the 60-second evidence window expires, and replace entries when the route changes. Without fresh matching evidence, the controller does not start a split. |
+| `limits` | Positive `max_retained_operations`, `max_operation_bytes`, `max_shards`, `max_active`, `max_active_per_store`, `cooldown_seconds` and `pre_fence_timeout_seconds`. Set them for the measured deployment, including existing manual operations and reservations. The byte limit is separate from the hard 64 MiB Catalog checkpoint ceiling. |
+| `destination_stores` | Optional list of up to 16 distinct registered Store IDs eligible for split-bound placement. List only Stores in appropriate failure domains; Hitch checks identities and placement, not physical host independence. |
+
+The Catalog retains exact request IDs and outcomes, including pre-fence
+rejections. It charges unfinished and manual operations to the shared
+admission limits and will not reuse an oversized generation. The parent
+rechecks the original boundary against fresh samples and verifies the exact
+seed and all assigned voter resources inside the bounded proposal window.
+If the pre-fence deadline lapses, the parent can durably reject an unfenced
+operation without changing ownership; a previously applied fence always
+wins. A cooldown starts after rejection or complete child bootstrap and
+applies to the parent and child. Read-only recommendations still use the
+separate operator endpoint and are unaffected by the execute policy.
+
+When useful, the Catalog plans one actual child voter replacement on a less
+occupied eligible Store, keeping parent voters unchanged. After both ranges
+publish and **all** inherited child voters bootstrap, it checks the exact
+placement, both quorums, lag, and maintenance. It checks the current encoded
+child checkpoint and requires space for two maximum-sized checkpoint copies
+plus the reserve on current voters and the destination. These observations
+do not reserve space. The move then uses the existing learner catch-up,
+promotion, leadership handoff and source removal. If there is no useful
+destination at planning time, the split can still complete; a deferred move
+retries its original plan, and a changed parent or child supersedes that plan.
+Do not treat the movement of voters as a guarantee of workload relief.
+
+`GET /operator/topology/automatic-split/status` lists up to 16 results in
+request ID order; pass the returned hexadecimal `next` value as
+`?after=...`. `POST` with the original `TopologyChangeId` JSON
+(`cluster_incarnation` and `request_id` in base64) reads one split.
+`source_target` is the original target and `child_target` is the reserved
+bootstrap target, not a routing lookup. Use `decision` for the split outcome
+and `progress`, `placement_state`, `placement_note`, `move_step` and
+`move_decision` for reconciliation.
+The `hitch_store_automatic_topology_total{reason=...}` metric uses bounded
+labels. It never includes a key, Keyspace or operation ID.
+
+To stop new automation, `POST` only `enabled: false` and the current
+`expected_revision` to the policy endpoint. Read back the applied revision.
+Keep a controller and the Store topology workers running. Accepted splits
+and admitted moves continue reconciling; an unadmitted placement waits.
+Do not try to undo a published split. Drain accepted work before backup or
+maintenance.
 
 ## Gateway readiness
 
@@ -102,11 +275,12 @@ be correlated with a change in its series.
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
-| Locally submitted Raft proposals and checkpoints | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds` |
+| Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
+| MVCC history and retained families | `hitch_store_mvcc_read_floor`, `hitch_store_mvcc_history_pruned_bytes_total`, `hitch_store_mvcc_checkpoint_records`, `hitch_store_mvcc_checkpoint_bytes`, `hitch_store_mvcc_checkpoint_sampled_replicas`, `hitch_store_mvcc_checkpoint_sample_max_lag_entries` |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
 
 Track condition failures (`condition_failed`) as definite rejections. A transaction
@@ -146,7 +320,14 @@ for processing. The attempted-message counter includes successful and failed
 batches. The standby counter counts original batches sent through the standby
 dispatcher. Membership retries also contribute to the regular send metrics.
 These peer metrics cover regular Raft messages and exclude snapshot transfer.
-Checkpoint timings cover application snapshot capture and persistence.
+Checkpoint timings distinguish capture, persistence, send, installation and
+split seed generation; `outcome="error"` includes staging and admission
+failures after a valid snapshot assignment. Checkpoint samples are not
+per-shard. Process heap (`hitch_store_go_heap_objects_bytes`) is separate from
+the current shard Tarp index key count and charged value-cache bytes
+(`hitch_store_tarp_index_keys`, `hitch_store_tarp_value_cache_bytes`). The
+index key count is not a measurement of index heap bytes, and those Tarp
+series exclude staged generations.
 Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 `outcome`. They include replica work on leaders and followers. Some Tarp phases overlap, including
 the rotation and its inner operations. Use per-phase counts and distributions
@@ -169,6 +350,154 @@ backup cut. An incoming foreground RPC cancels active sort work. An
 unchanged Tarp generation is skipped. Disk I/O counters depend on platform
 support. The maintenance worker records deferrals and the outcome of each
 attempt for comparison with foreground latency and apply lag.
+
+### MVCC history reclamation
+
+On an eligible leader the same worker allocates a Catalog timestamp and
+replicates a monotonic read floor. In each pass it plans reverse pages of at
+most 1,024 version keys on an immutable Tarp snapshot and proposes at most
+16 deletions and 256 KiB of encoded keys at a time. Apply rechecks the
+target, owned range and a newer version at or below the floor. It keeps
+all versions newer than the floor and the newest version or tombstone at
+or below it. An in-progress plan stops for foreground activity, lag, or a
+backup fence; an already admitted Raft batch may still apply. Physical
+space is reclaimed by Tarp compaction, not by pruning alone. Busy shards
+may defer both indefinitely.
+
+The read floor series reports the minimum and maximum across local shard
+replicas. Pruned bytes count reclaimed encoded rows reported to the proposing
+Store. The eight family series count encoded rows and bytes (including
+the two field lengths) from each local replica's last successful checkpoint
+encoding, not current live data or physical disk usage. Check sampled replica
+coverage and lag before comparing them. These series include any rows
+needed for a frozen child seed; history pruning does not touch data outside
+the serving range. Compare them with selected and live Tarp bytes, pending
+intents, sorter deferrals, and foreground latency.
+
+Candidate-only terminal metadata retirement is disabled by default. When
+explicitly enabled on all Stores, the Catalog seals an inclusive timestamp
+cut in allocator order. A shard installs that cut only when its owned range
+has neither intents nor unfinished primary recovery work. The Catalog
+certifies the cut only after every current route generation acknowledges it.
+Busy shards can defer a round indefinitely. Raft snapshots and split seeds
+carry the installed floor; replica replacement preserves the same Raft state.
+A logical restore starts a fresh incarnation sealed through the cut's
+timestamp, with its allocator above that watermark.
+
+The same cancellable maintenance worker deletes redundant rollback fences
+and completed-recovery markers and compacts eligible terminal encodings.
+It retains exact primary identities and outcomes (including 1PC results),
+committed prewrite manifests and per-key commit replay facts. This preserves
+remote status lookups by pinned readers and exact supported replays; those
+rows can still grow with transaction count. Check Catalog proposed/certified
+floor, local `hitch_store_mvcc_phase_floor`, the `transaction_drain`
+deferral, and `hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total`.
+Restarting without the opt-in pauses maintenance but does not roll back a
+seal. Readers of these checkpoints and logical cuts must understand compact
+terminal rows. This is not a bounded-storage or qualification claim.
+
+### Checkpoint budgets and format
+
+- The encoded limit is **2 GiB** per shard snapshot or split seed, including
+  history, intents, decisions, topology metadata and bytes retained for a
+  frozen child. It is not a 2 GiB live-value capacity target. The separate
+  Catalog path encodes at most 64 MiB in memory and is not shard streaming.
+- Shard capture pins the exact applied index and exports ordered rows
+  off-loop. A Store admits at most two captures (shared with split sizing and
+  seed export), two sends and two incoming stages, including restore
+  preparation. The sender reads 1 MiB at a time; the receiver validates
+  one bounded frame at a time, stages through a 64 KiB writer, and decodes
+  through a 64 KiB reader into at most 8 MiB / 256 rows per restore batch.
+  Protobuf and Tarp may keep their own copies; these are payload and batch
+  bounds, not a process heap limit. Tarp indexes, journals, caches and the
+  old and prepared application generations can coexist.
+- For incoming shard snapshots, admission requires free bytes for twice
+  the encoded image plus a 256 MiB filesystem reserve. Staging and restore
+  check free space as they write. These checks are not reservations; budget
+  for concurrent artifacts, old generations and Tarp's retained files.
+  A too-large split seed is rejected before the parent fences. If disk
+  pressure later interrupts a valid fenced split, restore capacity so its
+  deterministic seed can be retried.
+- Capture is triggered by applied-index growth or about 64 MiB of applied
+  log payload. At 512 MiB or 16,384 retained applied entries, proposals and
+  further follower appends backpressure while a new transferable artifact
+  is unavailable. The last recoverable artifact and required log are not
+  discarded to relieve pressure. This bounds retained work; physical
+  journal bytes depend on Tarp compaction and may be larger.
+
+Do not roll between Store formats. The published v0.3.0 Store uses format 1
+for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
+1 GiB snapshot and seed cap. The streamed Store with split admission uses
+peer, bootstrap and assignment format 4; the streamed shard journal remains
+v2. MVCC state v2 carries the read floor; v3 also carries the transaction
+admission floor once installed, including on logical restore. Use matching
+candidate builds for compact terminal rows, automatic Catalog operations,
+and their shard dispositions. Neither the published Store nor earlier
+experimental formats can join the new peer protocol or open the other
+format's directories. The quiesced backup cut uses a separate format (v1):
+use the matching source tools and settle pending topology and transactions
+before capture. Restore into fresh volumes and a new
+incarnation on isolated networking, then verify every range and a guarded
+write before opening ingress. Keep the source cut and binaries; never
+downgrade volumes in place or resume the old incarnation after the
+destination has accepted writes.
+
+## Store capacity preflight
+
+Use the limits and observed peaks of the exact build in use. On the
+**published v0.3.0 Store** (`5453d2e`), the Raft
+snapshot transfer and split seed each have a **1 GiB encoded payload cap**.
+History, intents, retained decisions, and metadata count against that cap;
+it is neither a live-value capacity target nor the space needed on disk. The
+sender and receiver still materialize the snapshot even though the wire uses
+chunks. The [Kubernetes 1 GiB PVC request](../deploy/kubernetes/README.md#render-the-manifests)
+is a test/reference default, not enough to budget for a near-limit image.
+
+Before a split, voter move, catch-up, backup, or restore:
+
+1. Inventory each affected Store's data directory and actual mounted capacity
+   (including PVCs and any shared backing filesystem). Include live data, all
+   retained MVCC versions and transaction/topology records, and the Catalog
+   and shard Raft journals and retained checkpoints. Measure allocated disk
+   usage, not just logical bytes: Tarp index and segment overhead and obsolete
+   files awaiting reclamation still occupy space.
+2. Make sure usable free space covers the **additional peak**: the incoming
+   staged checkpoint or seed, any new checkpoint/journal files, and the full
+   new Tarp generation alongside the old one until publication and cleanup.
+   Budget for split parent and child overlap, simultaneous work on other
+   groups, ongoing writes and journal growth, and pending reclamation. Check
+   the cut destination and any source-directory copies separately; include
+   them in the same budget if they share a filesystem. Allow memory headroom
+   for full encoded buffers on v0.3.0 and for Tarp indexes on all builds.
+3. Use peaks from the same build, storage and representative workload to
+   set a local reserve. If there is no such evidence, rehearse at the intended
+   size or use a smaller workload envelope. Defer discretionary work or
+   schedule it separately when the space is not available; expand storage or
+   reduce growth before retrying. Do not delete journals, staging files, or
+   application generations to make a fenced operation proceed.
+
+| Watch per Store | Act when progress does not recover |
+| --- | --- |
+| `hitch_store_disk_available_bytes`, Tarp `hitch_store_tarp_live_bytes`, `hitch_store_tarp_selected_bytes`, `hitch_store_tarp_obsolete_bytes`, and filesystem/volume statistics | When free space trends below the measured peak plus reserve, defer concurrent maintenance or add verified usable space. Tarp gauges summarize tracked databases, not filesystem usage or transient files. Sample filesystem free space and directory usage during a drill for staging, journals and overlapping generations. |
+| `hitch_store_split_preflight_total{outcome="stale"}` and `outcome="retry"`, plus Catalog `GetTopologyChange` by request ID | If stale proofs or retries recur without a durable transition, check write churn, apply lag and errors. On the streamed Store, check the operation detail for capacity, proposal-window, and pending-fence deferrals. An `oversized` result is distinct; check the terminal detail and use a smaller upper interval. Do not clear a fence by hand. |
+| `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries`, `hitch_store_unresolved_intents`, and changes in `hitch_store_recovery_completed_total` / `hitch_store_recovery_failed_attempts_total` | If lag or intents do not drain, check leadership/quorum, disk and peer connectivity. Compare `hitch_store_recovery_admissions_total{outcome="full"}`, recovery duration by `source` / `phase`, and Store RPC outcomes with `operation="install_snapshot"` to distinguish queue pressure from catch-up failures. Keep the cut or restore gate closed until recovery is confirmed. |
+
+Use the existing bounded labels and instance targets, not key, tenant or
+shard labels. The release does not expose a per-image encoded-size or staging
+high-water metric. Collect those measurements outside the scraper and record
+cut age and time to verified service explicitly; the recovery histogram is
+not end-to-end restore time.
+
+The unreleased streamed Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
+use a **2 GiB** shard snapshot/seed cap and require free space for twice the
+encoded payload plus a 256 MiB filesystem reserve. Logical backups and restores
+have [separate working budgets](#backup-and-restore-resource-limits). The
+checks are not reservations or PVC-sizing rules; do not apply the candidate's
+limits to the published build. The [local trials](capacity-regression.md#integrated-scale-branch-follow-up)
+do not establish [#57](https://github.com/anaregdesign/hitch/issues/57)
+production margins or an RPO/RTO: sustained, near-limit mixed workloads on
+independently hosted Linux and size-matched fault and restore drills still
+need measurement.
 
 ## Credential rotation
 
@@ -194,29 +523,48 @@ attempt for comparison with foreground latency and apply lag.
 
 ## Quiesced backup and restore
 
-1. Withdraw public ingress, including established connections, and stop
-   submitting topology changes. Start every source Store with the same
-   `HITCH_STORE_BACKUP_CUT_ID`. Keep its data directory and ordinary identity
-   settings. This mode fences all coordinator work and new topology requests
-   while allowing Raft, recovery and existing topology work to finish.
+1. Check [Store headroom](#store-capacity-preflight). If automatic splitting
+   is configured, [disable admission](#automatic-split-execution-and-placement)
+   and drain accepted work. Withdraw both Direct SDK and public Gateway
+   ingress, close or drain established client and coordinator connections,
+   and stop submitting topology changes. Start
+   every source Store with the same `HITCH_STORE_BACKUP_CUT_ID`, retaining
+   its data directory and identity. The Store rejects coordinator mTLS calls
+   to `Get`, `BatchGet`, `Scan`, `Apply`, `Prewrite`, `FinishPrimary`,
+   `GetPrimaryStatus`, `AllocateTimestamp` and `AllocateOnePhaseTimestamps`
+   with `Unavailable`, and rejects operator `SubmitTopologyChange`
+   (including resubmissions). The fence applies at the Store to both a
+   Direct SDK and the ordinary Gateway's outbound coordinator. It checks each
+   incoming RPC, not just new TLS connections, and does not undo work already
+   admitted. Lookups and topology status reads remain available; a ready
+   Gateway is not proof that coordinator requests are admitted.
 2. Wait for active topology operations to reach a terminal state and for
-   unresolved intents to drain. Keep the source fenced. Stop all source Stores
-   gracefully. Internal transaction recovery can allocate timestamps while it
-   drains. Shutdown seals the final allocator position; a successful shutdown
-   writes the cut seal for that Store.
+   unresolved intents and replication lag to drain. Raft peer traffic,
+   already-admitted topology work and Store-role transaction recovery remain
+   allowed, including timestamp allocation and participant lock resolution.
+   Keep the source fenced. Stop all source Stores gracefully. Shutdown seals
+   the final allocator position; a successful shutdown writes the cut seal
+   for that Store.
 3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
    a matching durable majority of the catalog and of every published shard.
-   If capture fails or stops partway, retain the previous completed cut. Bring
-   the fenced Stores up to let replication or recovery advance and retry to a
-   new destination. A backup is complete when its `manifest.json` is published.
+   Capture will not replace an existing destination. It publishes `manifest.json`
+   only after the complete images and their directory entries are durable. If
+   capture fails or stops partway, retain the previous completed cut. Ignore any
+   destination without a manifest and retry to a new destination. If replicas
+   disagree, bring the fenced Stores up to let replication or recovery advance
+   before stopping and capturing again.
 4. Restore to a new, isolated network using fresh Store directories. Give all
    three seeds the same read-only completed cut and new
-   `HITCH_CLUSTER_INCARNATION`. Block client routes to every advertised Store
-   origin, including addresses cached by old SDK clients. Use private addresses
-   or firewall/NetworkPolicy rules that deny ordinary coordinator egress to
-   restored Stores. Do not start a client-facing Gateway or publish a Service
-   or load balancer there. Permit only Store peer traffic, the verifier and the
-   isolated probe. DNS cutover or Gateway readiness alone does not fence Direct SDKs.
+   `HITCH_CLUSTER_INCARNATION`, **without** the source backup cut variable.
+   The restore setting and new incarnation do not replace network isolation.
+   Block ordinary SDK and Gateway coordinator access to every advertised
+   Store origin, including origins cached by old SDK clients and traffic on
+   any existing connection. Use a private network or enforced firewall or
+   NetworkPolicy rules; verify that ordinary clients cannot reach the
+   destination. Do not start a client-facing Gateway or publish a client
+   Service or load balancer. Permit Store peer traffic, the verifier and the
+   isolated probe. DNS cutover and Gateway readiness alone cannot fence
+   Direct SDKs or close established connections.
 5. From that network run [`hitch-verify-restore`](configuration.md#live-restore-verifier)
    with operator mTLS, the original read-only cut and the exact restore seed and
    incarnation inputs. Startup artifact checks are not a live verdict. The
@@ -225,12 +573,15 @@ attempt for comparison with foreground latency and apply lag.
    rechecks the Catalog before reporting success. Do not submit writes or
    topology changes while it checks the restored state.
 6. Only after the verifier succeeds, run an isolated coordinator read and
-   revision-guarded conditional write and check its result. Record the last
-   acknowledged source write age at the cut, the reported cut age and the
-   elapsed time from restore start to the verified read/write. If verification
-   or the probe fails, leave ingress closed and retain the source cut. After
-   success, explicitly open Store routes or the Gateway ingress. Start new SDK
-   clients and discard source-incarnation revisions, views and scan tokens.
+   revision-guarded conditional write and check its result. Restart the Stores
+   from their retained directories without the cut mounted, still on the
+   isolated network. Read the exact probe value and revision using a new Direct
+   SDK client and an isolated Gateway. Record the last acknowledged source
+   write age at the cut, the reported cut age and the elapsed time to the
+   verified write and the post-restart reads. If any check fails, leave ingress
+   closed and retain the source cut. Only then open Store routes or Gateway
+   ingress. Start new SDK clients and discard source-incarnation revisions,
+   views and scan tokens.
 
 The restored cluster derives the incarnation advertised in placement and used
 in Raft transport from the configured incarnation input, the verified manifest,
@@ -247,6 +598,71 @@ transaction decisions, which keep their source transaction identities. After a
 successful source capture, remove the cut variable when resuming the source
 cluster. For a restored cluster, the restore variable can be removed after the
 initialization of all new Stores is complete.
+
+### Backup and restore resource limits
+
+The public cut remains format 1. Capture hashes replicas serially and writes
+only the matching shard image, one at a time. Verification reads the entire cut
+in range order without retaining the images. Each Store then rechecks each
+image while importing directly into a fresh application generation. It uses
+a 64 KiB read buffer, a bounded record at a time (512 KiB live values or an
+8 MiB encoded terminal row), and batches of at most 8 MiB or 256 rows. The
+offline shard reader and builder each configure 16 MiB for Tarp's B-tree work
+and 16 MiB for its value cache. These are working budgets, not a process memory
+limit; manifest, Catalog and the normal Store startup have separate costs.
+Checkpoint transport limits do not apply to logical shard images or aggregate
+cut size.
+
+Capture needs room for the whole new cut alongside any retained cut. It checks
+space before writing each artifact. On restore, each Store needs room for a
+complete local copy of the restored data and Tarp's index and log overhead.
+There is no intermediate seed file or second full copy. At most one new
+generation per Store is under construction; already completed ranges remain on
+disk. Allow at least 256 MiB filesystem reserve in addition to the data and
+engine overhead. Space is checked before each import batch, not reserved, so
+size headroom for the sum of co-located Stores or stagger their starts.
+
+A Store does not open Raft or listen until all its ranges are staged and
+startup finishes. If space runs out or startup is interrupted, free space and
+retry with the same cut, directory, seed origins and incarnation input. Startup
+discards unreferenced generations and reuses completed ones. Do not remove the
+original cut from an unfinished Store, and keep ingress closed until the live
+checks and restart probe succeed.
+
+On arm64 macOS/APFS with Go 1.27.3, a one-Store startup test restored three
+ranges of 512 KiB values with `GOMEMLIMIT=96MiB` and `GOMAXPROCS=2`.
+Heap and file sizes were sampled every 5 ms; RSS is the process high-water
+mark. The unreferenced generation is included in the Store total.
+
+| Cut bytes | Sampled peak heap (bytes) | Peak RSS (bytes) | Peak Store bytes | Peak unreferenced generation bytes |
+|---:|---:|---:|---:|---:|
+| 25,169,651 | 33,008,240 | 64,094,208 | 26,853,669 | 8,946,124 |
+| 201,339,512 | 64,633,976 | 90,832,896 | 214,424,430 | 71,469,710 |
+
+Both runs observed one pending generation. To reproduce, run
+`go test -count=1 -run '^TestStreamingRestoreBudget$' -v ./store/internal/node`
+with those Go settings and `HITCH_TEST_RESTORE_MIB_PER_SHARD` set to `8` or
+`64`. These measurements use synthetic cuts, count logical file bytes rather
+than allocated filesystem blocks and do not establish a production envelope.
+
+For an end-to-end envelope check, `TestFormatOneCaptureQualification` runs
+the capture tool's code against three sealed disposable Stores, loads the
+cut, and restores and verifies all three live ranges. Set
+`HITCH_TEST_CAPTURE_MIB_PER_SHARD` to `8` or `64`, use the same Go memory
+settings, and supply disposable test certificates via `HITCH_NATIVE_PKI_DIR`
+from `deploy/compose/pki.go`. The fixture checks a 96 MiB sampled heap budget
+and at most one staging generation per Store. It logs free space and
+process RSS separately; neither the fixture budgets nor those local
+measurements prescribe production sizing.
+
+A separate isolated Linux/arm64 fixture used the published v0.2.0 Store and
+Gateway to take a 9,301-byte cut. All three live range digests matched (one
+record each). A Direct SDK probe rejected a source revision, then applied a
+write guarded by the fresh revision. After restarting without the cut, Direct
+SDK and Gateway returned the exact values and revisions while no host ports
+were exposed. A 32 MiB destination refused restore before creating Raft
+journals or `INITIALIZED`. A capture missing the last range's quorum left no
+new manifest and preserved the previous completed manifest unchanged.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
@@ -273,8 +689,11 @@ and cut through verification. Do not resume the old cluster once the destination
 has accepted writes not present on the source. A mixed-version rolling upgrade
 is not qualified.
 
-The [published-artifact gate](release-qualification.md#published-artifact-gate)
-rehearses this path with fixtures and immutable release images.
+The [v0.3.0 release qualification](https://github.com/anaregdesign/hitch/releases/tag/v0.3.0)
+verified this quiesced direction with published v0.2.0 and v0.3.0 service
+images. The [published-artifact gate](release-qualification.md#published-artifact-gate)
+repeats that fixture with immutable release images. Neither qualifies
+upgrades to the streamed checkpoint format described above.
 
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 

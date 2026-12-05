@@ -169,7 +169,7 @@ func TestRaftEnvelopeSizeMatchesProtobuf(t *testing.T) {
 			message := &raftpb.Message{From: new(id), To: new(id), Type: raftpb.MsgApp.Enum(),
 				Entries: []*raftpb.Entry{{Data: make([]byte, size)}},
 			}
-			payload, err := proto.Marshal(message)
+			payload, err := marshalPeerMessage(message)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -205,7 +205,7 @@ func (r blockingRaftReceiver) SendMessages(ctx context.Context, req *connect.Req
 			return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("batch mixes catalog and data"))
 		}
 		var message raftpb.Message
-		if err := proto.Unmarshal(entry.GetPayload(), &message); err != nil {
+		if err := unmarshalPeerMessage(entry.GetPayload(), &message); err != nil {
 			return nil, err
 		}
 		event.groups = append(event.groups, entry.GetShardId())

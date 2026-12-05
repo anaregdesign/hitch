@@ -85,29 +85,42 @@ const (
 	TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER        TopologyStepKind = 6
 	// Report only after the parent has durably rejected an oversized split seed.
 	TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED TopologyStepKind = 7
+	// Advisory reports do not advance or fail an operation.
+	TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW    TopologyStepKind = 8
+	TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY  TopologyStepKind = 9
+	TopologyStepKind_TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE     TopologyStepKind = 10
+	TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP TopologyStepKind = 11
 )
 
 // Enum value maps for TopologyStepKind.
 var (
 	TopologyStepKind_name = map[int32]string{
-		0: "TOPOLOGY_STEP_KIND_UNSPECIFIED",
-		1: "TOPOLOGY_STEP_KIND_FENCE_PARENT",
-		2: "TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD",
-		3: "TOPOLOGY_STEP_KIND_ADD_LEARNER",
-		4: "TOPOLOGY_STEP_KIND_PROMOTE_LEARNER",
-		5: "TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP",
-		6: "TOPOLOGY_STEP_KIND_REMOVE_VOTER",
-		7: "TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED",
+		0:  "TOPOLOGY_STEP_KIND_UNSPECIFIED",
+		1:  "TOPOLOGY_STEP_KIND_FENCE_PARENT",
+		2:  "TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD",
+		3:  "TOPOLOGY_STEP_KIND_ADD_LEARNER",
+		4:  "TOPOLOGY_STEP_KIND_PROMOTE_LEARNER",
+		5:  "TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP",
+		6:  "TOPOLOGY_STEP_KIND_REMOVE_VOTER",
+		7:  "TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED",
+		8:  "TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW",
+		9:  "TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY",
+		10: "TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE",
+		11: "TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP",
 	}
 	TopologyStepKind_value = map[string]int32{
-		"TOPOLOGY_STEP_KIND_UNSPECIFIED":         0,
-		"TOPOLOGY_STEP_KIND_FENCE_PARENT":        1,
-		"TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD":     2,
-		"TOPOLOGY_STEP_KIND_ADD_LEARNER":         3,
-		"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER":     4,
-		"TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP": 5,
-		"TOPOLOGY_STEP_KIND_REMOVE_VOTER":        6,
-		"TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED":   7,
+		"TOPOLOGY_STEP_KIND_UNSPECIFIED":           0,
+		"TOPOLOGY_STEP_KIND_FENCE_PARENT":          1,
+		"TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD":       2,
+		"TOPOLOGY_STEP_KIND_ADD_LEARNER":           3,
+		"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER":       4,
+		"TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP":   5,
+		"TOPOLOGY_STEP_KIND_REMOVE_VOTER":          6,
+		"TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED":     7,
+		"TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW":    8,
+		"TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY":  9,
+		"TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE":     10,
+		"TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP": 11,
 	}
 )
 
@@ -698,7 +711,8 @@ type TopologyChange struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    *TopologyChangeId      `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	State TopologyChangeState    `protobuf:"varint,2,opt,name=state,proto3,enum=hitch.cluster.v1.TopologyChangeState" json:"state,omitempty"`
-	// Operator-facing diagnostic for a terminal failure.
+	// Operator-facing diagnostic, including temporary split admission or
+	// bootstrap deferrals. Only state says whether the operation is terminal.
 	Detail        string `protobuf:"bytes,3,opt,name=detail,proto3" json:"detail,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1270,7 +1284,7 @@ const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"!TOPOLOGY_CHANGE_STATE_UNSPECIFIED\x10\x00\x12%\n" +
 	"!TOPOLOGY_CHANGE_STATE_IN_PROGRESS\x10\x01\x12#\n" +
 	"\x1fTOPOLOGY_CHANGE_STATE_SUCCEEDED\x10\x02\x12 \n" +
-	"\x1cTOPOLOGY_CHANGE_STATE_FAILED\x10\x03*\xca\x02\n" +
+	"\x1cTOPOLOGY_CHANGE_STATE_FAILED\x10\x03*\xfa\x03\n" +
 	"\x10TopologyStepKind\x12\"\n" +
 	"\x1eTOPOLOGY_STEP_KIND_UNSPECIFIED\x10\x00\x12#\n" +
 	"\x1fTOPOLOGY_STEP_KIND_FENCE_PARENT\x10\x01\x12&\n" +
@@ -1279,7 +1293,12 @@ const file_hitch_cluster_v1_placement_proto_rawDesc = "" +
 	"\"TOPOLOGY_STEP_KIND_PROMOTE_LEARNER\x10\x04\x12*\n" +
 	"&TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP\x10\x05\x12#\n" +
 	"\x1fTOPOLOGY_STEP_KIND_REMOVE_VOTER\x10\x06\x12(\n" +
-	"$TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED\x10\a2\xcb\x03\n" +
+	"$TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED\x10\a\x12)\n" +
+	"%TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW\x10\b\x12+\n" +
+	"'TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY\x10\t\x12(\n" +
+	"$TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE\x10\n" +
+	"\x12,\n" +
+	"(TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP\x10\v2\xcb\x03\n" +
 	"\x10PlacementService\x12Z\n" +
 	"\vLookupShard\x12$.hitch.cluster.v1.LookupShardRequest\x1a%.hitch.cluster.v1.LookupShardResponse\x12l\n" +
 	"\x11AllocateTimestamp\x12*.hitch.cluster.v1.AllocateTimestampRequest\x1a+.hitch.cluster.v1.AllocateTimestampResponse\x12\x87\x01\n" +

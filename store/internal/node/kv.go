@@ -74,6 +74,8 @@ func stateError(err error, current *raftReplica) error {
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, err.Error())
 	case errors.Is(err, mvcc.ErrReadView):
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, err.Error())
+	case errors.Is(err, mvcc.ErrReadTooOld), errors.Is(err, mvcc.ErrPhaseSealed):
+		return connect.NewError(connect.CodeUnavailable, err)
 	default:
 		return proposalError(err)
 	}
@@ -144,7 +146,21 @@ func (n *Node) validateCurrentReadReplica(current *raftReplica, target *cluster.
 	return nil
 }
 
-func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
+func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req proto.Message, operation string) (*mvcc.ReadPin, error) {
+	for range 2 {
+		pin, err := n.readFenceAttempt(ctx, current, req, operation)
+		if !errors.Is(err, mvcc.ErrReadTooOld) {
+			return pin, err
+		}
+		n.operations.recordReadFallback(operation, "history_floor")
+		if err := ctx.Err(); err != nil {
+			return nil, proposalError(err)
+		}
+	}
+	return nil, stateError(mvcc.ErrReadTooOld, current)
+}
+
+func (n *Node) readFenceAttempt(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
 	start := time.Now()
 	ts, err := n.allocate(ctx)
 	if o := n.operations; o != nil {
@@ -189,6 +205,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "get"
+	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
@@ -201,6 +218,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 	if err != nil {
 		return nil, err
 	}
+	observation.get(req.Msg.Request.KeyspaceId, req.Msg.Request.Key, len(resp.GetResponse().GetRecord().GetValue()))
 	return connect.NewResponse(resp), nil
 }
 
@@ -216,6 +234,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
 	const operation = "batch_get"
+	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
@@ -227,6 +246,15 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
 		return nil, err
+	}
+	if observation.sampler != nil {
+		var span splitKeySpan
+		size := 0
+		for i, key := range req.Msg.Request.Keys {
+			span.add(key)
+			size += 4 + len(key) + len(resp.Response.Results[i].GetRecord().GetValue())
+		}
+		observation.keys(splitBatchGet, req.Msg.Request.KeyspaceId, span, len(req.Msg.Request.Keys), 0, size)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -240,15 +268,26 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 		return nil, err
 	}
 	const operation = "scan"
+	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	pin, err := n.readCurrentOrFenced(ctx, current, req.Msg.Target, req.Msg, operation)
 	if err != nil {
 		return nil, err
 	}
 	defer pin.Close()
 	start := time.Now()
-	resp, err := pin.Scan(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	var work *mvcc.ScanWork
+	if observation.sampler != nil {
+		work = new(mvcc.ScanWork)
+	}
+	resp, err := pin.ScanWithWork(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg, work)
 	err = stateError(err, current)
 	n.recordReadSnapshot(operation, start, err)
+	if work != nil && (err == nil || work.Examined != 0) {
+		if err != nil && observation.attempt == splitFirst {
+			observation.attempt = splitUnknown
+		}
+		observation.scan(req.Msg, work)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -267,9 +306,11 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if err != nil {
 		return nil, err
 	}
-	if proto.Size(req.Msg.Request) > maxPublic {
+	requestBytes := proto.Size(req.Msg.Request)
+	if requestBytes > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
+	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	command, err := mvcc.ApplyCommand(req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
@@ -281,6 +322,25 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	resp, err := mvcc.DecodeApply(result)
 	if err != nil {
 		return nil, stateError(err, current)
+	}
+	if observation.sampler != nil {
+		var span splitKeySpan
+		for _, check := range req.Msg.Request.Checks {
+			span.add(check.GetKey())
+		}
+		for _, mutation := range req.Msg.Request.Mutations {
+			span.add(mutation.GetKey())
+		}
+		writes := 0
+		if resp.GetResponse().GetApplied() != nil {
+			writes = len(req.Msg.Request.Mutations)
+		}
+		reads := len(req.Msg.Request.Checks)
+		if resp.GetRetry() != nil {
+			observation.attempt = splitRetry
+			reads = 0
+		}
+		observation.keys(splitOnePhase, req.Msg.Request.KeyspaceId, span, reads, writes, requestBytes)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -297,6 +357,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, err
 	}
+	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	command, err := mvcc.PrewriteCommand(req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
@@ -308,6 +369,21 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	resp, err := mvcc.DecodePrewrite(result)
 	if err != nil {
 		return nil, stateError(err, current)
+	}
+	if observation.sampler != nil {
+		var span splitKeySpan
+		set := req.Msg.WriteSet
+		for _, check := range set.Checks {
+			span.add(check.GetCheck().GetKey())
+		}
+		for _, mutation := range set.Mutations {
+			span.add(mutation.GetKey())
+		}
+		writes := 0
+		if resp.GetPrepared() != nil {
+			writes = len(set.Mutations)
+		}
+		observation.keys(splitParticipant, req.Msg.Transaction.KeyspaceId, span, len(set.Checks), writes, len(command))
 	}
 	return connect.NewResponse(resp), nil
 }

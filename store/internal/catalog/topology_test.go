@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -219,6 +220,51 @@ func TestOversizedSplitReportIsTerminalAcrossCatalogSnapshot(t *testing.T) {
 	}
 	if next, err := restored.submit(requestSplit(2, parent.Target, boundary)); err != nil || next.GetState() != inProgress {
 		t.Fatalf("failed split still monopolizes the parent: %v, %v", next, err)
+	}
+}
+
+func TestSplitDeferralsPreserveOwnershipAndSurviveCatalogSnapshot(t *testing.T) {
+	f := openTestCatalog(t)
+	parent := f.machine.Route(2)
+	boundary := []byte{0, 0, 0, 1, 'm'}
+	request := requestSplit(1, parent.Target, boundary)
+	if _, err := f.submit(request); err != nil {
+		t.Fatal(err)
+	}
+	report := func(f *testCatalog, store uint64, kind cluster.TopologyStepKind) {
+		t.Helper()
+		if _, err := f.report(store, &cluster.TopologyStepId{Change: request.Id, Kind: kind}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(f, 1, DeferSplitCapacityReport)
+	restored := openTestCatalog(t)
+	f.snapshotTo(restored)
+	before, err := restored.submit(request)
+	if err != nil || before.GetState() != inProgress || !strings.Contains(before.GetDetail(), "capacity deferred") ||
+		!proto.Equal(restored.machine.Lookup(boundary), parent) {
+		t.Fatalf("pre-fence deferral changed route or durable status: %v, %v", before, err)
+	}
+	report(restored, 2, fenceParent)
+	report(restored, 1, DeferSplitCapacityReport) // Late response after a different leader fenced.
+	report(restored, 3, DeferSplitBootstrapReport)
+	fenced, err := restored.submit(request)
+	if err != nil || fenced.GetState() != inProgress || !strings.Contains(fenced.GetDetail(), "child bootstrap stalled") ||
+		!proto.Equal(restored.machine.Lookup(boundary), parent) {
+		t.Fatalf("post-fence storage deferral published a partial route: %v, %v", fenced, err)
+	}
+	report(restored, 1, bootstrapChild)
+	report(restored, 2, bootstrapChild)
+	published, err := restored.submit(request)
+	if err != nil || published.GetState() != succeeded || !strings.Contains(published.GetDetail(), "voter has not finished") ||
+		proto.Equal(restored.machine.Lookup(boundary).GetTarget(), parent.Target) {
+		t.Fatalf("did not preserve unfinished bootstrap after publication: %v, %v", published, err)
+	}
+	report(restored, 3, bootstrapChild)
+	report(restored, 3, DeferSplitBootstrapReport)
+	complete, err := restored.submit(request)
+	if err != nil || complete.GetState() != succeeded || complete.GetDetail() != "" {
+		t.Fatalf("stale storage report undid successful replay: %v, %v", complete, err)
 	}
 }
 
