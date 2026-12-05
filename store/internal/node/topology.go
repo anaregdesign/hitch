@@ -261,7 +261,7 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 			child, err = n.installSplitSeed(parent, childRoute)
 			if err != nil {
 				report := proto.CloneOf(step.Id)
-				report.Kind = catalog.DeferSplitBootstrapReport
+				report.Kind = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP
 				return report
 			}
 		}

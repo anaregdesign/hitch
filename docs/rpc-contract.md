@@ -224,8 +224,15 @@ The parent split fence precedes child service. Retain the split seed's frozen st
 For moves, only peers authorized by committed membership or an assigned learner bootstrap can receive peer traffic. A process that restarts with a retired replica must verify its assignment before rejoining. Qualification injects failure after each durable transition and reuses the original operation ID. [Hitch online placement issue](https://github.com/anaregdesign/hitch/issues/9)
 
 Automatic topology does not extend the public KV or operator Protobuf
-schemas. Its private mTLS control can only wake the Catalog's policy
-reconciler. An admitted move is bound to the exact published child, outgoing
+schemas. Store peers use the matching release's `TopologyStepKind` in
+`ReconcileStore`. Advisory reports do not advance or fail the operation.
+For an automatic split, the parent reports
+`TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT` only after Raft durably records
+expiry before the parent fence. If the fence was recorded first, reconcile
+that decision instead.
+
+The private mTLS control can only wake the Catalog's policy reconciler.
+An admitted move is bound to the exact published child, outgoing
 voter and destination in the split's plan. It uses the same membership
 protocol above after all voters finish child bootstrap and has its own
 operation ID. Operator status separates the fixed split decision from live
