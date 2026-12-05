@@ -5,26 +5,24 @@ import (
 	"context"
 	"testing"
 
-	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 type scanStore struct {
-	clusterv1connect.UnimplementedStoreKVServiceHandler
+	Replica
 	scan func(*cluster.ScanRequest) *cluster.ScanResponse
 }
 
-func (s scanStore) Scan(_ context.Context, request *connect.Request[cluster.ScanRequest]) (*connect.Response[cluster.ScanResponse], error) {
-	return connect.NewResponse(s.scan(request.Msg)), nil
+func (s scanStore) Scan(_ context.Context, request *cluster.ScanRequest) (*cluster.ScanResponse, error) {
+	return s.scan(request), nil
 }
 
 type testRouter struct {
 	routes
 	shardRoutes []*cluster.ShardRoute
-	store       clusterv1connect.StoreKVServiceClient
+	store       Replica
 }
 
 func (r testRouter) Lookup(_ context.Context, key []byte) (*cluster.ShardRoute, error) {
@@ -33,14 +31,14 @@ func (r testRouter) Lookup(_ context.Context, key []byte) (*cluster.ShardRoute, 
 			return route, nil
 		}
 	}
-	return nil, status(connect.CodeUnavailable, "no fixture shard")
+	return nil, status(CodeUnavailable, "no fixture shard")
 }
 
 func (r testRouter) Refresh(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
 	return r.Lookup(ctx, key)
 }
 
-func (r testRouter) StoreKVClient(*cluster.ShardReplica) (clusterv1connect.StoreKVServiceClient, error) {
+func (r testRouter) Replica(*cluster.ShardReplica) (Replica, error) {
 	return r.store, nil
 }
 
@@ -91,12 +89,14 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 		{KeyspaceId: 2, PageToken: empty.NextPageToken},
 		{KeyspaceId: 1, Range: &pb.KeyRange{Start: []byte("b")}, PageToken: empty.NextPageToken},
 	} {
-		if _, err := fresh.Scan(t.Context(), wrong); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
+		_, err := fresh.Scan(t.Context(), wrong)
+		if failure := failureOf(err); failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
 			t.Fatalf("bad cursor returned %v", err)
 		}
 	}
 	right.Target.ClusterIncarnation = []byte("restored")
-	if _, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken}); publicReason(err) != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
+	_, err = fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken})
+	if failure := failureOf(err); failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
 		t.Fatalf("pre-restore cursor returned %v", err)
 	}
 }
@@ -153,26 +153,26 @@ func (r restoredRouter) Refresh(context.Context, []byte) (*cluster.ShardRoute, e
 
 func (r *restoredRouter) AllocateOnePhaseTimestamps(_ context.Context, expected []byte) (uint64, uint64, error) {
 	if !bytes.Equal(expected, r.restored.Target.ClusterIncarnation) {
-		return 0, 0, status(connect.CodeFailedPrecondition, "old incarnation")
+		return 0, 0, status(CodeFailedPrecondition, "old incarnation")
 	}
 	r.clock += 2
 	return r.clock - 1, r.clock, nil
 }
 
 type applyStore struct {
-	clusterv1connect.UnimplementedStoreKVServiceHandler
+	Replica
 	apply func(*cluster.ApplyRequest) error
 }
 
-func (s applyStore) Apply(_ context.Context, request *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
-	if err := s.apply(request.Msg); err != nil {
+func (s applyStore) Apply(_ context.Context, request *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+	if err := s.apply(request); err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&cluster.ApplyResponse{
+	return &cluster.ApplyResponse{
 		Result: &cluster.ApplyResponse_Response{Response: &pb.ApplyResponse{
 			Result: &pb.ApplyResponse_Applied{Applied: &pb.Applied{}},
 		}},
-	}), nil
+	}, nil
 }
 
 func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.T) {
@@ -207,8 +207,8 @@ func (r onePhaseFixtureRouter) AllocateOnePhaseTimestamps(context.Context, []byt
 	return r.reserve()
 }
 
-func (r onePhaseFixtureRouter) TransactionClient(*cluster.ShardReplica) (clusterv1connect.TransactionServiceClient, error) {
-	return transactionStore{status: r.status}, nil
+func (r onePhaseFixtureRouter) Replica(*cluster.ShardReplica) (Replica, error) {
+	return transactionStore{Replica: r.store, status: r.status}, nil
 }
 
 func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {

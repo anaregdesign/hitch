@@ -106,7 +106,7 @@ type testStore struct {
 	clusterv1connect.UnimplementedStoreKVServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
 	route  atomic.Pointer[cluster.ShardRoute]
-	get    func(*cluster.GetRequest) *kv.GetResponse
+	get    func(*cluster.GetRequest) (*kv.GetResponse, error)
 	apply  func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error)
 	status func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
 	pair   func() (*cluster.AllocateOnePhaseTimestampsResponse, error)
@@ -136,7 +136,11 @@ func (s *testStore) AllocateOnePhaseTimestamps(context.Context, *connect.Request
 }
 
 func (s *testStore) Get(_ context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
-	return connect.NewResponse(&cluster.GetResponse{Response: s.get(req.Msg)}), nil
+	result, err := s.get(req.Msg)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&cluster.GetResponse{Response: result}), nil
 }
 
 func (s *testStore) Apply(_ context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
@@ -215,11 +219,11 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 			var dispatches, reconciliations atomic.Int32
 			result := &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: &kv.Applied{Revision: []byte("revision")}}}
 			store := &testStore{
-				get: func(req *cluster.GetRequest) *kv.GetResponse {
+				get: func(req *cluster.GetRequest) (*kv.GetResponse, error) {
 					if req.GetRequest().GetKeyspaceId() != 42 {
 						t.Errorf("Get did not bind Keyspace 42: %v", req)
 					}
-					return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("receipt")}}
+					return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("receipt")}}, nil
 				},
 				apply: func(req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
 					dispatches.Add(1)
@@ -322,6 +326,7 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 		dispatches.Add(1)
 		err := connect.NewError(connect.CodeAborted, errors.New("concurrent write"))
 		err.AddDetail(detail)
+		err.Meta().Set("Hitch-Test-Store", "preserved")
 		return nil, err
 	}}
 	seed := pki.seed(t, 1, store.handler())
@@ -344,7 +349,8 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 	var typed *sdk.RPCError
 	var wire *connect.Error
 	if !errors.Is(err, sdk.ErrTransactionConflict) || errors.Is(err, sdk.ErrUnknownCommit) ||
-		!errors.As(err, &typed) || typed.Code != connect.CodeAborted || !errors.As(err, &wire) || len(wire.Details()) != 1 {
+		!errors.As(err, &typed) || typed.Code != connect.CodeAborted || !errors.As(err, &wire) ||
+		errors.Unwrap(err) != wire || len(wire.Details()) != 1 || wire.Meta().Get("Hitch-Test-Store") != "preserved" {
 		t.Fatalf("SDK discarded the Store failure: %v", err)
 	}
 	if dispatches.Load() != 1 {
@@ -372,8 +378,8 @@ func TestCatalogFailureBeforeApplyIsDefinitive(t *testing.T) {
 
 func TestPingChecksCatalogEvenWithCachedRoute(t *testing.T) {
 	pki := newTestPKI(t)
-	store := &testStore{get: func(req *cluster.GetRequest) *kv.GetResponse {
-		return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("existing record")}}
+	store := &testStore{get: func(req *cluster.GetRequest) (*kv.GetResponse, error) {
+		return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("existing record")}}, nil
 	}}
 	seed := pki.seed(t, 1, store.handler())
 	store.route.Store(testShard(seed))
@@ -393,6 +399,111 @@ func TestPingChecksCatalogEvenWithCachedRoute(t *testing.T) {
 	result, err := space.Get(t.Context(), request)
 	if err != nil || string(result.GetRecord().GetValue()) != "existing record" {
 		t.Fatalf("failed Ping prevented cached Get: %v, %v", result, err)
+	}
+}
+
+func TestGetUsesLeaderHintAndRefreshesStaleTarget(t *testing.T) {
+	pki := newTestPKI(t)
+	readViewChanged, err := connect.NewErrorDetail(&kv.ErrorDetail{Reason: kv.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstReads, secondReads atomic.Int32
+	first, second := new(testStore), new(testStore)
+	reject := func(reason cluster.RoutingFailureReason, route *cluster.ShardRoute) error {
+		detail, err := connect.NewErrorDetail(&cluster.RoutingFailure{Reason: reason, RouteHint: route})
+		if err != nil {
+			return err
+		}
+		failure := connect.NewError(connect.CodeFailedPrecondition, errors.New(reason.String()))
+		failure.AddDetail(detail)
+		return failure
+	}
+	first.get = func(req *cluster.GetRequest) (*kv.GetResponse, error) {
+		firstReads.Add(1)
+		current := first.route.Load()
+		if !proto.Equal(req.GetTarget(), current.Target) {
+			return nil, reject(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
+		}
+		if current.Target.RangeEpoch == 1 {
+			hint := proto.CloneOf(current)
+			hint.LeaderReplicaId = 3
+			return nil, reject(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, hint)
+		}
+		return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("new owner")}}, nil
+	}
+	second.get = func(req *cluster.GetRequest) (*kv.GetResponse, error) {
+		secondReads.Add(1)
+		current := first.route.Load()
+		if !proto.Equal(req.GetTarget(), current.Target) {
+			return nil, reject(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
+		}
+		failure := connect.NewError(connect.CodeAborted, errors.New("read view changed"))
+		failure.AddDetail(readViewChanged)
+		return nil, failure
+	}
+	a, b := pki.seed(t, 1, first.handler()), pki.seed(t, 2, second.handler())
+	learner := pki.seed(t, 3, (&testStore{get: func(*cluster.GetRequest) (*kv.GetResponse, error) {
+		return nil, connect.NewError(connect.CodeInternal, errors.New("read dispatched to learner"))
+	}}).handler())
+	initial := testShard(a)
+	initial.Replicas[0].ReplicaId, initial.LeaderReplicaId = 2, 2
+	initial.Replicas = append(initial.Replicas, &cluster.ShardReplica{
+		ReplicaId: 3, Store: &cluster.StoreEndpoint{StoreId: b.StoreID, Origin: b.Origin},
+	}, &cluster.ShardReplica{
+		ReplicaId: 1, Store: &cluster.StoreEndpoint{StoreId: learner.StoreID, Origin: learner.Origin}, Learner: true,
+	})
+	first.route.Store(initial)
+	refreshes := 0
+	client := pki.client(t, func(event sdk.Event) {
+		if event.Kind == sdk.EventRouteRefresh {
+			refreshes++
+		}
+	}, a, b, learner)
+	space, err := client.Keyspace(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &kv.GetRequest{Key: []byte("routed")}
+	_, err = space.Get(t.Context(), request)
+	if !errors.Is(err, sdk.ErrReadViewChanged) ||
+		firstReads.Load() != 1 || secondReads.Load() != 1 || refreshes != 1 {
+		t.Fatalf("read after leader rejection = %v (replica reads %d/%d, refreshes %d)",
+			err, firstReads.Load(), secondReads.Load(), refreshes)
+	}
+	fresh := proto.CloneOf(initial)
+	fresh.Target.RangeEpoch++
+	first.route.Store(fresh)
+	got, err := space.Get(t.Context(), request)
+	if err != nil || string(got.GetRecord().GetValue()) != "new owner" ||
+		firstReads.Load() != 2 || secondReads.Load() != 2 || refreshes != 2 {
+		t.Fatalf("read after stale target = %v, %v (replica reads %d/%d, refreshes %d)",
+			got, err, firstReads.Load(), secondReads.Load(), refreshes)
+	}
+}
+
+func TestReadContextErrorsRemainTyped(t *testing.T) {
+	space, err := newTestPKI(t).client(t, nil).Keyspace(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, finish := context.WithTimeout(t.Context(), 0)
+	defer finish()
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, test := range []struct {
+		ctx  context.Context
+		code connect.Code
+	}{
+		{expired, connect.CodeDeadlineExceeded},
+		{canceled, connect.CodeCanceled},
+	} {
+		_, err := space.Get(test.ctx, &kv.GetRequest{Key: []byte("timed")})
+		var typed *sdk.RPCError
+		if !errors.Is(err, test.ctx.Err()) || !errors.As(err, &typed) ||
+			typed.Code != test.code || connect.CodeOf(err) != test.code {
+			t.Errorf("Get with %v = %v, want SDK and Connect code %s wrapping the context error", test.ctx.Err(), err, test.code)
+		}
 	}
 }
 
