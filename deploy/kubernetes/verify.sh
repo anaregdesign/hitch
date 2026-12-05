@@ -9,15 +9,15 @@ if [[ ! "$cluster_name" =~ ^hitch-[a-f0-9]+$ || ! -s "$dir/kubeconfig" ]]; then
     echo 'expected a dedicated Hitch kind fixture' >&2
     exit 1
 fi
-kubectl_fixture() {
-    kubectl --kubeconfig "$dir/kubeconfig" --context "kind-$cluster_name" "$@"
-}
+kubectl_args=(--kubeconfig "$dir/kubeconfig" --context "kind-$cluster_name")
+kubectl_fixture() { kubectl "${kubectl_args[@]}" "$@"; }
 
 export HITCH_KUBE_NAMESPACE=hitch
 export HITCH_KUBE_CLUSTER_DOMAIN=cluster.local
 export HITCH_KUBE_PROFILE="${HITCH_KUBE_PROFILE:?select a fixture profile}"
 export HITCH_KUBE_PKI_DIR="$dir/pki-$HITCH_KUBE_PROFILE"
-export HITCH_CLUSTER_INCARNATION="$(openssl rand -hex 16)"
+HITCH_CLUSTER_INCARNATION="$(openssl rand -hex 16)"
+export HITCH_CLUSTER_INCARNATION
 seeds="$("$here/render.sh" --seeds)"
 
 port_forward=""
@@ -191,18 +191,24 @@ done
 test "$(nodes_for gateway | wc -l | tr -d ' ')" = 2
 
 check_direct_https() {
-    local pod="$1" port="" attempt status
-    kubectl_fixture -n hitch port-forward --address 127.0.0.1 "pod/$pod" :8443 >"$dir/port-forward.log" 2>&1 &
+    local pod="$1" log="$dir/port-forward.log" port="" attempt status
+    : >"$log"
+    kubectl "${kubectl_args[@]}" -n hitch port-forward \
+        --address 127.0.0.1 "pod/$pod" :8443 >>"$log" 2>&1 &
     port_forward=$!
     for ((attempt = 0; attempt < 40; attempt++)); do
-        port="$(awk '/^Forwarding from 127[.]0[.]0[.]1:[0-9]+/{split($3,a,":"); print a[2]; exit}' "$dir/port-forward.log")"
+        port="$(awk '/^Forwarding from 127[.]0[.]0[.]1:[0-9]+/{split($3,a,":"); print a[2]; exit}' "$log")"
         if [[ "$port" =~ ^[0-9]+$ ]]; then
+            break
+        fi
+        if ! kill -0 "$port_forward" 2>/dev/null; then
             break
         fi
         sleep 0.25
     done
     if [[ ! "$port" =~ ^[0-9]+$ ]]; then
-        cat "$dir/port-forward.log" >&2
+        echo 'Gateway port-forward did not report a listening port' >&2
+        cat "$log" >&2
         return 1
     fi
     status="$(curl --silent --show-error --max-time 5 --noproxy 127.0.0.1 \

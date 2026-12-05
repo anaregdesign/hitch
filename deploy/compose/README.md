@@ -67,6 +67,10 @@ Configure a generated Connect client with the fixture CA and `client/cert.pem` a
 
 To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.3.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
 
+Run the [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
+to qualify a published release. The smoke entrypoint works with both GNU and
+BSD `mktemp` and removes only its disposable Compose project and volumes.
+
 ### Matched fault qualification
 
 With the fixture ports free, run `bash deploy/compose/qualify-faults.sh both NEW_EVIDENCE_DIRECTORY`

@@ -273,6 +273,9 @@ and cut through verification. Do not resume the old cluster once the destination
 has accepted writes not present on the source. A mixed-version rolling upgrade
 is not qualified.
 
+The [published-artifact gate](release-qualification.md#published-artifact-gate)
+rehearses this path with fixtures and immutable release images.
+
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 
 Use the original v0.1.0 Store binary to capture and verify a quiesced cut. Restore

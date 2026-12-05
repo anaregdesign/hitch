@@ -97,3 +97,7 @@ removal and recovery without a restart, and commits writes with only one
 Gateway ready at a time. The Gateway validates its own coordinator ID, and the
 Store requires that the transaction and mTLS IDs match. The drill then stops
 one kind worker and verifies reads and writes through the surviving quorum.
+
+The [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
+runs both profiles on Linux with the published Store and Gateway digests and
+a probe built against the checksummed public SDK and PB modules.

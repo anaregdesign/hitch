@@ -1,0 +1,46 @@
+{
+  "tag": "v0.3.0",
+  "revision": "5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec",
+  "modules": {
+    "sdk": {
+      "version": "v0.2.0",
+      "revision": "5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec",
+      "sum": "h1:LkEegAeiiUAlslkSvrfZk9VzS2qOrUactzDpeVSNN7s=",
+      "go_mod_sum": "h1:BqtocXiIwkOyPq2f8QFi8gU69hf2+7nGViv6zIF7Cd4="
+    },
+    "pb": {
+      "version": "v0.3.0",
+      "revision": "c3c673a7b4531db8330e64d2357f1d956f7525b1",
+      "sum": "h1:IqMEkTfuNRSbnV2IS2DlBOU4caA0Tvuh2zk5AE7nqsY=",
+      "go_mod_sum": "h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc="
+    }
+  },
+  "images": {
+    "store": {
+      "index": "sha256:05d9594aa48204c8ba845050d51844da7956011a5c2d724f06ece51f158dd5dc",
+      "linux/amd64": "sha256:aa9858ed0c1a5a51df98c4173c03534eba23cc859d0caca32149af69ae8ac858",
+      "linux/arm64": "sha256:74f325ac4eb9df178a4596c14c1258b88e6d1748fe4c69c5007244c988bb16c0"
+    },
+    "gateway": {
+      "index": "sha256:a9d426ef5d81895897fccf412ab40f83d8ee65c63e4d97cc01fdfeb4a18b06f1",
+      "linux/amd64": "sha256:de91c25273e1753eb378de63abe28de1f227fb4e1af112245aa53ef8d8fc71e7",
+      "linux/arm64": "sha256:12d2eed5046e26db9f56580e651eb6d41f76e169111076d13e29d3fd3d44ebf3"
+    }
+  },
+  "migration": {
+    "tag": "v0.2.0",
+    "revision": "fae08f8566a952b512da93f9be7d92173b54948a",
+    "images": {
+      "store": {
+        "index": "sha256:fe666c35a6045abc4e76359b28d2ba6cd5cce97abe5ff4f50f6cf61f50e75ec2",
+        "linux/amd64": "sha256:bc0ddbaa3fc5798a05f7c511818e007040adf900d96cec3c570397ee35d48f18",
+        "linux/arm64": "sha256:1b203ffc085966c274451d31af69d07b40ac3b7ed57d045de66562ccf8b9e764"
+      },
+      "gateway": {
+        "index": "sha256:6b13dff2895c185beaf3ada775105b53614a7b8b39c5d22419afcf596df29ed1",
+        "linux/amd64": "sha256:7edf9df8fc551286593487e4cf35dca7c4c071d522b9eedb80e9fefac20efc42",
+        "linux/arm64": "sha256:7623dba30016c07a79c005824390525344afbeef9ceb841f3d7e9f35dd397331"
+      }
+    }
+  }
+}
