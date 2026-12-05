@@ -130,6 +130,9 @@ enum TopologyStepKind {
   TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY = 9;
   TOPOLOGY_STEP_KIND_AWAIT_SPLIT_FENCE = 10;
   TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP = 11;
+  // Terminal report: the parent shard durably recorded that an automatic split
+  // expired without fencing.
+  TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT = 12;
 }
 
 message TopologyStepId {
