@@ -78,7 +78,12 @@ The operator can submit and inspect a split or replica move through the catalog.
 
 ### Traffic-aware shard splitting
 
-Hitch v0.3.0 supports operator-initiated splits. The source candidate adds
+Implement and qualify load-based automatic shard splitting for production use
+in Hitch. Read-only recommendations alone do not satisfy this requirement:
+Hitch must execute safe splits automatically when enabled.
+
+The published Hitch v0.3.0 supports operator-initiated splits only. Unreleased
+`main` implements a candidate with
 [read-only recommendations](operations.md#traffic-based-split-recommendations)
 and [opt-in execution](operations.md#automatic-split-execution-and-placement).
 Both manual and automatic splits use the same ownership protocol: fence the
@@ -102,7 +107,7 @@ shard, and an `Apply` can shift from 1PC to 2PC. Do not split to address a
 single hot key, scans spanning the whole range, or a shared catalog or disk
 bottleneck. Require an expected benefit with the existing Store placement.
 
-Keep the policy off the KV request path and disabled by default. Require
+Keep the policy off the KV request path and default the mode to `off`. Require
 sustained work over multiple windows, separate trigger and clearing levels,
 and explicit, current capacity and topology evidence. Expose recommendations
 without changing topology in `recommend` mode. In `execute` mode require a
@@ -138,8 +143,9 @@ the fence or publishing partial state. Preserve revisions, boundary ownership,
 2PC intents and decisions, acknowledged writes, and Scan continuation across
 the split under the existing [RPC contract](rpc-contract.md#placement-and-topology).
 
-An automatic split may keep the parent's voters in place and plan one move
-of a shared child voter to a less occupied, eligible registered Store.
+Keep the parent's voters in place and support relocating one shared child
+Raft voter to a less occupied, eligible registered Store when the move is
+expected to help.
 Retain the original bootstrap placement; do not admit relocation until
 every child voter has finished bootstrapping. Recheck both groups, exact
 targets and membership, distinct placement, checkpoint fit and staging space.
@@ -151,12 +157,16 @@ nor relocation guarantees leader placement, host independence, or lower
 shared load. General rebalancing, moving the Catalog group, merge and
 provisioning are out of scope.
 
-Execution is implemented in the source candidate, not qualified for production.
-Require [bounded transfer](https://github.com/anaregdesign/hitch/issues/54),
+The source candidate is not qualified for production. Before claiming
+production support or setting deployment thresholds, require
+[bounded transfer](https://github.com/anaregdesign/hitch/issues/54),
 [split progress under writes](https://github.com/anaregdesign/hitch/issues/61)
-and [matched workload and fault evidence](https://github.com/anaregdesign/hitch/issues/57)
-on independent Linux hosts before claiming support or setting deployment
-thresholds. A dry run is not that evidence. No workload-specific defaults or
+and safety and performance evidence on independent Linux hosts from
+[matched workload and fault runs](https://github.com/anaregdesign/hitch/issues/57)
+and the [split-policy comparison](https://github.com/anaregdesign/hitch/issues/66).
+Use the comparison to verify release-ready behavior and thresholds and
+identify needed improvements, not to decide whether automatic splitting is
+required. A dry run is not that evidence. No workload-specific defaults or
 unmeasured SLOs ship with the feature.
 
 ### Timestamp ordering
