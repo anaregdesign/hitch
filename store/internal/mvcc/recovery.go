@@ -177,7 +177,16 @@ func RecoveryCompleteCommand(target *cluster.ShardTarget, txn *cluster.TxnRef) (
 	return command(recoveryComplete, nil, &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn})
 }
 
-func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
+func (m *Machine) completeRecovery(batch *tarp.WriteBatch, next *state, raw []byte) error {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	return m.completeRecoveryWithView(batch, next, snapshotReader{snapshot}, raw)
+}
+
+func (m *Machine) completeRecoveryWithView(batch txnWrites, next *state, snapshot mvccReader, raw []byte) error {
 	request := new(cluster.GetPrimaryStatusRequest)
 	if err := unmarshalCommand(raw, request); err != nil {
 		return err
@@ -192,15 +201,10 @@ func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
 	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
 		return err
 	}
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snapshot.Close()
-	return completeRecovery(batch, snapshot, txn, m.state.phaseFloor)
+	return completeRecovery(batch, snapshot, txn, next.phaseFloor)
 }
 
-func completeRecovery(batch txnWrites, snapshot *tarp.Snapshot, txn *cluster.TxnRef, phaseFloor uint64) error {
+func completeRecovery(batch txnWrites, snapshot mvccReader, txn *cluster.TxnRef, phaseFloor uint64) error {
 	record, err := loadPrimary(context.Background(), snapshot, txn)
 	if err != nil {
 		return err

@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
@@ -45,15 +47,18 @@ type diskState struct {
 
 // Only the group loop reads or changes the journal after recovery.
 type journal struct {
-	db          *tarp.DB
-	metrics     telemetry.TarpDatabase
-	shared      *StoreJournal
-	group       string
-	prefix      []byte
-	snapshotDir string
-	state       diskState
-	version     byte
-	timing      func(ReadyPersistKind, time.Duration, bool)
+	db              *tarp.DB
+	metrics         telemetry.TarpDatabase
+	shared          *StoreJournal
+	group           string
+	prefix          []byte
+	snapshotDir     string
+	stateMu         sync.RWMutex
+	state           diskState
+	durableCommit   uint64
+	version         byte
+	timing          func(ReadyPersistKind, time.Duration, bool)
+	observedApplied atomic.Uint64
 }
 
 type logStorage struct {
@@ -159,6 +164,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	if err := storage.SetHardState(hard); err != nil {
 		return nil, nil, nil, err
 	}
+	j.durableCommit = hard.GetCommit()
 	installed, err = j.loadSnapshot()
 	if err != nil {
 		return nil, nil, nil, err
@@ -188,8 +194,48 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 			return nil, nil, nil, err
 		}
 	}
+	j.noteApplied(j.state.Applied)
 	j.pruneSnapshots(true)
 	return j, storage, installed, nil
+}
+
+func (j *journal) noteApplied(index uint64) {
+	for {
+		current := j.observedApplied.Load()
+		if index <= current || j.observedApplied.CompareAndSwap(current, index) {
+			return
+		}
+	}
+}
+
+func (j *journal) snapshotSumEquals(sum []byte) bool {
+	j.stateMu.RLock()
+	defer j.stateMu.RUnlock()
+	return bytes.Equal(sum, j.state.SnapshotSum)
+}
+
+func (j *journal) snapshotInfo() ([]byte, []byte, uint64) {
+	j.stateMu.RLock()
+	defer j.stateMu.RUnlock()
+	return bytes.Clone(j.state.Snapshot), bytes.Clone(j.state.SnapshotSum), j.state.SnapshotLen
+}
+
+func (j *journal) everMember() bool {
+	j.stateMu.RLock()
+	defer j.stateMu.RUnlock()
+	return j.state.EverMember
+}
+
+func (j *journal) lastIndex() uint64 {
+	j.stateMu.RLock()
+	defer j.stateMu.RUnlock()
+	return j.state.Last
+}
+
+func (j *journal) wakeUrgent() {
+	if j.shared != nil {
+		j.shared.wakeUrgent()
+	}
 }
 
 func (j *journal) close() error {
@@ -279,7 +325,7 @@ func (j *journal) saveReady(ready raft.Ready) (err error) {
 	next := j.state
 	batch := j.newBatch()
 	if snapshot {
-		if err := j.setSnapshot(&next, ready.Snapshot); err != nil {
+		if err := j.setSnapshot(&next, ready.Snapshot, false); err != nil {
 			return err
 		}
 		base, err := j.snapshotIndex()
@@ -317,12 +363,198 @@ func (j *journal) saveReady(ready raft.Ready) (err error) {
 		}
 		next.HardState = data
 	}
-	return j.write(batch, next)
+	commit := j.durableCommit
+	if !raft.IsEmptyHardState(ready.HardState) {
+		commit = ready.HardState.GetCommit()
+	}
+	if !snapshot {
+		applied := min(j.observedApplied.Load(), min(commit, next.Last))
+		if applied > next.Applied {
+			next.Applied = applied
+		}
+	}
+	if err := j.write(batch, next); err != nil {
+		return err
+	}
+	if !raft.IsEmptyHardState(ready.HardState) {
+		j.durableCommit = ready.HardState.GetCommit()
+	}
+	return nil
+}
+
+func extractAppendHardState(msg *raftpb.Message) *raftpb.HardState {
+	if msg.Term == nil && msg.Vote == nil && msg.Commit == nil {
+		return nil
+	}
+	return &raftpb.HardState{
+		Term:   msg.Term,
+		Vote:   msg.Vote,
+		Commit: msg.Commit,
+	}
+}
+
+func (j *journal) saveAppendSnapshot(msg *raftpb.Message) (_ *raftpb.HardState, err error) {
+	snap := msg.GetSnapshot()
+	if raft.IsEmptySnap(snap) {
+		return nil, errors.New("missing snapshot in Raft storage append")
+	}
+	if observe := j.timing; observe != nil {
+		start := time.Now()
+		defer func() { observe(ReadyPersistSnapshot, time.Since(start), err == nil) }()
+	}
+	j.stateMu.RLock()
+	next := j.state
+	j.stateMu.RUnlock()
+	batch := j.newBatch()
+	base, err := j.snapshotIndex()
+	if err != nil {
+		return nil, err
+	}
+	if err := j.setSnapshot(&next, snap, false); err != nil {
+		return nil, err
+	}
+	deleteEntries(batch, base+1, next.Last)
+	next.Last = snap.GetMetadata().GetIndex()
+	next.EverMember = next.EverMember || containsPeer(snap.GetMetadata().GetConfState(), next.ID)
+	if entries := msg.GetEntries(); len(entries) > 0 {
+		first := entries[0].GetIndex()
+		last := entries[len(entries)-1].GetIndex()
+		if first == 0 || first > next.Last+1 {
+			return nil, fmt.Errorf("Raft entries start at %d after durable index %d", first, next.Last)
+		}
+		for pos, entry := range entries {
+			if entry.GetIndex() != first+uint64(pos) {
+				return nil, errors.New("Raft entries are not contiguous")
+			}
+			data, err := proto.Marshal(entry)
+			if err != nil {
+				return nil, err
+			}
+			batch.Put(entryKey(entry.GetIndex()), data)
+		}
+		deleteEntries(batch, last+1, next.Last)
+		next.Last = last
+	}
+	hard := extractAppendHardState(msg)
+	if hard != nil {
+		data, err := proto.Marshal(hard)
+		if err != nil {
+			return nil, err
+		}
+		next.HardState = data
+	}
+	if err := j.write(batch, next); err != nil {
+		return nil, err
+	}
+	if hard != nil {
+		j.durableCommit = hard.GetCommit()
+	}
+	return hard, nil
+}
+
+func (j *journal) saveAppendBatch(msgs []*raftpb.Message, batchable bool) (merged []*raftpb.Entry, hard *raftpb.HardState, err error) {
+	j.stateMu.RLock()
+	next := j.state
+	j.stateMu.RUnlock()
+	simLast := next.Last
+	hasEntries := false
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		if entries := msg.GetEntries(); len(entries) > 0 {
+			hasEntries = true
+			first := entries[0].GetIndex()
+			last := entries[len(entries)-1].GetIndex()
+			if first == 0 || first > simLast+1 {
+				return nil, nil, fmt.Errorf("Raft entries start at %d after durable index %d", first, simLast)
+			}
+			for pos, entry := range entries {
+				if entry.GetIndex() != first+uint64(pos) {
+					return nil, nil, errors.New("Raft entries are not contiguous")
+				}
+			}
+			if len(merged) == 0 {
+				merged = make([]*raftpb.Entry, len(entries))
+				copy(merged, entries)
+			} else {
+				base := merged[0].GetIndex()
+				if first <= base {
+					merged = append(merged[:0], entries...)
+				} else {
+					keep := int(first - base)
+					merged = append(merged[:keep], entries...)
+				}
+			}
+			simLast = last
+		}
+		if h := extractAppendHardState(msg); h != nil {
+			hard = h
+		}
+	}
+	if !hasEntries && hard == nil {
+		return nil, nil, nil
+	}
+	if observe := j.timing; observe != nil {
+		kind := ReadyPersistHardState
+		if hasEntries {
+			kind = ReadyPersistEntries
+		}
+		start := time.Now()
+		defer func() { observe(kind, time.Since(start), err == nil) }()
+	}
+	batch := j.newBatch()
+	if hasEntries {
+		for _, entry := range merged {
+			data, err := proto.Marshal(entry)
+			if err != nil {
+				return nil, nil, err
+			}
+			batch.Put(entryKey(entry.GetIndex()), data)
+		}
+		deleteEntries(batch, simLast+1, next.Last)
+		next.Last = simLast
+	}
+	commit := j.durableCommit
+	if hard != nil {
+		data, err := proto.Marshal(hard)
+		if err != nil {
+			return nil, nil, err
+		}
+		next.HardState = data
+		commit = hard.GetCommit()
+	}
+	applied := min(j.observedApplied.Load(), min(commit, next.Last))
+	if applied > next.Applied {
+		next.Applied = applied
+	}
+	if err := j.writeBatchable(batch, next, batchable); err != nil {
+		return nil, nil, err
+	}
+	if hard != nil {
+		j.durableCommit = hard.GetCommit()
+	}
+	return merged, hard, nil
+}
+
+func (j *journal) flushApplied() error {
+	j.stateMu.RLock()
+	next := j.state
+	j.stateMu.RUnlock()
+	applied := min(j.observedApplied.Load(), min(j.durableCommit, next.Last))
+	if applied <= next.Applied {
+		return nil
+	}
+	next.Applied = applied
+	return j.write(j.newBatch(), next)
 }
 
 func (j *journal) saveApplied(index uint64, conf *raftpb.ConfState) error {
+	j.stateMu.RLock()
 	next := j.state
+	j.stateMu.RUnlock()
 	next.Applied = index
+	j.noteApplied(index)
 	if conf != nil {
 		data, err := proto.Marshal(conf)
 		if err != nil {
@@ -340,16 +572,27 @@ func containsPeer(conf *raftpb.ConfState, id uint64) bool {
 }
 
 func (j *journal) compact(snapshot *raftpb.Snapshot) error {
+	return j.compactWithStage(snapshot, false)
+}
+
+func (j *journal) compactWithStage(snapshot *raftpb.Snapshot, preStaged bool) error {
+	j.stateMu.RLock()
 	next := j.state
+	j.stateMu.RUnlock()
 	base, err := j.snapshotIndex()
 	if err != nil {
 		return err
 	}
-	if err := j.setSnapshot(&next, snapshot); err != nil {
+	if err := j.setSnapshot(&next, snapshot, preStaged); err != nil {
 		return err
 	}
+	snapIndex := snapshot.GetMetadata().GetIndex()
+	applied := min(max(snapIndex, j.observedApplied.Load()), next.Last)
+	if applied > next.Applied {
+		next.Applied = applied
+	}
 	batch := j.newBatch()
-	deleteEntries(batch, base+1, snapshot.GetMetadata().GetIndex())
+	deleteEntries(batch, base+1, snapIndex)
 	if err := j.write(batch, next); err != nil {
 		return err
 	}
@@ -358,8 +601,11 @@ func (j *journal) compact(snapshot *raftpb.Snapshot) error {
 }
 
 func (j *journal) snapshotIndex() (uint64, error) {
+	j.stateMu.RLock()
+	raw := bytes.Clone(j.state.Snapshot)
+	j.stateMu.RUnlock()
 	var metadata raftpb.SnapshotMetadata
-	if err := proto.Unmarshal(j.state.Snapshot, &metadata); err != nil {
+	if err := proto.Unmarshal(raw, &metadata); err != nil {
 		return 0, err
 	}
 	return metadata.GetIndex(), nil
@@ -372,24 +618,30 @@ func deleteEntries(batch *journalBatch, first, last uint64) {
 }
 
 func (j *journal) write(batch *journalBatch, next diskState) error {
+	return j.writeBatchable(batch, next, false)
+}
+
+func (j *journal) writeBatchable(batch *journalBatch, next diskState, batchable bool) error {
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	batch.Put(journalKey, append([]byte{j.version}, data...))
 	if j.shared != nil {
-		err = j.shared.commit(batch.ops)
+		err = j.shared.commitBatchable(batch.ops, batchable)
 	} else {
 		err = j.db.Apply(batch.dedicated)
 	}
 	if err != nil {
 		return fmt.Errorf("persist Raft journal: %w", err)
 	}
+	j.stateMu.Lock()
 	j.state = next
+	j.stateMu.Unlock()
 	return nil
 }
 
-func (j *journal) setSnapshot(next *diskState, snapshot *raftpb.Snapshot) error {
+func (j *journal) setSnapshot(next *diskState, snapshot *raftpb.Snapshot, preStaged bool) error {
 	metadata, err := proto.MarshalOptions{Deterministic: true}.Marshal(snapshot.GetMetadata())
 	if err != nil {
 		return err
@@ -411,7 +663,15 @@ func (j *journal) setSnapshot(next *diskState, snapshot *raftpb.Snapshot) error 
 		return nil
 	}
 	sum := sha256.Sum256(snapshot.GetData())
-	if err := j.stageSnapshot(j.snapshotPath(sum[:]), snapshot.GetData()); err != nil {
+	path := j.snapshotPath(sum[:])
+	if preStaged {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(snapshot.GetData())) {
+			if err := j.stageSnapshot(path, snapshot.GetData()); err != nil {
+				return err
+			}
+		}
+	} else if err := j.stageSnapshot(path, snapshot.GetData()); err != nil {
 		return err
 	}
 	next.SnapshotSum = sum[:]
@@ -447,7 +707,9 @@ func (j *journal) stageSnapshot(path string, data []byte) error {
 }
 
 func (j *journal) pruneSnapshots(startup bool) {
+	j.stateMu.RLock()
 	current := hex.EncodeToString(j.state.SnapshotSum)
+	j.stateMu.RUnlock()
 	entries, _ := os.ReadDir(j.snapshotDir)
 	for _, entry := range entries {
 		name := entry.Name()

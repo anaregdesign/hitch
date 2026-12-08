@@ -8,13 +8,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 )
 
 const storeJournalName = "raft-store-wal"
-const maxJournalGroup = 16
+const maxJournalGroup = 128
+const storeJournalQueueCap = 512
+const storeJournalMaxCoalesce = 24
+const storeJournalCoalesceWindow = 3000 * time.Microsecond
 
 type journalOp struct {
 	key, value []byte
@@ -22,24 +27,67 @@ type journalOp struct {
 }
 
 type journalWrite struct {
-	ops  []journalOp
-	done chan error
+	ops       []journalOp
+	done      chan error
+	batchable bool
 }
 
 // StoreJournal commits independent replica journals together. Each Raft owner
 // waits for the complete durable batch before sending or applying entries.
 type StoreJournal struct {
-	root    string
-	db      *tarp.DB
-	metrics telemetry.TarpDatabase
-	queue   chan journalWrite
-	done    chan struct{}
+	root       string
+	db         *tarp.DB
+	metrics    telemetry.TarpDatabase
+	queue      chan journalWrite
+	urgentWake chan struct{}
+	done       chan struct{}
+	groupCount atomic.Int64
 
 	mu        sync.RWMutex
 	closed    bool
 	groups    map[string]struct{}
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// ResolveStoreJournalMode inspects dir to select shared vs per-replica journal
+// mode. When autoDetect is true, fresh Stores and Stores that already contain
+// raft-store-wal return preferred (or true for existing raft-store-wal), while
+// pre-existing Stores with dedicated raft-* directories return false so
+// rolling upgrades reopen without migration errors.
+func ResolveStoreJournalMode(dir string, preferred, autoDetect bool) (bool, error) {
+	if !autoDetect {
+		return preferred, nil
+	}
+	root, err := filepath.Abs(dir)
+	if err != nil {
+		return false, err
+	}
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return preferred, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var shared, hasRaft bool
+	for _, entry := range entries {
+		if entry.Name() == storeJournalName {
+			if !entry.IsDir() {
+				return false, errors.New("Store journal path is not a directory")
+			}
+			shared = true
+		} else if strings.HasPrefix(entry.Name(), "raft-") {
+			hasRaft = true
+		}
+	}
+	if shared {
+		return true, nil
+	}
+	if hasRaft {
+		return false, nil
+	}
+	return preferred, nil
 }
 
 func OpenStoreJournal(dir string, enabled bool, metrics telemetry.TarpDatabase) (*StoreJournal, error) {
@@ -88,8 +136,8 @@ func OpenStoreJournal(dir string, enabled bool, metrics telemetry.TarpDatabase) 
 			return nil, errors.Join(err, metrics.Close(db))
 		}
 	}
-	w := &StoreJournal{root: root, db: db, metrics: metrics, queue: make(chan journalWrite, 64),
-		done: make(chan struct{}), groups: make(map[string]struct{})}
+	w := &StoreJournal{root: root, db: db, metrics: metrics, queue: make(chan journalWrite, storeJournalQueueCap),
+		urgentWake: make(chan struct{}, 1), done: make(chan struct{}), groups: make(map[string]struct{})}
 	go w.run()
 	return w, nil
 }
@@ -119,12 +167,14 @@ func (w *StoreJournal) claim(dir string) (string, error) {
 		return "", errors.New("replica journal is already open")
 	}
 	w.groups[name] = struct{}{}
+	w.groupCount.Store(int64(len(w.groups)))
 	return name, nil
 }
 
 func (w *StoreJournal) release(name string) {
 	w.mu.Lock()
 	delete(w.groups, name)
+	w.groupCount.Store(int64(len(w.groups)))
 	w.mu.Unlock()
 }
 
@@ -140,13 +190,27 @@ func requireNoLocalJournal(dir string) error {
 }
 
 func (w *StoreJournal) commit(ops []journalOp) error {
-	request := journalWrite{ops: ops, done: make(chan error, 1)}
+	return w.commitBatchable(ops, false)
+}
+
+func (w *StoreJournal) wakeUrgent() {
+	select {
+	case w.urgentWake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *StoreJournal) commitBatchable(ops []journalOp, batchable bool) error {
+	request := journalWrite{ops: ops, done: make(chan error, 1), batchable: batchable}
 	w.mu.RLock()
 	if w.closed {
 		w.mu.RUnlock()
 		return ErrClosed
 	}
 	w.queue <- request
+	if !batchable {
+		w.wakeUrgent()
+	}
 	w.mu.RUnlock()
 	return <-request.done
 }
@@ -208,23 +272,69 @@ func (w *StoreJournal) run() {
 		var replies [maxJournalGroup]chan error
 		replies[0] = first.done
 		count := 1
-	drain:
+		urgent := !first.batchable
+	drainImmediate:
 		for count < len(replies) {
 			select {
 			case next, ok := <-w.queue:
 				if !ok {
-					break drain
+					break drainImmediate
 				}
-				// Keep one replica update atomic even when the combined
-				// Tarp batch exceeds its record or operation budget.
 				if addJournalOps(&plan, &batch, next.ops) != nil {
 					carry = next
-					break drain
+					break drainImmediate
 				}
 				replies[count] = next.done
 				count++
+				if !next.batchable {
+					urgent = true
+				}
 			default:
-				break drain
+				break drainImmediate
+			}
+		}
+		if !urgent && w.groupCount.Load() > 0 {
+			target := storeJournalMaxCoalesce
+			if count < target {
+				timer := time.NewTimer(storeJournalCoalesceWindow)
+			coalesce:
+				for count < target && count < len(replies) {
+					select {
+					case next, ok := <-w.queue:
+						if !ok {
+							break coalesce
+						}
+						if addJournalOps(&plan, &batch, next.ops) != nil {
+							carry = next
+							break coalesce
+						}
+						replies[count] = next.done
+						count++
+						if !next.batchable {
+							break coalesce
+						}
+					case <-w.urgentWake:
+						for count < len(replies) {
+							select {
+							case next, ok := <-w.queue:
+								if !ok {
+									break coalesce
+								}
+								if addJournalOps(&plan, &batch, next.ops) != nil {
+									carry = next
+									break coalesce
+								}
+								replies[count] = next.done
+								count++
+							default:
+								break coalesce
+							}
+						}
+					case <-timer.C:
+						break coalesce
+					}
+				}
+				timer.Stop()
 			}
 		}
 		failed = w.db.Apply(&batch)

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -278,5 +280,126 @@ func TestAppliedIntentHintFollowsDurableState(t *testing.T) {
 	applyTopologyTest(t, restored, 2, resolution)
 	if count := restored.AppliedIntents(); count != 0 {
 		t.Fatalf("rollback published %d intents", count)
+	}
+}
+
+func TestConcurrentApplyBatchAndPinCurrentRead(t *testing.T) {
+	machine := openTestMachine(t, t.TempDir())
+	hotKey := []byte("hot")
+	intentKey := []byte("intent-key")
+	applyTestPut(t, machine, 1, 1, hotKey, []byte("v-0"), 1)
+
+	stopReaders := make(chan struct{})
+	errCh := make(chan error, 16)
+	var readersWG sync.WaitGroup
+	for r := range 8 {
+		readersWG.Add(1)
+		go func(readerID int) {
+			defer readersWG.Done()
+			var lastView []byte
+			for {
+				select {
+				case <-stopReaders:
+					return
+				default:
+				}
+				key := hotKey
+				if readerID%2 == 1 {
+					key = intentKey
+				}
+				req := getRequest(machine, 1, key)
+				if readerID == 0 && len(lastView) != 0 {
+					req.Request.ReadView = lastView
+				}
+				pin, err := machine.PinCurrentRead(t.Context(), req)
+				if errors.Is(err, ErrReadIntentOverlap) {
+					continue
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("PinCurrentRead: %w", err)
+					return
+				}
+				if pin == nil {
+					lastView = nil
+					continue
+				}
+				resp, err := pin.Get(t.Context(), req)
+				_ = pin.Close()
+				if errors.Is(err, ErrReadView) {
+					lastView = nil
+					continue
+				}
+				if err != nil {
+					errCh <- fmt.Errorf("ReadPin.Get: %w", err)
+					return
+				}
+				if key := req.Request.Key; bytes.Equal(key, intentKey) && resp.GetResponse().GetRecord() != nil &&
+					bytes.Equal(resp.GetResponse().GetRecord().GetValue(), []byte("uncommitted")) {
+					errCh <- errors.New("current read observed uncommitted intent")
+					return
+				}
+				if readerID == 0 {
+					lastView = resp.GetResponse().GetReadView()
+				}
+			}
+		}(r)
+	}
+
+	nextIndex := uint64(2)
+	nextTS := uint64(3)
+	for batchNum := range 40 {
+		entries := make([]BatchEntry, 0, 8)
+		for j := range 6 {
+			cmd, err := ApplyCommand(singlePut(machine, 1, hotKey, fmt.Appendf(nil, "v-%d-%d", batchNum, j), nextTS, nextTS+1))
+			requireNoError(t, err)
+			entries = append(entries, BatchEntry{Index: nextIndex, Data: cmd})
+			nextIndex++
+			nextTS += 2
+		}
+		txn := transaction(machine, 1, []byte("primary"), nextTS)
+		nextTS += 2
+		prep, err := PrewriteCommand(&cluster.PrewriteRequest{
+			Target: machine.Target(), Transaction: txn,
+			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(intentKey, []byte("uncommitted"))}},
+		})
+		requireNoError(t, err)
+		res, err := ResolveCommand(&cluster.ResolveLocksRequest{
+			Target: machine.Target(), Transaction: txn, Keys: [][]byte{intentKey},
+		}, abortedStatus())
+		requireNoError(t, err)
+		if batchNum%2 == 0 {
+			entries = append(entries, BatchEntry{Index: nextIndex, Data: prep})
+			nextIndex++
+			if _, err := machine.ApplyBatch(entries); err != nil {
+				close(stopReaders)
+				readersWG.Wait()
+				t.Fatalf("ApplyBatch prepare: %v", err)
+			}
+			if _, err := machine.ApplyBatch([]BatchEntry{{Index: nextIndex, Data: res}}); err != nil {
+				close(stopReaders)
+				readersWG.Wait()
+				t.Fatalf("ApplyBatch resolve: %v", err)
+			}
+			nextIndex++
+		} else {
+			entries = append(entries,
+				BatchEntry{Index: nextIndex, Data: prep},
+				BatchEntry{Index: nextIndex + 1, Data: res},
+			)
+			nextIndex += 2
+			if _, err := machine.ApplyBatch(entries); err != nil {
+				close(stopReaders)
+				readersWG.Wait()
+				t.Fatalf("ApplyBatch combined: %v", err)
+			}
+		}
+	}
+
+	close(stopReaders)
+	readersWG.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
 	}
 }

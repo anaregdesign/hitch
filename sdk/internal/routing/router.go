@@ -23,6 +23,7 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -318,8 +319,11 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 		start := time.Now()
 		defer func() {
 			result := "ok"
+			var failure *kv.Failure
 			switch {
 			case err == nil:
+			case errors.As(err, &failure) && failure.Code == kv.CodeResourceExhausted:
+				result = "resource_exhausted"
 			case errors.Is(err, ErrCatalogUnavailable):
 				result = "unavailable"
 			case errors.Is(err, ErrClusterIncarnationChanged):
@@ -359,6 +363,9 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 			return nil
 		case errors.Is(err, ErrClusterIncarnationChanged):
 			return err
+		case connect.CodeOf(err) == connect.CodeResourceExhausted && connect.IsWireError(err):
+			r.preferredSeedStore.Store(uint32(index))
+			return storeFailure(err)
 		default:
 			attempted = append(attempted, fmt.Errorf("Store %d: %w", seedStore.storeID, err))
 		}

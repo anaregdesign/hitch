@@ -5,6 +5,7 @@ import (
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
 )
@@ -26,6 +27,25 @@ func (t *appliedTrialConfig) apply(group uint64, apply func(uint64, []byte) ([]b
 			t.observeApplied(group, index, command, result)
 		}
 		return result, err
+	}
+}
+
+func (t *appliedTrialConfig) applyBatch(group uint64, applyBatch func([]consensus.CommittedEntry) ([][]byte, error)) func([]consensus.CommittedEntry) ([][]byte, error) {
+	if t == nil || t.observeApplied == nil {
+		return applyBatch
+	}
+	return func(entries []consensus.CommittedEntry) ([][]byte, error) {
+		results, err := applyBatch(entries)
+		if err == nil {
+			for i, entry := range entries {
+				var result []byte
+				if i < len(results) {
+					result = results[i]
+				}
+				t.observeApplied(group, entry.Index, entry.Command, result)
+			}
+		}
+		return results, err
 	}
 }
 

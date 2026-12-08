@@ -104,6 +104,9 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, prim
 					ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 				}, nil
 			}
+			if effectFreeApplyError(err) {
+				return nil, err
+			}
 		}
 		if pause(ctx, attempt) != nil {
 			break
