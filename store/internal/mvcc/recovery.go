@@ -128,6 +128,10 @@ func (m *Machine) FindRecoveryWork(ctx context.Context, target *cluster.ShardTar
 		return nil, err
 	}
 	defer snapshot.Close()
+	return findRecoveryWork(ctx, snapshot, txn)
+}
+
+func findRecoveryWork(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*RecoveryItem, error) {
 	work, err := lookup(ctx, snapshot, workKey(txn))
 	if err != nil || work == nil {
 		return nil, err
@@ -152,6 +156,10 @@ func (m *Machine) TerminalPrimary(ctx context.Context, target *cluster.ShardTarg
 		return nil, err
 	}
 	defer snapshot.Close()
+	return terminalPrimary(ctx, snapshot, txn)
+}
+
+func terminalPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
 	record, err := loadPrimary(ctx, snapshot, txn)
 	if err != nil || record == nil {
 		return nil, err
@@ -189,6 +197,10 @@ func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
 		return err
 	}
 	defer snapshot.Close()
+	return completeRecovery(batch, snapshot, txn, m.state.phaseFloor)
+}
+
+func completeRecovery(batch txnWrites, snapshot *tarp.Snapshot, txn *cluster.TxnRef, phaseFloor uint64) error {
 	record, err := loadPrimary(context.Background(), snapshot, txn)
 	if err != nil {
 		return err
@@ -197,7 +209,7 @@ func (m *Machine) completeRecovery(batch *tarp.WriteBatch, raw []byte) error {
 		(record.status.GetCommitted() == nil && record.status.GetRolledBack() == nil) {
 		return ErrTxnConflict
 	}
-	if txn.StartTs > m.state.phaseFloor {
+	if txn.StartTs > phaseFloor {
 		batch.Put(resolutionKey(txn), []byte{1})
 	}
 	batch.Delete(workKey(txn))

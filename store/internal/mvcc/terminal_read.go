@@ -1,0 +1,136 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+const maxReadIntentTxns = 8
+
+func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request proto.Message) error {
+	var overlaps []ReadIntent
+	var size int
+	add := func(key []byte, intent *intentRecord) error {
+		if bytes.Equal(key, intent.txn.PrimaryKey) {
+			return ErrReadIntentOverlap
+		}
+		for i := range overlaps {
+			if proto.Equal(overlaps[i].Transaction, intent.txn) {
+				if len(overlaps[i].Keys) == MaxOperations || size+len(key) > MaxPublicBytes {
+					return ErrReadIntentOverlap
+				}
+				overlaps[i].Keys = append(overlaps[i].Keys, bytes.Clone(key))
+				size += len(key)
+				return nil
+			}
+		}
+		size += len(key) + proto.Size(intent.txn)
+		if len(overlaps) == maxReadIntentTxns || size > MaxPublicBytes {
+			return ErrReadIntentOverlap
+		}
+		overlaps = append(overlaps, ReadIntent{intent.txn, [][]byte{bytes.Clone(key)}})
+		return nil
+	}
+	point := func(keyspace uint32, key []byte) error {
+		intent, err := loadIntent(ctx, snapshot, keyspace, key)
+		if intent == nil || err != nil {
+			return err
+		}
+		return add(key, intent)
+	}
+	switch request := request.(type) {
+	case *cluster.GetRequest:
+		input := request.GetRequest()
+		if err := point(input.GetKeyspaceId(), input.GetKey()); err != nil {
+			return err
+		}
+	case *cluster.BatchGetRequest:
+		input := request.GetRequest()
+		seen := make(map[string]struct{}, len(input.GetKeys()))
+		for _, key := range input.GetKeys() {
+			if _, ok := seen[string(key)]; ok {
+				continue
+			}
+			seen[string(key)] = struct{}{}
+			if err := point(input.GetKeyspaceId(), key); err != nil {
+				return err
+			}
+		}
+	case *cluster.ScanRequest:
+		lower, upper := scanKeyRange(intentFamily, request)
+		for entry, err := range snapshot.ScanRange(ctx, lower, upper) {
+			if err != nil {
+				return err
+			}
+			if len(entry.Key) < 6 {
+				return errCorrupt
+			}
+			key := entry.Key[5:]
+			intent, err := decodeIntent(entry.Value, request.KeyspaceId, key)
+			if err != nil {
+				return err
+			}
+			if err := add(key, intent); err != nil {
+				return err
+			}
+		}
+	default:
+		return ErrInvalid
+	}
+	if len(overlaps) != 0 {
+		return &ReadIntentOverlap{overlaps}
+	}
+	return nil
+}
+
+func (m *Machine) CheckResolution(request *cluster.ResolveLocksRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return tarp.ErrClosed
+	}
+	return m.checkResolution(request)
+}
+
+// AlreadyResolved checks durable markers against a previously authenticated
+// outcome for this exact transaction. Markers alone do not bind its full identity.
+func (m *Machine) AlreadyResolved(ctx context.Context, request *cluster.ResolveLocksRequest, commit uint64) (bool, error) {
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return false, tarp.ErrClosed
+	}
+	if err := m.checkResolution(request); err != nil {
+		m.mu.Unlock()
+		return false, err
+	}
+	snapshot, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	defer snapshot.Close()
+	return alreadyResolved(ctx, snapshot, request.Transaction, request.Keys, commit)
+}
+
+func alreadyResolved(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef, keys [][]byte, commit uint64) (bool, error) {
+	for _, key := range keys {
+		raw, err := lookup(ctx, snapshot, decidedKey(txn, key))
+		if err != nil || raw == nil {
+			return false, err
+		}
+		decision, err := decodeKeyDecision(raw)
+		if err != nil || decision.commit != commit {
+			return false, err
+		}
+		hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, key)
+		if err != nil || hold != nil && proto.Equal(hold.txn, txn) {
+			return false, err
+		}
+	}
+	return true, nil
+}

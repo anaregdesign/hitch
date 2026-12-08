@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -76,6 +77,46 @@ func rolledBack() *cluster.PrimaryStatus {
 
 func absent(key string) *pb.Check {
 	return &pb.Check{Key: []byte(key), Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}
+}
+
+type finishRouteProbe struct {
+	routes
+	lookup, refresh func(context.Context, []byte) (*cluster.ShardRoute, error)
+	replica         func(*cluster.ShardReplica) (Replica, error)
+	hints           []*cluster.ShardRoute
+	leader          uint64
+}
+
+func (r *finishRouteProbe) Lookup(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	if r.lookup != nil {
+		return r.lookup(ctx, key)
+	}
+	return r.routes.Lookup(ctx, key)
+}
+
+func (r *finishRouteProbe) Refresh(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	if r.refresh != nil {
+		return r.refresh(ctx, key)
+	}
+	return r.routes.Refresh(ctx, key)
+}
+
+func (r *finishRouteProbe) Replica(replica *cluster.ShardReplica) (Replica, error) {
+	if r.replica != nil {
+		return r.replica(replica)
+	}
+	return r.routes.Replica(replica)
+}
+
+func (r *finishRouteProbe) ObserveRouteHint(hint *cluster.ShardRoute) {
+	r.hints = append(r.hints, hint)
+}
+
+func (r *finishRouteProbe) ObserveLeaderHint(_ *cluster.ShardRoute, leader uint64) { r.leader = leader }
+
+func finishRoutingError(reason cluster.RoutingFailureReason, hint *cluster.ShardRoute) error {
+	return &Failure{Code: CodeAborted, StoreReplied: true, Cause: io.ErrUnexpectedEOF,
+		Routing: &cluster.RoutingFailure{Reason: reason, RouteHint: hint}}
 }
 
 func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
@@ -173,11 +214,20 @@ func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 }
 
 func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
+	t.Run("refresh_first", func(t *testing.T) { testPrimaryConditionRollback(t, false) })
+	t.Run("cached_finish", func(t *testing.T) { testPrimaryConditionRollback(t, true) })
+}
+
+func testPrimaryConditionRollback(t *testing.T, cached bool) {
 	const keyspace = 22
 	boundary := physicalPosition(keyspace, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}}}
-	allocations, prewrites, rollbacks := 0, 0, 0
+	allocations, prewrites, rollbacks, refreshes := 0, 0, 0, 0
+	probe := &finishRouteProbe{routes: router, refresh: func(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+		refreshes++
+		return router.Refresh(ctx, key)
+	}}
 	router.allocate = func() uint64 {
 		allocations++
 		return 10
@@ -204,20 +254,50 @@ func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
 		}
 		return rolledBack(), nil
 	}
-	reply, err := transactionHandler(router).Apply(t.Context(), &pb.ApplyRequest{
+	handler := New(probe, "gateway-a")
+	handler.SetCachedPrimaryFinishRoute(cached)
+	reply, err := handler.Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("d"), absent("a")},
 	})
 	if err != nil || reply.GetConditionFailed().GetCheckIndex() != 1 || allocations != 1 || prewrites != 1 || rollbacks != 1 {
 		t.Fatalf("Apply = %v, %v after %d allocations, %d prewrites and %d rollbacks", reply, err, allocations, prewrites, rollbacks)
 	}
+	if (refreshes == 0) != cached {
+		t.Fatalf("condition rollback refreshes = %d (cached %t)", refreshes, cached)
+	}
 }
 
 func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.T) {
+	t.Run("refresh_first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testRegroupsAndFindsMovedPrimary(t, false) })
+	})
+	t.Run("cached_finish", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) { testRegroupsAndFindsMovedPrimary(t, true) })
+	})
+}
+
+func testRegroupsAndFindsMovedPrimary(t *testing.T, cached bool) {
 	const keyspace = 22
 	midpoint := physicalPosition(keyspace, []byte("m"))
 	route2 := makeRoute(2, nil, midpoint)
 	route3 := makeRoute(3, midpoint, nil)
 	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{route2, route3}}}
+	lastPrimaryRoute := ""
+	probe := &finishRouteProbe{routes: router,
+		lookup: func(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+			if bytes.Equal(key, physicalPosition(keyspace, []byte("a"))) {
+				lastPrimaryRoute = "cached"
+				return route2, nil
+			}
+			return router.Lookup(ctx, key)
+		},
+		refresh: func(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+			if bytes.Equal(key, physicalPosition(keyspace, []byte("a"))) {
+				lastPrimaryRoute = "fresh"
+			}
+			return router.Refresh(ctx, key)
+		},
+	}
 	calls := 0
 	router.allocate = func() uint64 {
 		calls++
@@ -281,21 +361,34 @@ func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.
 		return prepared(40), nil
 	}
 	commits, reads := 0, 0
+	var rejectedAt time.Time
 	router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
 		commits++
+		if cached && commits == 1 {
+			if req.Target.ShardId != 2 || lastPrimaryRoute != "cached" || !proto.Equal(req.Transaction, ref) {
+				t.Fatalf("finish did not try the original cached owner: %v", req)
+			}
+			rejectedAt = time.Now()
+			return nil, finishRoutingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, router.shardRoutes[1])
+		}
+		if cached && commits == 2 && !time.Now().Equal(rejectedAt) {
+			t.Fatalf("stale route delayed the authoritative attempt by %v", time.Since(rejectedAt))
+		}
 		if req.Target.ShardId != 4 || !proto.Equal(req.Transaction, ref) || req.GetCommit().GetCommitTs() != 41 {
 			t.Fatalf("commit did not follow the moved primary or honor participant fence: %v", req)
 		}
+		lastPrimaryRoute = ""
 		return nil, io.ErrUnexpectedEOF
 	}
 	router.transactions.status = func(req *cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
 		reads++
-		if req.Target.ShardId != 4 || !proto.Equal(req.Transaction, ref) {
-			t.Fatalf("terminal lookup lost the primary identity: %v", req)
+		if lastPrimaryRoute != "fresh" || req.Target.ShardId != 4 || !proto.Equal(req.Transaction, ref) {
+			t.Fatalf("terminal lookup was not authoritative or lost the primary identity: %v (%s)", req, lastPrimaryRoute)
 		}
 		return committed(41), nil
 	}
-	handler := transactionHandler(router)
+	handler := New(probe, "gateway-a")
+	handler.SetCachedPrimaryFinishRoute(cached)
 	observed := make(map[string]int)
 	handler.SetPhaseObserver(func(phase string, _ time.Duration, outcome string, err error) {
 		if err != nil {
@@ -326,7 +419,133 @@ func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.
 	if !maps.Equal(observed, wantPhases) {
 		t.Fatalf("phase observations = %v, want %v", observed, wantPhases)
 	}
+	if cached && (len(probe.hints) != 1 || !proto.Equal(probe.hints[0], router.shardRoutes[1])) {
+		t.Fatalf("route hint was not observed: %v", probe.hints)
+	}
+}
 
+func TestCachedPrimaryFinishRetryBudget(t *testing.T) {
+	fresh := []time.Duration{0, 25 * time.Millisecond, 75 * time.Millisecond, 175 * time.Millisecond}
+	for _, tc := range []struct {
+		name  string
+		route func(*cluster.ShardRoute) (*cluster.ShardRoute, error)
+		err   error
+		want  []time.Duration
+		calls int
+	}{
+		{"default", nil, nil, fresh, 0},
+		{"invalid_cached_target", func(r *cluster.ShardRoute) (*cluster.ShardRoute, error) {
+			r.Target.ClusterIncarnation = []byte("other")
+			return r, nil
+		}, nil, fresh, 0},
+		{"stale_voter_set", func(r *cluster.ShardRoute) (*cluster.ShardRoute, error) { return r, nil },
+			finishRoutingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, nil), fresh, 2},
+		{"cache_lookup_error", func(*cluster.ShardRoute) (*cluster.ShardRoute, error) { return nil, io.ErrUnexpectedEOF }, nil, fresh[1:], 0},
+		{"store_transport_error", func(r *cluster.ShardRoute) (*cluster.ShardRoute, error) { return r, nil },
+			io.ErrUnexpectedEOF, fresh[1:], 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				route := makeRoute(2, nil, nil)
+				route.Replicas = append(route.Replicas, &cluster.ShardReplica{ReplicaId: 2})
+				ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: []byte("a"), ClusterIncarnation: bytes.Clone(route.Target.ClusterIncarnation)}
+				start := time.Now()
+				var requests []time.Duration
+				lookups, calls := 0, 0
+				probe := &finishRouteProbe{
+					lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+						lookups++
+						if tc.route == nil {
+							t.Fatal("default path consulted the cache")
+						}
+						return tc.route(route)
+					},
+					refresh: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+						requests = append(requests, time.Since(start))
+						return nil, io.ErrUnexpectedEOF
+					},
+					replica: func(*cluster.ShardReplica) (Replica, error) {
+						return transactionStore{finish: func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+							calls++
+							return nil, tc.err
+						}}, nil
+					},
+				}
+				h := New(probe, "gateway-a")
+				h.SetCachedPrimaryFinishRoute(tc.route != nil)
+				if result := h.finishPrimary(t.Context(), ref, 2); result != nil ||
+					!slices.Equal(requests, tc.want) || calls != tc.calls || (lookups == 1) != (tc.route != nil) {
+					t.Fatalf("finish=%v, refresh at %v, cache lookups=%d, dispatches=%d", result, requests, lookups, calls)
+				}
+			})
+		})
+	}
+}
+
+func TestCachedPrimaryFinishFollowsAnotherCachedVoter(t *testing.T) {
+	route := makeRoute(2, nil, nil)
+	route.Replicas = append(route.Replicas, &cluster.ShardReplica{ReplicaId: 2})
+	hint := proto.CloneOf(route)
+	hint.LeaderReplicaId = 2
+	var calls []uint64
+	probe := &finishRouteProbe{
+		lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) { return route, nil },
+		refresh: func(context.Context, []byte) (*cluster.ShardRoute, error) {
+			t.Fatal("unexpected refresh")
+			return nil, nil
+		},
+		replica: func(replica *cluster.ShardReplica) (Replica, error) {
+			return transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				calls = append(calls, replica.ReplicaId)
+				if replica.ReplicaId == 1 {
+					return nil, finishRoutingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, hint)
+				}
+				if !proto.Equal(req.Target, route.Target) || req.GetCommit().GetCommitTs() != 2 {
+					t.Fatalf("finish changed identity: %v", req)
+				}
+				return committed(2), nil
+			}}, nil
+		},
+	}
+	h := New(probe, "gateway-a")
+	h.SetCachedPrimaryFinishRoute(true)
+	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: []byte("a"), StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation}
+	if status := h.finishPrimary(t.Context(), ref, 2); status.GetCommitted().GetCommitTs() != 2 ||
+		!slices.Equal(calls, []uint64{1, 2}) || len(probe.hints) != 1 || probe.hints[0] != hint || probe.leader != 2 {
+		t.Fatalf("finish=%v, voters=%v, hints=%v, leader=%d", status, calls, probe.hints, probe.leader)
+	}
+}
+
+func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		split := physicalPosition(1, []byte("m"))
+		r := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
+			makeRoute(2, nil, split), makeRoute(3, split, nil),
+		}}}
+		var ts uint64
+		r.allocate = func() uint64 { ts++; return ts }
+		r.transactions.prewrite = func(*cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) { return prepared(2), nil }
+		var tries int
+		r.transactions.finish = func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			tries++
+			return nil, io.ErrUnexpectedEOF
+		}
+		r.transactions.status = func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+			t.Fatal("status contacted after deadline")
+			return nil, nil
+		}
+		h := transactionHandler(r)
+		h.SetCachedPrimaryFinishRoute(true)
+		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		got, err := h.Apply(ctx, &pb.ApplyRequest{KeyspaceId: 1, Checks: []*pb.Check{absent("a"), absent("z")}})
+		failure := failureOf(err)
+		if got != nil || failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT ||
+			failure.Code != CodeUnavailable || tries != 3 || time.Since(start) != 90*time.Millisecond {
+			t.Fatalf("Apply=%v %v; finish count=%d, elapsed=%v", got, err, tries, time.Since(start))
+		}
+	})
 }
 
 func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {

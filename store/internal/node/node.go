@@ -30,6 +30,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -80,6 +81,10 @@ type Node struct {
 	catalog                  *catalog.Machine
 	credentials              *identity.Credentials
 	txnRecovery              recoveryState
+	timestamps               timestampWindow
+	terminalResolutions      terminalResolutionSet
+	privateAppliedTrial      *appliedTrialConfig
+	storeJournal             *consensus.StoreJournal
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	worker                   sync.WaitGroup
@@ -140,6 +145,10 @@ func Open(cfg config.Config, credentials *identity.Credentials) (*Node, error) {
 }
 
 func OpenContext(startup context.Context, cfg config.Config, credentials *identity.Credentials) (_ *Node, err error) {
+	return openNodeContext(startup, cfg, credentials, nil)
+}
+
+func openNodeContext(startup context.Context, cfg config.Config, credentials *identity.Credentials, trial *appliedTrialConfig) (_ *Node, err error) {
 	var controller *identity.Credentials
 	if cfg.SplitControllerTLS.CertFile != "" {
 		controller, err = identity.Load(cfg.SplitControllerTLS, identity.SplitController(cfg.StoreID))
@@ -157,7 +166,7 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 	staging := filepath.Join(cfg.DataDir, "checkpoint-staging")
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &Node{
-		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel,
+		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel, privateAppliedTrial: trial,
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
 		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
 	}
@@ -182,6 +191,10 @@ func OpenContext(startup context.Context, cfg config.Config, credentials *identi
 		return nil, fmt.Errorf("open replica assignments: %w", err)
 	}
 	if err := node.bindIdentity(startup); err != nil {
+		return nil, err
+	}
+	node.storeJournal, err = consensus.OpenStoreJournal(cfg.DataDir, cfg.SharedStoreJournal, node.tarpMetrics.Database("store", "journal"))
+	if err != nil {
 		return nil, err
 	}
 	if err := backup.ClearSeal(cfg.DataDir); err != nil {
@@ -352,13 +365,15 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 	}
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
-		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
-		Apply: n.catalog.Apply, Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
+		Send:     func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
+		Apply:    n.privateAppliedTrial.apply(catalogGroupID, n.catalog.Apply),
+		Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
 		SnapshotLimit:      maxCatalogSnapshot,
 		ProposalTiming:     n.raftMetrics.observer(raftCatalog),
 		ReadyPersistTiming: n.raftReadyPersist.observer(raftCatalog),
 		CheckpointTiming:   n.raftCheckpoint.observer(raftCatalog),
 		JournalMetrics:     n.tarpMetrics.Database("catalog", "journal"),
+		StoreJournal:       n.storeJournal,
 	})
 	if err != nil {
 		return fmt.Errorf("open catalog Raft replica: %w", err)
@@ -464,7 +479,7 @@ func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 		}
 		return nil
 	}
-	peer := newStorePeer(n.credentials, endpoint.StoreId, origin)
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution, n.cfg.BatchTerminalResolution)
 	n.storePeers[endpoint.StoreId] = peer
 	n.startStorePeer(peer)
 	return nil
@@ -658,7 +673,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
-		Apply: data.Apply, CaptureSlots: n.captureSlots,
+		Apply: n.privateAppliedTrial.apply(id, data.Apply), CaptureSlots: n.captureSlots,
 		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) { return data.PinCheckpoint(index) },
 		PrepareRestore: func(ctx context.Context, index uint64, r io.Reader, digest [32]byte) (consensus.PreparedRestore, error) {
 			staged, err := data.PrepareRestore(ctx, index, r, digest)
@@ -673,6 +688,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		CheckpointTiming:   n.raftCheckpoint.observer(raftShard),
 		CheckpointSize:     func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
 		JournalMetrics:     n.tarpMetrics.Database("data", "journal"),
+		StoreJournal:       n.storeJournal,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open Raft replica for shard %d: %w", id, err)
@@ -857,6 +873,13 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
+	if n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution {
+		mux.Handle(terminalPrimaryPath, connect.NewUnaryHandler(terminalPrimaryPath, n.getTerminalPrimaryStatus, limits...))
+	}
+	if n.cfg.BatchTerminalResolution {
+		mux.Handle(batchPrimaryPath, connect.NewUnaryHandler[terminalpb.PrimaryTransactions, terminalpb.BatchTerminalPrimaryStatusResponse](batchPrimaryPath, n.batchGetTerminalPrimaryStatus, limits...))
+		mux.Handle(batchResolvePath, connect.NewUnaryHandler[terminalpb.BatchResolveLocksRequest, terminalpb.BatchResolveLocksResponse](batchResolvePath, n.batchResolveLocks, limits...))
+	}
 	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
 		if spec.Procedure == clusterv1connect.RaftTransportServiceInstallSnapshotProcedure {
 			return []connect.HandlerOption{connect.WithReadMaxBytes(snapshotFrame)}
@@ -902,6 +925,12 @@ func (n *Node) Close() error {
 	n.closed = true
 	n.mu.Unlock()
 	n.cancel()
+	if n.cfg.CatalogTimestampWindow > 1 {
+		n.timestamps.stop()
+	}
+	if n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution {
+		n.terminalResolutions.stop()
+	}
 	n.worker.Wait()
 	n.lifecycle.Lock()
 	defer n.lifecycle.Unlock()
@@ -913,6 +942,9 @@ func (n *Node) Close() error {
 		if replica.shardState != nil {
 			failures = append(failures, replica.shardState.Close())
 		}
+	}
+	if n.storeJournal != nil {
+		failures = append(failures, n.storeJournal.Close())
 	}
 	if n.catalog != nil {
 		failures = append(failures, n.catalog.Close())
@@ -1004,27 +1036,7 @@ func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err
 func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
 	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
-	result, err := n.proposeTimestamp(ctx, catalog.AllocateCommand)
-	if err != nil {
-		return 0, err
-	}
-	ts, err := catalog.Timestamp(result)
-	if err != nil {
-		return 0, connect.NewError(connect.CodeResourceExhausted, err)
-	}
-	return ts, nil
-}
-
-func (n *Node) proposeTimestamp(ctx context.Context, command byte) ([]byte, error) {
-	current := n.localReplica(catalogGroupID)
-	if current == nil {
-		return nil, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")
-	}
-	result, err := current.raft.Propose(ctx, []byte{command})
-	if err != nil {
-		return nil, proposalError(err)
-	}
-	return result, nil
+	return n.allocateTimestamps(ctx, 1)
 }
 
 func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
@@ -1046,15 +1058,11 @@ func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Reques
 	}
 	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
-	result, err := n.proposeTimestamp(ctx, catalog.AllocateOnePhaseCommand)
+	start, err := n.allocateTimestamps(ctx, 2)
 	if err != nil {
 		return nil, err
 	}
-	start, commit, err := catalog.OnePhaseTimestamps(result)
-	if err != nil {
-		return nil, connect.NewError(connect.CodeResourceExhausted, err)
-	}
 	return connect.NewResponse(&cluster.AllocateOnePhaseTimestampsResponse{
-		StartTimestamp: start, CommitTimestamp: commit, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
+		StartTimestamp: start, CommitTimestamp: start + 1, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
 	}), nil
 }

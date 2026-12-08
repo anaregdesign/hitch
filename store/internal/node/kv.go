@@ -15,6 +15,17 @@ import (
 )
 
 func (n *Node) routeTarget(target *cluster.ShardTarget) (*raftReplica, error) {
+	current, err := n.locateTarget(target)
+	if err != nil {
+		return nil, err
+	}
+	if !current.raft.IsLeader() {
+		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
+	}
+	return current, nil
+}
+
+func (n *Node) locateTarget(target *cluster.ShardTarget) (*raftReplica, error) {
 	if target == nil || target.ShardId <= catalogGroupID || target.RangeEpoch == 0 || target.MembershipVersion == 0 {
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid shard target")
 	}
@@ -27,9 +38,6 @@ func (n *Node) routeTarget(target *cluster.ShardTarget) (*raftReplica, error) {
 	}
 	if !proto.Equal(target, current.shardState.Target()) {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
-	}
-	if current.raft.Leader() != current.replicaID {
-		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
 	return current, nil
 }
@@ -106,6 +114,18 @@ func (n *Node) readCurrentOrFenced(ctx context.Context, current *raftReplica, ta
 	if fallback == "" {
 		return pin, err
 	}
+	if n.cfg.ResolveTerminalIntentsOnRead && !mvcc.HasReadViewToken(req) {
+		var overlap *mvcc.ReadIntentOverlap
+		if errors.As(err, &overlap) {
+			pin, err := n.resolveCurrentRead(ctx, current, target, req, operation, overlap)
+			if pin != nil || err != nil {
+				return pin, err
+			}
+		}
+		if err := n.validateExactReadReplica(current, target); err != nil {
+			return nil, err
+		}
+	}
 	n.operations.recordReadFallback(operation, fallback)
 	return n.readWithFence(ctx, current, req, operation)
 }
@@ -114,10 +134,16 @@ func (n *Node) pinCurrentRead(ctx context.Context, current *raftReplica, target 
 	if err := current.raft.QuorumReadBarrier(ctx); err != nil {
 		return nil, proposalError(err)
 	}
-	if err := n.validateCurrentReadReplica(current, target); err != nil {
+	validate := n.validateCurrentReadReplica
+	capture := current.shardState.PinCurrentRead
+	if n.cfg.ResolveTerminalIntentsOnRead && !mvcc.HasReadViewToken(req) {
+		validate = n.validateExactReadReplica
+		capture = current.shardState.PinCurrentReadWithIntents
+	}
+	if err := validate(current, target); err != nil {
 		return nil, err
 	}
-	pin, err := current.shardState.PinCurrentRead(ctx, req)
+	pin, err := capture(ctx, req)
 	if errors.Is(err, mvcc.ErrReadIntentOverlap) {
 		return nil, err
 	}
@@ -126,7 +152,7 @@ func (n *Node) pinCurrentRead(ctx context.Context, current *raftReplica, target 
 	}
 	// The scope check can do storage reads outside both locks. A replica
 	// can retire while that check runs, so recheck the published owner.
-	if err := n.validateCurrentReadReplica(current, target); err != nil {
+	if err := validate(current, target); err != nil {
 		pin.Close()
 		return nil, err
 	}
@@ -163,6 +189,9 @@ func (n *Node) readWithFence(ctx context.Context, current *raftReplica, req prot
 func (n *Node) readFenceAttempt(ctx context.Context, current *raftReplica, req proto.Message, operation string) (_ *mvcc.ReadPin, err error) {
 	start := time.Now()
 	ts, err := n.allocate(ctx)
+	if n.privateAppliedTrial != nil && n.privateAppliedTrial.observeRecovery != nil {
+		n.traceRecovery("read_timestamp/"+operation, "", nil, start, 1, err)
+	}
 	if o := n.operations; o != nil {
 		o.recordDuration(o.readTimestamp, operation, rpcOutcome(nil, err), time.Since(start))
 	}
@@ -212,7 +241,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 	}
 	defer pin.Close()
 	start := time.Now()
-	resp, err := pin.Get(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	resp, err := pin.Get(n.withReadPrimaryResolver(ctx, operation, req.Msg), req.Msg)
 	err = stateError(err, current)
 	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
@@ -241,7 +270,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 	}
 	defer pin.Close()
 	start := time.Now()
-	resp, err := pin.BatchGet(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg)
+	resp, err := pin.BatchGet(n.withReadPrimaryResolver(ctx, operation, req.Msg), req.Msg)
 	err = stateError(err, current)
 	n.recordReadSnapshot(operation, start, err)
 	if err != nil {
@@ -279,7 +308,7 @@ func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanReques
 	if observation.sampler != nil {
 		work = new(mvcc.ScanWork)
 	}
-	resp, err := pin.ScanWithWork(mvcc.WithPrimaryResolver(ctx, n.lookupPrimary), req.Msg, work)
+	resp, err := pin.ScanWithWork(n.withReadPrimaryResolver(ctx, operation, req.Msg), req.Msg, work)
 	err = stateError(err, current)
 	n.recordReadSnapshot(operation, start, err)
 	if work != nil && (err == nil || work.Examined != 0) {

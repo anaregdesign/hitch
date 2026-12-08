@@ -363,6 +363,8 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 	case recoveryComplete:
 		err := m.completeRecovery(batch, payload)
 		return nil, 0, err
+	case batchResolve, batchRecoveryComplete:
+		return nil, 0, m.applyTerminalBatch(batch, next, kind, payload)
 	case advanceReadFloor:
 		return nil, 0, m.applyReadFloor(next, payload)
 	case pruneHistory:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 
 	"github.com/anaregdesign/tarp"
@@ -20,12 +21,26 @@ type CutPosition struct {
 
 // InspectCut reads an initialized Raft journal without starting a replica.
 func InspectCut(ctx context.Context, dir string, replicaID uint64) (_ CutPosition, err error) {
-	db, err := tarp.OpenExisting(ctx, filepath.Join(dir, "log"), tarp.Options{MaxRecordBytes: 8 << 20})
+	var prefix []byte
+	path := filepath.Join(dir, "log")
+	sharedPath := filepath.Join(filepath.Dir(dir), storeJournalName)
+	if info, err := os.Lstat(sharedPath); err == nil {
+		if !info.IsDir() {
+			return CutPosition{}, errors.New("Store journal path is not a directory")
+		}
+		if err := requireNoLocalJournal(dir); err != nil {
+			return CutPosition{}, err
+		}
+		path, prefix = sharedPath, storeJournalPrefix(dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return CutPosition{}, err
+	}
+	db, err := tarp.OpenExisting(ctx, path, journalOptions())
 	if err != nil {
 		return CutPosition{}, err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	raw, err := db.Get(journalKey)
+	raw, err := db.Get(prefixedKey(prefix, journalKey))
 	if err != nil {
 		return CutPosition{}, err
 	}
@@ -54,7 +69,7 @@ func InspectCut(ctx context.Context, dir string, replicaID uint64) (_ CutPositio
 		return CutPosition{}, errors.New("Raft snapshot is ahead of the backup cut")
 	}
 	if metadata.GetIndex() != state.Applied {
-		entryBytes, err := db.Get(entryKey(state.Applied))
+		entryBytes, err := db.Get(prefixedKey(prefix, entryKey(state.Applied)))
 		if err != nil {
 			return CutPosition{}, err
 		}

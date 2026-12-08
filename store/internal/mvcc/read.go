@@ -22,6 +22,17 @@ const maxReadPins = 1024
 // pinned snapshot contains an intent on a requested key or within its range.
 var ErrReadIntentOverlap = errors.New("an intent overlaps the current read")
 
+type ReadIntent struct {
+	Transaction *cluster.TxnRef
+	Keys        [][]byte
+}
+
+// ReadIntentOverlap contains a bounded set of exclusively secondary intents.
+type ReadIntentOverlap struct{ Intents []ReadIntent }
+
+func (*ReadIntentOverlap) Error() string { return ErrReadIntentOverlap.Error() }
+func (*ReadIntentOverlap) Unwrap() error { return ErrReadIntentOverlap }
+
 type PendingIntentError struct {
 	Transaction *cluster.TxnRef
 	Key         []byte
@@ -131,6 +142,16 @@ func HasReadViewToken(request proto.Message) bool {
 // snapshot after releasing the lock. A guarded read with shard-wide intents
 // returns a nil pin for the timestamped path.
 func (m *Machine) PinCurrentRead(ctx context.Context, request proto.Message) (*ReadPin, error) {
+	return m.pinCurrentRead(ctx, request, false)
+}
+
+// PinCurrentReadWithIntents additionally collects eligible secondary intents
+// from the same snapshot as the scope check. An overlap never leaves a pin open.
+func (m *Machine) PinCurrentReadWithIntents(ctx context.Context, request proto.Message) (*ReadPin, error) {
+	return m.pinCurrentRead(ctx, request, true)
+}
+
+func (m *Machine) pinCurrentRead(ctx context.Context, request proto.Message, collect bool) (*ReadPin, error) {
 	pin, err := m.captureCurrentRead(request)
 	if pin == nil || err != nil || !pin.shardIntents {
 		return pin, err
@@ -140,9 +161,14 @@ func (m *Machine) PinCurrentRead(ctx context.Context, request proto.Message) (*R
 		pin.Close()
 		return nil, err
 	}
-	overlaps, err := readIntentOverlap(ctx, snapshot, request)
-	if overlaps {
-		err = ErrReadIntentOverlap
+	if collect {
+		err = collectReadIntents(ctx, snapshot, request)
+	} else {
+		var overlaps bool
+		overlaps, err = readIntentOverlap(ctx, snapshot, request)
+		if overlaps {
+			err = ErrReadIntentOverlap
+		}
 	}
 	if err != nil {
 		pin.Close()

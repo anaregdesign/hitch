@@ -49,11 +49,23 @@ type Replica interface {
 type twoPhaseApply func(context.Context, *pb.ApplyRequest, bool) (*pb.ApplyResponse, error)
 
 type Coordinator struct {
-	routes        routes
-	coordinatorID string
-	applyTwoPhase twoPhaseApply
-	observeApply  func(string, time.Duration, *pb.ApplyResponse, error)
-	observePhase  func(string, time.Duration, string, error)
+	routes                         routes
+	coordinatorID                  string
+	applyTwoPhase                  twoPhaseApply
+	observeApply                   func(string, time.Duration, *pb.ApplyResponse, error)
+	observePhase                   func(string, time.Duration, string, error)
+	parallelSecondaryPrewriteLimit int
+	cachedPrimaryFinishRoute       bool
+}
+
+// SetParallelSecondaryPrewriteLimit configures the per-Apply limit before use.
+func (h *Coordinator) SetParallelSecondaryPrewriteLimit(limit int) {
+	h.parallelSecondaryPrewriteLimit = min(limit, 8)
+}
+
+// SetCachedPrimaryFinishRoute configures primary finish routing before use.
+func (h *Coordinator) SetCachedPrimaryFinishRoute(enabled bool) {
+	h.cachedPrimaryFinishRoute = enabled
 }
 
 func (h *Coordinator) SetApplyObserver(observe func(string, time.Duration, *pb.ApplyResponse, error)) {

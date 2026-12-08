@@ -28,6 +28,8 @@ const (
 	pruneHistory
 	sealPhases
 	pruneTerminal
+	batchResolve
+	batchRecoveryComplete
 )
 
 const MaxCommandBytes = 7 << 20

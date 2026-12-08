@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -45,6 +46,10 @@ type diskState struct {
 // Only the group loop reads or changes the journal after recovery.
 type journal struct {
 	db          *tarp.DB
+	metrics     telemetry.TarpDatabase
+	shared      *StoreJournal
+	group       string
+	prefix      []byte
 	snapshotDir string
 	state       diskState
 	version     byte
@@ -64,15 +69,13 @@ func (s *logStorage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error
 func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb.Snapshot, err error) {
 	snapshotDir := filepath.Join(cfg.Dir, "snapshots")
 	logDir := filepath.Join(cfg.Dir, "log")
-	options := cfg.JournalMetrics.Options(tarp.Options{MaxRecordBytes: 8 << 20})
-	var db *tarp.DB
+	options := cfg.JournalMetrics.Options(journalOptions())
 	if cfg.RequireExisting {
 		if info, err := os.Stat(snapshotDir); err != nil {
 			return nil, nil, nil, err
 		} else if !info.IsDir() {
 			return nil, nil, nil, errors.New("existing Raft snapshot path is not a directory")
 		}
-		db, err = tarp.OpenExisting(context.Background(), logDir, options)
 	} else {
 		if err := os.MkdirAll(snapshotDir, 0o700); err != nil {
 			return nil, nil, nil, err
@@ -80,29 +83,45 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 		if err := syncDirectory(cfg.Dir); err != nil {
 			return nil, nil, nil, err
 		}
-		db, err = tarp.Open(logDir, options)
 	}
-	if err != nil {
-		return nil, nil, nil, err
+	j := &journal{snapshotDir: snapshotDir, version: journalVersion, timing: cfg.ReadyPersistTiming, metrics: cfg.JournalMetrics}
+	if cfg.StoreJournal != nil {
+		j.group, err = cfg.StoreJournal.claim(cfg.Dir)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		j.shared, j.db, j.prefix = cfg.StoreJournal, cfg.StoreJournal.db, storeJournalPrefix(cfg.Dir)
+	} else {
+		if cfg.RequireExisting {
+			j.db, err = tarp.OpenExisting(context.Background(), logDir, options)
+		} else {
+			j.db, err = tarp.Open(logDir, options)
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		j.metrics.Track(j.db)
 	}
-	cfg.JournalMetrics.Track(db)
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, cfg.JournalMetrics.Close(db))
+			err = errors.Join(err, j.close())
 		}
 	}()
-	j := &journal{db: db, snapshotDir: snapshotDir, version: journalVersion, timing: cfg.ReadyPersistTiming}
 	if cfg.PinCheckpoint != nil {
 		j.version = streamedJournalVersion
 	}
 	storage = &logStorage{MemoryStorage: raft.NewMemoryStorage(), conf: &raftpb.ConfState{}}
-	data, err := db.Get(journalKey)
+	data, err := j.get(journalKey)
 	switch {
 	case errors.Is(err, tarp.ErrNotFound):
 		if cfg.RequireExisting {
 			return nil, nil, nil, errors.New("Raft journal metadata is missing from an initialized replica")
 		}
-		for _, scanErr := range db.Scan(context.Background()) {
+		records := j.db.Scan(context.Background())
+		if j.shared != nil {
+			records = j.db.ScanPrefix(context.Background(), j.prefix)
+		}
+		for _, scanErr := range records {
 			if scanErr != nil {
 				return nil, nil, nil, scanErr
 			}
@@ -113,7 +132,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := j.write(&tarp.WriteBatch{}, diskState{ID: cfg.ID, ConfState: conf, EverMember: len(cfg.InitialVoters) != 0}); err != nil {
+		if err := j.write(j.newBatch(), diskState{ID: cfg.ID, ConfState: conf, EverMember: len(cfg.InitialVoters) != 0}); err != nil {
 			return nil, nil, nil, err
 		}
 		return j, storage, nil, nil
@@ -154,7 +173,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 		}
 	}
 	for index := base + 1; index <= j.state.Last; index++ {
-		data, err := db.Get(entryKey(index))
+		data, err := j.get(entryKey(index))
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("read Raft entry %d: %w", index, err)
 		}
@@ -171,6 +190,21 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	}
 	j.pruneSnapshots(true)
 	return j, storage, installed, nil
+}
+
+func (j *journal) close() error {
+	if j.shared != nil {
+		j.shared.release(j.group)
+		return nil
+	}
+	return j.metrics.Close(j.db)
+}
+
+func (j *journal) get(key []byte) ([]byte, error) {
+	if j.shared != nil {
+		key = prefixedKey(j.prefix, key)
+	}
+	return j.db.Get(key)
 }
 
 func entryKey(index uint64) []byte {
@@ -243,7 +277,7 @@ func (j *journal) saveReady(ready raft.Ready) (err error) {
 		defer func() { observe(kind, time.Since(start), err == nil) }()
 	}
 	next := j.state
-	batch := &tarp.WriteBatch{}
+	batch := j.newBatch()
 	if snapshot {
 		if err := j.setSnapshot(&next, ready.Snapshot); err != nil {
 			return err
@@ -297,7 +331,7 @@ func (j *journal) saveApplied(index uint64, conf *raftpb.ConfState) error {
 		next.ConfState = data
 		next.EverMember = next.EverMember || containsPeer(conf, next.ID)
 	}
-	return j.write(&tarp.WriteBatch{}, next)
+	return j.write(j.newBatch(), next)
 }
 
 func containsPeer(conf *raftpb.ConfState, id uint64) bool {
@@ -314,7 +348,7 @@ func (j *journal) compact(snapshot *raftpb.Snapshot) error {
 	if err := j.setSnapshot(&next, snapshot); err != nil {
 		return err
 	}
-	batch := &tarp.WriteBatch{}
+	batch := j.newBatch()
 	deleteEntries(batch, base+1, snapshot.GetMetadata().GetIndex())
 	if err := j.write(batch, next); err != nil {
 		return err
@@ -331,19 +365,24 @@ func (j *journal) snapshotIndex() (uint64, error) {
 	return metadata.GetIndex(), nil
 }
 
-func deleteEntries(batch *tarp.WriteBatch, first, last uint64) {
+func deleteEntries(batch *journalBatch, first, last uint64) {
 	for index := first; index <= last; index++ {
 		batch.Delete(entryKey(index))
 	}
 }
 
-func (j *journal) write(batch *tarp.WriteBatch, next diskState) error {
+func (j *journal) write(batch *journalBatch, next diskState) error {
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
 	}
 	batch.Put(journalKey, append([]byte{j.version}, data...))
-	if err := j.db.Apply(batch); err != nil {
+	if j.shared != nil {
+		err = j.shared.commit(batch.ops)
+	} else {
+		err = j.db.Apply(batch.dedicated)
+	}
+	if err != nil {
 		return fmt.Errorf("persist Raft journal: %w", err)
 	}
 	j.state = next

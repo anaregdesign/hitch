@@ -567,6 +567,10 @@ func newQualificationCluster(t *testing.T, mode string, reclaim bool, split stri
 }
 
 func (f *qualificationCluster) start(id uint64) {
+	f.startWith(id, nil, nil)
+}
+
+func (f *qualificationCluster) startWith(id uint64, trial *appliedTrialConfig, wrap func(http.Handler) http.Handler) {
 	f.t.Helper()
 	p := f.stores[id]
 	if p.listener == nil {
@@ -577,11 +581,14 @@ func (f *qualificationCluster) start(id uint64) {
 		}
 	}
 	var err error
-	p.node, err = OpenContext(f.ctx, p.cfg, p.credentials)
+	p.node, err = openNodeContext(f.ctx, p.cfg, p.credentials, trial)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	handler := p.node.Handler()
+	if wrap != nil {
+		handler = wrap(handler)
+	}
 	p.http = &http.Server{TLSConfig: p.credentials.ServerTLS(), ReadHeaderTimeout: time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if paused := f.pauseTopologyFor.Load(); paused != 0 && r.URL.Path == clusterv1connect.PlacementServiceReconcileStoreProcedure {

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,14 +13,15 @@ import (
 )
 
 const (
-	primaryLease         = 5 * time.Second
-	recoveryInterval     = 150 * time.Millisecond
-	recoveryShardBudget  = 1200 * time.Millisecond
-	recoveryBatch        = 8
-	recoveryWorkers      = 4
-	recoveryQueueLimit   = 64
-	recoveryShardLimit   = 8
-	recoveryShardWorkers = 2
+	primaryLease             = 5 * time.Second
+	recoveryInterval         = 150 * time.Millisecond
+	recoveryShardBudget      = 1200 * time.Millisecond
+	recoveryCompletionBudget = 1200 * time.Millisecond
+	recoveryBatch            = 8
+	recoveryWorkers          = 4
+	recoveryQueueLimit       = 64
+	recoveryShardLimit       = 8
+	recoveryShardWorkers     = 2
 )
 
 type leaseKey struct {
@@ -142,12 +144,32 @@ type recoveryProgress struct {
 	target              *cluster.ShardTarget
 	resolved            int
 	secondariesObserved bool
+	completion          recoveryCompletionState
 }
+
+type recoveryCompletionState uint8
+
+const (
+	recoveryNotCompleted recoveryCompletionState = iota
+	recoveryCompletionUnconfirmed
+	recoveryCompletionObserved
+)
 
 func (p *recoveryProgress) bind(term uint64, target *cluster.ShardTarget) {
 	if p.term != term || !proto.Equal(p.target, target) {
 		*p = recoveryProgress{term: term, target: target}
 	}
+}
+
+func (task *recoveryTask) retryCompletion(err error) bool {
+	progress := &task.progress
+	if errors.Is(err, context.DeadlineExceeded) && progress.completion == recoveryNotCompleted {
+		progress.completion = recoveryCompletionUnconfirmed
+		// Give the first ambiguous completion its own confirmation turn,
+		// even if secondary resolution already used the ordinary retry.
+		task.retryAfter = time.Time{}
+	}
+	return progress.resolved != 0 || progress.completion == recoveryCompletionUnconfirmed
 }
 
 func (r *recoveryState) schedule(task recoveryTask) {
@@ -280,6 +302,10 @@ func (n *Node) startRecovery() {
 	r.prepare()
 	for range recoveryWorkers {
 		n.worker.Go(func() {
+			if n.cfg.BatchTerminalResolution {
+				n.runRecoveryBatches()
+				return
+			}
 			for {
 				task, ok := r.next(n.ctx)
 				if !ok {
@@ -358,25 +384,23 @@ func (n *Node) recoverTransaction(task *recoveryTask) (more bool, err error) {
 	target := current.shardState.Target()
 	task.progress.bind(state.GetTerm(), target)
 	item, err := current.shardState.FindRecoveryWork(ctx, target, task.txn)
-	if err != nil || item == nil {
-		return false, err
+	if err != nil {
+		return task.progress.completion == recoveryCompletionUnconfirmed, err
+	}
+	if item == nil {
+		return n.confirmRecoveryCompletion(ctx, task)
 	}
 	if item.Status.GetPending() != nil {
-		request := &cluster.FinishPrimaryRequest{
-			Target: target, Transaction: task.txn,
-			Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
-				Mode: cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED,
-			}},
-		}
-		response, err := n.expirePending(ctx, current, request, state.GetTerm())
+		status, err := n.recoverPending(ctx, current, target, task.txn, state.GetTerm())
 		if err != nil {
 			return false, err
 		}
-		item.Status = response.Status
+		item.Status = status
 	}
 	if item.Status.GetCommitted() == nil && item.Status.GetRolledBack() == nil {
 		return false, nil
 	}
+
 	n.txnRecovery.forget(current, task.txn)
 	progress := &task.progress
 	if progress.resolved < len(item.Keys) {
@@ -391,20 +415,67 @@ func (n *Node) recoverTransaction(task *recoveryTask) (more bool, err error) {
 	}
 	if !progress.secondariesObserved {
 		n.txnRecovery.observe(*task, recoverySecondaries)
+		n.traceRecovery("recovery_secondaries", recoverySourceLabel(task.source), task.txn, task.queuedAt, len(item.Keys), nil)
 		progress.secondariesObserved = true
 	}
 	command, err := mvcc.RecoveryCompleteCommand(target, task.txn)
 	if err != nil {
 		return false, err
 	}
-	result, err := current.raft.ProposeIfTerm(ctx, state.GetTerm(), command)
+	completeCtx, completeCancel := context.WithTimeout(n.ctx, recoveryCompletionBudget)
+	defer completeCancel()
+	result, err := current.raft.ProposeIfTerm(completeCtx, state.GetTerm(), command)
 	if err != nil {
-		return progress.resolved != 0, err
+		return task.retryCompletion(err), err
 	}
 	if err := mvcc.CheckOutcome(result); err != nil {
 		return false, err
 	}
-	n.txnRecovery.observe(*task, recoveryCompletion)
-	n.txnRecovery.completed.Add(1)
+	n.observeRecoveryCompletion(task)
 	return false, nil
+}
+
+func (n *Node) confirmRecoveryCompletion(ctx context.Context, task *recoveryTask) (more bool, err error) {
+	progress, current := &task.progress, task.replica
+	if progress.completion != recoveryCompletionUnconfirmed {
+		return false, nil
+	}
+	// In the same ownership and leader term, a missing manifest plus an
+	// exact terminal primary confirms a completion whose reply was lost.
+	status, err := current.shardState.TerminalPrimary(ctx, progress.target, task.txn)
+	if err != nil {
+		return true, err
+	}
+	if status.GetCommitted() == nil && status.GetRolledBack() == nil {
+		return false, nil
+	}
+	state, err := current.raft.Status(ctx)
+	if err != nil {
+		return true, err
+	}
+	if state.Lead == current.replicaID && state.GetTerm() == progress.term && proto.Equal(current.shardState.Target(), progress.target) {
+		n.observeRecoveryCompletion(task)
+	}
+	return false, nil
+}
+
+func (n *Node) observeRecoveryCompletion(task *recoveryTask) {
+	progress := &task.progress
+	if progress.completion != recoveryCompletionObserved {
+		progress.completion = recoveryCompletionObserved
+		n.txnRecovery.observe(*task, recoveryCompletion)
+		n.traceRecovery("recovery_completion", recoverySourceLabel(task.source), task.txn, task.queuedAt, progress.resolved, nil)
+		n.txnRecovery.completed.Add(1)
+	}
+}
+
+func (n *Node) recoverPending(ctx context.Context, current *raftReplica, target *cluster.ShardTarget, txn *cluster.TxnRef, term uint64) (*cluster.PrimaryStatus, error) {
+	request := &cluster.FinishPrimaryRequest{
+		Target: target, Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
+			Mode: cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED,
+		}},
+	}
+	response, err := n.expirePending(ctx, current, request, term)
+	return response.GetStatus(), err
 }

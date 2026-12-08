@@ -37,22 +37,17 @@ func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.App
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
 	// Record the full manifest with the primary shard's prewrite before
 	// sending prewrites to the other shards.
-	result, err := h.prewriteShard(ctx, ref, remainingKeys, manifest, retry)
+	result, err := h.prewriteShard(ctx, ref, remainingKeys, manifest, retry, nil)
 	if err != nil || result.condition != nil {
 		return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 	}
 	minCommitTimestamp := result.minCommitTimestamp
-	retry = result.retried
 	remainingKeys = remainingKeys[result.count:]
-	for len(remainingKeys) > 0 {
-		result, err = h.prewriteShard(ctx, ref, remainingKeys, nil, retry)
-		if err != nil || result.condition != nil {
-			return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
-		}
-		minCommitTimestamp = max(minCommitTimestamp, result.minCommitTimestamp)
-		retry = result.retried
-		remainingKeys = remainingKeys[result.count:]
+	result, err = h.prewriteSecondaries(ctx, ref, remainingKeys, result.retried)
+	if err != nil || result.condition != nil {
+		return h.requestTwoPhaseRollback(ctx, input, ref, result.condition, err)
 	}
+	minCommitTimestamp = max(minCommitTimestamp, result.minCommitTimestamp)
 	commitTimestamp, err := h.allocateCommitTimestamp(ctx, ref, minCommitTimestamp)
 	if err != nil {
 		return h.requestTwoPhaseRollback(ctx, input, ref, nil, nil)
@@ -118,7 +113,7 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, prim
 }
 
 func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey,
-	manifest *cluster.PrimaryPrewrite, retry bool,
+	manifest *cluster.PrimaryPrewrite, retry bool, initial *cluster.ShardRoute,
 ) (result prewriteResult, err error) {
 	start := time.Now()
 	defer func() {
@@ -134,6 +129,9 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 	}()
 	physicalKey := physicalPosition(ref.KeyspaceId, remainingKeys[0].logical)
 	lookup := h.routes.Lookup
+	if initial != nil {
+		lookup = func(context.Context, []byte) (*cluster.ShardRoute, error) { return initial, nil }
+	}
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
 		route, err := lookup(ctx, physicalKey)
 		lookup = h.routes.Refresh
@@ -277,7 +275,7 @@ func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, co
 		}
 		h.recordPhase(phase, start, phasePrimaryOutcome(result), nil)
 	}()
-	return h.contactPrimary(ctx, ref, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
+	return h.contactPrimary(ctx, ref, h.cachedPrimaryFinishRoute, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		request := &cluster.FinishPrimaryRequest{Target: target, Transaction: ref}
 		if commitTimestamp == 0 {
 			request.Decision = &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
@@ -297,7 +295,7 @@ func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, co
 func (h *Coordinator) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() { h.recordPhase("primary_status", start, phasePrimaryOutcome(result), nil) }()
-	return h.contactPrimary(ctx, ref, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
+	return h.contactPrimary(ctx, ref, false, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		response, err := store.GetPrimaryStatus(ctx, &cluster.GetPrimaryStatusRequest{Target: target, Transaction: ref})
 		if err != nil {
 			return nil, err
@@ -319,12 +317,19 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 	}
 }
 
-func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, invoke func(
+func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, useCached bool, invoke func(
 	context.Context, Replica, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
 	physicalKey := physicalPosition(ref.KeyspaceId, ref.PrimaryKey)
-	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
-		route, err := h.routes.Refresh(ctx, physicalKey)
+	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; {
+		cached := useCached
+		useCached = false
+		lookup := h.routes.Refresh
+		if cached {
+			lookup = h.routes.Lookup
+		}
+		route, err := lookup(ctx, physicalKey)
+		chargeAttempt := !cached || err != nil
 		if err == nil && validTransactionRoute(route, physicalKey, ref) {
 			for _, replica := range candidateReplicas(route) {
 				store, err := h.routes.Replica(replica)
@@ -343,12 +348,20 @@ func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, i
 					if rejection.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 						break
 					}
+				} else if cached {
+					chargeAttempt = true
+					break
 				}
 			}
+		}
+		// A stale cache entry does not reduce the fresh-route retry budget.
+		if !chargeAttempt {
+			continue
 		}
 		if pause(ctx, attempt) != nil {
 			break
 		}
+		attempt++
 	}
 	return nil
 }

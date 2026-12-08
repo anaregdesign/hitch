@@ -9,6 +9,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 )
 
 const transactionRPCBudget = 3 * time.Second
@@ -43,7 +44,7 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 	if err := n.checkRecoveryRef(txn); err != nil {
 		return nil, err
 	}
-	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey,
+	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey, txnOwnerRoute{},
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
 			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: txn})
 			var response *connect.Response[cluster.GetPrimaryStatusResponse]
@@ -81,6 +82,19 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	if len(keys) == 0 || len(keys) > mvcc.MaxOperations {
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid resolution key count")
 	}
+	if n.cfg.BatchTerminalResolution {
+		item := &terminalpb.SecondaryKeys{Transaction: txn, Keys: keys}
+		if err := n.resolveTerminalItems(ctx, current, req.Msg.Target, []*terminalpb.SecondaryKeys{item}, resolveLocksOperation, false); err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(new(cluster.ResolveLocksResponse)), nil
+	}
+	if n.cfg.ResolveTerminalIntentsOnRead {
+		if err := n.resolveTerminalBatch(ctx, current, req.Msg, resolveLocksOperation); err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(new(cluster.ResolveLocksResponse)), nil
+	}
 	status, err := n.lookupPrimary(ctx, txn)
 	if err != nil {
 		return nil, err
@@ -88,7 +102,15 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	if status.GetCommitted() == nil && status.GetRolledBack() == nil {
 		return nil, rpcError(connect.CodeUnavailable, "primary has no durable terminal decision")
 	}
-	command, err := mvcc.ResolveCommand(req.Msg, status)
+	response, err := n.proposeResolution(ctx, current, req.Msg, status)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(response), nil
+}
+
+func (n *Node) proposeResolution(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, status *cluster.PrimaryStatus) (*cluster.ResolveLocksResponse, error) {
+	command, err := mvcc.ResolveCommand(request, status)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
@@ -100,13 +122,17 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	return connect.NewResponse(response), nil
+	return response, nil
 }
 
 // resolveSecondaryBatch advances one participant range. Each retry locates
 // the first unresolved key again, so split ranges can reduce the batch.
 func (n *Node) resolveSecondaryBatch(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) (int, error) {
-	return callTxnOwner(ctx, n, txnResolveLocks, txn.KeyspaceId, keys[0],
+	return n.resolveSecondaryBatchVia(ctx, txn, keys, txnOwnerRoute{})
+}
+
+func (n *Node) resolveSecondaryBatchVia(ctx context.Context, txn *cluster.TxnRef, keys [][]byte, first txnOwnerRoute) (int, error) {
+	return callTxnOwner(ctx, n, txnResolveLocks, txn.KeyspaceId, keys[0], first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (int, error) {
 			batch, _ := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
 			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
@@ -142,7 +168,13 @@ func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
 	return nil
 }
 
-func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperation, keyspace uint32, key []byte,
+type txnOwnerRoute struct {
+	route       *cluster.ShardRoute
+	peer        *storePeer
+	fromCatalog bool
+}
+
+func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperation, keyspace uint32, key []byte, first txnOwnerRoute,
 	invoke func(context.Context, *cluster.ShardRoute, *storePeer) (T, error),
 ) (T, error) {
 	var result T
@@ -153,29 +185,34 @@ func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperati
 	if keyspace == 0 || len(key) == 0 || !mvcc.ValidPhysicalPosition(physicalKey) {
 		return result, rpcError(connect.CodeInvalidArgument, "invalid transaction key")
 	}
-	if ctx.Err() == nil {
-		if route, remote := n.txnRouteHint(physicalKey); route != nil && ctx.Err() == nil {
-			hop, cancel := context.WithTimeout(ctx, txnRouteHintBudgets[operation])
-			got, err := invoke(hop, route, remote)
-			cancel()
-			if err == nil {
-				n.txnRecovery.routes[operation][txnHintSuccess].Add(1)
-				return got, nil
-			}
-			n.txnRecovery.routes[operation][txnHintFailed].Add(1)
-			// The receiver verifies ownership before applying any changes.
-			// If its response is lost, resolution can be safely repeated.
+	if first.route == nil && ctx.Err() == nil {
+		first.route, first.peer = n.txnRouteHint(physicalKey)
+	}
+	if !first.fromCatalog && first.route != nil && ctx.Err() == nil {
+		hop, cancel := context.WithTimeout(ctx, txnRouteHintBudgets[operation])
+		got, err := invoke(hop, first.route, first.peer)
+		cancel()
+		if err == nil {
+			n.txnRecovery.routes[operation][txnHintSuccess].Add(1)
+			return got, nil
 		}
+		n.txnRecovery.routes[operation][txnHintFailed].Add(1)
+		// The receiver verifies ownership before applying any changes.
+		// If its response is lost, resolution can be safely repeated.
 	}
 	if ctx.Err() == nil {
 		n.txnRecovery.routes[operation][txnCatalogFallback].Add(1)
 	}
 	const routeTries = 3
 	for attempt := 0; attempt < routeTries && ctx.Err() == nil; attempt++ {
-		route, err := n.lookupTxnRoute(ctx, physicalKey)
-		if err != nil {
-			failure = err
-			continue
+		route := first.route
+		var err error
+		if attempt != 0 || !first.fromCatalog {
+			route, err = n.lookupTxnRoute(ctx, physicalKey)
+			if err != nil {
+				failure = err
+				continue
+			}
 		}
 		for _, replica := range n.txnReplicas(route) {
 			if ctx.Err() != nil {

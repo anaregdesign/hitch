@@ -345,11 +345,24 @@ Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
 
+Store startup keeps per-replica journals by default; they report
+`group="catalog"` or `group="data"`. The opt-in Tier 1 shared journal reports
+`group="store",database="journal"`. Compare the summed `data_sync` count
+with `path="append",outcome="committed"` across the same Stores and work
+population. Report rotations separately and do not treat Ready samples or
+state-machine syncs as journal syncs. Use matched post-reply scrapes to
+account for recovery writes.
+
 Recovery duration includes queue time and uses the source of the admitted
 work. A `decision` sample starts when the Store observes a local durable
 terminal reply. A `scan` sample starts when the Store discovers work through
 the periodic scan, including work rediscovered after failover or restart.
 Compare these durations with the intent gauge to measure the overall drain.
+Completion has a separate bounded proposal budget after secondary resolution.
+If a reply times out, a retry can account for the durable completion once the
+manifest is gone and the exact terminal decision is verified under the same
+leader term and shard target. The completion counter and latency record when
+recovery confirms the result, not necessarily the instant Raft applied it.
 Primary status metrics count Store lookups on the immutable `terminal` path
 and on the `fenced` path. Recovery route metrics count validated successes
 using local placement hints, failed hint attempts and authoritative catalog
@@ -704,8 +717,13 @@ is not qualified.
 The [v0.3.0 release qualification](https://github.com/anaregdesign/hitch/releases/tag/v0.3.0)
 verified this quiesced direction with published v0.2.0 and v0.3.0 service
 images. The [published-artifact gate](release-qualification.md#published-artifact-gate)
-repeats that fixture with immutable release images. Neither qualifies
-upgrades to the streamed checkpoint format described above.
+tests the appropriate migration source with immutable release images. The
+[qualification tiers](release-qualification.md#qualification-tiers) separate
+that release gate from independent four-domain production capacity and
+`execute` qualification. Neither a source-built rehearsal nor a v0.3.0
+result qualifies a newer released artifact or a mixed-version rolling upgrade.
+The v0.2.0-to-v0.3.0 result also does not qualify migration to the newer
+streamed checkpoint format described above.
 
 ### Move a v0.1.0 cluster to layout-bound bootstrap
 

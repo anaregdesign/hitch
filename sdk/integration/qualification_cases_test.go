@@ -221,7 +221,7 @@ func (f *releaseFixture) change(ctx context.Context, route *cluster.ShardRoute, 
 	var last error
 	for submitted := false; ctx.Err() == nil; {
 		for id := uint64(1); id <= 3; id++ {
-			admin := clusterv1connect.NewTopologyAdminServiceClient(client, backendOrigin(id))
+			admin := clusterv1connect.NewTopologyAdminServiceClient(client, f.storeOrigin(id))
 			if !submitted {
 				result, err := admin.SubmitTopologyChange(ctx, connect.NewRequest(request))
 				last = err

@@ -138,6 +138,10 @@ func loadIntent(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint32, k
 	if err != nil || raw == nil {
 		return nil, err
 	}
+	return decodeIntent(raw, keyspace, key)
+}
+
+func decodeIntent(raw []byte, keyspace uint32, key []byte) (*intentRecord, error) {
 	if len(raw) < 41 || raw[0] != 1 {
 		return nil, errCorrupt
 	}
@@ -210,7 +214,7 @@ func matchesCheck(check *kv.Check, current version, incarnation []byte) bool {
 	}
 }
 
-func applyVersion(batch *tarp.WriteBatch, next *state, keyspace uint32, mutation *kv.Mutation, current version, ts uint64) {
+func applyVersion(batch txnWrites, next *state, keyspace uint32, mutation *kv.Mutation, current version, ts uint64) {
 	var value []byte
 	switch operation := mutation.Operation.(type) {
 	case *kv.Mutation_PutValue:

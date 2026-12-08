@@ -3,11 +3,13 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,7 +259,192 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	}
 }
 
+func TestRecoveryCompletionAfterProposalDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+	}{
+		{"single", 1},
+		{"batch", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+			defer cancel()
+			type durableApply struct {
+				index uint64
+				err   error
+			}
+			armed, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			applied := make(chan durableApply, 1)
+			var command []byte
+			var observations []recoveryTrialEvent
+			instance, primary, target := openRecoveryTestPrimaryWith(t, ctx, &appliedTrialConfig{
+				observeApplied: func(_ uint64, index uint64, data, result []byte) {
+					select {
+					case <-armed:
+					default:
+						return
+					}
+					if bytes.Equal(data, command) {
+						applied <- durableApply{index, mvcc.CheckOutcome(result)}
+						// Hold the Raft reply, not the durable application.
+						<-release
+					}
+				},
+				observeRecovery: func(event recoveryTrialEvent) {
+					if event.Operation == "recovery_completion" {
+						observations = append(observations, event)
+					}
+				},
+			})
+			propose := func(data []byte, err error) []byte {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				result, err := primary.raft.Propose(ctx, data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := mvcc.CheckOutcome(result); err != nil {
+					t.Fatal(err)
+				}
+				return result
+			}
+			state, err := primary.raft.Status(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks, txns := make([]recoveryTask, tc.count), make([]*cluster.TxnRef, tc.count)
+			for i := range tasks {
+				txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: uint64(1 + 2*i),
+					PrimaryKey: []byte{byte('a' + i)}, CoordinatorId: "gateway"}
+				key := []byte{byte('x' + i)}
+				prepareRecoveryTestPrimary(t, ctx, primary.raft, target, txn, [][]byte{txn.PrimaryKey, key})
+				result := propose(mvcc.PrewriteCommand(&cluster.PrewriteRequest{
+					Target: target, Transaction: txn,
+					WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{{Key: key,
+						Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}}}},
+				}))
+				if prepared, err := mvcc.DecodePrewrite(result); err != nil || prepared.GetPrepared() == nil {
+					t.Fatalf("secondary prewrite not applied: %v, %v", prepared, err)
+				}
+				if i == 0 {
+					commitRecoveryTestPrimary(t, ctx, primary.raft, target, txn)
+				} else {
+					propose(mvcc.FinishPrimaryCommand(&cluster.FinishPrimaryRequest{Target: target, Transaction: txn,
+						Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
+							Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,
+						}}}, false))
+				}
+				status, err := primary.shardState.TerminalPrimary(ctx, target, txn)
+				if err != nil {
+					t.Fatal(err)
+				}
+				propose(mvcc.ResolveCommand(&cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: [][]byte{key}}, status))
+				work, err := primary.shardState.FindRecoveryWork(ctx, target, txn)
+				if err != nil || work == nil || len(work.Keys) != 1 {
+					t.Fatalf("missing recovery work before completion: %v, %v", work, err)
+				}
+				txns[i] = txn
+				tasks[i] = recoveryTask{replica: primary, txn: txn, source: recoveryDecision, queuedAt: time.Now(),
+					retryAfter: time.Now(), progress: recoveryProgress{term: state.GetTerm(), target: target, resolved: 1}}
+			}
+			if tc.count == 1 {
+				command, err = mvcc.RecoveryCompleteCommand(target, txns[0])
+			} else {
+				command, err = mvcc.BatchRecoveryCompleteCommand(target, txns)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(armed)
+			recover := func(tasks []recoveryTask) []recoveryBatchResult {
+				if tc.count > 1 {
+					return instance.recoverTransactionBatch(tasks)
+				}
+				more, err := instance.recoverTransaction(&tasks[0])
+				return []recoveryBatchResult{{more, err}}
+			}
+			returned := make(chan []recoveryBatchResult, 1)
+			go func() { returned <- recover(tasks) }()
+			var proof durableApply
+			select {
+			case proof = <-applied:
+				if proof.err != nil || proof.index == 0 {
+					t.Fatalf("completion did not durably apply: %+v", proof)
+				}
+			case <-ctx.Done():
+				t.Fatal("completion never applied")
+			}
+			select {
+			case results := <-returned:
+				for _, got := range results {
+					if !got.more || !errors.Is(got.err, context.DeadlineExceeded) {
+						t.Fatalf("ambiguous apply did not earn a confirmation turn: %+v", got)
+					}
+				}
+			case <-ctx.Done():
+				t.Fatal("proposal did not return on its own deadline")
+			}
+			for _, txn := range txns {
+				if work, err := primary.shardState.FindRecoveryWork(ctx, target, txn); err != nil || work != nil {
+					t.Fatalf("durably completed work remains: %v, %v", work, err)
+				}
+			}
+			if instance.RecoveryStats().Completed != 0 || primary.shardState.AppliedIntents() != 0 {
+				t.Fatal("progress or completion changed before the confirmation turn")
+			}
+			unblock()
+			stale := append([]recoveryTask(nil), tasks...)
+			stale[0].progress.term++
+			if tc.count > 1 {
+				stale[1].progress.target = proto.CloneOf(target)
+				stale[1].progress.target.RangeEpoch++
+			}
+			for _, got := range recover(stale) {
+				if got.more || got.err != nil {
+					t.Fatalf("stale completion did not retire: %+v", got)
+				}
+			}
+			if got := instance.RecoveryStats().Completed; got != 0 {
+				t.Fatalf("stale term or target counted %d completions", got)
+			}
+			for range 2 {
+				for _, got := range recover(tasks) {
+					if got.more || got.err != nil {
+						t.Fatalf("already completed work did not retire: %+v", got)
+					}
+				}
+			}
+			if done := instance.RecoveryStats().Completed; done != uint64(tc.count) || len(observations) != tc.count {
+				t.Fatalf("want exactly %d confirmations: counter=%d observations=%v", tc.count, done, observations)
+			}
+			for i, event := range observations {
+				if !proto.Equal(event.Txn, txns[i]) || event.Count != tasks[i].progress.resolved || event.Err != nil ||
+					!tasks[i].retryAfter.IsZero() {
+					t.Fatalf("incorrect completion observation: %+v", event)
+				}
+			}
+			select {
+			case extra := <-applied:
+				t.Fatalf("confirmation re-proposed completion: %+v", extra)
+			default:
+			}
+			t.Logf("durable index %d, proposal reply deadline exceeded, %d missing manifests, exactly %d completion observations",
+				proof.index, tc.count, tc.count)
+		})
+	}
+}
+
 func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *raftReplica, *cluster.ShardTarget) {
+	t.Helper()
+	return openRecoveryTestPrimaryWith(t, ctx, nil)
+}
+
+func openRecoveryTestPrimaryWith(t *testing.T, ctx context.Context, trial *appliedTrialConfig) (*Node, *raftReplica, *cluster.ShardTarget) {
 	t.Helper()
 	dir := t.TempDir()
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test incarnation")}
@@ -268,7 +455,7 @@ func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *raftRep
 	t.Cleanup(func() { _ = db.Close() })
 	group, err := consensus.Open(consensus.Config{
 		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
-		Apply: db.Apply, RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
+		Apply: trial.apply(2, db.Apply), RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +463,8 @@ func openRecoveryTestPrimary(t *testing.T, ctx context.Context) (*Node, *raftRep
 	t.Cleanup(func() { _ = group.Close() })
 	campaignForMetricsTest(t, ctx, group)
 	local := &raftReplica{raft: group, shardState: db, replicaID: 1}
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation}, replicas: map[uint64]*raftReplica{2: local}}
+	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation},
+		replicas: map[uint64]*raftReplica{2: local}, privateAppliedTrial: trial}
 	return instance, local, target
 }
 
