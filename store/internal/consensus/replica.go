@@ -90,6 +90,7 @@ type Config struct {
 	SnapshotLimit   uint64
 	RecoverApplied  func() (uint64, error)
 	JournalMetrics  telemetry.TarpDatabase
+	StoreJournal    *StoreJournal
 	// ProposalTiming receives queue, durable commit, and application durations
 	// for a successfully applied command submitted by this replica.
 	ProposalTiming func(queue, commit, apply time.Duration)
@@ -148,13 +149,21 @@ type pendingProposal struct {
 
 type proposalResult struct {
 	value []byte
+	index uint64
 	err   error
 }
 
 type pendingRead struct {
-	context context.Context
-	reply   chan<- error
-	index   uint64
+	context    context.Context
+	reply      chan<- readResult
+	index      uint64
+	leaderTerm uint64
+	waitFirst  bool
+}
+
+type readResult struct {
+	term uint64
+	err  error
 }
 
 type transportReport struct {
@@ -208,7 +217,7 @@ func Open(cfg Config) (_ *Replica, err error) {
 	}
 	defer func() {
 		if err != nil {
-			err = errors.Join(err, cfg.JournalMetrics.Close(j.db))
+			err = errors.Join(err, j.close())
 		}
 	}()
 	g := &Replica{
@@ -302,8 +311,19 @@ func (g *Replica) ProposeIfTerm(ctx context.Context, term uint64, value []byte) 
 }
 
 func (g *Replica) proposeCommand(ctx context.Context, term uint64, window *ProposalWindow, value []byte) ([]byte, error) {
+	result := g.proposeCommandAt(ctx, term, window, value)
+	return result.value, result.err
+}
+
+// ProposeAt returns the exact durable index of the applied command.
+func (g *Replica) ProposeAt(ctx context.Context, value []byte) ([]byte, uint64, error) {
+	result := g.proposeCommandAt(ctx, 0, nil, value)
+	return result.value, result.index, result.err
+}
+
+func (g *Replica) proposeCommandAt(ctx context.Context, term uint64, window *ProposalWindow, value []byte) proposalResult {
 	if len(value) > MaxCommandBytes {
-		return nil, ErrCommandSize
+		return proposalResult{err: ErrCommandSize}
 	}
 	id, data := encodeProposal(value)
 	return g.propose(ctx, id, term, window, g.cfg.ProposalTiming != nil, func() error { return g.raw.Propose(data) })
@@ -312,34 +332,57 @@ func (g *Replica) proposeCommand(ctx context.Context, term uint64, window *Propo
 // QuorumReadBarrier waits for Raft's quorum-confirmed read index to be applied
 // durably on this replica. A follower forwards the request to its known leader.
 func (g *Replica) QuorumReadBarrier(ctx context.Context) error {
+	_, err := g.quorumRead(ctx, false)
+	return err
+}
+
+// QuorumLeaderTerm verifies leadership and an applied ReadIndex in the same
+// term. Authority is never inferred from the cached leader ID alone.
+func (g *Replica) QuorumLeaderTerm(ctx context.Context) (uint64, error) {
+	return g.quorumRead(ctx, true)
+}
+
+func (g *Replica) quorumRead(ctx context.Context, leaderOnly bool) (uint64, error) {
 	var id proposalID
 	rand.Read(id[:])
-	reply := make(chan error, 1)
+	reply := make(chan readResult, 1)
 	if err := g.enqueue(ctx, func() {
 		if err := ctx.Err(); err != nil {
-			reply <- err
+			reply <- readResult{err: err}
 			return
 		}
 		if g.Leader() == 0 {
-			reply <- ErrNotLeader
+			reply <- readResult{err: ErrNotLeader}
 			return
+		}
+		waiter := pendingRead{context: ctx, reply: reply}
+		if leaderOnly {
+			status := g.raw.BasicStatus()
+			if status.RaftState != raft.StateLeader || status.GetTerm() == 0 {
+				reply <- readResult{err: ErrNotLeader}
+				return
+			}
+			waiter.leaderTerm = status.GetTerm()
+			waiter.waitFirst = g.Applied() == 0
 		}
 		if len(g.reads) >= maxReadBarriers {
-			reply <- ErrReadBusy
+			reply <- readResult{err: ErrReadBusy}
 			return
 		}
-		g.reads[id] = pendingRead{context: ctx, reply: reply}
-		g.raw.ReadIndex(id[:])
+		g.reads[id] = waiter
+		if !waiter.waitFirst {
+			g.raw.ReadIndex(id[:])
+		}
 	}); err != nil {
-		return err
+		return 0, err
 	}
 	select {
-	case err := <-reply:
-		return err
+	case result := <-reply:
+		return result.term, result.err
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
 	case <-g.done:
-		return errors.Join(ErrClosed, g.Err())
+		return 0, errors.Join(ErrClosed, g.Err())
 	}
 }
 
@@ -373,11 +416,10 @@ func (g *Replica) Change(ctx context.Context, change *raftpb.ConfChangeV2) error
 	owned := proto.CloneOf(change)
 	id, data := encodeProposal(owned.GetContext())
 	owned.Context = data
-	_, err := g.propose(ctx, id, 0, nil, false, func() error { return g.raw.ProposeConfChange(owned) })
-	return err
+	return g.propose(ctx, id, 0, nil, false, func() error { return g.raw.ProposeConfChange(owned) }).err
 }
 
-func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, window *ProposalWindow, measure bool, submit func() error) ([]byte, error) {
+func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, window *ProposalWindow, measure bool, submit func() error) proposalResult {
 	reply := make(chan proposalResult, 1)
 	var queued time.Time
 	if measure {
@@ -412,15 +454,15 @@ func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, windo
 		g.pending[id] = pending
 	})
 	if err != nil {
-		return nil, err
+		return proposalResult{err: err}
 	}
 	select {
 	case result := <-reply:
-		return result.value, result.err
+		return result
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return proposalResult{err: ctx.Err()}
 	case <-g.done:
-		return nil, errors.Join(ErrOutcomeUnknown, g.Err())
+		return proposalResult{err: errors.Join(ErrOutcomeUnknown, g.Err())}
 	}
 }
 
@@ -756,7 +798,7 @@ func (g *Replica) run() {
 			g.proposalWindow.cancel()
 		}
 		g.leader.Store(0)
-		if err := g.cfg.JournalMetrics.Close(g.journal.db); err != nil {
+		if err := g.journal.close(); err != nil {
 			g.fail(err)
 		}
 	}()
@@ -824,9 +866,29 @@ func (g *Replica) finishReads() {
 	for id, waiter := range g.reads {
 		if waiter.context.Err() != nil {
 			delete(g.reads, id)
-		} else if waiter.index != 0 && waiter.index <= g.Applied() {
-			waiter.reply <- nil
+			continue
+		}
+		if waiter.leaderTerm != 0 {
+			status := g.raw.BasicStatus()
+			if status.RaftState != raft.StateLeader || status.GetTerm() != waiter.leaderTerm {
+				waiter.reply <- readResult{err: ErrNotLeader}
+				delete(g.reads, id)
+				continue
+			}
+		}
+		if waiter.index != 0 && waiter.index <= g.Applied() {
+			waiter.reply <- readResult{term: waiter.leaderTerm}
 			delete(g.reads, id)
+		}
+	}
+}
+
+func (g *Replica) activateLeaderReads() {
+	for id, waiter := range g.reads {
+		if waiter.waitFirst && g.Applied() != 0 {
+			waiter.waitFirst = false
+			g.reads[id] = waiter
+			g.raw.ReadIndex(id[:])
 		}
 	}
 }
@@ -898,6 +960,7 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 		g.acceptReadStates(ready.ReadStates)
 		g.finishReads()
 		g.raw.Advance(ready)
+		g.activateLeaderReads()
 		g.observeReplication()
 		g.clearPending()
 		if g.cfg.PinCheckpoint != nil {
@@ -1010,7 +1073,7 @@ func (g *Replica) apply(entry *raftpb.Entry, durable time.Time) error {
 			applied := time.Now()
 			g.cfg.ProposalTiming(p.accepted.Sub(p.queued), durable.Sub(p.accepted), applied.Sub(durable))
 		}
-		p.reply <- proposalResult{value: bytes.Clone(value)}
+		p.reply <- proposalResult{value: bytes.Clone(value), index: index}
 	}
 	return nil
 }

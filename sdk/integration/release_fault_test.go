@@ -35,6 +35,7 @@ type releaseFixture struct {
 	admin   tls.Certificate
 	nonce   string
 	origins []string
+	store   func(uint64) string
 	open    func(*testing.T, uint32) kvKeyspace
 	resolve func(context.Context, *testing.T, receiptWrite, string) string
 }
@@ -108,8 +109,8 @@ func (f *releaseFixture) lookupPlacement(ctx context.Context, key []byte, requir
 	defer httpClient.CloseIdleConnections()
 	physicalKey := append(binary.BigEndian.AppendUint32(nil, 1), key...)
 	for ctx.Err() == nil {
-		for id := 1; id <= 3; id++ {
-			client := clusterv1connect.NewPlacementServiceClient(httpClient, fmt.Sprintf("https://localhost:%d", 18440+id))
+		for id := uint64(1); id <= 3; id++ {
+			client := clusterv1connect.NewPlacementServiceClient(httpClient, f.storeOrigin(id))
 			hop, cancel := context.WithTimeout(ctx, 600*time.Millisecond)
 			reply, err := client.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: physicalKey}))
 			cancel()
@@ -117,7 +118,7 @@ func (f *releaseFixture) lookupPlacement(ctx context.Context, key []byte, requir
 				continue
 			}
 			if route := reply.Msg.GetRoute(); route.GetTarget().GetShardId() != 0 && (!requireLeaderHint || route.GetLeaderReplicaId() != 0) {
-				return uint64(id), route
+				return id, route
 			}
 		}
 		select {
@@ -130,6 +131,13 @@ func (f *releaseFixture) lookupPlacement(ctx context.Context, key []byte, requir
 	}
 	f.t.Fatalf("could not discover the shard placement: %v", ctx.Err())
 	return 0, nil
+}
+
+func (f *releaseFixture) storeOrigin(id uint64) string {
+	if f.store != nil {
+		return f.store(id)
+	}
+	return backendOrigin(id)
 }
 
 func (f *releaseFixture) operatorHTTP() *http.Client {

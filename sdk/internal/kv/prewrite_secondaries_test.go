@@ -1,0 +1,328 @@
+package kv
+
+import (
+	"context"
+	"encoding/binary"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+)
+
+type secondaryTestRouter struct {
+	*transactionRouter
+	lookup func(context.Context, []byte) (*cluster.ShardRoute, error)
+	store  Replica
+}
+
+func (r secondaryTestRouter) Lookup(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	if r.lookup != nil {
+		return r.lookup(ctx, key)
+	}
+	return r.testRouter.Lookup(ctx, key)
+}
+
+func (r secondaryTestRouter) Refresh(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	return r.Lookup(ctx, key)
+}
+
+func (r secondaryTestRouter) Replica(*cluster.ShardReplica) (Replica, error) { return r.store, nil }
+
+type secondaryTestStore struct {
+	transactionStore
+	send func(context.Context, *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error)
+}
+
+func (s secondaryTestStore) Prewrite(ctx context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+	return s.send(ctx, req)
+}
+
+func secondaryApply(keys ...string) *pb.ApplyRequest {
+	r := &pb.ApplyRequest{KeyspaceId: 1}
+	for _, key := range keys {
+		r.Checks = append(r.Checks, absent(key))
+		r.Mutations = append(r.Mutations, &pb.Mutation{Key: []byte(key), Operation: &pb.Mutation_PutValue{PutValue: []byte("value")}})
+	}
+	return r
+}
+
+func secondaryTestRoutes(splits ...string) []*cluster.ShardRoute {
+	var out []*cluster.ShardRoute
+	var start []byte
+	for i, split := range splits {
+		end := physicalPosition(1, []byte(split))
+		out = append(out, makeRoute(uint64(i+2), start, end))
+		start = end
+	}
+	return append(out, makeRoute(uint64(len(splits)+2), start, nil))
+}
+
+func takeSecondary[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case value := <-ch:
+		return value
+	case <-timer.C:
+		t.Fatal("timed out waiting for a prewrite boundary")
+		panic("unreachable")
+	}
+}
+
+type secondaryReply struct {
+	response *pb.ApplyResponse
+	err      error
+}
+
+func asyncSecondaryApply(ctx context.Context, h *Coordinator, req *pb.ApplyRequest) <-chan secondaryReply {
+	result := make(chan secondaryReply, 1)
+	go func() {
+		reply, err := h.coordinateTwoPhaseApply(ctx, req, false)
+		result <- secondaryReply{reply, err}
+	}()
+	return result
+}
+
+func TestSecondaryPrewritePrimaryBarrierAndConcurrencyLimit(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		limit, active int
+	}{
+		{"default", 0, 1}, {"limit_one", 1, 1}, {"bounded", 2, 2}, {"all_secondaries", 8, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered, release := make(chan uint64, 4), make(chan struct{})
+			req := secondaryApply("l", "d", "a", "h")
+			var allocations atomic.Int32
+			r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("d", "h", "l")}}
+			r.allocate = func() uint64 {
+				return [...]uint64{10, 50, 90}[allocations.Add(1)-1]
+			}
+			store := secondaryTestStore{
+				transactionStore: transactionStore{finish: func(f *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+					return committed(f.GetCommit().GetCommitTs()), nil
+				}},
+				send: func(ctx context.Context, p *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+					id := p.GetTarget().GetShardId()
+					if id == 2 {
+						if keys := p.GetPrimary().GetParticipantKeys(); !slices.EqualFunc(keys, []string{"a", "d", "h", "l"},
+							func(got []byte, want string) bool { return string(got) == want }) {
+							t.Errorf("primary manifest = %q", keys)
+						}
+					}
+					entered <- id
+					select {
+					case <-release:
+						return prepared(map[uint64]uint64{2: 30, 3: 90, 4: 50, 5: 40}[id]), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				},
+			}
+			h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
+			h.SetParallelSecondaryPrewriteLimit(c.limit)
+			result := asyncSecondaryApply(ctx, h, req)
+			if id := takeSecondary(t, entered); id != 2 {
+				t.Fatalf("first prewrite reached shard %d", id)
+			}
+			assertBlocked := func() {
+				t.Helper()
+				select {
+				case id := <-entered:
+					t.Fatalf("shard %d exceeded the prewrite barrier", id)
+				case <-time.After(15 * time.Millisecond):
+				}
+			}
+			assertBlocked()
+			takeRelease := func() {
+				select {
+				case release <- struct{}{}:
+				case <-time.After(time.Second):
+					t.Fatal("no prewrite waiting for release")
+				}
+			}
+			takeRelease()
+			seen := make(map[uint64]bool)
+			receive := func() {
+				id := takeSecondary(t, entered)
+				if id == 2 || seen[id] {
+					t.Fatalf("duplicate prewrite for shard %d", id)
+				}
+				seen[id] = true
+			}
+			for range c.active {
+				receive()
+			}
+			assertBlocked()
+			for len(seen) < 3 {
+				takeRelease()
+				receive()
+			}
+			for range c.active {
+				takeRelease()
+			}
+			reply := takeSecondary(t, result)
+			if rev := reply.response.GetApplied().GetRevision(); reply.err != nil || len(rev) < 8 ||
+				binary.BigEndian.Uint64(rev[len(rev)-8:]) != 90 || allocations.Load() != 3 {
+				t.Fatalf("commit did not honor the greatest secondary bound: %v %v (%d allocations)", reply.response, reply.err, allocations.Load())
+			}
+		})
+	}
+}
+
+func TestParallelSecondaryPrewriteRegroupsOnlyItsOwnKeys(t *testing.T) {
+	for _, scenario := range []string{"primary_split", "secondary_split", "lookup_failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			old := secondaryTestRoutes("d", "h", "l")
+			newRoutes := secondaryTestRoutes("d", "f", "h", "l")
+			splitKey, splitShard := "d", uint64(3)
+			keys := []string{"l", "h", "f", "d", "a"}
+			if scenario == "primary_split" {
+				newRoutes = secondaryTestRoutes("b", "d", "h", "l")
+				splitKey, splitShard = "a", 2
+				keys = []string{"l", "h", "d", "b", "a"}
+			}
+			newRoutes[splitShard-2].Target.RangeEpoch++
+			var didSplit atomic.Bool
+			var lookupFailures atomic.Int32
+			r := &transactionRouter{testRouter: testRouter{shardRoutes: old}}
+			var alloc atomic.Uint64
+			r.allocate = func() uint64 { return alloc.Add(10) }
+			var mu sync.Mutex
+			preparedKeys := make(map[string]int)
+			store := secondaryTestStore{transactionStore: transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				return committed(req.GetCommit().GetCommitTs()), nil
+			}}, send: func(_ context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				if req.Primary != nil {
+					want := slices.Clone(keys)
+					slices.Sort(want)
+					if !slices.EqualFunc(req.Primary.ParticipantKeys, want, func(a []byte, b string) bool { return string(a) == b }) {
+						t.Errorf("incomplete primary manifest: %q", req.Primary.ParticipantKeys)
+					}
+				}
+				if scenario != "lookup_failure" && string(req.WriteSet.Mutations[0].Key) == splitKey && didSplit.CompareAndSwap(false, true) {
+					return nil, &Failure{Code: CodeFailedPrecondition, StoreReplied: true, Cause: context.Canceled,
+						Routing: &cluster.RoutingFailure{Reason: cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET}}
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				for i, item := range req.WriteSet.Mutations {
+					key := string(item.Key)
+					preparedKeys[key]++
+					if !validTransactionRoute(routeByTarget(t, req.Target, old, newRoutes),
+						physicalPosition(1, item.Key), req.Transaction) || req.WriteSet.Checks[i].RequestIndex != uint32(slices.Index(keys, key)) {
+						t.Errorf("prewrite escaped its range or check index changed: %v", req)
+					}
+				}
+				return prepared(11), nil
+			}}
+			h := New(secondaryTestRouter{transactionRouter: r, store: store, lookup: func(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+				if scenario == "lookup_failure" && string(key[4:]) == "h" && lookupFailures.Add(1) <= 2 {
+					return nil, status(CodeUnavailable, "planning route temporarily absent")
+				}
+				if didSplit.Load() {
+					return (testRouter{shardRoutes: newRoutes}).Lookup(ctx, key)
+				}
+				return r.testRouter.Lookup(ctx, key)
+			}}, "coordinator")
+			h.SetParallelSecondaryPrewriteLimit(8)
+			reply, err := h.coordinateTwoPhaseApply(t.Context(), secondaryApply(keys...), false)
+			if err != nil || reply.GetApplied() == nil || len(preparedKeys) != len(keys) || alloc.Load() != 20 {
+				t.Fatalf("uncovered keys or wrong outcome: %v %v %v", preparedKeys, reply, err)
+			}
+			for _, key := range keys {
+				if preparedKeys[key] != 1 {
+					t.Fatalf("key %q prepared %d times", key, preparedKeys[key])
+				}
+			}
+		})
+	}
+}
+
+func routeByTarget(t *testing.T, target *cluster.ShardTarget, layouts ...[]*cluster.ShardRoute) *cluster.ShardRoute {
+	t.Helper()
+	for _, routes := range layouts {
+		for _, r := range routes {
+			if r.Target == target {
+				return r
+			}
+		}
+	}
+	t.Errorf("unknown test target %v", target)
+	return nil
+}
+
+func TestParallelSecondaryPrewriteJoinsCanceledSiblingBeforeRollback(t *testing.T) {
+	for _, kind := range []string{"condition", "conflict"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			success, waiting, canceled, released, rollback := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(released) })
+			defer unblock()
+			var alloc atomic.Int32
+			r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("d", "h", "l")}}
+			r.allocate = func() uint64 { return uint64(alloc.Add(1)) }
+			conflict := &Failure{Code: CodeAborted, Reason: pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT,
+				StoreReplied: true, Cause: context.DeadlineExceeded}
+			store := secondaryTestStore{transactionStore: transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				if req.GetRollback() == nil {
+					t.Errorf("rollback was not ordered: %v", req)
+				}
+				close(rollback)
+				return rolledBack(), nil
+			}}, send: func(ctx context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				switch req.Target.ShardId {
+				case 2:
+					return prepared(20), nil
+				case 3:
+					close(success)
+					return prepared(40), nil
+				case 4:
+					close(waiting)
+					<-ctx.Done()
+					close(canceled)
+					<-released
+					return nil, ctx.Err()
+				default:
+					<-success
+					<-waiting
+					if kind == "conflict" {
+						return nil, conflict
+					}
+					return &cluster.PrewriteResponse{Result: &cluster.PrewriteResponse_ConditionFailed{
+						ConditionFailed: &pb.ConditionFailed{CheckIndex: 1}}}, nil
+				}
+			}}
+			h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
+			h.SetParallelSecondaryPrewriteLimit(8)
+			result := asyncSecondaryApply(ctx, h, secondaryApply("h", "l", "a", "d"))
+			takeSecondary(t, canceled)
+			select {
+			case <-rollback:
+				t.Fatal("rollback overtook a dispatched secondary")
+			case <-time.After(15 * time.Millisecond):
+			}
+			unblock()
+			got := takeSecondary(t, result)
+			takeSecondary(t, rollback)
+			if alloc.Load() != 1 {
+				t.Fatalf("timestamp allocated after failed prewrite: %d calls", alloc.Load())
+			}
+			if kind == "condition" {
+				if failure := got.response.GetConditionFailed(); got.err != nil || failure == nil || failure.CheckIndex != 1 {
+					t.Fatalf("condition hidden by cancellation: %v %v", got.response, got.err)
+				}
+			} else if got.err != conflict {
+				t.Fatalf("conflict hidden by cancellation: %v", got.err)
+			}
+		})
+	}
+}

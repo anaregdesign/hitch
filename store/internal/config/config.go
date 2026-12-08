@@ -43,6 +43,12 @@ type Config struct {
 	ExecuteSplits         bool
 	SplitControllerTLS    identity.Files
 	ReclaimTransactions   bool
+
+	// Internal integration opt-ins, not loaded from the process environment.
+	SharedStoreJournal           bool
+	ResolveTerminalIntentsOnRead bool
+	BatchTerminalResolution      bool
+	CatalogTimestampWindow       int
 }
 
 func Load() (Config, error) {

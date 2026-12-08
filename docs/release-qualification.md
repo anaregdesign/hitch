@@ -1,5 +1,122 @@
 # Hitch release qualification
 
+## Qualification tiers
+
+Every tier preserves the same safety contract: **zero lost acknowledged
+writes and zero partial 2PC commits**. Record `offered` and `attempted`
+separately. Count each completed attempt as `ACK`, `busy`, `conflict`,
+`timeout`, `unknown`, or an explicitly reported unexpected error. Unsent
+offers are not attempts; a timed-out write with no definitive outcome is
+`unknown`, not an abort. Keep the original classification even after
+reconciling ambiguity against exact receipts and settled durable state.
+Release evidence must match the Git revisions, public Go checksums and OCI
+digests in [#65](https://github.com/anaregdesign/hitch/issues/65).
+
+### Tier 1: `main` integration and causal performance
+
+Run normal and `-race` Go suites across the workspace modules and pinned
+Tarp, plus three-voter mTLS fault and restore tests. For a performance
+candidate, use bounded, guarded `TransferLeader` retries to place Catalog and
+data leaders on caught-up voters, and verify placement and terms around
+order-balanced `ABAB` comparisons. Show a reproducible reduction in the
+targeted stage or physical cost (for example, StoreWAL syncs, Raft proposals
+or coordination RPCs). Before making a candidate the default, establish
+end-to-end latency and tail benefit without regressions in outcomes or
+non-target controls. A fixed 2PC-to-1PC throughput ratio is not a gate.
+See [#72](https://github.com/anaregdesign/hitch/issues/72),
+[#73](https://github.com/anaregdesign/hitch/issues/73),
+[#74](https://github.com/anaregdesign/hitch/issues/74), and
+[#76](https://github.com/anaregdesign/hitch/issues/76).
+
+For a shipping-default decision, use a Linux block filesystem, not RAM or
+a host bind mount. Exclude warmup and collect at least 24 writes in each
+write window and 24 samples per read operation in each read window. Include
+same-primary concurrent 2PC followed by exact multi-intent reads, steady
+mixed read/write overlap on the same Store, and pure 1PC and read controls.
+For batching candidates, confirm both resolution and recovery-completion
+batch applies; a run with no batches does not qualify the mechanism.
+Sample storage footprint outside the timed windows. Compare the actual
+parsed Store and SDK defaults against explicit All-OFF overrides in the
+same binary. Verify all-voter stopped cuts and a majority restore for each
+accepted window. Rerun the Tier 2 gates and the full regressions on the
+resulting shipping configuration, and check storage and mixed-version
+compatibility separately from equal-version performance.
+
+### Tier 2: distributed-KVS safety and v0.4.0 release
+
+After Tier 1, run these five gates on the exact `main` revision in a
+disposable, real multi-voter mTLS fixture:
+
+1. Check concurrent single-key Linearizability and cross-shard 2PC Snapshot
+   Isolation using timed histories during leader kill/isolation, `Split`
+   and `MoveReplica`. Require no dirty or fractured reads, valid ordered
+   scans and no snapshot regression. Reconcile induced `unknown` outcomes
+   against exact receipts after convergence.
+2. Isolate a client-reachable former leader from the Raft majority, delay a
+   follower, and stall a leader's StoreWAL I/O for 200–500 ms. Verify bounded
+   step-down or failover, bounded RPC completion or explicit errors, no
+   split-brain, and no indefinite hang.
+3. Offer 2–4× saturation with hot-key 1PC, cross-shard 2PC and Scan. Check
+   pressure responses, attempted 2PC progress, bounded tails and ambiguity,
+   then measure throughput and p95 recovery at the original offered load.
+4. Run multiple MVCC reclamation and compaction cycles over a fixed live
+   keyset with overwrites, deletes, 2PC, expired intents and post-split
+   history. Verify sustained bounds on retained bytes, safe retirement below
+   the certified `phaseFloor`, and recovery after a stalled or abandoned
+   `Read View`. A `Read View` is an opaque validation token, not a lease
+   holding an MVCC snapshot open.
+5. Gracefully restart three Stores and two Gateways one at a time at the
+   same version under continuous Direct and Gateway reads, 1PC and 2PC.
+   Measure tail latency and successful progress throughout; verify all
+   acknowledged writes and complete pairs after convergence.
+
+Run the local gates from a checkout of the source under qualification:
+
+```sh
+bash deploy/compose/qualify-tier2.sh ./tier2-evidence
+```
+
+The output directory must not exist. The runner needs Go and Python 3. It
+builds the current Store, Gateway and SDK, creates a disposable mTLS trust
+root and uses ephemeral loopback listeners. Pass `-race` before the output
+directory to instrument the Go test driver; the Store and Gateway binaries
+still use normal builds. Use normal-run results for timing. Gate 2 builds a separate
+Store binary with a fault at the actual Raft journal data sync, without a
+production fault switch. Gate 4 uses the normal maintenance interval with
+transaction retirement explicitly enabled. It establishes a small frozen
+split seed before the two measured churn cycles. Selected MVCC Tarp `DATA`
+bytes include that seed and exact transaction replay records. The byte
+budget is for this finite fixture, not a bound on all Store disk usage or
+transaction history over an unbounded run. Keep the per-gate `summary.json`
+files, run log and exact source revision or patch. The workload budgets
+apply to this fixture only; no local result claims independent-host HA.
+
+`BatchGet` and a Scan page are single-shard reads. The history fixture
+checks cross-shard 2PC with a committed-pair ledger, observations bracketed
+by reads on one participant, and a real two-shard revision guard. It does
+not assume a public cross-shard snapshot token or order opaque Read Views.
+
+After these gates pass and publication is approved, stage matching v0.4.0
+artifacts and qualify the exact artifacts below before announcing a GitHub
+Release. State that automatic split and voter relocation default to `off`,
+require explicit operator opt-in, and are not yet Tier 3 qualified.
+See [#51](https://github.com/anaregdesign/hitch/issues/51) and
+[#65](https://github.com/anaregdesign/hitch/issues/65).
+
+### Tier 3: independent-domain production capacity and `execute`
+
+Do not require this campaign for the v0.4.0 tag or release announcement.
+Require four approved independent host and durable-storage failure domains
+before claiming one-host HA during the temporary four-voter `MoveReplica`
+transition. Run each representative mix for at least one hour, observe real
+host loss and verified restore with RTO, and compare `recommend`, `split-only`
+and `split-plus-move` at matched cuts, placements and offered load. Report
+residual state and the measured production envelope. Do not claim that
+envelope or production `execute` support from single-host evidence. Reuse the
+approved four-domain fixture for [#57](https://github.com/anaregdesign/hitch/issues/57)
+and [#66](https://github.com/anaregdesign/hitch/issues/66), with separate
+verdicts.
+
 ## Published-artifact gate
 
 Before announcing qualification for a published service release, run
@@ -40,13 +157,16 @@ without the cut mounted. The runner needs Docker Compose with `!reset` and
 the runner and Docker filesystems. This is a fixture requirement, not a
 production PVC or availability target.
 
-Once the next release is published, add a reviewed record named for its exact
-service tag with its tag revision, actual Store/Gateway index and platform
+Once the matching artifacts are staged, but **before** the GitHub Release
+announcement, add a reviewed record named for the exact service tag with
+its tag revision, actual Store/Gateway index and platform
 digests, and actual SDK/PB versions, revisions and checksums. Set
 `"migration": {"tag": "v0.3.0"}`. This selects the existing v0.3.0 record's
 service revision and image pins; inline overrides, other source versions and
-self-migrations are rejected. The workflow verifies both releases' public pins
-and binds the fixture to the same verified record. Do not edit the historical
+self-migrations are rejected. Require fresh public cache verification of the
+SDK and PB archives and `go.mod` files, and exact revision and digest matches
+for both Linux platforms. The workflow binds the fixture to those verified
+pins. Do not edit the historical
 v0.2.0 to v0.3.0 record or add a placeholder target record.
 
 Each source uses the Compose layout and PKI generator archived from its exact

@@ -18,15 +18,17 @@ import (
 )
 
 const (
-	BarrierCommand          byte = 1
-	AllocateCommand         byte = 2
-	submitCommand           byte = 3
-	reconcileCommand        byte = 4
-	AllocateOnePhaseCommand byte = 5
-	phaseCommand            byte = 6
-	automaticCommand        byte = 7
+	BarrierCommand           byte = 1
+	AllocateCommand          byte = 2
+	submitCommand            byte = 3
+	reconcileCommand         byte = 4
+	AllocateOnePhaseCommand  byte = 5
+	phaseCommand             byte = 6
+	automaticCommand         byte = 7
+	ReserveTimestampsCommand byte = 8
 
-	MaxSnapshotBytes = 64 << 20
+	MaxSnapshotBytes   = 64 << 20
+	MaxTimestampWindow = 4096
 )
 
 var (
@@ -164,6 +166,22 @@ func (c *Machine) Apply(index uint64, data []byte) ([]byte, error) {
 				outcome = binary.BigEndian.AppendUint64(nil, nextValue-1)
 				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
 			}
+		}
+	case ReserveTimestampsCommand:
+		if len(data) != 9 {
+			return nil, errors.New("invalid catalog reservation command")
+		}
+		count := binary.BigEndian.Uint64(data[1:])
+		if count == 0 || count > MaxTimestampWindow {
+			return nil, errors.New("invalid catalog reservation size")
+		}
+		if nextValue > math.MaxUint64-1-count {
+			outcome = []byte{0}
+		} else {
+			first := nextValue + 1
+			nextValue += count
+			outcome = binary.BigEndian.AppendUint64(nil, first)
+			outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
 		}
 	case submitCommand, reconcileCommand:
 		var err error
@@ -351,7 +369,7 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > automaticCommand {
+	if len(data) != 17 || data[16] > ReserveTimestampsCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil

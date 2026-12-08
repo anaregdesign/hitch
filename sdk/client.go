@@ -39,6 +39,16 @@ type Config struct {
 	// Observe receives metrics events synchronously. It must be safe for
 	// concurrent calls and should not block.
 	Observe func(Event)
+
+	// ParallelSecondaryPrewriteLimit bounds concurrent secondary prewrites
+	// per Apply. Values of one or less retain serial prewrites (the default).
+	// Values above eight are capped at eight.
+	ParallelSecondaryPrewriteLimit int
+
+	// CachedPrimaryFinishRoute tries the cached owner for two-phase commit
+	// and coordinator rollback. The zero value refreshes first. Recovery of
+	// an ambiguous decision always refreshes.
+	CachedPrimaryFinishRoute bool
 }
 
 // Client owns route and connection state for one Hitch cluster. It is safe for
@@ -74,6 +84,8 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	coordinator := kv.New(router, credentials.id)
+	coordinator.SetParallelSecondaryPrewriteLimit(cfg.ParallelSecondaryPrewriteLimit)
+	coordinator.SetCachedPrimaryFinishRoute(cfg.CachedPrimaryFinishRoute)
 	if cfg.Observe != nil {
 		configureObservers(router, coordinator, cfg.Observe)
 	}

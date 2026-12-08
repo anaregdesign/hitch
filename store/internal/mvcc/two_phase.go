@@ -280,6 +280,25 @@ func validateResolve(request *cluster.ResolveLocksRequest) error {
 	return nil
 }
 
+func (m *Machine) checkResolution(request *cluster.ResolveLocksRequest) error {
+	if err := validateResolve(request); err != nil {
+		return err
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		return err
+	}
+	return m.checkResolutionKeys(request)
+}
+
+func (m *Machine) checkResolutionKeys(request *cluster.ResolveLocksRequest) error {
+	for _, key := range request.Keys {
+		if err := m.owns(request.Transaction.KeyspaceId, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []byte) error {
 	if len(payload) < 1 {
 		return errCorrupt
@@ -312,10 +331,8 @@ func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []by
 	if timestamp != 0 && timestamp <= request.Transaction.StartTs {
 		return ErrInvalid
 	}
-	for _, key := range request.Keys {
-		if err := m.owns(request.Transaction.KeyspaceId, key); err != nil {
-			return err
-		}
+	if err := m.checkResolutionKeys(request); err != nil {
+		return err
 	}
 	snapshot, err := m.db.Snapshot()
 	if err != nil {
@@ -330,7 +347,12 @@ func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []by
 	return nil
 }
 
-func resolveKey(batch *tarp.WriteBatch, next *state, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
+type txnWrites interface {
+	Put([]byte, []byte)
+	Delete([]byte)
+}
+
+func resolveKey(batch txnWrites, next *state, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
 	ctx := context.Background()
 	decided := decidedKey(txn, key)
 	raw, err := lookup(ctx, snapshot, decided)

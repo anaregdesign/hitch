@@ -23,6 +23,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -80,31 +81,45 @@ type delivery struct {
 
 // storePeer holds the connection and RPC clients for a remote Store.
 type storePeer struct {
-	storeID   uint64
-	origin    string
-	client    *http.Client
-	transport *http.Transport
-	raft      clusterv1connect.RaftTransportServiceClient
-	placement clusterv1connect.PlacementServiceClient
-	txn       clusterv1connect.TransactionServiceClient
-	outbound  *raftPeerQueue
-	snapshots chan delivery
+	storeID      uint64
+	origin       string
+	client       *http.Client
+	transport    *http.Transport
+	raft         clusterv1connect.RaftTransportServiceClient
+	placement    clusterv1connect.PlacementServiceClient
+	txn          clusterv1connect.TransactionServiceClient
+	terminal     *connect.Client[cluster.GetPrimaryStatusRequest, cluster.GetPrimaryStatusResponse]
+	batchPrimary *connect.Client[terminalpb.PrimaryTransactions, terminalpb.BatchTerminalPrimaryStatusResponse]
+	batchResolve *connect.Client[terminalpb.BatchResolveLocksRequest, terminalpb.BatchResolveLocksResponse]
+	outbound     *raftPeerQueue
+	snapshots    chan delivery
 }
 
-func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string) *storePeer {
+func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string, terminal, batch bool) *storePeer {
 	transport := credentials.ClientTransport(identity.Store(storeID))
 	client := &http.Client{
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
-	return &storePeer{
+	peer := &storePeer{
 		storeID: storeID, origin: origin, client: client, transport: transport,
 		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),
 		placement: clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
 		txn:       clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
 		snapshots: make(chan delivery, 4),
 	}
+	if terminal {
+		peer.terminal = connect.NewClient[cluster.GetPrimaryStatusRequest, cluster.GetPrimaryStatusResponse](
+			client, origin+terminalPrimaryPath, opts...)
+	}
+	if batch {
+		peer.batchPrimary = connect.NewClient[terminalpb.PrimaryTransactions, terminalpb.BatchTerminalPrimaryStatusResponse](
+			client, origin+batchPrimaryPath, opts...)
+		peer.batchResolve = connect.NewClient[terminalpb.BatchResolveLocksRequest, terminalpb.BatchResolveLocksResponse](
+			client, origin+batchResolvePath, opts...)
+	}
+	return peer
 }
 
 func (n *Node) enqueue(groupID uint64, messages []*raftpb.Message) {

@@ -74,7 +74,7 @@ func (f *releaseFixture) startWire() *qualificationWire {
 		mux.Handle("/", &httputil.ReverseProxy{Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(destination)
 		}, Transport: fixtureRelay{}})
-		attachWire(wire, mux, id)
+		attachWire(wire, mux, id, func() string { return backendOrigin(id) })
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			uri := r.TLS.PeerCertificates[0].URIs
 			if len(uri) != 1 || clients[uri[0].String()] == nil {
@@ -103,11 +103,10 @@ func (r fixtureRelay) RoundTrip(req *http.Request) (*http.Response, error) {
 
 type fixturePeerKey struct{}
 
-func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64) {
-	origin := backendOrigin(id)
+func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64, origin func() string) {
 	lookup := clusterv1connect.PlacementServiceLookupShardProcedure
 	wireRPC(mux, lookup, func(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
-		client := clusterv1connect.NewPlacementServiceClient(wireHTTP(ctx), origin)
+		client := clusterv1connect.NewPlacementServiceClient(wireHTTP(ctx), origin())
 		reply, err := client.LookupShard(ctx, req)
 		if err == nil {
 			w.rewriteRoute(reply.Msg.Route)
@@ -116,7 +115,7 @@ func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64) {
 	})
 	apply := clusterv1connect.StoreKVServiceApplyProcedure
 	wireRPC(mux, apply, func(ctx context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
-		client := clusterv1connect.NewStoreKVServiceClient(wireHTTP(ctx), origin)
+		client := clusterv1connect.NewStoreKVServiceClient(wireHTTP(ctx), origin())
 		return traceRPC(ctx, w, id, apply, req.Msg.Transaction, req, client.Apply, func(r *cluster.ApplyResponse) string {
 			switch {
 			case r.GetResponse().GetApplied() != nil:
@@ -132,7 +131,7 @@ func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64) {
 	})
 	prewrite := clusterv1connect.TransactionServicePrewriteProcedure
 	wireRPC(mux, prewrite, func(ctx context.Context, req *connect.Request[cluster.PrewriteRequest]) (*connect.Response[cluster.PrewriteResponse], error) {
-		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin)
+		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin())
 		procedure := prewrite + "/secondary"
 		if req.Msg.Primary != nil {
 			procedure = prewrite + "/primary"
@@ -146,7 +145,7 @@ func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64) {
 	})
 	finish := clusterv1connect.TransactionServiceFinishPrimaryProcedure
 	wireRPC(mux, finish, func(ctx context.Context, req *connect.Request[cluster.FinishPrimaryRequest]) (*connect.Response[cluster.FinishPrimaryResponse], error) {
-		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin)
+		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin())
 		procedure := finish + "/rollback"
 		if req.Msg.GetCommit() != nil {
 			procedure = finish + "/commit"
@@ -156,7 +155,7 @@ func attachWire(w *qualificationWire, mux *http.ServeMux, id uint64) {
 	})
 	status := clusterv1connect.TransactionServiceGetPrimaryStatusProcedure
 	wireRPC(mux, status, func(ctx context.Context, req *connect.Request[cluster.GetPrimaryStatusRequest]) (*connect.Response[cluster.GetPrimaryStatusResponse], error) {
-		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin)
+		client := clusterv1connect.NewTransactionServiceClient(wireHTTP(ctx), origin())
 		return traceRPC(ctx, w, id, status, req.Msg.Transaction, req, client.GetPrimaryStatus,
 			func(r *cluster.GetPrimaryStatusResponse) string { return primaryOutcome(r.GetStatus()) })
 	})
