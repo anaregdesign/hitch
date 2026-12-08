@@ -21,6 +21,15 @@ func (f durableFailure) Error() string { return f.cause.Error() }
 func (f durableFailure) Unwrap() error { return f.cause }
 
 func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	return m.applyOnePhaseWithView(batch, next, snapshotReader{snapshot}, req)
+}
+
+func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot mvccReader, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
 	if err := validateApply(req); err != nil {
 		return nil, err
 	}
@@ -46,11 +55,6 @@ func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluste
 		return nil, err
 	}
 	hash := sha256.Sum256(input)
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return nil, err
-	}
-	defer snapshot.Close()
 	ctx := context.Background()
 	terminal, err := loadPrimary(ctx, snapshot, txn)
 	if err != nil {
@@ -112,7 +116,7 @@ func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluste
 	return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
 }
 
-func onePhaseConflict(batch *tarp.WriteBatch, record primaryRecord) error {
+func onePhaseConflict(batch txnWrites, record primaryRecord) error {
 	if err := storePrimary(batch, record); err != nil {
 		return err
 	}

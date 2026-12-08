@@ -44,8 +44,10 @@ type Config struct {
 	SplitControllerTLS    identity.Files
 	ReclaimTransactions   bool
 
-	// Internal integration opt-ins, not loaded from the process environment.
+	// Internal integration opt-ins. Parse enables SharedStoreJournal with
+	// directory auto-detection unless HITCH_STORE_SHARED_STORE_JOURNAL overrides it.
 	SharedStoreJournal           bool
+	AutoDetectStoreJournal       bool
 	ResolveTerminalIntentsOnRead bool
 	BatchTerminalResolution      bool
 	CatalogTimestampWindow       int
@@ -60,8 +62,22 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, errors.New("Store configuration uses environment variables and rejects command-line arguments")
 	}
 
-	var cfg Config
+	cfg := Config{
+		SharedStoreJournal:     true,
+		AutoDetectStoreJournal: true,
+	}
 	var err error
+	if shared, explicit := lookup("HITCH_STORE_SHARED_STORE_JOURNAL"); explicit {
+		cfg.AutoDetectStoreJournal = false
+		switch shared {
+		case "true":
+			cfg.SharedStoreJournal = true
+		case "false":
+			cfg.SharedStoreJournal = false
+		default:
+			return Config{}, errors.New("HITCH_STORE_SHARED_STORE_JOURNAL must be true or false")
+		}
+	}
 	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "false"); reclaim {
 	case "true":
 		cfg.ReclaimTransactions = true

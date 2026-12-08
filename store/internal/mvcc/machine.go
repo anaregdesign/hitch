@@ -94,18 +94,21 @@ func decodeState(raw []byte) (state, error) {
 }
 
 type Machine struct {
-	mu             sync.Mutex
-	dir            string
-	generation     string
-	db             *tarp.DB
-	dbMetrics      telemetry.TarpDatabase
-	target         *cluster.ShardTarget
-	bounds         *cluster.PhysicalKeyRange
-	state          state
-	familySample   FamilySample
-	readPins       map[uint64]*ReadPin
-	currentPins    map[*ReadPin]struct{}
-	appliedIntents atomic.Uint64
+	mu              sync.Mutex
+	readMu          sync.Mutex
+	dir             string
+	generation      string
+	db              *tarp.DB
+	dbMetrics       telemetry.TarpDatabase
+	target          *cluster.ShardTarget
+	bounds          *cluster.PhysicalKeyRange
+	state           state
+	readIntents     bool
+	inFlightIntents bool
+	familySample    FamilySample
+	readPins        map[uint64]*ReadPin
+	currentPins     map[*ReadPin]struct{}
+	appliedIntents  atomic.Uint64
 }
 
 func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
@@ -202,10 +205,12 @@ func (m *Machine) openState(fresh bool) error {
 }
 
 // publishState mirrors the intent count after the chosen state is durable.
-// Callers either own the machine lock or are opening the machine.
+// Callers either own both mu and readMu or are opening the machine.
 func (m *Machine) publishState(next state) {
 	changed := m.state.intents != next.intents
 	m.state = next
+	m.readIntents = next.intents != 0
+	m.inFlightIntents = false
 	if changed {
 		m.appliedIntents.Store(next.intents)
 	}
@@ -250,21 +255,31 @@ func (m *Machine) Close() error {
 	if m.db == nil {
 		return nil
 	}
-	var err error
+	m.readMu.Lock()
+	var detached []*tarp.Snapshot
 	for _, pin := range m.readPins {
 		if snapshot := pin.detachSnapshot(); snapshot != nil {
-			err = errors.Join(err, snapshot.Close())
+			detached = append(detached, snapshot)
 		}
 	}
 	for pin := range m.currentPins {
 		if snapshot := pin.detachSnapshot(); snapshot != nil {
-			err = errors.Join(err, snapshot.Close())
+			detached = append(detached, snapshot)
 		}
 	}
 	clear(m.readPins)
 	clear(m.currentPins)
-	err = errors.Join(err, m.dbMetrics.Close(m.db))
+	db := m.db
 	m.db = nil
+	m.readIntents = false
+	m.inFlightIntents = false
+	m.readMu.Unlock()
+
+	var err error
+	for _, snapshot := range detached {
+		err = errors.Join(err, snapshot.Close())
+	}
+	err = errors.Join(err, m.dbMetrics.Close(db))
 	m.appliedIntents.Store(0)
 	return err
 }
@@ -275,6 +290,10 @@ func (m *Machine) Close() error {
 func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.applyLocked(index, raw)
+}
+
+func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
@@ -315,7 +334,9 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	}
 	next.lastOutcome = outcome
 	batch.Put(stateKey, next.encode())
+	m.readMu.Lock()
 	if err := m.db.Apply(&batch); err != nil {
+		m.readMu.Unlock()
 		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
 	}
 	m.publishState(next)
@@ -325,6 +346,7 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 	if timestamp != 0 && failure == nil {
 		m.captureRead(timestamp, raw)
 	}
+	m.readMu.Unlock()
 	return bytes.Clone(outcome), nil
 }
 
@@ -361,7 +383,7 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 		err := m.applyResolve(batch, next, payload)
 		return &cluster.ResolveLocksResponse{}, 0, err
 	case recoveryComplete:
-		err := m.completeRecovery(batch, payload)
+		err := m.completeRecovery(batch, next, payload)
 		return nil, 0, err
 	case batchResolve, batchRecoveryComplete:
 		return nil, 0, m.applyTerminalBatch(batch, next, kind, payload)

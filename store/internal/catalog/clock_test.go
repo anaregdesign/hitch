@@ -166,3 +166,77 @@ func TestClockReopenAndSnapshot(t *testing.T) {
 	}
 	checkAllocation(4, 4)
 }
+
+func TestApplyBatchCoalescesIntoSingleSyncAndReplaysIdempotently(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "catalog")
+	identity := []byte("batch fixture")
+	var metrics telemetry.Tarp
+	machine, err := Open(dir, identity, false, metrics.Database("catalog", "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncCount := func() uint64 {
+		return metrics.Snapshot().Series[telemetry.TarpLabels{
+			Group: "catalog", Database: "state", Phase: "data_sync", Path: "append", Outcome: "committed",
+		}].Count
+	}
+	beforeSyncs := syncCount()
+	reserve := []byte{ReserveTimestampsCommand, 0, 0, 0, 0, 0, 0, 0, 4}
+	entries := []BatchEntry{
+		{Index: 1, Data: []byte{AllocateCommand}},
+		{Index: 2, Data: []byte{AllocateOnePhaseCommand}},
+		{Index: 3, Data: reserve},
+		{Index: 4, Data: []byte{BarrierCommand}},
+		{Index: 5, Data: []byte{AllocateOnePhaseCommand}},
+		{Index: 6, Data: []byte{AllocateCommand}},
+	}
+	outcomes, err := machine.ApplyBatch(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := syncCount() - beforeSyncs; got != 1 {
+		t.Fatalf("ApplyBatch executed %d state data_syncs for 6 commands, want 1", got)
+	}
+	if ts, err := Timestamp(outcomes[0]); err != nil || ts != 1 {
+		t.Fatalf("entry 1 = %d, %v, want 1", ts, err)
+	}
+	if s, c, err := OnePhaseTimestamps(outcomes[1]); err != nil || s != 2 || c != 3 {
+		t.Fatalf("entry 2 = (%d,%d), %v, want (2,3)", s, c, err)
+	}
+	if first, last, err := TimestampReservation(outcomes[2], 4); err != nil || first != 4 || last != 7 {
+		t.Fatalf("entry 3 = [%d,%d], %v, want [4,7]", first, last, err)
+	}
+	if len(outcomes[3]) != 0 {
+		t.Fatalf("barrier returned %x", outcomes[3])
+	}
+	if s, c, err := OnePhaseTimestamps(outcomes[4]); err != nil || s != 8 || c != 9 {
+		t.Fatalf("entry 5 = (%d,%d), %v, want (8,9)", s, c, err)
+	}
+	if ts, err := Timestamp(outcomes[5]); err != nil || ts != 10 {
+		t.Fatalf("entry 6 = %d, %v, want 10", ts, err)
+	}
+	if err := machine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dir, identity, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if applied, err := reopened.Applied(); err != nil || applied != 6 {
+		t.Fatalf("reopened applied = %d, %v, want 6", applied, err)
+	}
+	replayed, err := reopened.ApplyBatch([]BatchEntry{
+		{Index: 6, Data: []byte{AllocateCommand}},
+		{Index: 7, Data: []byte{AllocateOnePhaseCommand}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ts, err := Timestamp(replayed[0]); err != nil || ts != 10 {
+		t.Fatalf("replayed entry 6 = %d, %v, want 10", ts, err)
+	}
+	if s, c, err := OnePhaseTimestamps(replayed[1]); err != nil || s != 11 || c != 12 {
+		t.Fatalf("entry 7 = (%d,%d), %v, want (11,12)", s, c, err)
+	}
+}

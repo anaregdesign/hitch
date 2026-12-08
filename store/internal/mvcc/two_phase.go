@@ -95,6 +95,15 @@ func validatePrewrite(request *cluster.PrewriteRequest) error {
 }
 
 func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	return m.applyPrewriteWithView(batch, next, snapshotReader{snapshot}, request)
+}
+
+func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot mvccReader, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
 	if err := validatePrewrite(request); err != nil {
 		return nil, err
 	}
@@ -109,14 +118,11 @@ func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cl
 			return nil, err
 		}
 	}
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return nil, err
-	}
-	defer snapshot.Close()
+	baseIntents := next.intents
 	ctx := context.Background()
 	var existing *primaryRecord
 	var manifest *cluster.PrimaryPrewrite
+	var err error
 	if request.Primary != nil {
 		manifest = proto.CloneOf(request.Primary)
 		slices.SortFunc(manifest.ParticipantKeys, bytes.Compare)
@@ -170,7 +176,7 @@ func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cl
 		if op.check != nil && !matchesCheck(op.check.Check, current, txn.ClusterIncarnation) {
 			// A prepared response is all-or-nothing within a participant.
 			batch.Reset()
-			next.intents = m.state.intents
+			next.intents = baseIntents
 			return &cluster.PrewriteResponse{
 				Result: &cluster.PrewriteResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: op.check.RequestIndex}},
 			}, nil
@@ -212,6 +218,15 @@ func validateFinish(request *cluster.FinishPrimaryRequest) error {
 }
 
 func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.Close()
+	return m.applyFinishWithView(batch, next, snapshotReader{snapshot}, req, expired)
+}
+
+func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvccReader, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
 	if err := validateFinish(req); err != nil {
 		return nil, err
 	}
@@ -222,11 +237,6 @@ func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.
 	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
 		return nil, err
 	}
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return nil, err
-	}
-	defer snapshot.Close()
 	record, err := loadPrimary(context.Background(), snapshot, txn)
 	if err != nil {
 		return nil, err
@@ -300,6 +310,15 @@ func (m *Machine) checkResolutionKeys(request *cluster.ResolveLocksRequest) erro
 }
 
 func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []byte) error {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	return m.applyResolveWithView(batch, next, snapshotReader{snapshot}, payload)
+}
+
+func (m *Machine) applyResolveWithView(batch txnWrites, next *state, snapshot mvccReader, payload []byte) error {
 	if len(payload) < 1 {
 		return errCorrupt
 	}
@@ -334,11 +353,6 @@ func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []by
 	if err := m.checkResolutionKeys(request); err != nil {
 		return err
 	}
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snapshot.Close()
 	for _, key := range request.Keys {
 		if err := resolveKey(batch, next, snapshot, request.Transaction, key, timestamp); err != nil {
 			return err
@@ -350,9 +364,10 @@ func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []by
 type txnWrites interface {
 	Put([]byte, []byte)
 	Delete([]byte)
+	Reset()
 }
 
-func resolveKey(batch txnWrites, next *state, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
+func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
 	ctx := context.Background()
 	decided := decidedKey(txn, key)
 	raw, err := lookup(ctx, snapshot, decided)

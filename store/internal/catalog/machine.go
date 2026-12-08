@@ -129,101 +129,140 @@ func (c *Machine) Applied() (uint64, error) {
 	return c.applied, nil
 }
 
+// BatchEntry is one committed Raft command passed to ApplyBatch.
+type BatchEntry struct {
+	Index uint64
+	Data  []byte
+}
+
 func (c *Machine) Apply(index uint64, data []byte) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var command byte
-	if len(data) > 0 {
-		command = data[0]
-	}
-	if index < c.applied || (index == c.applied && command != c.command) {
-		return nil, fmt.Errorf("catalog command at index %d conflicts with applied index %d", index, c.applied)
-	}
-	if index == c.applied {
-		return bytes.Clone(c.outcome), nil
-	}
-	nextValue := c.timestampHighWater
-	nextTopology := c.topology
-	var outcome []byte
-	switch command {
-	case 0, BarrierCommand, AllocateCommand, AllocateOnePhaseCommand:
-		if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
-			return nil, errors.New("invalid catalog timestamp command")
-		}
-		switch command {
-		case AllocateCommand:
-			if nextValue != math.MaxUint64 {
-				// Reserve the final value as the durable exhausted outcome.
-				nextValue++
-			}
-			if nextValue != math.MaxUint64 {
-				outcome = binary.BigEndian.AppendUint64(nil, nextValue)
-			}
-		case AllocateOnePhaseCommand:
-			// A reservation either consumes both available values or neither.
-			if nextValue <= math.MaxUint64-3 {
-				nextValue += 2
-				outcome = binary.BigEndian.AppendUint64(nil, nextValue-1)
-				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
-			}
-		}
-	case ReserveTimestampsCommand:
-		if len(data) != 9 {
-			return nil, errors.New("invalid catalog reservation command")
-		}
-		count := binary.BigEndian.Uint64(data[1:])
-		if count == 0 || count > MaxTimestampWindow {
-			return nil, errors.New("invalid catalog reservation size")
-		}
-		if nextValue > math.MaxUint64-1-count {
-			outcome = []byte{0}
-		} else {
-			first := nextValue + 1
-			nextValue += count
-			outcome = binary.BigEndian.AppendUint64(nil, first)
-			outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
-		}
-	case submitCommand, reconcileCommand:
-		var err error
-		nextTopology, outcome, err = c.applyTopology(command, data[1:])
-		if err != nil {
-			return nil, err
-		}
-	case phaseCommand:
-		if c.topology == nil {
-			return nil, errors.New("catalog topology is uninitialized")
-		}
-		var request PhaseRequest
-		if err := json.Unmarshal(data[1:], &request); err != nil {
-			return nil, err
-		}
-		next, floor, err := c.topology.advancePhase(request, nextValue)
-		nextTopology = next
-		outcome, err = controlOutcome(floor, err)
-		if err != nil {
-			return nil, err
-		}
-	case automaticCommand:
-		if c.topology == nil {
-			return nil, errors.New("catalog topology is uninitialized")
-		}
-		var input AutomaticCommandInput
-		if err := json.Unmarshal(data[1:], &input); err != nil {
-			return nil, err
-		}
-		next, result, err := c.topology.applyAutomatic(input)
-		nextTopology = next
-		outcome, err = controlOutcome(result, err)
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, errors.New("unsupported catalog command")
-	}
-	if err := c.persist(index, nextValue, command, outcome, nextTopology, false); err != nil {
+	outcomes, err := c.ApplyBatch([]BatchEntry{{Index: index, Data: data}})
+	if err != nil {
 		return nil, err
 	}
-	return bytes.Clone(outcome), nil
+	return outcomes[0], nil
+}
+
+func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	outcomes := make([][]byte, len(entries))
+	workApplied := c.applied
+	workValue := c.timestampHighWater
+	workCommand := c.command
+	workOutcome := c.outcome
+	workTopology := c.topology
+	advanced := false
+
+	for i, entry := range entries {
+		index, data := entry.Index, entry.Data
+		var command byte
+		if len(data) > 0 {
+			command = data[0]
+		}
+		if index < workApplied || (index == workApplied && command != workCommand) {
+			return nil, fmt.Errorf("catalog command at index %d conflicts with applied index %d", index, workApplied)
+		}
+		if index == workApplied {
+			outcomes[i] = bytes.Clone(workOutcome)
+			continue
+		}
+		nextValue := workValue
+		nextTopology := workTopology
+		var outcome []byte
+		switch command {
+		case 0, BarrierCommand, AllocateCommand, AllocateOnePhaseCommand:
+			if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
+				return nil, errors.New("invalid catalog timestamp command")
+			}
+			switch command {
+			case AllocateCommand:
+				if nextValue != math.MaxUint64 {
+					// Reserve the final value as the durable exhausted outcome.
+					nextValue++
+				}
+				if nextValue != math.MaxUint64 {
+					outcome = binary.BigEndian.AppendUint64(nil, nextValue)
+				}
+			case AllocateOnePhaseCommand:
+				// A reservation either consumes both available values or neither.
+				if nextValue <= math.MaxUint64-3 {
+					nextValue += 2
+					outcome = binary.BigEndian.AppendUint64(nil, nextValue-1)
+					outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
+				}
+			}
+		case ReserveTimestampsCommand:
+			if len(data) != 9 {
+				return nil, errors.New("invalid catalog reservation command")
+			}
+			count := binary.BigEndian.Uint64(data[1:])
+			if count == 0 || count > MaxTimestampWindow {
+				return nil, errors.New("invalid catalog reservation size")
+			}
+			if nextValue > math.MaxUint64-1-count {
+				outcome = []byte{0}
+			} else {
+				first := nextValue + 1
+				nextValue += count
+				outcome = binary.BigEndian.AppendUint64(nil, first)
+				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
+			}
+		case submitCommand, reconcileCommand:
+			var err error
+			nextTopology, outcome, err = applyTopologyFrom(workTopology, command, data[1:])
+			if err != nil {
+				return nil, err
+			}
+		case phaseCommand:
+			if workTopology == nil {
+				return nil, errors.New("catalog topology is uninitialized")
+			}
+			var request PhaseRequest
+			if err := json.Unmarshal(data[1:], &request); err != nil {
+				return nil, err
+			}
+			next, floor, err := workTopology.advancePhase(request, nextValue)
+			nextTopology = next
+			outcome, err = controlOutcome(floor, err)
+			if err != nil {
+				return nil, err
+			}
+		case automaticCommand:
+			if workTopology == nil {
+				return nil, errors.New("catalog topology is uninitialized")
+			}
+			var input AutomaticCommandInput
+			if err := json.Unmarshal(data[1:], &input); err != nil {
+				return nil, err
+			}
+			next, result, err := workTopology.applyAutomatic(input)
+			nextTopology = next
+			outcome, err = controlOutcome(result, err)
+			if err != nil {
+				return nil, err
+			}
+		default:
+			return nil, errors.New("unsupported catalog command")
+		}
+		workApplied = index
+		workValue = nextValue
+		workCommand = command
+		workOutcome = outcome
+		workTopology = nextTopology
+		outcomes[i] = bytes.Clone(outcome)
+		advanced = true
+	}
+
+	if advanced {
+		if err := c.persist(workApplied, workValue, workCommand, workOutcome, workTopology, false); err != nil {
+			return nil, err
+		}
+	}
+	return outcomes, nil
 }
 
 func Timestamp(result []byte) (uint64, error) {
@@ -390,11 +429,11 @@ func readField(raw []byte) (value, rest []byte, err error) {
 	return raw[4 : 4+size], raw[4+size:], nil
 }
 
-func (c *Machine) applyTopology(command byte, data []byte) (*topology, []byte, error) {
-	if c.topology == nil {
+func applyTopologyFrom(base *topology, command byte, data []byte) (*topology, []byte, error) {
+	if base == nil {
 		return nil, nil, errors.New("catalog topology is uninitialized")
 	}
-	t := c.topology.edit()
+	t := base.edit()
 	var response proto.Message
 	var logicErr error
 	switch command {
@@ -406,7 +445,7 @@ func (c *Machine) applyTopology(command byte, data []byte) (*topology, []byte, e
 		response, logicErr = t.submit(request)
 		if logicErr == nil && t.automatic != nil {
 			key, _ := t.changeKey(request.Id)
-			if c.topology.operations[key] == nil {
+			if base.operations[key] == nil {
 				logicErr = t.checkAutomaticBytes(false)
 			}
 		}
@@ -419,7 +458,7 @@ func (c *Machine) applyTopology(command byte, data []byte) (*topology, []byte, e
 	}
 	outcome, err := topologyOutcome(response, logicErr)
 	if logicErr != nil {
-		t = c.topology
+		t = base
 	}
 	return t, outcome, err
 }

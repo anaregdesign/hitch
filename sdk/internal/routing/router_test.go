@@ -240,6 +240,27 @@ func TestOnePhaseTimestampsSkipTimedOutAndInvalidSeedReplies(t *testing.T) {
 	}
 }
 
+func TestCatalogResourceExhaustedReturnsEffectFreeBusyWithoutPollingFollowers(t *testing.T) {
+	incarnation := []byte("current")
+	var followerCalls int
+	leader := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("catalog proposal queue full"))
+	}})
+	follower := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+		followerCalls++
+		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("not catalog leader"))
+	}})
+	router := newFixtureRouter(t, leader, follower)
+	_, _, err := router.AllocateOnePhaseTimestamps(t.Context(), incarnation)
+	var failure *kv.Failure
+	if !errors.As(err, &failure) || failure.Code != kv.CodeResourceExhausted || !failure.StoreReplied {
+		t.Fatalf("AllocateOnePhaseTimestamps error = %v, want effect-free CodeResourceExhausted", err)
+	}
+	if followerCalls != 0 {
+		t.Fatalf("resource_exhausted on leader polled %d follower seeds", followerCalls)
+	}
+}
+
 func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *testing.T) {
 	first := serveCatalog(t, &catalogFixture{lookup: func(context.Context, []byte) (*cluster.ShardRoute, error) {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("seed offline"))

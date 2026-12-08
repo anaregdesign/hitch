@@ -52,6 +52,12 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 		incarnation := route.Target.ClusterIncarnation
 		start, commit, err := h.routes.AllocateOnePhaseTimestamps(ctx, incarnation)
 		if err != nil {
+			if effectFreeApplyError(err) {
+				return nil, err
+			}
+			if pause(ctx, attempt) != nil {
+				break
+			}
 			continue
 		}
 		ref := &cluster.TxnRef{

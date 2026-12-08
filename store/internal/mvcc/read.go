@@ -111,6 +111,8 @@ func (m *Machine) PinFencedRead(timestamp uint64) (*ReadPin, error) {
 	if timestamp < m.state.readFloor {
 		return nil, ErrReadTooOld
 	}
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
 	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
 		return nil, ErrTooLarge
 	}
@@ -182,8 +184,8 @@ func (m *Machine) pinCurrentRead(ctx context.Context, request proto.Message, col
 func (pin *ReadPin) HasUnrelatedIntents() bool { return pin.shardIntents }
 
 func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
@@ -201,7 +203,7 @@ func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 	if err != nil {
 		return nil, err
 	}
-	shardIntents := m.state.intents != 0
+	shardIntents := m.readIntents || m.inFlightIntents
 	if shardIntents && HasReadViewToken(request) {
 		return nil, nil
 	}
@@ -271,13 +273,13 @@ func (m *Machine) captureRead(timestamp uint64, raw []byte) {
 }
 
 func (pin *ReadPin) Close() error {
-	pin.m.mu.Lock()
+	pin.m.readMu.Lock()
 	if pin.m.readPins[pin.timestamp] == pin {
 		delete(pin.m.readPins, pin.timestamp)
 	}
 	delete(pin.m.currentPins, pin)
 	snapshot := pin.detachSnapshot()
-	pin.m.mu.Unlock()
+	pin.m.readMu.Unlock()
 	if snapshot != nil {
 		return snapshot.Close()
 	}
@@ -295,8 +297,8 @@ func (pin *ReadPin) readSnapshot(request proto.Message) (*tarp.Snapshot, error) 
 	if err != nil {
 		return nil, err
 	}
-	pin.m.mu.Lock()
-	defer pin.m.mu.Unlock()
+	pin.m.readMu.Lock()
+	defer pin.m.readMu.Unlock()
 	if pin.err != nil {
 		return nil, pin.err
 	}
@@ -649,8 +651,8 @@ func (pin *ReadPin) readIntent(ctx context.Context, intent *intentRecord, key []
 	}
 }
 
-func checkCurrent(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte) (version, error) {
-	latest, err := visibleVersion(ctx, snapshot, txn.KeyspaceId, key, math.MaxUint64)
+func checkCurrent(ctx context.Context, snapshot mvccReader, txn *cluster.TxnRef, key []byte) (version, error) {
+	latest, err := snapshot.latestVersion(ctx, txn.KeyspaceId, key, math.MaxUint64)
 	if err != nil {
 		return version{}, err
 	}

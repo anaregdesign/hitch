@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -264,5 +265,24 @@ func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
 				t.Fatalf("lost allocation response crossed the mutation boundary: reservations=%d lookups=%d start=%d", reservations, lookups, dispatched.StartTs)
 			}
 		})
+	}
+}
+
+func TestApplySurfacesEffectFreeBusyFromTimestampAllocation(t *testing.T) {
+	var attempts int
+	r := onePhaseFixtureRouter{
+		testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, nil)}},
+		reserve: func() (uint64, uint64, error) {
+			attempts++
+			return 0, 0, &Failure{Code: CodeResourceExhausted, StoreReplied: true, Cause: errors.New("busy")}
+		},
+	}
+	h := &Coordinator{routes: r, coordinatorID: "direct"}
+	_, err := h.Apply(t.Context(), &pb.ApplyRequest{
+		KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
+	})
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Code != CodeResourceExhausted || attempts != 1 {
+		t.Fatalf("Apply returned %v after %d attempts, want immediate CodeResourceExhausted", err, attempts)
 	}
 }

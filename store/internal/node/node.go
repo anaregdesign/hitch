@@ -193,7 +193,12 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
-	node.storeJournal, err = consensus.OpenStoreJournal(cfg.DataDir, cfg.SharedStoreJournal, node.tarpMetrics.Database("store", "journal"))
+	sharedJournal, err := consensus.ResolveStoreJournalMode(cfg.DataDir, cfg.SharedStoreJournal, cfg.AutoDetectStoreJournal)
+	if err != nil {
+		return nil, err
+	}
+	node.cfg.SharedStoreJournal = sharedJournal
+	node.storeJournal, err = consensus.OpenStoreJournal(cfg.DataDir, sharedJournal, node.tarpMetrics.Database("store", "journal"))
 	if err != nil {
 		return nil, err
 	}
@@ -365,8 +370,15 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 	}
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: n.cfg.StoreID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-1"), RequireExisting: reopening,
-		Send:     func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
-		Apply:    n.privateAppliedTrial.apply(catalogGroupID, n.catalog.Apply),
+		Send:  func(messages []*raftpb.Message) { n.enqueue(catalogGroupID, messages) },
+		Apply: n.privateAppliedTrial.apply(catalogGroupID, n.catalog.Apply),
+		ApplyBatch: n.privateAppliedTrial.applyBatch(catalogGroupID, func(entries []consensus.CommittedEntry) ([][]byte, error) {
+			batch := make([]catalog.BatchEntry, len(entries))
+			for i, entry := range entries {
+				batch[i] = catalog.BatchEntry{Index: entry.Index, Data: entry.Command}
+			}
+			return n.catalog.ApplyBatch(batch)
+		}),
 		Snapshot: n.catalog.Snapshot, Restore: n.catalog.Restore, RecoverApplied: n.catalog.Applied,
 		SnapshotLimit:      maxCatalogSnapshot,
 		ProposalTiming:     n.raftMetrics.observer(raftCatalog),
@@ -673,7 +685,15 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 	local.raft, err = consensus.Open(consensus.Config{
 		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
-		Apply: n.privateAppliedTrial.apply(id, data.Apply), CaptureSlots: n.captureSlots,
+		Apply: n.privateAppliedTrial.apply(id, data.Apply),
+		ApplyBatch: n.privateAppliedTrial.applyBatch(id, func(entries []consensus.CommittedEntry) ([][]byte, error) {
+			batch := make([]mvcc.BatchEntry, len(entries))
+			for i, entry := range entries {
+				batch[i] = mvcc.BatchEntry{Index: entry.Index, Data: entry.Command}
+			}
+			return data.ApplyBatch(batch)
+		}),
+		CaptureSlots:  n.captureSlots,
 		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) { return data.PinCheckpoint(index) },
 		PrepareRestore: func(ctx context.Context, index uint64, r io.Reader, digest [32]byte) (consensus.PreparedRestore, error) {
 			staged, err := data.PrepareRestore(ctx, index, r, digest)
@@ -978,6 +998,8 @@ func proposalError(err error) error {
 		return connect.NewError(connect.CodeDeadlineExceeded, err)
 	case errors.Is(err, context.Canceled):
 		return connect.NewError(connect.CodeCanceled, err)
+	case errors.Is(err, consensus.ErrBusy):
+		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		return connect.NewError(connect.CodeUnavailable, err)
 	}

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
@@ -658,9 +659,7 @@ func TestQuorumElectionSnapshotCatchupAndRestart(t *testing.T) {
 	waitForTest(t, session, "follower read index ahead of durable apply", func() bool {
 		var awaiting bool
 		if err := follower.group.call(session, func() error {
-			for _, read := range follower.group.reads {
-				awaiting = awaiting || read.index > follower.group.Applied()
-			}
+			awaiting = follower.group.hasReadAheadOfApply()
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -1027,5 +1026,563 @@ func TestRecoverMembershipNewerThanSnapshot(t *testing.T) {
 	}
 	if _, ok := status.Config.Learners[2]; !ok {
 		t.Fatalf("reopened configuration omitted the durable learner: %v", status.Config)
+	}
+}
+
+func TestWorkerSplitReadWakeupAndUncleanLaggingJournalAppliedReconcile(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.db.Close()
+
+	blockApply := make(chan struct{})
+	applyBlocked := make(chan struct{}, 1)
+	var gateOnce sync.Once
+	var batches atomic.Int64
+	applyBatch := func(entries []CommittedEntry) ([][]byte, error) {
+		batches.Add(1)
+		for _, e := range entries {
+			if string(e.Command) == "gated" {
+				gateOnce.Do(func() {
+					applyBlocked <- struct{}{}
+					<-blockApply
+				})
+			}
+		}
+		out := make([][]byte, len(entries))
+		for i, e := range entries {
+			res, err := app.apply(e.Index, e.Command)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = res
+		}
+		return out, nil
+	}
+
+	cfg := Config{
+		ID: 1, Dir: filepath.Join(root, "replica"), InitialVoters: []uint64{1}, Tick: 10 * time.Millisecond,
+		ApplyBatch: applyBatch, Snapshot: app.snapshot, Restore: app.restore, RecoverApplied: app.applied,
+	}
+	group, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := group.Campaign(ctx); err != nil {
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "single-voter leader", group.IsLeader)
+
+	proposeDone := make(chan error, 1)
+	go func() {
+		_, err := group.Propose(ctx, []byte("gated"))
+		proposeDone <- err
+	}()
+	<-applyBlocked
+
+	// While ApplyBatch is blocked on "gated", the RawNode loop remains responsive:
+	// Status succeeds immediately and QuorumLeaderTerm/QuorumReadBarrier complete
+	// ReadIndex negotiation (hasReadAheadOfApply) without waiting for ApplyBatch,
+	// while still holding completion until state.Index <= Applied for linearizability.
+	statusCtx, stopStatus := context.WithTimeout(ctx, 250*time.Millisecond)
+	status, err := group.Status(statusCtx)
+	stopStatus()
+	if err != nil || status.GetCommit() < 2 {
+		t.Fatalf("RawNode loop Status blocked behind ApplyBatch: status=%+v err=%v", status, err)
+	}
+
+	termDone := make(chan readResult, 1)
+	go func() {
+		term, err := group.QuorumLeaderTerm(ctx)
+		termDone <- readResult{term: term, err: err}
+	}()
+	barrierDone := make(chan error, 1)
+	go func() { barrierDone <- group.QuorumReadBarrier(ctx) }()
+	waitForTest(t, ctx, "ReadIndex accepted while ApplyBatch is blocked", group.hasReadAheadOfApply)
+	select {
+	case res := <-termDone:
+		t.Fatalf("QuorumLeaderTerm returned before gated ApplyBatch completed: %+v", res)
+	case err := <-barrierDone:
+		t.Fatalf("QuorumReadBarrier returned before gated ApplyBatch completed: %v", err)
+	default:
+	}
+	close(blockApply)
+	if err := <-proposeDone; err != nil {
+		t.Fatalf("gated proposal failed: %v", err)
+	}
+	if res := <-termDone; res.err != nil || res.term == 0 {
+		t.Fatalf("QuorumLeaderTerm after ApplyBatch wakeup failed: %+v", res)
+	}
+	if err := <-barrierDone; err != nil {
+		t.Fatalf("QuorumReadBarrier after ApplyBatch wakeup failed: %v", err)
+	}
+
+	const concurrent = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrent)
+	for i := range concurrent {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := group.Propose(ctx, []byte(fmt.Sprintf("item-%d", i)))
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := group.Change(ctx, &raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finalApplied := group.Applied()
+	if err := group.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an unclean crash before clean shutdown's saveApplied by rewinding
+	// journal diskState.Applied back to the initial value while state DB holds finalApplied.
+	j, _, _, err := openJournal(Config{ID: 1, Dir: cfg.Dir, RequireExisting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewound := j.state
+	rewound.Applied = 1
+	batch := j.newBatch()
+	if err := j.write(batch, rewound); err != nil {
+		_ = j.close()
+		t.Fatal(err)
+	}
+	if err := j.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeCount := app.applyCount.Load()
+	cfg.RequireExisting = true
+	reopened, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if reopened.Applied() != finalApplied {
+		t.Fatalf("reopened Applied() = %d, want %d", reopened.Applied(), finalApplied)
+	}
+	if app.applyCount.Load() != beforeCount {
+		t.Fatalf("reconciled journal re-applied already durable entries (%d -> %d)", beforeCount, app.applyCount.Load())
+	}
+}
+
+func TestConcurrentReadBarriersCoalesceReadIndexAndPreserveCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	peers := []uint64{1, 2, 3}
+	var heartbeats atomic.Int64
+	n := &testNetwork{
+		nodes:     make(map[uint64]*testReplica),
+		blocked:   make(map[uint64]bool),
+		holdLog:   make(map[uint64]bool),
+		delivered: make(map[uint64]*raftpb.Message),
+		messages:  make(chan *raftpb.Message, 1024),
+	}
+	send := func(messages []*raftpb.Message) {
+		for _, msg := range messages {
+			if msg.GetType() == raftpb.MsgHeartbeat {
+				heartbeats.Add(1)
+			}
+		}
+		n.send(messages)
+	}
+	pumpCtx, stopPump := context.WithCancel(ctx)
+	defer stopPump()
+	go func() {
+		for {
+			select {
+			case <-pumpCtx.Done():
+				return
+			case msg := <-n.messages:
+				n.deliver(pumpCtx, msg)
+			}
+		}
+	}()
+	for _, id := range peers {
+		app, err := openTestApp(filepath.Join(root, fmt.Sprintf("app-%d", id)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = app.db.Close() })
+		group, err := Open(Config{
+			ID: id, Dir: filepath.Join(root, fmt.Sprintf("raft-%d", id)), InitialVoters: peers,
+			Tick: 20 * time.Millisecond, ElectionTicks: 25, HeartbeatTicks: 5,
+			Send: send, Apply: app.apply, Snapshot: app.snapshot, Restore: app.restore, RecoverApplied: app.applied,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = group.Close() })
+		n.mu.Lock()
+		n.nodes[id] = &testReplica{group: group, app: app}
+		n.mu.Unlock()
+	}
+
+	var leaderID uint64
+	waitForTest(t, ctx, "elected leader", func() bool {
+		leaderID = n.leader(0)
+		return leaderID != 0
+	})
+	leader := n.nodes[leaderID].group
+	waitForTest(t, ctx, "leader initial commit", func() bool {
+		_, err := leader.Propose(ctx, []byte("seed"))
+		return err == nil
+	})
+
+	holdEntered := make(chan struct{})
+	releaseHold := make(chan struct{})
+	unblockHold := sync.OnceFunc(func() { close(releaseHold) })
+	defer unblockHold()
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- leader.call(ctx, func() error {
+			close(holdEntered)
+			<-releaseHold
+			return nil
+		})
+	}()
+	<-holdEntered
+
+	const readers = 32
+	errs := make(chan error, readers)
+	for i := range readers {
+		go func(i int) {
+			if i%2 == 0 {
+				errs <- leader.QuorumReadBarrier(ctx)
+				return
+			}
+			term, err := leader.QuorumLeaderTerm(ctx)
+			if err == nil && term == 0 {
+				err = errors.New("zero leader term")
+			}
+			errs <- err
+		}(i)
+	}
+	waitForTest(t, ctx, "all concurrent reads queued", func() bool {
+		return len(leader.requests) >= readers
+	})
+	heartbeats.Store(0)
+	unblockHold()
+	if err := <-holdDone; err != nil {
+		t.Fatal(err)
+	}
+	for range readers {
+		if err := <-errs; err != nil {
+			t.Fatalf("coalesced quorum read failed: %v", err)
+		}
+	}
+	if sent := heartbeats.Load(); sent > 6 {
+		t.Fatalf("expected coalesced ReadIndex heartbeats (<= 6), got %d for %d concurrent reads", sent, readers)
+	}
+
+	// Verify canceled reads clean up readBatches without leaking entries.
+	n.isolate(leaderID, true)
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			shortCtx, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+			defer stop()
+			_ = leader.QuorumReadBarrier(shortCtx)
+		}()
+	}
+	wg.Wait()
+	if err := leader.call(ctx, func() error {
+		leader.readsMu.Lock()
+		defer leader.readsMu.Unlock()
+		if len(leader.reads) != 0 || len(leader.readBatches) != 0 {
+			return fmt.Errorf("leaked read state: reads=%d batches=%d", len(leader.reads), len(leader.readBatches))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.isolate(leaderID, false)
+
+	// Verify peer steps enqueue onto peerSteps without blocking when requests is saturated.
+	hold2Entered := make(chan struct{})
+	releaseHold2 := make(chan struct{})
+	unblockHold2 := sync.OnceFunc(func() { close(releaseHold2) })
+	defer unblockHold2()
+	go func() {
+		_ = leader.call(ctx, func() error {
+			close(hold2Entered)
+			<-releaseHold2
+			return nil
+		})
+	}()
+	<-hold2Entered
+	filled := 0
+fillLoop:
+	for range requestQueueCap {
+		select {
+		case leader.requests <- func() {}:
+			filled++
+		default:
+			break fillLoop
+		}
+	}
+	if filled != requestQueueCap {
+		t.Fatalf("filled %d request slots, want %d", filled, requestQueueCap)
+	}
+	followerID := uint64(1)
+	if followerID == leaderID {
+		followerID = 2
+	}
+	stepDone := make(chan error, 1)
+	go func() {
+		stepDone <- leader.StepVerified(ctx, &raftpb.Message{
+			Type: raftpb.MsgHeartbeatResp.Enum(),
+			From: proto.Uint64(followerID),
+			To:   proto.Uint64(leaderID),
+			Term: proto.Uint64(leader.term.Load()),
+		}, false)
+	}()
+	waitForTest(t, ctx, "peer step queued while client requests saturated", func() bool {
+		return len(leader.peerSteps) == 1
+	})
+	unblockHold2()
+	if err := <-stepDone; err != nil {
+		t.Fatalf("StepVerified under full request queue failed: %v", err)
+	}
+}
+
+func TestAsyncStorageWritesCoalescesConcurrentProposalsAndPreservesBackupCut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	peers := []uint64{1, 2, 3}
+	n := &testNetwork{
+		nodes:     make(map[uint64]*testReplica),
+		blocked:   make(map[uint64]bool),
+		holdLog:   make(map[uint64]bool),
+		delivered: make(map[uint64]*raftpb.Message),
+		messages:  make(chan *raftpb.Message, 4096),
+	}
+	pumpCtx, stopPump := context.WithCancel(ctx)
+	defer stopPump()
+	go func() {
+		for {
+			select {
+			case <-pumpCtx.Done():
+				return
+			case first := <-n.messages:
+				byTarget := map[uint64][]*raftpb.Message{first.GetTo(): {first}}
+			drainMsgs:
+				for range 31 {
+					select {
+					case next := <-n.messages:
+						byTarget[next.GetTo()] = append(byTarget[next.GetTo()], next)
+					default:
+						break drainMsgs
+					}
+				}
+				for target, msgs := range byTarget {
+					if len(msgs) == 1 || msgs[0].GetType() == raftpb.MsgSnap {
+						for _, m := range msgs {
+							n.deliver(pumpCtx, m)
+						}
+						continue
+					}
+					var normal []*raftpb.Message
+					flushNormal := func() {
+						if len(normal) == 0 {
+							return
+						}
+						n.mu.Lock()
+						node := n.nodes[target]
+						n.mu.Unlock()
+						if node != nil {
+							_ = node.group.StepVerifiedBatch(pumpCtx, normal, false)
+						}
+						normal = nil
+					}
+					for _, m := range msgs {
+						if m.GetType() == raftpb.MsgSnap {
+							flushNormal()
+							n.deliver(pumpCtx, m)
+							continue
+						}
+						normal = append(normal, m)
+					}
+					flushNormal()
+				}
+			}
+		}
+	}()
+
+	journals := make(map[uint64]*StoreJournal, len(peers))
+	dirs := make(map[uint64]string, len(peers))
+	applyBatches := make(map[uint64]*atomic.Int64, len(peers))
+	for _, id := range peers {
+		storeRoot := filepath.Join(root, fmt.Sprintf("store-%d", id))
+		if err := os.MkdirAll(storeRoot, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sj, err := OpenStoreJournal(storeRoot, true, telemetry.TarpDatabase{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		journals[id] = sj
+		t.Cleanup(func() { _ = sj.Close() })
+
+		app, err := openTestApp(filepath.Join(storeRoot, "app"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = app.db.Close() })
+
+		batches := new(atomic.Int64)
+		applyBatches[id] = batches
+		raftDir := filepath.Join(storeRoot, fmt.Sprintf("raft-%d", id))
+		dirs[id] = raftDir
+		group, err := Open(Config{
+			ID:             id,
+			Dir:            raftDir,
+			InitialVoters:  peers,
+			Tick:           20 * time.Millisecond,
+			ElectionTicks:  25,
+			HeartbeatTicks: 5,
+			StoreJournal:   sj,
+			Send:           n.send,
+			ApplyBatch: func(entries []CommittedEntry) ([][]byte, error) {
+				batches.Add(1)
+				out := make([][]byte, len(entries))
+				for i, e := range entries {
+					res, err := app.apply(e.Index, e.Command)
+					if err != nil {
+						return nil, err
+					}
+					out[i] = res
+				}
+				return out, nil
+			},
+			Snapshot:       app.snapshot,
+			Restore:        app.restore,
+			RecoverApplied: app.applied,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = group.Close() })
+		n.mu.Lock()
+		n.nodes[id] = &testReplica{group: group, app: app}
+		n.mu.Unlock()
+	}
+
+	var leaderID uint64
+	waitForTest(t, ctx, "elected leader", func() bool {
+		leaderID = n.leader(0)
+		return leaderID != 0
+	})
+	leader := n.nodes[leaderID].group
+	waitForTest(t, ctx, "seed proposal", func() bool {
+		_, err := leader.Propose(ctx, []byte("seed"))
+		return err == nil
+	})
+	applyBatches[leaderID].Store(0)
+
+	const (
+		writers     = 24
+		perWriter   = 4
+		totalWrites = writers * perWriter
+		readers     = 8
+	)
+	var writeWG sync.WaitGroup
+	writeErrs := make(chan error, totalWrites)
+	stopReads := make(chan struct{})
+	var readWG sync.WaitGroup
+	readErrs := make(chan error, readers*32)
+
+	for range readers {
+		readWG.Add(1)
+		go func() {
+			defer readWG.Done()
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+				}
+				if err := leader.QuorumReadBarrier(ctx); err != nil {
+					readErrs <- err
+					return
+				}
+			}
+		}()
+	}
+
+	for w := range writers {
+		writeWG.Add(1)
+		go func(w int) {
+			defer writeWG.Done()
+			for i := range perWriter {
+				if _, err := leader.Propose(ctx, []byte(fmt.Sprintf("w-%d-%d", w, i))); err != nil {
+					writeErrs <- err
+					return
+				}
+			}
+		}(w)
+	}
+	writeWG.Wait()
+	close(stopReads)
+	readWG.Wait()
+	close(writeErrs)
+	close(readErrs)
+
+	for err := range writeErrs {
+		t.Fatalf("concurrent write failed: %v", err)
+	}
+	for err := range readErrs {
+		t.Fatalf("concurrent QuorumReadBarrier failed: %v", err)
+	}
+	if got := applyBatches[leaderID].Load(); got >= totalWrites {
+		t.Fatalf("expected ApplyBatch coalescing (< %d batches), got %d", totalWrites, got)
+	}
+
+	expected := leader.Applied()
+	waitForTest(t, ctx, "followers catch up", func() bool {
+		for _, id := range peers {
+			if n.nodes[id].group.Applied() < expected {
+				return false
+			}
+		}
+		return true
+	})
+
+	stopPump()
+	for _, id := range peers {
+		if err := n.nodes[id].group.Close(); err != nil {
+			t.Fatalf("close replica %d: %v", id, err)
+		}
+		if err := journals[id].Close(); err != nil {
+			t.Fatalf("close store journal %d: %v", id, err)
+		}
+	}
+	for _, id := range peers {
+		cut, err := InspectCut(ctx, dirs[id], id)
+		if err != nil {
+			t.Fatalf("InspectCut replica %d after AsyncStorageWrites close: %v", id, err)
+		}
+		if cut.Index != expected {
+			t.Fatalf("InspectCut replica %d index = %d, want %d", id, cut.Index, expected)
+		}
 	}
 }

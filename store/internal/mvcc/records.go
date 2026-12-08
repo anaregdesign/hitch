@@ -45,7 +45,7 @@ func decidedKey(txn *cluster.TxnRef, key []byte) []byte {
 	return keyedTimestamp(decidedFamily, txn.KeyspaceId, key, txn.StartTs)
 }
 
-func lookup(ctx context.Context, snapshot *tarp.Snapshot, key []byte) ([]byte, error) {
+func lookup(ctx context.Context, snapshot keyGetter, key []byte) ([]byte, error) {
 	raw, err := snapshot.GetContext(ctx, key)
 	if errors.Is(err, tarp.ErrNotFound) {
 		return nil, nil
@@ -53,7 +53,7 @@ func lookup(ctx context.Context, snapshot *tarp.Snapshot, key []byte) ([]byte, e
 	return raw, err
 }
 
-func storePrimary(batch *tarp.WriteBatch, record primaryRecord) error {
+func storePrimary(batch txnWrites, record primaryRecord) error {
 	raw := binary.BigEndian.AppendUint64([]byte{1, record.mode}, record.minimum)
 	raw = append(raw, record.requestHash[:]...)
 	for _, field := range []proto.Message{record.txn, record.manifest, record.status} {
@@ -74,7 +74,7 @@ func storePrimary(batch *tarp.WriteBatch, record primaryRecord) error {
 	return nil
 }
 
-func loadPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*primaryRecord, error) {
+func loadPrimary(ctx context.Context, snapshot keyGetter, txn *cluster.TxnRef) (*primaryRecord, error) {
 	raw, err := lookup(ctx, snapshot, primaryKey(txn))
 	if err != nil || raw == nil {
 		return nil, err
@@ -115,7 +115,7 @@ func decodePrimary(raw []byte) (*primaryRecord, error) {
 	return record, nil
 }
 
-func storeIntent(batch *tarp.WriteBatch, key []byte, intent intentRecord) error {
+func storeIntent(batch txnWrites, key []byte, intent intentRecord) error {
 	encoded, err := deterministic.Marshal(intent.txn)
 	if err != nil {
 		return err
@@ -133,7 +133,7 @@ func storeIntent(batch *tarp.WriteBatch, key []byte, intent intentRecord) error 
 	return nil
 }
 
-func loadIntent(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint32, key []byte) (*intentRecord, error) {
+func loadIntent(ctx context.Context, snapshot keyGetter, keyspace uint32, key []byte) (*intentRecord, error) {
 	raw, err := lookup(ctx, snapshot, addressKey(intentFamily, keyspace, key))
 	if err != nil || raw == nil {
 		return nil, err
@@ -171,7 +171,7 @@ func decodeIntent(raw []byte, keyspace uint32, key []byte) (*intentRecord, error
 	return result, nil
 }
 
-func decidedIntent(snapshot *tarp.Snapshot, txn *cluster.TxnRef, key []byte, hash [32]byte) (uint64, error) {
+func decidedIntent(snapshot keyGetter, txn *cluster.TxnRef, key []byte, hash [32]byte) (uint64, error) {
 	raw, err := lookup(context.Background(), snapshot, decidedKey(txn, key))
 	if err != nil || raw == nil {
 		return 0, err

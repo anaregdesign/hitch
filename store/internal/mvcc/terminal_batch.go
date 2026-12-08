@@ -235,7 +235,7 @@ func (m *Machine) AlreadyResolvedBatch(ctx context.Context, target *cluster.Shar
 }
 
 type sizedTxnWrites struct {
-	*tarp.WriteBatch
+	txnWrites
 	plan tarp.WriteBatchSizer
 	err  error
 }
@@ -244,7 +244,7 @@ func (b *sizedTxnWrites) Put(k, v []byte) {
 	if b.err == nil {
 		b.err = b.plan.Add(uint64(len(k)), uint64(len(v)))
 		if b.err == nil {
-			b.WriteBatch.Put(k, v)
+			b.txnWrites.Put(k, v)
 		}
 	}
 }
@@ -253,12 +253,21 @@ func (b *sizedTxnWrites) Delete(k []byte) {
 	if b.err == nil {
 		b.err = b.plan.Add(uint64(len(k)), 0)
 		if b.err == nil {
-			b.WriteBatch.Delete(k)
+			b.txnWrites.Delete(k)
 		}
 	}
 }
 
 func (m *Machine) applyTerminalBatch(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) error {
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer snapshot.Close()
+	return m.applyTerminalBatchWithView(batch, next, snapshotReader{snapshot}, kind, payload)
+}
+
+func (m *Machine) applyTerminalBatchWithView(batch txnWrites, next *state, snapshot mvccReader, kind byte, payload []byte) error {
 	var resolve *terminalpb.ApplyTerminalResolutions
 	var complete *terminalpb.PrimaryTransactions
 	if kind == batchResolve {
@@ -289,12 +298,7 @@ func (m *Machine) applyTerminalBatch(batch *tarp.WriteBatch, next *state, kind b
 			return err
 		}
 	}
-	snapshot, err := m.db.Snapshot()
-	if err != nil {
-		return err
-	}
-	defer snapshot.Close()
-	planned := &sizedTxnWrites{WriteBatch: batch, plan: m.db.WriteBatchSizer()}
+	planned := &sizedTxnWrites{txnWrites: batch, plan: m.db.WriteBatchSizer()}
 	if resolve != nil {
 		for _, item := range resolve.Items {
 			for _, key := range item.Secondary.Keys {

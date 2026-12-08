@@ -336,3 +336,124 @@ func requireNoError(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "machine")
+	var metrics telemetry.Tarp
+	target := &cluster.ShardTarget{
+		ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test-cluster"),
+	}
+	machine, err := Open(dir, target, &cluster.PhysicalKeyRange{}, metrics.Database("data", "state"))
+	requireNoError(t, err)
+	syncCount := func() uint64 {
+		return metrics.Snapshot().Series[telemetry.TarpLabels{
+			Group: "data", Database: "state", Phase: "data_sync", Path: "append", Outcome: "committed",
+		}].Count
+	}
+
+	putInitial, err := ApplyCommand(singlePut(machine, 1, []byte("k1"), []byte("v1"), 1, 2))
+	requireNoError(t, err)
+	casUpdate := singlePut(machine, 1, []byte("k1"), []byte("v2"), 3, 4)
+	casUpdate.Request.Checks = []*kv.Check{{
+		Key: []byte("k1"), Condition: &kv.Check_Revision{Revision: Revision(target.ClusterIncarnation, 2)},
+	}}
+	casCmd, err := ApplyCommand(casUpdate)
+	requireNoError(t, err)
+
+	twoPhase := transaction(machine, 1, []byte("k2"), 5)
+	prewriteCmd, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target: target, Transaction: twoPhase,
+		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("k2"), []byte("k3")}},
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{
+			put([]byte("k2"), []byte("p2")), put([]byte("k3"), []byte("s3")),
+		}},
+	})
+	requireNoError(t, err)
+	commitCmd, err := FinishPrimaryCommand(&cluster.FinishPrimaryRequest{
+		Target: target, Transaction: twoPhase,
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 6}},
+	}, false)
+	requireNoError(t, err)
+	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
+		Target: target, Transaction: twoPhase, Keys: [][]byte{[]byte("k3")},
+	}, committedStatus(6))
+	requireNoError(t, err)
+	staleConflict := singlePut(machine, 1, []byte("k1"), []byte("stale"), 2, 3)
+	staleCmd, err := ApplyCommand(staleConflict)
+	requireNoError(t, err)
+
+	beforeSyncs := syncCount()
+	outcomes, err := machine.ApplyBatch([]BatchEntry{
+		{Index: 1, Data: putInitial},
+		{Index: 2, Data: casCmd},
+		{Index: 3, Data: prewriteCmd},
+		{Index: 4, Data: commitCmd},
+		{Index: 5, Data: resolveCmd},
+		{Index: 6, Data: staleCmd},
+	})
+	requireNoError(t, err)
+	if got := syncCount() - beforeSyncs; got != 1 {
+		t.Fatalf("ApplyBatch executed %d state data_syncs for 6 MVCC commands, want 1", got)
+	}
+	firstOut, err := DecodeApply(outcomes[0])
+	requireNoError(t, err)
+	if !bytes.Equal(firstOut.GetResponse().GetApplied().GetRevision(), Revision(target.ClusterIncarnation, 2)) {
+		t.Fatalf("unexpected initial put outcome: %v", firstOut)
+	}
+	casOut, err := DecodeApply(outcomes[1])
+	requireNoError(t, err)
+	if !bytes.Equal(casOut.GetResponse().GetApplied().GetRevision(), Revision(target.ClusterIncarnation, 4)) {
+		t.Fatalf("intra-batch CAS failed to observe prior version: %v", casOut)
+	}
+	prewriteOut, err := DecodePrewrite(outcomes[2])
+	requireNoError(t, err)
+	if prewriteOut.GetPrepared() == nil {
+		t.Fatalf("unexpected prewrite outcome: %v", prewriteOut)
+	}
+	commitOut, err := DecodeFinishPrimary(outcomes[3])
+	requireNoError(t, err)
+	if commitOut.GetStatus().GetCommitted().GetCommitTs() != 6 {
+		t.Fatalf("intra-batch commit failed to observe prepared primary: %v", commitOut)
+	}
+	if _, err := DecodeResolve(outcomes[4]); err != nil {
+		t.Fatalf("intra-batch resolve failed: %v", err)
+	}
+	if _, err := DecodeApply(outcomes[5]); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("stale conflicting 1PC bypassed intra-batch version fence: err=%v", err)
+	}
+
+	requireNoError(t, machine.Close())
+	reopened, err := Open(dir, target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
+	requireNoError(t, err)
+	defer reopened.Close()
+	if applied := reopened.Applied(); applied != 6 {
+		t.Fatalf("reopened applied = %d, want 6", applied)
+	}
+	pin := pinTestRead(t, reopened, 7, 10, getRequest(reopened, 1, []byte("k1")))
+	gotK1, err := pin.Get(t.Context(), getRequest(reopened, 1, []byte("k1")))
+	requireNoError(t, err)
+	if string(gotK1.GetResponse().GetRecord().GetValue()) != "v2" {
+		t.Fatalf("k1 after reopen = %q, want v2", gotK1.GetResponse().GetRecord().GetValue())
+	}
+	pin2 := pinTestRead(t, reopened, 8, 11, getRequest(reopened, 1, []byte("k3")))
+	gotK3, err := pin2.Get(t.Context(), getRequest(reopened, 1, []byte("k3")))
+	requireNoError(t, err)
+	if string(gotK3.GetResponse().GetRecord().GetValue()) != "s3" {
+		t.Fatalf("k3 after reopen = %q, want s3", gotK3.GetResponse().GetRecord().GetValue())
+	}
+	statusReq := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: staleConflict.Transaction}
+	pin3 := pinTestRead(t, reopened, 9, 12, statusReq)
+	staleStatus, err := pin3.PrimaryStatus(t.Context(), statusReq)
+	requireNoError(t, err)
+	if staleStatus.GetStatus().GetRolledBack() == nil {
+		t.Fatalf("durableFailure inside ApplyBatch lost rolled-back primary status: %v", staleStatus)
+	}
+	replayed, err := reopened.ApplyBatch([]BatchEntry{
+		{Index: 10, Data: putInitial},
+		{Index: 11, Data: casCmd},
+	})
+	requireNoError(t, err)
+	if !bytes.Equal(replayed[0], outcomes[0]) || !bytes.Equal(replayed[1], outcomes[1]) {
+		t.Fatal("exact durable receipts changed on replay after reopen")
+	}
+}

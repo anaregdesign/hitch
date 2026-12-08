@@ -131,9 +131,15 @@ func TestTier2GrayFailure(t *testing.T) {
 
 		leader = f.leader(ctx, route, key, 0)
 		p := f.stores[leader]
-		wal := filepath.Join(f.dir, p.name, fmt.Sprintf("raft-%d", route.Target.ShardId), "log")
+		wal := filepath.Join(f.dir, p.name, "raft-store-wal")
+		if info, err := os.Stat(wal); err != nil || !info.IsDir() {
+			wal = filepath.Join(f.dir, p.name, fmt.Sprintf("raft-%d", route.Target.ShardId), "log")
+		}
 		if info, err := os.Stat(wal); err != nil || !info.IsDir() {
 			t.Fatalf("selected Raft journal not present: %v", err)
+		}
+		if resolved, err := filepath.EvalSymlinks(wal); err == nil {
+			wal = resolved
 		}
 		arm := f.walArm(leader)
 		if err := os.WriteFile(arm, []byte(wal), 0o600); err != nil {

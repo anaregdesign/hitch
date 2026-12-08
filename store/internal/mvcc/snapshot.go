@@ -266,11 +266,30 @@ func (s *PreparedRestore) Publish() error {
 	}
 	old, oldName := m.db, m.generation
 	m.dbMetrics.Track(s.db)
+	m.readMu.Lock()
+	var detached []*tarp.Snapshot
+	for _, pin := range m.readPins {
+		if snapshot := pin.detachSnapshot(); snapshot != nil {
+			detached = append(detached, snapshot)
+		}
+	}
+	for pin := range m.currentPins {
+		if snapshot := pin.detachSnapshot(); snapshot != nil {
+			detached = append(detached, snapshot)
+		}
+	}
+	clear(m.readPins)
+	clear(m.currentPins)
 	m.db, m.generation, s.db = s.db, s.name, nil
 	m.target, m.bounds = s.route.Target, s.route.Range
 	m.familySample = FamilySample{}
 	m.publishState(s.next)
-	if err := m.dbMetrics.Close(old); err != nil {
+	m.readMu.Unlock()
+	var closeErr error
+	for _, snapshot := range detached {
+		closeErr = errors.Join(closeErr, snapshot.Close())
+	}
+	if err := errors.Join(closeErr, m.dbMetrics.Close(old)); err != nil {
 		return err
 	}
 	return os.RemoveAll(filepath.Join(m.dir, oldName))

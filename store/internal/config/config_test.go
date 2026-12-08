@@ -34,6 +34,18 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if len(cfg.InitialSplits) != 1 || !bytes.Equal(cfg.InitialSplits[0], []byte{0, 0, 0, 1, 128}) {
 		t.Fatalf("unexpected default split: %x", cfg.InitialSplits)
 	}
+	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
+		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
+	}
+	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "false"
+	cfg, err = Parse(nil, lookup(env))
+	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {
+		t.Fatalf("explicit false HITCH_STORE_SHARED_STORE_JOURNAL did not disable auto-detect: %+v, %v", cfg, err)
+	}
+	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "invalid"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("accepted invalid HITCH_STORE_SHARED_STORE_JOURNAL")
+	}
 }
 
 func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
