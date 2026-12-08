@@ -15,16 +15,25 @@ if [[ -n "$(find "$results" -mindepth 1 -maxdepth 1 -print)" ]]; then
 fi
 
 export GOWORK=off GOTOOLCHAIN=go1.26.11
+export HITCH_WORKLOAD_SUITE=${HITCH_WORKLOAD_SUITE:-baseline}
 export HITCH_WORKLOAD_PAUSE=${HITCH_WORKLOAD_PAUSE:-3s}
 export HITCH_WORKLOAD_PATH=${HITCH_WORKLOAD_PATH:-gateway}
-services=(store-1 store-2 store-3)
+default_balance=false
+default_timeout=15m
+if [[ "$HITCH_WORKLOAD_SUITE" == crud ]]; then
+    default_balance=true
+    default_timeout=30m
+fi
+balance_leaders=${HITCH_WORKLOAD_BALANCE_LEADERS:-$default_balance}
+store_services=(store-1 store-2 store-3)
+services=("${store_services[@]}")
 ports=(18441 18442 18443)
 case "$HITCH_WORKLOAD_PATH" in
     gateway) services+=(gateway-1 gateway-2); ports+=(18451 18452); credential=client ;;
     direct) credential=coordinator ;;
     *) echo 'HITCH_WORKLOAD_PATH must be direct or gateway' >&2; exit 2 ;;
 esac
-timeout=${HITCH_WORKLOAD_TEST_TIMEOUT:-15m}
+timeout=${HITCH_WORKLOAD_TEST_TIMEOUT:-$default_timeout}
 runtime=$(mktemp -d -t hitch-workloads)
 fixture=''
 stats_pid=''
@@ -77,20 +86,71 @@ PY
     docker version --format 'Docker Engine {{.Server.Version}}'
     docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
     docker compose version
-    printf 'path=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' "$HITCH_WORKLOAD_PATH" "$timeout"
+    printf 'suite=%s path=%s balance_leaders=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
+        "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$balance_leaders" "$timeout"
 } >"$results/environment.txt"
 
 images=(store-1)
 if [[ "$HITCH_WORKLOAD_PATH" == gateway ]]; then images+=(gateway-1); fi
 compose build "${images[@]}" >"$results/build.log" 2>&1 || { tail -60 "$results/build.log" >&2; exit 1; }
+pki=$(dirname "$fixture")
+compose up -d --no-build "${store_services[@]}"
+
+wait_store_layout() {
+    local attempt layout
+    for attempt in $(seq 1 40); do
+        layout=$(python3 benchmarks/analyze.py inspect-layout --pki "$pki" 2>/dev/null || true)
+        if [[ -n "$layout" ]] && python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+ok = (
+    d.get("catalog_leader_store") is not None
+    and d.get("lower_shard_leader_store") is not None
+    and d.get("upper_shard_leader_store") is not None
+    and len(d.get("local_leaders_by_store", {})) == 3
+)
+sys.exit(0 if ok else 1)
+' "$layout"; then
+            printf '%s\n' "$layout"
+            return 0
+        fi
+        sleep 0.5
+    done
+    echo 'timed out waiting for initial Store shard leader placement' >&2
+    return 1
+}
+
+raw_initial_layout=$(wait_store_layout)
+initial_layout="$raw_initial_layout"
+rebalanced=false
+if [[ "$balance_leaders" == true ]]; then
+    for _ in $(seq 1 10); do
+        target_store=$(python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+if not d["data_shards_balanced"]:
+    print(d["lower_shard_leader_store"])
+' "$initial_layout")
+        if [[ -z "$target_store" ]]; then
+            break
+        fi
+        compose restart "store-$target_store" >/dev/null 2>&1
+        rebalanced=true
+        sleep 2
+        initial_layout=$(wait_store_layout)
+        if python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1])["data_shards_balanced"] else 1)' "$initial_layout"; then
+            break
+        fi
+    done
+fi
+before_layout=$(wait_store_layout)
+
 compose up -d --no-build "${services[@]}" prometheus
 compose images --format json >"$results/images.json"
 compose ps --format json >"$results/instances.ndjson"
 compose exec -T prometheus /bin/promtool check config /etc/prometheus/prometheus.yml >"$results/promtool.txt"
 prometheus="http://$(compose port prometheus 9090)"
 python3 benchmarks/analyze.py ready --path "$HITCH_WORKLOAD_PATH" "$prometheus" "$results"
-
-pki=$(dirname "$fixture")
 for port in "${ports[@]}"; do
     endpoint="https://localhost:$port/metrics"
     body="$results/metrics-$port.txt"
@@ -134,10 +194,30 @@ docker run --rm --network "${project}_default" --cpus 2 --memory 2g \
     --env HITCH_COMPOSE_WORKLOAD_ENV=/fixture/benchmark.env --env HITCH_WORKLOAD_CLOCK=compose_vm \
     --env HITCH_WORKLOAD_STORE_ORIGINS=https://store-1:8443,https://store-2:8443,https://store-3:8443 \
     --env HITCH_WORKLOAD_GATEWAY_ORIGINS=https://gateway-1:8443,https://gateway-2:8443 \
-    --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
+    --env HITCH_WORKLOAD_SUITE --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
     --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE \
     --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
     -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
 sleep 3
+after_layout=$(wait_store_layout)
+python3 -c '
+import json, pathlib, sys
+raw_initial = json.loads(sys.argv[1])
+before = json.loads(sys.argv[2])
+after = json.loads(sys.argv[3])
+rebalanced = sys.argv[4] == "true"
+payload = {
+    "rebalanced_before_prometheus": rebalanced,
+    "initial_bootstrap": raw_initial,
+    "before": before,
+    "after": after,
+    "leaders_unchanged_during_run": (
+        before.get("catalog_leader_store") == after.get("catalog_leader_store")
+        and before.get("lower_shard_leader_store") == after.get("lower_shard_leader_store")
+        and before.get("upper_shard_leader_store") == after.get("upper_shard_leader_store")
+    ),
+}
+pathlib.Path(sys.argv[5]).write_text(json.dumps(payload, indent=2) + "\n")
+' "$raw_initial_layout" "$before_layout" "$after_layout" "$rebalanced" "$results/leader-layout.json"
 python3 benchmarks/analyze.py collect "$prometheus" "$results"
 printf '%s\n' "$results"

@@ -45,6 +45,7 @@ type workloadProfile struct {
 	fixedKeys       int
 	payload         int
 	mix             []workloadShare
+	crud            *crudProfileSpec
 }
 
 type workloadShare struct {
@@ -123,18 +124,32 @@ func TestComposeWorkloads(t *testing.T) {
 		}
 		repeats = value
 	}
-	profiles := workloadProfiles()
+	suite := strings.TrimSpace(os.Getenv("HITCH_WORKLOAD_SUITE"))
+	if suite == "" {
+		suite = "baseline"
+	}
+	var profiles []workloadProfile
+	switch suite {
+	case "baseline":
+		profiles = workloadProfiles()
+	case "capacity":
+		profiles = capacityProfiles()
+	case "crud":
+		profiles = crudProfiles()
+	default:
+		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity or crud, got %q", suite)
+	}
 	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
 	if sequence != "" {
-		profiles = append(profiles, capacityProfiles()...)
+		catalog := append(append(workloadProfiles(), capacityProfiles()...), crudProfiles()...)
 		var selected []workloadProfile
 		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
-			index := slices.IndexFunc(profiles, func(profile workloadProfile) bool { return profile.name == name })
+			index := slices.IndexFunc(catalog, func(profile workloadProfile) bool { return profile.name == name })
 			if index < 0 {
 				t.Fatalf("unknown workload profile %q", name)
 			}
-			selected = append(selected, profiles[index])
+			selected = append(selected, catalog[index])
 		}
 		profiles = selected
 	}
@@ -151,15 +166,27 @@ func TestComposeWorkloads(t *testing.T) {
 			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
 		}
 	}
+	hasLegacy := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud == nil })
+	hasCrud := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud != nil })
 	if dataMode == "preseeded" {
-		verifyWorkloadSeed(t, spaces[0])
+		if hasLegacy {
+			verifyWorkloadSeed(t, spaces[0])
+		}
+		if hasCrud {
+			verifyCrudSeed(t, spaces[0], profiles)
+		}
 	} else {
-		seedWorkload(t, spaces[0])
-		seedCapacity(t, spaces[0], profiles)
+		if hasLegacy {
+			seedWorkload(t, spaces[0])
+			seedCapacity(t, spaces[0], profiles)
+		}
+		if hasCrud {
+			seedCrud(t, spaces[0], profiles)
+		}
 	}
 	layout := fixture.layout(t)
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
-		"keyspace": 1, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
+		"keyspace": 1, "suite": suite, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
 		"data_mode": dataMode, "profile_sequence": sequence,
 		"tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
@@ -170,20 +197,29 @@ func TestComposeWorkloads(t *testing.T) {
 		return
 	}
 	window := 0
-	// Alternate the default order. An explicit sequence can exercise carryover.
+	// Alternate the default baseline order. Explicit sequences and structured suites keep canonical order.
 	for repeat := range repeats {
 		for offset := range profiles {
 			index := offset
-			if sequence == "" && repeat%2 != 0 {
+			if sequence == "" && suite == "baseline" && repeat%2 != 0 {
 				index = len(profiles) - 1 - offset
 			}
 			profile := profiles[index]
 			name := fmt.Sprintf("%s/run-%d", profile.name, repeat+1)
 			t.Run(name, func(t *testing.T) {
+				var crudState *crudWindowState
+				if profile.crud != nil && profile.crud.prepare != nil {
+					if window > 0 && !workloadQuiet(t.Context(), pause) {
+						t.Fatal(t.Context().Err())
+					}
+					crudState = profile.crud.prepare(t, spaces[0], duration, offerRate, nonce, window)
+				} else if profile.crud != nil {
+					crudState = &crudWindowState{}
+				}
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}
-				runWorkload(t, fixture, profile, repeat+1, duration, pause, nonce, window, offerRate, &readbacks)
+				runWorkloadWithCrud(t, fixture, profile, crudState, repeat+1, duration, pause, nonce, window, offerRate, &readbacks)
 				window++
 			})
 		}
@@ -321,6 +357,7 @@ type workloadWorker struct {
 	window, id, attempt int
 	slot                int64
 	writes              int
+	crudState           *crudWindowState
 }
 
 func (w *workloadWorker) noteRPC(operation string, started time.Time, err error) string {
@@ -335,6 +372,10 @@ func (w *workloadWorker) noteRPC(operation string, started time.Time, err error)
 }
 
 func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
+	if profile.crud != nil {
+		w.invokeCrud(ctx, profile)
+		return
+	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
@@ -580,11 +621,15 @@ func (w *workloadWorker) applyMeasured(ctx context.Context, request *kv.ApplyReq
 type workloadTiming struct {
 	Path               string          `json:"path"`
 	Clock              string          `json:"clock_domain,omitempty"`
+	Suite              string          `json:"suite,omitempty"`
+	CrudCategory       string          `json:"crud_category,omitempty"`
+	CommitMode         string          `json:"commit_mode,omitempty"`
 	Profile            string          `json:"profile"`
 	Repetition         int             `json:"repetition"`
 	Workers            int             `json:"workers"`
 	BatchSize          int             `json:"batch_size,omitempty"`
 	BatchValueBytes    int             `json:"batch_value_bytes,omitempty"`
+	ScanLimit          int             `json:"scan_limit,omitempty"`
 	CrossShardBatch    bool            `json:"cross_shard_batch,omitempty"`
 	UpdatesReadKeys    bool            `json:"updates_read_keys,omitempty"`
 	Skewed             bool            `json:"skewed"`
@@ -633,9 +678,10 @@ type workloadStats struct {
 }
 
 type workloadQuantile struct {
-	P50 float64 `json:"p50"`
-	P95 float64 `json:"p95"`
-	P99 float64 `json:"p99"`
+	P50  float64 `json:"p50"`
+	P95  float64 `json:"p95"`
+	P99  float64 `json:"p99"`
+	Mean float64 `json:"mean"`
 }
 
 func summarizeWorkload(samples []workloadCall, elapsed time.Duration) map[string]*workloadStats {
@@ -677,11 +723,25 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 		return nil
 	}
 	slices.Sort(times)
+	var totalNS float64
+	for _, sample := range times {
+		totalNS += float64(sample)
+	}
 	quantile := func(p int) float64 { return float64(times[(len(times)*p+99)/100-1]) / float64(time.Millisecond) }
-	return &workloadQuantile{P50: quantile(50), P95: quantile(95), P99: quantile(99)}
+	return &workloadQuantile{
+		P50:  quantile(50),
+		P95:  quantile(95),
+		P99:  quantile(99),
+		Mean: totalNS / float64(len(times)) / float64(time.Millisecond),
+	}
 }
 
 func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
+	t.Helper()
+	runWorkloadWithCrud(t, fixture, profile, nil, repeat, duration, pause, nonce, window, offerRate, readbacks)
+}
+
+func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloadProfile, crudState *crudWindowState, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
 	t.Helper()
 	spaces := fixture.spaces
 	started := time.Now()
@@ -690,6 +750,12 @@ func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile
 		CrossShardBatch: profile.crossShardBatch, UpdatesReadKeys: profile.updateReadKeys, Skewed: profile.hotShare() != 0, Mix: profile.mix, DurationMS: duration.Milliseconds(), QuietMS: pause.Milliseconds(),
 		HotPercent: profile.hotShare(), FixedKeys: profile.fixedKeys, Payload: profile.payload,
 		OfferRate: offerRate, StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
+	if profile.crud != nil {
+		meta.Suite = "crud"
+		meta.CrudCategory = profile.crud.category
+		meta.CommitMode = profile.crud.commitMode
+		meta.ScanLimit = profile.crud.scanLimit
+	}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
 		if profile.readKind == 's' {
@@ -703,11 +769,15 @@ func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile
 	if offerRate > 0 {
 		jobs = make(chan int64)
 	}
+	writeLimit := workloadWriteLimit
+	if profile.crud != nil {
+		writeLimit = max(workloadWriteLimit, int(duration/time.Second)*4096)
+	}
 	fixture.observer.start()
 	for id := range profile.workers {
 		worker := workloadWorker{
 			space: spaces[id%len(spaces)], rng: rand.New(rand.NewPCG(uint64(repeat), uint64(id+1))),
-			nonce: nonce, window: window, id: id, slot: -1,
+			nonce: nonce, window: window, id: id, slot: -1, crudState: crudState,
 		}
 		go func() {
 			invoke := func() {
@@ -715,7 +785,7 @@ func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile
 				worker.attempt++
 			}
 			if jobs == nil {
-				for worker.writes < workloadWriteLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
+				for worker.writes < writeLimit && time.Now().Before(offeredUntil) && ctx.Err() == nil {
 					invoke()
 				}
 			} else {
@@ -741,7 +811,7 @@ func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile
 		worker := <-completed
 		operations = append(operations, worker.operations...)
 		rpcs = append(rpcs, worker.rpcs...)
-		if jobs == nil && worker.writes == workloadWriteLimit {
+		if jobs == nil && worker.writes == writeLimit {
 			limited++
 		}
 	}

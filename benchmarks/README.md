@@ -203,6 +203,81 @@ affected windows in `invalid-windows.json`. Use `summarize --allow-partial`
 to inspect the validated windows separately before rerunning the affected
 profiles.
 
+### Basic CRUD benchmark suite (`HITCH_WORKLOAD_SUITE=crud`)
+
+To measure foundational Create, Read, Update, and Delete throughput, latency
+(`p50`, `p95`, `p99`, `mean` ms), outcome rates, and internal Store stages
+across both shards in Keyspace 1, run either `benchmarks/run.sh` with
+`HITCH_WORKLOAD_SUITE=crud` or the convenience wrapper `benchmarks/run-crud.sh`:
+
+```sh
+# Run all 30 CRUD profiles on the Gateway path (default: 5s windows, 2 repeats, 3s quiet):
+HITCH_WORKLOAD_SUITE=crud ./benchmarks/run.sh /tmp/hitch-crud-gateway
+
+# Or run via benchmarks/run-crud.sh (supports gateway, direct, or both):
+HITCH_WORKLOAD_PATH=both HITCH_WORKLOAD_DURATION=5s HITCH_WORKLOAD_REPEATS=2 \
+  ./benchmarks/run-crud.sh /tmp/hitch-crud-both
+
+# Run a focused subset or paced offer rate:
+HITCH_WORKLOAD_SUITE=crud HITCH_WORKLOAD_PROFILES=create-8,read-hit-8,update-8,delete-8 \
+  HITCH_WORKLOAD_OFFER_RATE=200 HITCH_WORKLOAD_DURATION=6s \
+  ./benchmarks/run.sh /tmp/hitch-crud-paced
+```
+
+Key environment variables:
+- `HITCH_WORKLOAD_SUITE`: `baseline` (default), `capacity`, or `crud`.
+- `HITCH_WORKLOAD_PATH`: `gateway` (2 Gateways + 3 Stores + Prometheus) or `direct` (Coordinator `sdk.Client` + 3 Stores + Prometheus); `benchmarks/run-crud.sh` also accepts `both` to execute each path in its own fresh Compose fixture and emit a cross-path comparison.
+- `HITCH_WORKLOAD_DURATION`: per-window offer duration (defaults to `5s` in `run-crud.sh`, `6s` in `run.sh`).
+- `HITCH_WORKLOAD_REPEATS`: repetitions per profile (`1`–`10`, default `2`).
+- `HITCH_WORKLOAD_PAUSE`: quiet interval around measured windows (`>= 3s`, default `3s`).
+- `HITCH_WORKLOAD_OFFER_RATE`: optional positive integer ops/s cap; `0` (default) runs closed-loop workers.
+- `HITCH_WORKLOAD_PROFILES`: optional comma-separated profile subset.
+- `HITCH_WORKLOAD_BALANCE_LEADERS`: defaults to `true` when `HITCH_WORKLOAD_SUITE=crud` so Store shard leaders are balanced before Prometheus starts scraping (`leader-layout.json` records `before` and `after` leader placements).
+
+#### CRUD profiles (30 total)
+
+| Category | Profiles | Description |
+| --- | --- | --- |
+| Create | `create-1`, `create-8`, `create-32` | Unconditional `Put` (`1 KiB`) to brand-new unique keys across 2 shards (`1`/`8`/`32` workers, `1PC`) |
+| Create | `create-if-absent-8` | Conditional `Check{EXISTENCE_ABSENT}` + `Put` (`1 KiB`) on unique new keys (`8` workers, `1PC`) |
+| Create | `create-if-absent-hot-8` | Contended `Check{EXISTENCE_ABSENT}` + `Put` (`1 KiB`) across 16-key epoch pools (`8` workers, `1PC`), separating `Applied` (`ACK`), `ApplyResponse.ConditionFailed`, and MVCC `TransactionConflict` |
+| Create | `create-2pc-8` | Atomic cross-shard 2-key new `Put` (`1 KiB` per key, `8` workers, `2PC`) |
+| Read | `read-hit-1`, `read-hit-8`, `read-hit-32` | Single-key `Get` hit on existing `1 KiB` records across 2 shards (`1`/`8`/`32` workers) |
+| Read | `read-miss-8` | Single-key `Get` miss on non-existent keys across 2 shards (`8` workers) |
+| Read | `read-view-8` | Consistency-pinned single-shard `Get` (`1 KiB`) supplying a certified `read_view` obtained from an initial `Get` on that shard (`8` workers) |
+| Read | `read-batch-8`, `read-batch-32` | Same-shard `BatchGet` of `8` or `32` existing `1 KiB` keys (`8` workers) |
+| Read | `read-scan-32` | Single-page ordered range `Scan` (`limit=32`, `1 KiB` records, `8` workers) |
+| Update | `update-1`, `update-8`, `update-32` | Uniform unconditional overwrite `Put` (`1 KiB`) on existing keys across 2 shards (`1`/`8`/`32` workers, `1PC`) |
+| Update | `update-hot-8` | Skewed unconditional overwrite `Put` (`1 KiB`, 90% of draws targeting 16 hot keys, `8` workers, `1PC`) |
+| Update | `update-cas-uniform-8`, `update-cas-hot-8` | Read-modify-write CAS (`Get` current `revision` + `Check{Revision}` + `Put`, `1 KiB`) across uniform keys vs 16 hot keys (`8` workers, `1PC`) |
+| Update | `update-payload-128b-8`, `update-payload-64k-8` | Payload-size comparison (`128 B` and `64 KiB` uniform unconditional overwrite `Put`, `8` workers, `1PC`; compare against `1 KiB` `update-8`) |
+| Update | `update-2pc-8` | Atomic cross-shard 2-key overwrite `Put` (`1 KiB` per key, disjoint worker lanes, `8` workers, `2PC`) |
+| Delete | `delete-1`, `delete-8`, `delete-32` | Unconditional `Delete` of real pre-seeded `1 KiB` records (seeded before every measured window with quiet boundaries, `1`/`8`/`32` workers, `1PC`) |
+| Delete | `delete-absent-8` | Idempotent unconditional `Delete` of non-existent keys (`8` workers, `1PC`) |
+| Delete | `delete-if-present-8`, `delete-if-present-hot-8` | Conditional `Check{EXISTENCE_PRESENT}` + `Delete` on unique pre-seeded `1 KiB` keys vs contested 16-key epoch pools (`8` workers, `1PC`) |
+| Delete | `delete-2pc-8` | Atomic cross-shard 2-key `Delete` of real pre-seeded `1 KiB` records (`8` workers, `2PC`) |
+
+#### CRUD output artifacts
+
+Alongside `workloads.log`, `windows.json`, `prometheus-samples.json.gz`, and
+`leader-layout.json`, `benchmarks/analyze.py` automatically generates:
+- `crud-summary.json`: machine-readable summary containing cluster config, before/after Raft leader placement, per-window election deltas, per-profile aggregated metrics, and individual window entries:
+  - `counts`: `offered`, `attempted`, `ack` (committed write / succeeded read), `normal_completed` (`ack + condition_failed`), `condition_failed` (`ApplyResponse.ConditionFailed`), `conflict` (`ERROR_REASON_TRANSACTION_CONFLICT`), `busy` (`ResourceExhausted` / `Unavailable`), `timeout` (`DeadlineExceeded`), `unknown` (`ERROR_REASON_UNKNOWN_COMMIT`), `other_error`.
+  - `throughput`: `ack_ops_s`, `completed_ops_s`, `attempted_ops_s`, `offered_ops_s`, `records_s`, `logical_mib_s`.
+  - `rates_pct`: `ack_rate_pct` (`ack / attempted`), `normal_rpc_rate_pct` (`(ack + condition_failed) / attempted`), and per-outcome percentages.
+  - `ack_latency_ms` & `all_latency_ms`: `p50`, `p95`, `p99`, and `mean` (ms).
+  - `prometheus_stages`: `catalog_tso_commit`, `data_raft_commit`, `tso_allocate`, `read_fence`, `read_barrier`, `read_fallbacks`, `store_wal_data_sync` (`journal_mean_ms`, `state_mean_ms`, `total_mean_ms`), `unresolved_intents`, `raft_elections_delta`, and `raft_leader_losses_delta`.
+- `crud-summary.md`: Markdown tables summarizing throughput, outcome rates, latency (`p50`/`p95`/`p99`/`mean`), and Prometheus stage timings per profile.
+- Rebuild or compare existing captures offline with:
+  ```sh
+  python3 benchmarks/analyze.py crud-report /tmp/hitch-crud-gateway
+  python3 benchmarks/analyze.py crud-compare \
+    --gateway /tmp/hitch-crud-gateway \
+    --direct /tmp/hitch-crud-direct \
+    --output-json /tmp/hitch-crud-comparison.json \
+    --output-md /tmp/hitch-crud-comparison.md
+  ```
+
 Use matching profiles and deployment settings when comparing revisions. For
 write mixes, compare the per-Store `hitch_store_raft_local_leaders` gauges and
 local versus forwarded timestamp counts before attributing latency changes
