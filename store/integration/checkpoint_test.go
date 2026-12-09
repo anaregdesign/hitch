@@ -480,7 +480,7 @@ func applyLargeControl(t *testing.T, ctx context.Context, f *fixture, route *clu
 				t.Fatalf("large write at %x did not apply: %v", request.Transaction.PrimaryKey, response)
 			}
 			// A persisted retry decision proves the old identity had no effect.
-			request.Transaction.StartTs, request.ProposedCommitTs = f.allocate(), f.allocate()
+			request.Transaction.AttemptId = newAttemptID(t)
 			continue
 		}
 		last = err

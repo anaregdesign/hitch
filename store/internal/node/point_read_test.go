@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"strings"
@@ -45,12 +46,12 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	key := []byte("key")
 	put := &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte("value")}}
 	command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
-		Target: target, ProposedCommitTs: 2,
+		Target: target,
 		Transaction: &cluster.TxnRef{
-			StartTs: 1, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
+			AttemptId: bytes.Repeat([]byte{1}, 16), KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
 		},
 		Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{put}},
-	})
+	}, 2)
 	if err != nil {
 		t.Fatal(err)
 	}

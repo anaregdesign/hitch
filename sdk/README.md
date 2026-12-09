@@ -63,3 +63,11 @@ request := &kv.ApplyRequest{
 ```
 
 After an unknown outcome, read the receipt using the same Keyspace. A matching receipt proves that the operation committed. An absent receipt can mean the attempt is still in flight. Retaining both the receipt and its absence condition protects a deliberate resubmission of the original request.
+
+## Single-shard and bulk batch helpers
+
+When an application wants multi-key `1PC` writes without triggering cross-shard `2PC`:
+
+- `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
+- `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
+

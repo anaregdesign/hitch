@@ -19,14 +19,14 @@ func TestHistoryPruneRetainsFloorTombstonePinnedViewAndOnePhaseReplay(t *testing
 	m := openTestMachine(t, dir)
 	key := []byte{0, 'k'}
 	query := getRequest(m, 1, key)
-	first, err := ApplyCommand(singlePut(m, 1, key, []byte("first"), 1, 2))
+	first, err := ApplyCommand(singlePut(m, 1, key, []byte("first"), 1), 2)
 	requireNoError(t, err)
 	receipt := applyHistoryTest(t, m, first)
 	pinned := pinTestRead(t, m, 2, 3, query)
 	applyTestPut(t, m, 3, 1, key, []byte("second"), 4)
-	del := singlePut(m, 1, key, nil, 6, 7)
+	del := singlePut(m, 1, key, nil, 6)
 	del.Request.Mutations[0].Operation = &kv.Mutation_Delete{Delete: &kv.Delete{}}
-	delCommand, err := ApplyCommand(del)
+	delCommand, err := ApplyCommand(del, 7)
 	requireNoError(t, err)
 	applyHistoryTest(t, m, delCommand)
 
@@ -101,11 +101,11 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 	for round := range rounds {
 		values[0] = byte(round)
 		ts := uint64(2*round + 1)
-		request := singlePut(m, 1, []byte{0}, values, ts, ts+1)
+		request := singlePut(m, 1, []byte{0}, values, ts)
 		for i := 1; i < keys; i++ {
 			request.Request.Mutations = append(request.Request.Mutations, put([]byte{byte(i)}, values))
 		}
-		command, err := ApplyCommand(request)
+		command, err := ApplyCommand(request, ts+1)
 		requireNoError(t, err)
 		start := time.Now()
 		outcome := applyHistoryTest(t, m, command)
@@ -232,7 +232,7 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 	}
 	logTimes("point reads after compact", measureReads())
 	first.Target = m.Target()
-	firstCommand, err := ApplyCommand(first)
+	firstCommand, err := ApplyCommand(first, 1000)
 	requireNoError(t, err)
 	if got := applyHistoryTest(t, m, firstCommand); !bytes.Equal(got, receipt) {
 		t.Fatal("terminal compaction changed the exact oldest acknowledgement")

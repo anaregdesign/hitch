@@ -27,7 +27,6 @@ type routes interface {
 	Lookup(context.Context, []byte) (*cluster.ShardRoute, error)
 	Refresh(context.Context, []byte) (*cluster.ShardRoute, error)
 	AllocateTimestamp(context.Context, []byte) (uint64, error)
-	AllocateOnePhaseTimestamps(context.Context, []byte) (start, commit uint64, err error)
 	Replica(*cluster.ShardReplica) (Replica, error)
 	ObserveLeaderHint(*cluster.ShardRoute, uint64)
 	ObserveRouteHint(*cluster.ShardRoute)

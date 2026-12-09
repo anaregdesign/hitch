@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -204,13 +205,22 @@ func (f *fixture) allocate() uint64 {
 			answer, err := store.placement.AllocateTimestamp(ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 			cancel()
 			if err == nil {
-				return answer.Msg.Timestamp
+				return answer.Msg.FirstTimestamp
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	f.t.Fatal("catalog did not allocate a timestamp")
 	return 0
+}
+
+func newAttemptID(t *testing.T) []byte {
+	t.Helper()
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		t.Fatal(err)
+	}
+	return id[:]
 }
 
 func (f *fixture) onePhase(route *cluster.ShardRoute, namespace uint32, key, value []byte, check *kv.Check) *cluster.ApplyRequest {
@@ -220,10 +230,10 @@ func (f *fixture) onePhase(route *cluster.ShardRoute, namespace uint32, key, val
 	}
 	request.Mutations = []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}}
 	txn := &cluster.TxnRef{
-		KeyspaceId: namespace, StartTs: f.allocate(), PrimaryKey: key,
+		KeyspaceId: namespace, AttemptId: newAttemptID(f.t), PrimaryKey: key,
 		ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
 	}
-	return &cluster.ApplyRequest{Target: route.Target, Transaction: txn, ProposedCommitTs: f.allocate(), Request: request}
+	return &cluster.ApplyRequest{Target: route.Target, Transaction: txn, Request: request}
 }
 
 func (f *fixture) storeApply(route *cluster.ShardRoute, request *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
@@ -259,9 +269,8 @@ func (f *fixture) checkMaximumApply(route *cluster.ShardRoute) {
 		Target: route.Target, Request: logical,
 		Transaction: &cluster.TxnRef{
 			KeyspaceId: keyspace, PrimaryKey: logical.Mutations[0].Key, CoordinatorId: coordinator,
-			StartTs: f.allocate(), ClusterIncarnation: route.Target.ClusterIncarnation,
+			AttemptId: newAttemptID(f.t), ClusterIncarnation: route.Target.ClusterIncarnation,
 		},
-		ProposedCommitTs: f.allocate(),
 	}
 	applied, err := f.storeApply(route, request)
 	if err != nil || len(applied.GetResponse().GetApplied().GetRevision()) == 0 {

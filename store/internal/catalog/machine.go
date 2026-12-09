@@ -28,7 +28,7 @@ const (
 	ReserveTimestampsCommand byte = 8
 
 	MaxSnapshotBytes   = 64 << 20
-	MaxTimestampWindow = 4096
+	MaxTimestampWindow = 65536
 )
 
 var (
@@ -196,18 +196,26 @@ func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 				}
 			}
 		case ReserveTimestampsCommand:
-			if len(data) != 9 {
+			if len(data) != 9 && len(data) != 17 {
 				return nil, errors.New("invalid catalog reservation command")
 			}
 			count := binary.BigEndian.Uint64(data[1:])
+			var minAfter uint64
+			if len(data) == 17 {
+				minAfter = binary.BigEndian.Uint64(data[9:])
+				if minAfter == 0 {
+					return nil, errors.New("invalid catalog reservation floor")
+				}
+			}
 			if count == 0 || count > MaxTimestampWindow {
 				return nil, errors.New("invalid catalog reservation size")
 			}
-			if nextValue > math.MaxUint64-1-count {
+			base := max(nextValue, minAfter)
+			if base > math.MaxUint64-1-count {
 				outcome = []byte{0}
 			} else {
-				first := nextValue + 1
-				nextValue += count
+				first := base + 1
+				nextValue = base + count
 				outcome = binary.BigEndian.AppendUint64(nil, first)
 				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
 			}

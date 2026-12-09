@@ -55,7 +55,20 @@ func (n *Node) phaseFloor(ctx context.Context, store uint64, input phaseFloorInp
 	if input.Target == nil && current.Through != current.Certified {
 		return current, nil
 	}
-	command, err := catalog.PhaseCommand(catalog.PhaseRequest{Store: store, Target: input.Target, Through: input.Through})
+	request := catalog.PhaseRequest{Store: store, Target: input.Target, Through: input.Through}
+	if input.Target == nil && n.cfg.CatalogTimestampWindow > 1 {
+		term, err := local.raft.QuorumLeaderTerm(ctx)
+		if err != nil {
+			return catalog.PhaseFloor{}, err
+		}
+		cut := n.timestamps.fencePhaseCut(term, n.catalog.TimestampHighWater())
+		if cut <= current.Through {
+			return current, nil
+		}
+		request.HasMaxThrough = true
+		request.MaxThrough = cut
+	}
+	command, err := catalog.PhaseCommand(request)
 	if err != nil {
 		return catalog.PhaseFloor{}, err
 	}

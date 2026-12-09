@@ -233,6 +233,7 @@ Key environment variables:
 - `HITCH_WORKLOAD_OFFER_RATE`: optional positive integer ops/s cap; `0` (default) runs closed-loop workers.
 - `HITCH_WORKLOAD_PROFILES`: optional comma-separated profile subset.
 - `HITCH_WORKLOAD_BALANCE_LEADERS`: defaults to `true` when `HITCH_WORKLOAD_SUITE=crud` so Store shard leaders are balanced before Prometheus starts scraping (`leader-layout.json` records `before` and `after` leader placements).
+- Service runtime tuning (`docs/configuration.md`): Stores enable shared Raft journaling (`HITCH_STORE_SHARED_STORE_JOURNAL`) and windowed Catalog timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`, `0` to disable) by default, while Phase 3 intent-resolution and 2PC flags (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ`, `HITCH_STORE_BATCH_TERMINAL_RESOLUTION`, `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT`, `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE`) remain opt-in (`false` / `0`) unless explicitly set.
 
 #### CRUD profiles (30 total)
 

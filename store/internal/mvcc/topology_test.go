@@ -67,7 +67,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	if len(lowerRead.GetResponse().GetReadView()) == 0 {
 		t.Fatal("the moved intent blocked a read view of the lower range")
 	}
-	rejected, err := ApplyCommand(singlePut(parent, 1, boundary, []byte("outside"), 10, 11))
+	rejected, err := ApplyCommand(singlePut(parent, 1, boundary, []byte("outside"), 10), 11)
 	requireNoError(t, err)
 	outcome, err = parent.Apply(8, rejected)
 	requireNoError(t, err)
@@ -141,7 +141,7 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 	applyTopologyTest(t, parent, 2, fence.Command)
 	want, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
-	lowerWrite, err := ApplyCommand(singlePut(parent, 1, []byte{'a'}, []byte("unrelated"), 3, 4))
+	lowerWrite, err := ApplyCommand(singlePut(parent, 1, []byte{'a'}, []byte("unrelated"), 3), 4)
 	requireNoError(t, err)
 	seed, err := parent.captureSplitSeed(t.Context(), child)
 	requireNoError(t, err)
@@ -239,6 +239,9 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 					addresses[string(key)] = address
 				}
 			}
+			onePhaseKey := primaryKey(onePhaseTransaction(parent, keyspace, logical, 42))
+			batch.Put(onePhaseKey, onePhaseKey)
+			addresses[string(onePhaseKey)] = address
 		}
 	}
 	requireNoError(t, parent.db.Apply(&batch))

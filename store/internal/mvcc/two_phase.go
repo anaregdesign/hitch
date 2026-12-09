@@ -200,18 +200,22 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 }
 
 func validateFinish(request *cluster.FinishPrimaryRequest) error {
-	if err := validateTxn(request.GetTarget(), request.GetTransaction()); err != nil {
-		return err
-	}
+	txn := request.GetTransaction()
 	switch decision := request.GetDecision().(type) {
 	case *cluster.FinishPrimaryRequest_Commit:
-		if decision.Commit.GetCommitTs() > request.Transaction.StartTs {
+		if err := validateTxn(request.GetTarget(), txn); err != nil {
+			return err
+		}
+		if decision.Commit.GetCommitTs() > txn.StartTs {
 			return nil
 		}
 	case *cluster.FinishPrimaryRequest_Rollback:
-		if mode := decision.Rollback.GetMode(); mode == cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR ||
-			mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED {
-			return nil
+		mode := decision.Rollback.GetMode()
+		if mode == cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+			return validateAnyTxn(request.GetTarget(), txn)
+		}
+		if mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED {
+			return validateTxn(request.GetTarget(), txn)
 		}
 	}
 	return ErrInvalid
@@ -249,7 +253,11 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 		if mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
 			return &cluster.FinishPrimaryResponse{Status: unknownStatus()}, nil
 		}
-		record = &primaryRecord{txn: txn, status: abortedStatus()}
+		var minimum uint64
+		if txn.GetStartTs() == 0 {
+			minimum = max(next.readFence, next.lastCommit, next.phaseFloor)
+		}
+		record = &primaryRecord{txn: txn, minimum: minimum, status: abortedStatus()}
 		return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
 	}
 	if mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && !expired {

@@ -373,6 +373,36 @@ func splitSeedBound(family, unbounded byte, address []byte) []byte {
 	return encoded[:len(encoded)-2]
 }
 
+func splitOrderedRecordKey(record []byte) ([]byte, []byte, error) {
+	if len(record) < 8 {
+		return nil, nil, errCorrupt
+	}
+	address := bytes.Clone(record[1:5])
+	encoded := record[5:]
+	for len(encoded) != 0 {
+		current := encoded[0]
+		encoded = encoded[1:]
+		if current == 0 {
+			if len(encoded) == 0 {
+				return nil, nil, errCorrupt
+			}
+			switch encoded[0] {
+			case 0:
+				if ValidPhysicalPosition(address) && len(address) > 4 {
+					return address, encoded[1:], nil
+				}
+				return nil, nil, errCorrupt
+			case 0xff:
+				encoded = encoded[1:]
+			default:
+				return nil, nil, errCorrupt
+			}
+		}
+		address = append(address, current)
+	}
+	return nil, nil, errCorrupt
+}
+
 func physicalRecordKey(record []byte) ([]byte, error) {
 	if len(record) < 6 {
 		return nil, errCorrupt
@@ -382,24 +412,15 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		if ValidPhysicalPosition(record[1:]) {
 			return record[1:], nil
 		}
-	case versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily:
-		if len(record) < 16 || record[len(record)-10] != 0 || record[len(record)-9] != 0 {
-			break
+	case versionFamily, decidedFamily, workFamily, resolvedFamily:
+		address, suffix, err := splitOrderedRecordKey(record)
+		if err == nil && len(suffix) == 8 {
+			return address, nil
 		}
-		address := bytes.Clone(record[1:5])
-		encoded := record[5 : len(record)-10]
-		for len(encoded) != 0 {
-			current := encoded[0]
-			encoded = encoded[1:]
-			if current == 0 {
-				if len(encoded) == 0 || encoded[0] != 0xff {
-					return nil, errCorrupt
-				}
-				encoded = encoded[1:]
-			}
-			address = append(address, current)
-		}
-		if ValidPhysicalPosition(address) && len(address) > 4 {
+	case primaryFamily:
+		address, suffix, err := splitOrderedRecordKey(record)
+		if err == nil && (len(suffix) == 8 ||
+			(len(suffix) == onePhasePrimarySuffixBytes && suffix[0] == onePhasePrimarySuffixTag)) {
 			return address, nil
 		}
 	}

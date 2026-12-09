@@ -92,7 +92,7 @@ func (n *Node) blocksBackupRPC(role identity.Role, procedure string) bool {
 		clusterv1connect.StoreKVServiceScanProcedure, clusterv1connect.StoreKVServiceApplyProcedure,
 		clusterv1connect.TransactionServicePrewriteProcedure, clusterv1connect.TransactionServiceFinishPrimaryProcedure,
 		clusterv1connect.TransactionServiceGetPrimaryStatusProcedure,
-		clusterv1connect.PlacementServiceAllocateTimestampProcedure, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure:
+		clusterv1connect.PlacementServiceAllocateTimestampProcedure:
 		return role == identity.CoordinatorRole
 	default:
 		return false

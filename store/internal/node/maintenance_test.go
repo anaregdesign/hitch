@@ -93,9 +93,12 @@ type historyClock struct {
 	next        atomic.Uint64
 }
 
-func (c *historyClock) AllocateTimestamp(context.Context, *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+func (c *historyClock) AllocateTimestamp(_ context.Context, req *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+	count := max(uint64(1), uint64(req.Msg.GetCount()))
+	last := c.next.Add(count)
+	first := last - count + 1
 	return connect.NewResponse(&cluster.AllocateTimestampResponse{
-		ClusterIncarnation: c.incarnation, Timestamp: c.next.Add(1),
+		ClusterIncarnation: c.incarnation, FirstTimestamp: first, LastTimestamp: last,
 	}), nil
 }
 
@@ -133,15 +136,17 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	instance.operations = ops
 	key := []byte("overwritten")
 	for _, start := range []uint64{1, 3} {
+		attempt := make([]byte, 16)
+		attempt[15] = byte(start)
 		command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
-			Target: target, ProposedCommitTs: start + 1,
+			Target: target,
 			Transaction: &cluster.TxnRef{
-				StartTs: start, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
+				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
 			},
 			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte{byte(start)}},
 			}}},
-		})
+		}, start+1)
 		if err != nil {
 			t.Fatal(err)
 		}

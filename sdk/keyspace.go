@@ -74,3 +74,65 @@ func (s *Keyspace) Scan(ctx context.Context, request *pb.ScanRequest) (*pb.ScanR
 func (s *Keyspace) Apply(ctx context.Context, request *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 	return execute(ctx, s, request, func(r *pb.ApplyRequest, id uint32) { r.KeyspaceId = id }, (*kv.Coordinator).Apply)
 }
+
+// ApplySingleShard coordinates one conditional mutation batch (1..128 checks
+// and mutations) strictly via 1PC on a single shard. If the keys span more than
+// one current shard, it returns ErrCrossShard without starting 2PC.
+func (s *Keyspace) ApplySingleShard(ctx context.Context, request *pb.ApplyRequest) (*pb.ApplyResponse, error) {
+	return execute(ctx, s, request, func(r *pb.ApplyRequest, id uint32) { r.KeyspaceId = id }, (*kv.Coordinator).ApplySingleShard)
+}
+
+// MutationBatchResult records the outcome of one single-shard 1PC batch from
+// ApplyMutations. Batches commit independently across shards.
+type MutationBatchResult struct {
+	Mutations []*pb.Mutation
+	Applied   *pb.Applied
+	Err       error
+}
+
+// ApplyMutations validates mutations up front, partitions them by current shard
+// route into bounded (<= 128 operations and <= 4 MiB) single-shard 1PC batches,
+// and executes them concurrently across shards without triggering 2PC. When any
+// batch fails, both the per-batch outcomes and the combined error are returned.
+func (s *Keyspace) ApplyMutations(ctx context.Context, mutations []*pb.Mutation) ([]MutationBatchResult, error) {
+	if s == nil || s.client == nil {
+		return nil, invalidRequest("a configured Keyspace handle is required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
+	defer cancel()
+	batches, err := s.client.coordinator.ApplyMutations(ctx, s.id, mutations)
+	if err != nil {
+		return nil, publicError(err)
+	}
+	results := make([]MutationBatchResult, len(batches))
+	var errs []error
+	for i, batch := range batches {
+		results[i] = MutationBatchResult{
+			Mutations: batch.Mutations,
+			Applied:   batch.Applied,
+		}
+		if batch.Err != nil {
+			wrapped := publicError(batch.Err)
+			results[i].Err = wrapped
+			errs = append(errs, wrapped)
+		}
+	}
+	switch len(errs) {
+	case 0:
+		return results, nil
+	case 1:
+		return results, errs[0]
+	default:
+		return results, errors.Join(errs...)
+	}
+}
+
+// PutMutation builds a value write mutation for Apply, ApplySingleShard, or ApplyMutations.
+func PutMutation(key, value []byte) *pb.Mutation {
+	return &pb.Mutation{Key: key, Operation: &pb.Mutation_PutValue{PutValue: value}}
+}
+
+// DeleteMutation builds a key deletion mutation for Apply, ApplySingleShard, or ApplyMutations.
+func DeleteMutation(key []byte) *pb.Mutation {
+	return &pb.Mutation{Key: key, Operation: &pb.Mutation_Delete{Delete: new(pb.Delete)}}
+}

@@ -556,7 +556,7 @@ need measurement.
    every source Store with the same `HITCH_STORE_BACKUP_CUT_ID`, retaining
    its data directory and identity. The Store rejects coordinator mTLS calls
    to `Get`, `BatchGet`, `Scan`, `Apply`, `Prewrite`, `FinishPrimary`,
-   `GetPrimaryStatus`, `AllocateTimestamp` and `AllocateOnePhaseTimestamps`
+   `GetPrimaryStatus`, and `AllocateTimestamp`
    with `Unavailable`, and rejects operator `SubmitTopologyChange`
    (including resubmissions). The fence applies at the Store to both a
    Direct SDK and the ordinary Gateway's outbound coordinator. It checks each

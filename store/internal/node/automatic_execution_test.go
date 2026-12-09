@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -745,17 +746,16 @@ func (f *qualificationCluster) call(p *qualificationStore, credentials *identity
 	}
 }
 
+var qualificationAttemptCounter atomic.Uint64
+
 func (f *qualificationCluster) onePhase(target *cluster.ShardTarget, key, value []byte) *cluster.ApplyRequest {
 	f.t.Helper()
-	leader := f.leader(catalogGroupID)
-	allocator := clusterv1connect.NewPlacementServiceClient(f.client(leader, f.writer), leader.origin)
-	times, err := allocator.AllocateOnePhaseTimestamps(f.ctx, connect.NewRequest(new(cluster.AllocateOnePhaseTimestampsRequest)))
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	return &cluster.ApplyRequest{Target: target, ProposedCommitTs: times.Msg.CommitTimestamp,
-		Transaction: &cluster.TxnRef{KeyspaceId: 1, StartTs: times.Msg.StartTimestamp, PrimaryKey: key,
-			ClusterIncarnation: times.Msg.ClusterIncarnation, CoordinatorId: "test-coordinator"},
+	attempt := make([]byte, 16)
+	binary.BigEndian.PutUint64(attempt[:8], uint64(time.Now().UnixNano()))
+	binary.BigEndian.PutUint64(attempt[8:], qualificationAttemptCounter.Add(1))
+	return &cluster.ApplyRequest{Target: target,
+		Transaction: &cluster.TxnRef{KeyspaceId: 1, AttemptId: attempt, PrimaryKey: key,
+			ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test-coordinator"},
 		Request: &kv.ApplyRequest{KeyspaceId: 1,
 			Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}}},
 	}

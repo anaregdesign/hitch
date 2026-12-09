@@ -3,8 +3,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
-	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -46,7 +46,7 @@ func TestTerminalHistoryWorkerWaitsForCatalogCertification(t *testing.T) {
 	}
 	local := owner.node.localReplica(2).shardState
 	step(owner, 2)
-	through := request.ProposedCommitTs
+	through := binary.BigEndian.Uint64(revision[16:])
 	if got := certification(); got != (catalog.PhaseFloor{Through: through}) || local.PhaseFloor() != through {
 		t.Fatalf("local apply did not leave the cut uncertified: %+v, local=%d", got, local.PhaseFloor())
 	}
@@ -96,7 +96,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return result.Msg.Timestamp
+		return result.Msg.FirstTimestamp
 	}
 	pk, sk, value := []byte("primary"), []byte("secondary"), []byte("committed on a different Store")
 	txn := &cluster.TxnRef{KeyspaceId: 1, StartTs: allocate(), PrimaryKey: pk,
@@ -121,7 +121,8 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 		return result.Msg
 	}
 	pPrepared, sPrepared := prewrite(primaryRPC, pReq), prewrite(secondaryRPC, sReq)
-	late := f.onePhase(pReq.Target, []byte("qq-late"), []byte("must not be written"))
+	oldStartTs := allocate()
+	late := f.onePhase(pReq.Target, []byte("qq-late"), []byte("ordered after floor"))
 	delayedRead := allocate()
 	commit := allocate()
 	read := &cluster.GetRequest{Target: sReq.Target, Request: &kv.GetRequest{KeyspaceId: txn.KeyspaceId, Key: sk}}
@@ -287,15 +288,19 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 		t.Fatalf("moved primary changed the exact terminal decision: %v, %v", result, err)
 	}
 	below := prepare(child.Target, late.Transaction.PrimaryKey)
-	below.Transaction = late.Transaction
+	below.Transaction = &cluster.TxnRef{
+		KeyspaceId: 1, StartTs: oldStartTs, PrimaryKey: late.Transaction.PrimaryKey,
+		ClusterIncarnation: child.Target.ClusterIncarnation, CoordinatorId: "test-coordinator",
+	}
 	below.Primary = &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{late.Transaction.PrimaryKey}}
 	if result, err := newPrimary.Prewrite(f.ctx, connect.NewRequest(below)); connect.CodeOf(err) != connect.CodeAborted || result != nil {
 		t.Fatalf("inherited phase floor admitted a previously unsubmitted old prewrite: %v, %v", result, err)
 	}
 	primaryKV := clusterv1connect.NewStoreKVServiceClient(f.client(childPeer, f.writer), childPeer.origin)
-	if result, err := primaryKV.Apply(f.ctx, connect.NewRequest(late)); connect.CodeOf(err) != connect.CodeUnavailable ||
-		result != nil || !strings.Contains(err.Error(), mvcc.ErrPhaseSealed.Error()) {
-		t.Fatalf("inherited phase floor admitted an old 1PC: %v, %v", result, err)
+	appliedLate, err := primaryKV.Apply(f.ctx, connect.NewRequest(late))
+	if err != nil || len(appliedLate.Msg.GetResponse().GetApplied().GetRevision()) != 24 ||
+		binary.BigEndian.Uint64(appliedLate.Msg.GetResponse().GetApplied().GetRevision()[16:]) <= floor.Certified {
+		t.Fatalf("relocated non-seed shard leader did not order 1PC strictly above inherited phase floor: %v, %v", appliedLate, err)
 	}
 	t.Logf("certified=%d delayed_read=%d primary_shard=%d moved_primary_store=4 restarted_store=%d exact_pins=2",
 		floor.Certified, delayedRead, childID, former.ID)

@@ -44,12 +44,13 @@ var (
 	ErrReadView          = errors.New("read view changed")
 	ErrPending           = errors.New("pending intent affects the read")
 	ErrSplitSeedTooLarge = errors.New("encoded split seed exceeds its limit")
-	ErrReadTooOld        = errors.New("read timestamp precedes the retained MVCC history")
-	ErrPhaseSealed       = errors.New("transaction start precedes the admission floor")
-	ErrSplitExpired      = errors.New("automatic pre-fence admission expired")
+	ErrReadTooOld            = errors.New("read timestamp precedes the retained MVCC history")
+	ErrPhaseSealed           = errors.New("transaction start precedes the admission floor")
+	ErrSplitExpired          = errors.New("automatic pre-fence admission expired")
+	ErrStaleOnePhaseCommitTs = errors.New("one-phase commit timestamp lost local fence race")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.
@@ -139,11 +140,14 @@ func ReadFenceCommand(ts uint64, request proto.Message) ([]byte, error) {
 	return command(kind, binary.BigEndian.AppendUint64(nil, ts), request)
 }
 
-func ApplyCommand(request *cluster.ApplyRequest) ([]byte, error) {
+func ApplyCommand(request *cluster.ApplyRequest, commitTs uint64) ([]byte, error) {
+	if commitTs == 0 || commitTs <= request.GetMinAfterTs() {
+		return nil, ErrInvalid
+	}
 	if err := validateApply(request); err != nil {
 		return nil, err
 	}
-	return command(onePhase, nil, request)
+	return command(onePhase, binary.BigEndian.AppendUint64(nil, commitTs), request)
 }
 
 func DecodeApply(outcome []byte) (*cluster.ApplyResponse, error) {

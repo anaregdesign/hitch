@@ -37,6 +37,19 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
+	if cfg.CatalogTimestampWindow != 8192 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution {
+		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
+	}
+	env["HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"] = "0"
+	env["HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"] = "true"
+	env["HITCH_STORE_BATCH_TERMINAL_RESOLUTION"] = "true"
+	cfg, err = Parse(nil, lookup(env))
+	if err != nil || cfg.CatalogTimestampWindow != 0 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution {
+		t.Fatalf("explicit Store runtime flags did not take effect: %+v, %v", cfg, err)
+	}
+	delete(env, "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW")
+	delete(env, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ")
+	delete(env, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION")
 	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "false"
 	cfg, err = Parse(nil, lookup(env))
 	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {
@@ -75,6 +88,11 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 			match: "increase strictly",
 		},
 		{name: "explicit bootstrap settings on join", env: map[string]string{"HITCH_STORE_SPLITS": "00000002"}, match: "HITCH_STORE_BOOTSTRAP=true"},
+		{name: "negative catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "-1"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
+		{name: "noncanonical catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "08192"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
+		{name: "oversized catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "65537"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
+		{name: "invalid resolve terminal intents on read", env: map[string]string{"HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ": "1"}, match: "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"},
+		{name: "invalid batch terminal resolution", env: map[string]string{"HITCH_STORE_BATCH_TERMINAL_RESOLUTION": "yes"}, match: "HITCH_STORE_BATCH_TERMINAL_RESOLUTION"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := commonEnv()

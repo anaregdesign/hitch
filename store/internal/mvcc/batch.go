@@ -343,11 +343,15 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 func (m *Machine) evaluateBatched(batch txnWrites, next *state, view mvccReader, kind byte, payload []byte) (proto.Message, error) {
 	switch kind {
 	case onePhase:
+		if len(payload) < 8 {
+			return nil, errCorrupt
+		}
+		commitTs := binary.BigEndian.Uint64(payload[:8])
 		request := new(cluster.ApplyRequest)
-		if err := unmarshalCommand(payload, request); err != nil {
+		if err := unmarshalCommand(payload[8:], request); err != nil {
 			return nil, err
 		}
-		return m.applyOnePhaseWithView(batch, next, view, request)
+		return m.applyOnePhaseWithView(batch, next, view, request, commitTs)
 	case prewrite:
 		request := new(cluster.PrewriteRequest)
 		if err := unmarshalCommand(payload, request); err != nil {

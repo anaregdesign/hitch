@@ -24,8 +24,14 @@ type timestampPeerService struct {
 	incarnation []byte
 }
 
-func (p timestampPeerService) AllocateTimestamp(context.Context, *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
-	return connect.NewResponse(&cluster.AllocateTimestampResponse{ClusterIncarnation: p.incarnation, Timestamp: 2}), nil
+func (p timestampPeerService) AllocateTimestamp(_ context.Context, req *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+	count := max(uint64(1), uint64(req.Msg.GetCount()))
+	first := max(uint64(2), req.Msg.GetMinAfterTs()+1)
+	return connect.NewResponse(&cluster.AllocateTimestampResponse{
+		ClusterIncarnation: p.incarnation,
+		FirstTimestamp:     first,
+		LastTimestamp:      first + count - 1,
+	}), nil
 }
 
 func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
@@ -91,23 +97,26 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Errorf("missing journal or Tarp metric %q", want)
 		}
 	}
-	t.Run("one-phase pair uses one proposal and requires coordinator admission", func(t *testing.T) {
-		request := &cluster.AllocateOnePhaseTimestampsRequest{}
+	t.Run("contiguous block uses one proposal and enforces coordinator or store admission", func(t *testing.T) {
+		request := &cluster.AllocateTimestampRequest{Count: 2, MinAfterTs: 5}
 		before := group.Applied()
-		for _, role := range []identity.Role{identity.StoreRole, identity.OperatorRole, identity.ClientRole, identity.GatewayRole} {
+		for _, role := range []identity.Role{identity.OperatorRole, identity.ClientRole, identity.GatewayRole} {
 			auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: role})
-			if _, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodePermissionDenied {
-				t.Fatalf("role %s was allowed to reserve a 1PC pair: %v", role, err)
+			if _, err := instance.AllocateTimestamp(auth, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodePermissionDenied {
+				t.Fatalf("role %s was allowed to reserve a timestamp block: %v", role, err)
 			}
 		}
-		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
-		pair, err := instance.AllocateOnePhaseTimestamps(auth, connect.NewRequest(request))
-		if err != nil || pair.Msg.StartTimestamp != 2 || pair.Msg.CommitTimestamp != 3 || group.Applied() != before+1 {
-			t.Fatalf("pair resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", pair, err, group.Applied(), before)
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.StoreRole})
+		block, err := instance.AllocateTimestamp(auth, connect.NewRequest(request))
+		if err != nil || block.Msg.FirstTimestamp != 6 || block.Msg.LastTimestamp != 7 || group.Applied() != before+1 {
+			t.Fatalf("block resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", block, err, group.Applied(), before)
 		}
 		backup := &Node{cfg: config.Config{BackupCutID: "test cut"}}
-		if !backup.blocksBackupRPC(identity.CoordinatorRole, clusterv1connect.PlacementServiceAllocateOnePhaseTimestampsProcedure) {
+		if !backup.blocksBackupRPC(identity.CoordinatorRole, clusterv1connect.PlacementServiceAllocateTimestampProcedure) {
 			t.Fatal("a quiesced backup cut admitted a coordinator timestamp reservation")
+		}
+		if backup.blocksBackupRPC(identity.StoreRole, clusterv1connect.PlacementServiceAllocateTimestampProcedure) {
+			t.Fatal("a quiesced backup cut blocked Store recovery timestamp allocation")
 		}
 	})
 	t.Run("store reads distinguish timestamp, fence and snapshot", func(t *testing.T) {

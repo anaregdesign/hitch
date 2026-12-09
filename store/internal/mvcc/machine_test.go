@@ -21,8 +21,8 @@ import (
 func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "machine")
 	machine := openTestMachine(t, dir)
-	request := singlePut(machine, 1, []byte{0, 'a'}, nil, 1, 2)
-	command, err := ApplyCommand(request)
+	request := singlePut(machine, 1, []byte{0, 'a'}, nil, 1)
+	command, err := ApplyCommand(request, 2)
 	requireNoError(t, err)
 	result, err := machine.Apply(3, command)
 	requireNoError(t, err)
@@ -40,30 +40,54 @@ func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	if record := get.GetResponse().GetRecord(); record == nil || len(record.Value) != 0 {
 		t.Fatal("selected empty put did not create a record")
 	}
-	delayed := singlePut(machine, 1, []byte("late"), []byte("too old"), 3, 4)
-	delayedCommand, err := ApplyCommand(delayed)
+	delayed := singlePut(machine, 1, []byte("late"), []byte("too old"), 3)
+	delayedCommand, err := ApplyCommand(delayed, 4)
 	requireNoError(t, err)
 	rejected, err := machine.Apply(5, delayedCommand)
 	requireNoError(t, err)
-	retry, err := DecodeApply(rejected)
+	if _, err := DecodeApply(rejected); !errors.Is(err, ErrStaleOnePhaseCommitTs) {
+		t.Fatalf("delayed attempt bypassed the durable read fence: err=%v", err)
+	}
+	fenced := singlePut(machine, 1, []byte("fenced"), []byte("aborted"), 4)
+	finishFence, err := FinishPrimaryCommand(&cluster.FinishPrimaryRequest{
+		Target: machine.target, Transaction: fenced.Transaction,
+		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
+			Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,
+		}},
+	}, false)
 	requireNoError(t, err)
-	if retry.GetRetry() == nil {
-		t.Fatal("delayed attempt bypassed the durable read fence")
+	fencedOutcome, err := machine.Apply(6, finishFence)
+	requireNoError(t, err)
+	fencedResp, err := DecodeFinishPrimary(fencedOutcome)
+	requireNoError(t, err)
+	if fencedResp.GetStatus().GetRolledBack() == nil {
+		t.Fatalf("coordinator rollback did not fence 1PC attempt: %v", fencedResp)
+	}
+	fencedApplyCmd, err := ApplyCommand(fenced, 6)
+	requireNoError(t, err)
+	fencedApplyOut, err := machine.Apply(7, fencedApplyCmd)
+	requireNoError(t, err)
+	fencedRetry, err := DecodeApply(fencedApplyOut)
+	requireNoError(t, err)
+	if fencedRetry.GetRetry() == nil {
+		t.Fatalf("fenced 1PC attempt did not return retry: %v", fencedRetry)
 	}
 	requireNoError(t, machine.Close())
 	machine = openTestMachine(t, dir)
-	replay, err := machine.Apply(6, command)
+	replayCommand, err := ApplyCommand(request, 7)
+	requireNoError(t, err)
+	replay, err := machine.Apply(8, replayCommand)
 	requireNoError(t, err)
 	if !bytes.Equal(replay, result) {
-		t.Fatal("durable result changed after replay")
+		t.Fatal("durable result changed after replay with new proposal commit_ts")
 	}
-	replay, err = machine.Apply(7, delayedCommand)
+	replay, err = machine.Apply(9, delayedCommand)
 	requireNoError(t, err)
 	if !bytes.Equal(replay, rejected) {
 		t.Fatal("delayed attempt changed outcome after reopen")
 	}
-	status := &cluster.GetPrimaryStatusRequest{Target: machine.target, Transaction: delayed.Transaction}
-	pin = pinTestRead(t, machine, 8, 9, status)
+	status := &cluster.GetPrimaryStatusRequest{Target: machine.target, Transaction: fenced.Transaction}
+	pin = pinTestRead(t, machine, 10, 11, status)
 	terminal, err := pin.PrimaryStatus(t.Context(), status)
 	requireNoError(t, err)
 	if terminal.GetStatus().GetRolledBack() == nil {
@@ -282,9 +306,23 @@ func openTestMachine(t *testing.T, dir string) *Machine {
 	return machine
 }
 
-func singlePut(machine *Machine, keyspace uint32, key, value []byte, start, commit uint64) *cluster.ApplyRequest {
+func testAttemptID(seed uint64) []byte {
+	id := make([]byte, AttemptIDBytes)
+	binary.BigEndian.PutUint64(id[:8], 0x51c0ffee)
+	binary.BigEndian.PutUint64(id[8:], seed)
+	return id
+}
+
+func onePhaseTransaction(machine *Machine, keyspace uint32, key []byte, attemptSeed uint64) *cluster.TxnRef {
+	return &cluster.TxnRef{
+		KeyspaceId: keyspace, PrimaryKey: key, AttemptId: testAttemptID(attemptSeed),
+		ClusterIncarnation: machine.target.ClusterIncarnation, CoordinatorId: "gateway-a",
+	}
+}
+
+func singlePut(machine *Machine, keyspace uint32, key, value []byte, attemptSeed uint64) *cluster.ApplyRequest {
 	return &cluster.ApplyRequest{
-		Target: machine.target, Transaction: transaction(machine, keyspace, key, start), ProposedCommitTs: commit,
+		Target: machine.target, Transaction: onePhaseTransaction(machine, keyspace, key, attemptSeed),
 		Request: &kv.ApplyRequest{KeyspaceId: keyspace, Mutations: []*kv.Mutation{put(key, value)}},
 	}
 }
@@ -306,7 +344,7 @@ func getRequest(machine *Machine, keyspace uint32, key []byte) *cluster.GetReque
 
 func applyTestPut(t *testing.T, machine *Machine, index uint64, keyspace uint32, key, value []byte, start uint64) {
 	t.Helper()
-	command, err := ApplyCommand(singlePut(machine, keyspace, key, value, start, start+1))
+	command, err := ApplyCommand(singlePut(machine, keyspace, key, value, start), start+1)
 	requireNoError(t, err)
 	out, err := machine.Apply(index, command)
 	requireNoError(t, err)
@@ -351,13 +389,13 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		}].Count
 	}
 
-	putInitial, err := ApplyCommand(singlePut(machine, 1, []byte("k1"), []byte("v1"), 1, 2))
+	putInitial, err := ApplyCommand(singlePut(machine, 1, []byte("k1"), []byte("v1"), 1), 2)
 	requireNoError(t, err)
-	casUpdate := singlePut(machine, 1, []byte("k1"), []byte("v2"), 3, 4)
+	casUpdate := singlePut(machine, 1, []byte("k1"), []byte("v2"), 3)
 	casUpdate.Request.Checks = []*kv.Check{{
 		Key: []byte("k1"), Condition: &kv.Check_Revision{Revision: Revision(target.ClusterIncarnation, 2)},
 	}}
-	casCmd, err := ApplyCommand(casUpdate)
+	casCmd, err := ApplyCommand(casUpdate, 4)
 	requireNoError(t, err)
 
 	twoPhase := transaction(machine, 1, []byte("k2"), 5)
@@ -378,8 +416,18 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		Target: target, Transaction: twoPhase, Keys: [][]byte{[]byte("k3")},
 	}, committedStatus(6))
 	requireNoError(t, err)
-	staleConflict := singlePut(machine, 1, []byte("k1"), []byte("stale"), 2, 3)
-	staleCmd, err := ApplyCommand(staleConflict)
+	pendingTwoPhase := transaction(machine, 1, []byte("k4"), 7)
+	pendingPrewriteCmd, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target: target, Transaction: pendingTwoPhase,
+		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("k4")}},
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put([]byte("k4"), []byte("locked"))}},
+	})
+	requireNoError(t, err)
+	staleConflict := singlePut(machine, 1, []byte("k4"), []byte("intent-conflict"), 8)
+	staleCmd, err := ApplyCommand(staleConflict, 9)
+	requireNoError(t, err)
+	staleFence := singlePut(machine, 1, []byte("k1"), []byte("stale-ts"), 9)
+	staleFenceCmd, err := ApplyCommand(staleFence, 3)
 	requireNoError(t, err)
 
 	beforeSyncs := syncCount()
@@ -389,11 +437,13 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		{Index: 3, Data: prewriteCmd},
 		{Index: 4, Data: commitCmd},
 		{Index: 5, Data: resolveCmd},
-		{Index: 6, Data: staleCmd},
+		{Index: 6, Data: pendingPrewriteCmd},
+		{Index: 7, Data: staleCmd},
+		{Index: 8, Data: staleFenceCmd},
 	})
 	requireNoError(t, err)
 	if got := syncCount() - beforeSyncs; got != 1 {
-		t.Fatalf("ApplyBatch executed %d state data_syncs for 6 MVCC commands, want 1", got)
+		t.Fatalf("ApplyBatch executed %d state data_syncs for 8 MVCC commands, want 1", got)
 	}
 	firstOut, err := DecodeApply(outcomes[0])
 	requireNoError(t, err)
@@ -418,39 +468,45 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 	if _, err := DecodeResolve(outcomes[4]); err != nil {
 		t.Fatalf("intra-batch resolve failed: %v", err)
 	}
-	if _, err := DecodeApply(outcomes[5]); !errors.Is(err, ErrTxnConflict) {
-		t.Fatalf("stale conflicting 1PC bypassed intra-batch version fence: err=%v", err)
+	if _, err := DecodePrewrite(outcomes[5]); err != nil {
+		t.Fatalf("intra-batch pending prewrite failed: %v", err)
+	}
+	if _, err := DecodeApply(outcomes[6]); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("intent-conflicting 1PC bypassed intra-batch intent fence: err=%v", err)
+	}
+	if _, err := DecodeApply(outcomes[7]); !errors.Is(err, ErrStaleOnePhaseCommitTs) {
+		t.Fatalf("stale-timestamp 1PC bypassed intra-batch commit fence: err=%v", err)
 	}
 
 	requireNoError(t, machine.Close())
 	reopened, err := Open(dir, target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
 	requireNoError(t, err)
 	defer reopened.Close()
-	if applied := reopened.Applied(); applied != 6 {
-		t.Fatalf("reopened applied = %d, want 6", applied)
+	if applied := reopened.Applied(); applied != 8 {
+		t.Fatalf("reopened applied = %d, want 8", applied)
 	}
-	pin := pinTestRead(t, reopened, 7, 10, getRequest(reopened, 1, []byte("k1")))
+	pin := pinTestRead(t, reopened, 9, 10, getRequest(reopened, 1, []byte("k1")))
 	gotK1, err := pin.Get(t.Context(), getRequest(reopened, 1, []byte("k1")))
 	requireNoError(t, err)
 	if string(gotK1.GetResponse().GetRecord().GetValue()) != "v2" {
 		t.Fatalf("k1 after reopen = %q, want v2", gotK1.GetResponse().GetRecord().GetValue())
 	}
-	pin2 := pinTestRead(t, reopened, 8, 11, getRequest(reopened, 1, []byte("k3")))
+	pin2 := pinTestRead(t, reopened, 10, 11, getRequest(reopened, 1, []byte("k3")))
 	gotK3, err := pin2.Get(t.Context(), getRequest(reopened, 1, []byte("k3")))
 	requireNoError(t, err)
 	if string(gotK3.GetResponse().GetRecord().GetValue()) != "s3" {
 		t.Fatalf("k3 after reopen = %q, want s3", gotK3.GetResponse().GetRecord().GetValue())
 	}
 	statusReq := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: staleConflict.Transaction}
-	pin3 := pinTestRead(t, reopened, 9, 12, statusReq)
+	pin3 := pinTestRead(t, reopened, 11, 12, statusReq)
 	staleStatus, err := pin3.PrimaryStatus(t.Context(), statusReq)
 	requireNoError(t, err)
 	if staleStatus.GetStatus().GetRolledBack() == nil {
 		t.Fatalf("durableFailure inside ApplyBatch lost rolled-back primary status: %v", staleStatus)
 	}
 	replayed, err := reopened.ApplyBatch([]BatchEntry{
-		{Index: 10, Data: putInitial},
-		{Index: 11, Data: casCmd},
+		{Index: 12, Data: putInitial},
+		{Index: 13, Data: casCmd},
 	})
 	requireNoError(t, err)
 	if !bytes.Equal(replayed[0], outcomes[0]) || !bytes.Equal(replayed[1], outcomes[1]) {

@@ -17,6 +17,7 @@ const (
 	MaxPublicBytes   = 4 << 20
 	MaxOperations    = 128
 	MaxReadViewBytes = 128
+	AttemptIDBytes   = 16
 )
 
 const (
@@ -148,17 +149,58 @@ func (m *Machine) scanRange(request *cluster.ScanRequest) error {
 	return nil
 }
 
-func validateTxn(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
+func validTwoPhaseTxnIdentity(transaction *cluster.TxnRef) bool {
+	return transaction.GetStartTs() != 0 && len(transaction.GetAttemptId()) == 0
+}
+
+func validOnePhaseTxnIdentity(transaction *cluster.TxnRef) bool {
+	return transaction.GetStartTs() == 0 && len(transaction.GetAttemptId()) == AttemptIDBytes
+}
+
+func validAnyTxnIdentity(transaction *cluster.TxnRef) bool {
+	return validTwoPhaseTxnIdentity(transaction) || validOnePhaseTxnIdentity(transaction)
+}
+
+func validateTxnCommon(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
 	if err := validateTarget(target); err != nil {
 		return err
 	}
-	if transaction.GetKeyspaceId() == 0 || transaction.GetStartTs() == 0 ||
-		!validLogicalKey(transaction.GetPrimaryKey()) || len(transaction.GetCoordinatorId()) == 0 ||
-		len(transaction.GetCoordinatorId()) > 256 {
+	if transaction.GetKeyspaceId() == 0 || !validLogicalKey(transaction.GetPrimaryKey()) ||
+		len(transaction.GetCoordinatorId()) == 0 || len(transaction.GetCoordinatorId()) > 256 {
 		return ErrInvalid
 	}
 	if !bytes.Equal(target.GetClusterIncarnation(), transaction.GetClusterIncarnation()) {
 		return ErrIncarnation
+	}
+	return nil
+}
+
+func validateTxn(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
+	if err := validateTxnCommon(target, transaction); err != nil {
+		return err
+	}
+	if !validTwoPhaseTxnIdentity(transaction) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func validateOnePhaseTxn(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
+	if err := validateTxnCommon(target, transaction); err != nil {
+		return err
+	}
+	if !validOnePhaseTxnIdentity(transaction) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func validateAnyTxn(target *cluster.ShardTarget, transaction *cluster.TxnRef) error {
+	if err := validateTxnCommon(target, transaction); err != nil {
+		return err
+	}
+	if !validAnyTxnIdentity(transaction) {
+		return ErrInvalid
 	}
 	return nil
 }
@@ -193,10 +235,10 @@ func validMutation(mutation *kv.Mutation) bool {
 
 func validateApply(request *cluster.ApplyRequest) error {
 	transaction, apply := request.GetTransaction(), request.GetRequest()
-	if err := validateTxn(request.GetTarget(), transaction); err != nil {
+	if err := validateOnePhaseTxn(request.GetTarget(), transaction); err != nil {
 		return err
 	}
-	if apply.GetKeyspaceId() != transaction.KeyspaceId || request.GetProposedCommitTs() <= transaction.StartTs {
+	if apply.GetKeyspaceId() != transaction.KeyspaceId || request.GetMinAfterTs() == math.MaxUint64 {
 		return ErrInvalid
 	}
 	operationCount := len(apply.Checks) + len(apply.Mutations)
@@ -227,6 +269,42 @@ func validateApply(request *cluster.ApplyRequest) error {
 		return ErrInvalid
 	}
 	return nil
+}
+
+// ValidateApply checks 1PC request syntax, shard target, and owned key range
+// against the published shard state before timestamp batching.
+func (m *Machine) ValidateApply(request *cluster.ApplyRequest) error {
+	if err := validateApply(request); err != nil {
+		return err
+	}
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
+	if m.db == nil {
+		return errors.New("shard state machine is closed")
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		return err
+	}
+	keyspace := request.Transaction.KeyspaceId
+	for _, check := range request.Request.Checks {
+		if err := m.owns(keyspace, check.Key); err != nil {
+			return err
+		}
+	}
+	for _, mutation := range request.Request.Mutations {
+		if err := m.owns(keyspace, mutation.Key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FenceFloor returns the highest published read fence, commit timestamp, or
+// phase admission floor on this shard.
+func (m *Machine) FenceFloor() uint64 {
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
+	return max(m.state.readFence, m.state.lastCommit, m.state.phaseFloor)
 }
 
 var errCorrupt = errors.New("invalid shard state")

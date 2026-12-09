@@ -347,7 +347,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			if !decided {
 				previous, decided = previous[:0], true
 			}
-			key, err = readBackupField(reader, key, 2*MaxKeyBytes+15)
+			key, err = readBackupField(reader, key, maxPrimaryKeyBytes)
 			if err != nil || bytes.Compare(previous, key) >= 0 {
 				return result, errors.Join(errors.New("invalid or unordered terminal decision in logical backup"), err)
 			}
@@ -436,18 +436,21 @@ func validateDecision(key, value []byte, bounds *cluster.PhysicalKeyRange) (uint
 		return 0, err
 	}
 	txn := record.txn
-	if txn.KeyspaceId == 0 || txn.StartTs == 0 || !validLogicalKey(txn.PrimaryKey) ||
+	if txn.KeyspaceId == 0 || !validAnyTxnIdentity(txn) || !validLogicalKey(txn.PrimaryKey) ||
 		!bytes.Equal(key, primaryKey(txn)) || !Contains(bounds, PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)) {
 		return 0, errors.New("invalid primary decision identity in backup image")
 	}
 	if commit := record.status.GetCommitted(); commit != nil {
-		if commit.CommitTs <= txn.StartTs {
+		if commit.CommitTs == 0 || commit.CommitTs <= txn.StartTs {
 			return 0, errors.New("invalid terminal commit timestamp")
 		}
 		return commit.CommitTs, nil
 	}
 	if record.status.GetRolledBack() != nil {
-		return txn.StartTs, nil
+		if txn.StartTs != 0 {
+			return txn.StartTs, nil
+		}
+		return record.minimum, nil
 	}
 	return 0, errors.New("shard still has a nonterminal primary decision")
 }

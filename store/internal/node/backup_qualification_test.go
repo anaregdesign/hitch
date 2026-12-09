@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -118,8 +119,9 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 	for _, shard := range cut.Shards {
 		total += shard.Image.Bytes
 	}
-	if len(cut.Shards) != 3 || cut.Timestamp < request.ProposedCommitTs {
-		t.Fatalf("captured cut omitted a range or acknowledged write: total=%d timestamp=%d", total, cut.Timestamp)
+	ackTs := binary.BigEndian.Uint64(ack[16:])
+	if len(cut.Shards) != 3 || cut.Timestamp < ackTs {
+		t.Fatalf("captured cut omitted a range or acknowledged write: total=%d timestamp=%d ack=%d", total, cut.Timestamp, ackTs)
 	}
 	measureCutStage(t, "cut_verification", parent, 0, func() error {
 		_, err := backup.Load(f.ctx, destination)

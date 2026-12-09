@@ -39,15 +39,15 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 		apply(m, command, want)
 	}
 	key := []byte("one")
-	successRequest := singlePut(primary, 1, key, []byte("acknowledged"), 1, 2)
-	success, err := ApplyCommand(successRequest)
+	successRequest := singlePut(primary, 1, key, []byte("acknowledged"), 1)
+	success, err := ApplyCommand(successRequest, 2)
 	requireNoError(t, err)
 	ack := apply(primary, success, nil)
-	failureRequest := singlePut(primary, 1, key, []byte("not written"), 3, 4)
+	failureRequest := singlePut(primary, 1, key, []byte("not written"), 3)
 	failureRequest.Request.Checks = []*kv.Check{{
 		Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
 	}}
-	failure, err := ApplyCommand(failureRequest)
+	failure, err := ApplyCommand(failureRequest, 4)
 	requireNoError(t, err)
 	condition := apply(primary, failure, nil)
 	if response, err := DecodeApply(condition); err != nil || response.GetResponse().GetConditionFailed() == nil {
@@ -187,7 +187,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	cmd, err = PrewriteCommand(late)
 	requireNoError(t, err)
 	apply(secondary, cmd, ErrTxnConflict)
-	cmd, err = ApplyCommand(singlePut(primary, 1, []byte("other"), []byte("late"), through, through+1))
+	cmd, err = ApplyCommand(singlePut(primary, 1, []byte("other"), []byte("late"), through), through)
 	requireNoError(t, err)
 	apply(primary, cmd, ErrPhaseSealed)
 	if status, err := primary.TerminalPrimary(ctx, primary.Target(), late.Transaction); err != nil || status != nil {
@@ -212,8 +212,8 @@ func TestTransactionPhaseFloorSurvivesReopenSnapshotAndSplit(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "source")
 			source := openTestMachine(t, dir)
 			key := []byte("z")
-			original := singlePut(source, 1, key, []byte("acknowledged"), 1, 2)
-			write, err := ApplyCommand(original)
+			original := singlePut(source, 1, key, []byte("acknowledged"), 1)
+			write, err := ApplyCommand(original, 2)
 			requireNoError(t, err)
 			receipt := applyHistoryTest(t, source, write)
 			raiseHistoryFloor(t, source, readFloor)
@@ -251,12 +251,12 @@ func TestTransactionPhaseFloorSurvivesReopenSnapshotAndSplit(t *testing.T) {
 			}
 			replay := proto.CloneOf(original)
 			replay.Target = current.Target()
-			write, err = ApplyCommand(replay)
+			write, err = ApplyCommand(replay, 41)
 			requireNoError(t, err)
 			if got := applyHistoryTest(t, current, write); !bytes.Equal(got, receipt) {
 				t.Fatal("restored or split owner changed the exact original acknowledgement")
 			}
-			late, err := ApplyCommand(singlePut(current, 1, []byte("y"), []byte("late"), phaseFloor, 41))
+			late, err := ApplyCommand(singlePut(current, 1, []byte("y"), []byte("late"), phaseFloor), phaseFloor)
 			requireNoError(t, err)
 			got, err := current.Apply(current.Applied()+1, late)
 			requireNoError(t, err)

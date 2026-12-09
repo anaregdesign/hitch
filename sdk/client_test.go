@@ -109,7 +109,6 @@ type testStore struct {
 	get    func(*cluster.GetRequest) (*kv.GetResponse, error)
 	apply  func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error)
 	status func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
-	pair   func() (*cluster.AllocateOnePhaseTimestampsResponse, error)
 }
 
 func (s *testStore) LookupShard(context.Context, *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
@@ -117,22 +116,6 @@ func (s *testStore) LookupShard(context.Context, *connect.Request[cluster.Lookup
 		return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
 	}
 	return nil, connect.NewError(connect.CodeUnavailable, errors.New("Catalog unavailable"))
-}
-
-func (s *testStore) AllocateOnePhaseTimestamps(context.Context, *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (*connect.Response[cluster.AllocateOnePhaseTimestampsResponse], error) {
-	if s.route.Load() == nil {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("Catalog unavailable"))
-	}
-	if s.pair != nil {
-		pair, err := s.pair()
-		if err != nil {
-			return nil, err
-		}
-		return connect.NewResponse(pair), nil
-	}
-	return connect.NewResponse(&cluster.AllocateOnePhaseTimestampsResponse{
-		StartTimestamp: 11, CommitTimestamp: 12, ClusterIncarnation: []byte("sdk-cluster"),
-	}), nil
 }
 
 func (s *testStore) Get(_ context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
@@ -229,7 +212,7 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 					dispatches.Add(1)
 					if txn := req.GetTransaction(); txn.GetCoordinatorId() != "sdk-test" ||
 						txn.GetKeyspaceId() != 42 || req.GetRequest().GetKeyspaceId() != 42 ||
-						txn.GetStartTs() != 11 || req.GetProposedCommitTs() != 12 {
+						txn.GetStartTs() != 0 || len(txn.GetAttemptId()) != 16 || req.GetMinAfterTs() != 0 {
 						t.Errorf("unexpected direct Apply: %v", req)
 					}
 					applied.Store(req.GetTransaction())
@@ -360,19 +343,18 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 
 func TestCatalogFailureBeforeApplyIsDefinitive(t *testing.T) {
 	pki := newTestPKI(t)
-	store := &testStore{pair: func() (*cluster.AllocateOnePhaseTimestampsResponse, error) {
-		return nil, connect.NewError(connect.CodeUnavailable, errors.New("timestamp allocator offline"))
-	}}
+	store := new(testStore)
 	seed := pki.seed(t, 1, store.handler())
-	store.route.Store(testShard(seed))
 	client := pki.client(t, nil, seed)
 	space, err := client.Keyspace(9)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = space.Apply(t.Context(), applyReceipt())
-	if connect.CodeOf(err) != connect.CodeUnavailable || errors.Is(err, sdk.ErrUnknownCommit) {
-		t.Fatalf("failed timestamp allocation returned %v", err)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err = space.Apply(ctx, applyReceipt())
+	if connect.CodeOf(err) != connect.CodeDeadlineExceeded && connect.CodeOf(err) != connect.CodeUnavailable || errors.Is(err, sdk.ErrUnknownCommit) {
+		t.Fatalf("failed placement lookup before Apply returned %v", err)
 	}
 }
 
@@ -522,6 +504,18 @@ func TestBatchGetRejectsKeysAcrossShards(t *testing.T) {
 	_, err = space.BatchGet(t.Context(), &kv.BatchGetRequest{Keys: [][]byte{[]byte("a"), []byte("z")}})
 	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("cross-shard BatchGet returned %v", err)
+	}
+	_, err = space.ApplySingleShard(t.Context(), &kv.ApplyRequest{
+		Mutations: []*kv.Mutation{sdk.PutMutation([]byte("a"), []byte("1")), sdk.DeleteMutation([]byte("z"))},
+	})
+	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("cross-shard ApplySingleShard returned %v", err)
+	}
+	if _, err := space.ApplyMutations(t.Context(), []*kv.Mutation{
+		sdk.PutMutation([]byte("dup"), []byte("1")),
+		sdk.PutMutation([]byte("dup"), []byte("2")),
+	}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("duplicate key ApplyMutations returned %v", err)
 	}
 }
 

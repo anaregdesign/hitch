@@ -15,6 +15,7 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
@@ -53,11 +54,12 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 		return req
 	}
 	for i, key := range keys {
-		start := uint64(1 + i*2)
+		attempt := make([]byte, 16)
+		attempt[15] = byte(i + 1)
 		msg := &cluster.ApplyRequest{
-			Target: route.Target, ProposedCommitTs: start + 1,
+			Target: route.Target,
 			Transaction: &cluster.TxnRef{
-				StartTs: start, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
+				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
 			},
 			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: values[i]},
@@ -289,25 +291,37 @@ func openSplitRecommendationFixture(t *testing.T, ctx context.Context, route *cl
 			})
 			return g
 		}
-		n.replicas[catalogGroupID] = &raftReplica{raft: open(catalogGroupID, n.catalog.Apply, n.catalog.Applied), replicaID: id}
+		catReplica := &raftReplica{
+			raft: open(catalogGroupID, n.catalog.Apply, n.catalog.Applied), replicaID: id,
+			replicaStores: map[uint64]uint64{1: 1, 2: 2, 3: 3},
+		}
+		n.replicas[catalogGroupID] = catReplica
 		local := &raftReplica{
 			raft:       open(route.Target.ShardId, data.Apply, func() (uint64, error) { return data.Applied(), nil }),
 			shardState: data, replicaID: id,
 		}
 		local.route.Store(proto.CloneOf(route))
+		local.onePhase.init(n, local)
+		t.Cleanup(local.onePhase.stop)
 		n.replicas[route.Target.ShardId] = local
 	}
 	for id, remote := range nodes {
+		placementPath, placementHandler := clusterv1connect.NewPlacementServiceHandler(remote)
+		mux := http.NewServeMux()
+		mux.Handle(placementPath, placementHandler)
+		mux.HandleFunc(splitProbePath, remote.inspectSplitProbe)
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// The production handler supplies this identity after Store mTLS.
-			remote.inspectSplitProbe(w, r.WithContext(context.WithValue(r.Context(), callerIdentityKey{}, identity.Store(1))))
+			mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerIdentityKey{}, identity.Store(1))))
 		}))
 		t.Cleanup(server.Close)
 		transport := new(http.Transport)
 		t.Cleanup(transport.CloseIdleConnections)
+		client := server.Client()
+		placement := clusterv1connect.NewPlacementServiceClient(client, server.URL)
 		for other, n := range nodes {
 			if other != id {
-				peer := &storePeer{storeID: id, origin: server.URL, transport: transport}
+				peer := &storePeer{storeID: id, origin: server.URL, transport: transport, client: client, placement: placement}
 				n.storePeers[id] = peer
 				n.seedStores = append(n.seedStores, peer)
 			}

@@ -4,8 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"maps"
+	"math"
 	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -20,16 +20,19 @@ type durableFailure struct{ cause error }
 func (f durableFailure) Error() string { return f.cause.Error() }
 func (f durableFailure) Unwrap() error { return f.cause }
 
-func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluster.ApplyRequest, commitTs uint64) (*cluster.ApplyResponse, error) {
 	snapshot, err := m.db.Snapshot()
 	if err != nil {
 		return nil, err
 	}
 	defer snapshot.Close()
-	return m.applyOnePhaseWithView(batch, next, snapshotReader{snapshot}, req)
+	return m.applyOnePhaseWithView(batch, next, snapshotReader{snapshot}, req, commitTs)
 }
 
-func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot mvccReader, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot mvccReader, req *cluster.ApplyRequest, commitTs uint64) (*cluster.ApplyResponse, error) {
+	if commitTs == 0 || commitTs <= req.GetMinAfterTs() {
+		return nil, ErrInvalid
+	}
 	if err := validateApply(req); err != nil {
 		return nil, err
 	}
@@ -50,7 +53,7 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		}
 		keys[string(mutation.Key)] = version{}
 	}
-	input, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint64(nil, req.ProposedCommitTs), req.Request)
+	input, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint64(nil, req.GetMinAfterTs()), req.Request)
 	if err != nil {
 		return nil, err
 	}
@@ -72,13 +75,13 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		}
 		return retryResult(), nil
 	}
-	if txn.StartTs <= next.phaseFloor {
+	if commitTs <= next.phaseFloor {
 		return nil, ErrPhaseSealed
 	}
-	record := primaryRecord{mode: onePhaseMode, txn: txn, requestHash: hash, status: abortedStatus()}
-	if req.ProposedCommitTs <= next.readFence {
-		return retryResult(), storePrimary(batch, record)
+	if commitTs <= next.readFence || commitTs <= next.lastCommit {
+		return nil, ErrStaleOnePhaseCommitTs
 	}
+	record := primaryRecord{mode: onePhaseMode, txn: txn, minimum: commitTs, requestHash: hash, status: abortedStatus()}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
 		intent, err := loadIntent(ctx, snapshot, txn.KeyspaceId, []byte(key))
 		if err != nil {
@@ -87,12 +90,12 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		if intent != nil {
 			return nil, onePhaseConflict(batch, record)
 		}
-		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
-		if errors.Is(err, ErrTxnConflict) {
-			return nil, onePhaseConflict(batch, record)
-		}
+		current, err := snapshot.latestVersion(ctx, txn.KeyspaceId, []byte(key), math.MaxUint64)
 		if err != nil {
 			return nil, err
+		}
+		if current.timestamp >= commitTs {
+			return nil, ErrStaleOnePhaseCommitTs
 		}
 		keys[key] = current
 	}
@@ -106,12 +109,12 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 	}
 	applied := &kv.Applied{}
 	for _, mutation := range req.Request.Mutations {
-		applyVersion(batch, next, txn.KeyspaceId, mutation, keys[string(mutation.Key)], req.ProposedCommitTs)
+		applyVersion(batch, next, txn.KeyspaceId, mutation, keys[string(mutation.Key)], commitTs)
 		if _, put := mutation.Operation.(*kv.Mutation_PutValue); put {
-			applied.Revision = Revision(txn.ClusterIncarnation, req.ProposedCommitTs)
+			applied.Revision = Revision(txn.ClusterIncarnation, commitTs)
 		}
 	}
-	record.status = committedStatus(req.ProposedCommitTs)
+	record.status = committedStatus(commitTs)
 	record.status.OnePhaseResult = &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: applied}}
 	return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
 }
