@@ -88,6 +88,35 @@ each data directory to its original incarnation and refuses mismatched data.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
 
+### Balance Raft leadership
+
+Stores continuously reconcile `Raft` leadership jointly across `Catalog`
+(`group_id = 1`) and all data `Shard`s (`>= 2`) so both data-shard leadership
+and total (`Catalog` + data `Shard`) leadership stay within
+`floor(groups / stores)..ceil(groups / stores)` across Stores hosting voter
+replicas (`1 / 1 / 1` on a 3-Store cluster with `Catalog` and two data
+`Shard`s). Background transfers run only after sustained imbalance hysteresis,
+cooldown, and a quiet foreground window, and require the target voter to be in
+`StateReplicate` with zero commit lag (`Match == Commit`), unfenced, not
+joining as a learner, and outside any active topology transition.
+
+To inspect or deterministically stabilize leadership on demand (for example
+after maintenance or before a benchmark run), connect to any seed or registered
+Store with an operator client certificate:
+
+- `GET /operator/topology/balance-leaders` (or `POST` with `{"dry_run": true}`)
+  returns a `200` JSON layout snapshot (`joint_leaders_balanced`,
+  `data_shards_balanced`, `catalog_leader_store`, `stores`, `groups`, and
+  `planned_transfers`) without transferring leadership.
+- `POST /operator/topology/balance-leaders` (optional JSON body
+  `{"timeout_ms": 8000}`) executes guarded `TransferLeader` steps with bounded
+  retries until `joint_leaders_balanced` is `true`, returning `200` with
+  `executed_transfers` when converged or `503` with the diagnostic layout if
+  convergence is deferred.
+
+Monitor leadership balance evaluations and transfers via
+`hitch_store_leader_balance_total{group,outcome}`.
+
 ### Traffic-based split recommendations
 
 `HITCH_STORE_TRAFFIC_SPLIT_MODE=off` (default) does not collect range work.
@@ -279,7 +308,7 @@ be correlated with a change in its series.
 | Raft Ready journal persistence on every replica | `hitch_store_raft_ready_persist_duration_seconds` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
-| Elections, leader loss and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
+| Elections, leader loss, leadership balance and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_leader_balance_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
 | MVCC history and retained families | `hitch_store_mvcc_read_floor`, `hitch_store_mvcc_history_pruned_bytes_total`, `hitch_store_mvcc_checkpoint_records`, `hitch_store_mvcc_checkpoint_bytes`, `hitch_store_mvcc_checkpoint_sampled_replicas`, `hitch_store_mvcc_checkpoint_sample_max_lag_entries` |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
@@ -374,13 +403,16 @@ and on the `fenced` path. Recovery route metrics count validated successes
 using local placement hints, failed hint attempts and authoritative catalog
 fallbacks. Each successful hint avoids a catalog route lookup.
 
-Each Store checks for physical key-order work every 30 seconds and visits one
-eligible shard at a time. The scheduler requires idle CPU and I/O, enough disk
-space, healthy and caught-up replication, and an active replica outside a
-backup cut. An incoming foreground RPC cancels active sort work. An
-unchanged Tarp generation is skipped. Disk I/O counters depend on platform
-support. The maintenance worker records deferrals and the outcome of each
-attempt for comparison with foreground latency and apply lag.
+Each Store checks for maintenance work every 30 seconds and visits one
+eligible shard at a time. The scheduler requires healthy CPU and I/O headroom,
+enough disk space, caught-up replication, and an active replica outside a
+backup or inspection fence. Idle physical key-order sorting yields immediately
+when an incoming foreground RPC arrives; once obsolete and tombstone bytes exceed
+the foreground backlog threshold (`16 MiB`), concurrent Tarp compaction proceeds
+under hard replication and free-space guards so sustained churn cannot starve
+space reclamation. An unchanged Tarp generation is skipped. Disk I/O counters
+depend on platform support. The maintenance worker records deferrals and the
+outcome of each attempt for comparison with foreground latency and apply lag.
 
 ### MVCC history reclamation
 
@@ -390,10 +422,11 @@ most 1,024 version keys on an immutable Tarp snapshot and proposes at most
 16 deletions and 256 KiB of encoded keys at a time. Apply rechecks the
 target, owned range and a newer version at or below the floor. It keeps
 all versions newer than the floor and the newest version or tombstone at
-or below it. An in-progress plan stops for foreground activity, lag, or a
-backup fence; an already admitted Raft batch may still apply. Physical
-space is reclaimed by Tarp compaction, not by pruning alone. Busy shards
-may defer both indefinitely.
+or below it. When foreground RPCs are active, history and terminal sweeps
+advance in bounded page chunks (`4` pages per tick with `5ms` inter-page pacing)
+and resume from their saved cursor on subsequent ticks; background snapshot and
+split-seed streaming likewise pace in `512 KiB` chunks (`1ms` per chunk) while
+foreground traffic is active. Physical space is reclaimed by Tarp compaction.
 
 The read floor series reports the minimum and maximum across local shard
 replicas. Pruned bytes count reclaimed encoded rows reported to the proposing
@@ -405,27 +438,26 @@ needed for a frozen child seed; history pruning does not touch data outside
 the serving range. Compare them with selected and live Tarp bytes, pending
 intents, sorter deferrals, and foreground latency.
 
-Candidate-only terminal metadata retirement is disabled by default. When
-explicitly enabled on all Stores, the Catalog seals an inclusive timestamp
-cut in allocator order. A shard installs that cut only when its owned range
-has neither intents nor unfinished primary recovery work. The Catalog
+Terminal metadata retirement (`HITCH_STORE_RECLAIM_TRANSACTIONS=true` by
+default; set `false` on all Stores to pause) seals an inclusive timestamp
+cut in Catalog allocator order. A shard installs that cut only when its owned
+range has neither intents nor unfinished primary recovery work. The Catalog
 certifies the cut only after every current route generation acknowledges it.
-Busy shards can defer a round indefinitely. Raft snapshots and split seeds
-carry the installed floor; replica replacement preserves the same Raft state.
-A logical restore starts a fresh incarnation sealed through the cut's
-timestamp, with its allocator above that watermark.
+Raft snapshots and split seeds carry the installed floor; replica replacement
+preserves the same Raft state. A logical restore starts a fresh incarnation
+sealed through the cut's timestamp, with its allocator above that watermark.
 
-The same cancellable maintenance worker deletes redundant rollback fences
-and completed-recovery markers and compacts eligible terminal encodings.
-It retains exact primary identities and outcomes (including 1PC results),
-committed prewrite manifests and per-key commit replay facts. This preserves
-remote status lookups by pinned readers and exact supported replays; those
-rows can still grow with transaction count. Check Catalog proposed/certified
-floor, local `hitch_store_mvcc_phase_floor`, the `transaction_drain`
-deferral, and `hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total`.
-Restarting without the opt-in pauses maintenance but does not roll back a
-seal. Readers of these checkpoints and logical cuts must understand compact
-terminal rows. This is not a bounded-storage or qualification claim.
+The maintenance worker deletes redundant rollback fences and completed-recovery
+markers and compacts eligible terminal encodings. It retains exact primary
+identities and outcomes (including 1PC results), committed prewrite manifests
+and per-key commit replay facts. This preserves remote status lookups by pinned
+readers and exact supported replays; those compact rows still grow with distinct
+transaction count. Check Catalog proposed/certified floor, local
+`hitch_store_mvcc_phase_floor`, the `transaction_drain` deferral, and
+`hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total`.
+Restarting with `HITCH_STORE_RECLAIM_TRANSACTIONS=false` pauses maintenance
+but does not roll back a seal. Readers of these checkpoints and logical cuts
+must understand compact terminal rows.
 
 ### Checkpoint budgets and format
 

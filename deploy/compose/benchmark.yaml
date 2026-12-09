@@ -1,4 +1,24 @@
+x-benchmark-store-latency: &benchmark-store-latency
+  HITCH_BENCHMARK_NETWORK_RTT: ${HITCH_BENCHMARK_NETWORK_RTT:-}
+  HITCH_BENCHMARK_WAL_SYNC_DELAY: ${HITCH_BENCHMARK_WAL_SYNC_DELAY:-}
+
 services:
+  store-1:
+    environment:
+      <<: *benchmark-store-latency
+
+  store-2:
+    environment:
+      <<: *benchmark-store-latency
+
+  store-3:
+    environment:
+      <<: *benchmark-store-latency
+
+  store-4:
+    environment:
+      <<: *benchmark-store-latency
+
   prometheus:
     image: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
     volumes:

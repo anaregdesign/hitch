@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
@@ -54,6 +55,8 @@ type Config struct {
 	BatchTerminalResolution      bool
 	CheckBeforePropose           bool
 	CatalogTimestampWindow       int
+	BenchmarkNetworkRTT          time.Duration
+	BenchmarkWALSyncDelay        time.Duration
 }
 
 func Load() (Config, error) {
@@ -89,6 +92,12 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		}
 		cfg.CatalogTimestampWindow = int(window)
 	}
+	if cfg.BenchmarkNetworkRTT, err = parseBenchmarkDelay(lookup, "HITCH_BENCHMARK_NETWORK_RTT"); err != nil {
+		return Config{}, err
+	}
+	if cfg.BenchmarkWALSyncDelay, err = parseBenchmarkDelay(lookup, "HITCH_BENCHMARK_WAL_SYNC_DELAY"); err != nil {
+		return Config{}, err
+	}
 	switch resolveOnRead, _ := valueOrDefault(lookup, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ", "true"); resolveOnRead {
 	case "true":
 		cfg.ResolveTerminalIntentsOnRead = true
@@ -110,7 +119,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	default:
 		return Config{}, errors.New("HITCH_STORE_CHECK_BEFORE_PROPOSE must be true or false")
 	}
-	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "false"); reclaim {
+	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "true"); reclaim {
 	case "true":
 		cfg.ReclaimTransactions = true
 	case "false":
@@ -229,6 +238,18 @@ func parseID(value string) (uint64, error) {
 		return 0, errors.New("expected a canonical nonzero unsigned decimal Store ID")
 	}
 	return id, nil
+}
+
+func parseBenchmarkDelay(lookup func(string) (string, bool), key string) (time.Duration, error) {
+	raw, ok := lookup(key)
+	if !ok || raw == "" || raw == "0" {
+		return 0, nil
+	}
+	delay, err := time.ParseDuration(raw)
+	if err != nil || delay < 0 || delay > time.Second {
+		return 0, fmt.Errorf("%s must be a duration between 0s and 1s", key)
+	}
+	return delay, nil
 }
 
 func validateListenAddress(value string) error {

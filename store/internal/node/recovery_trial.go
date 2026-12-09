@@ -10,11 +10,19 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type LeaderBalanceOptions struct {
+	Tick     time.Duration
+	Hold     time.Duration
+	Cooldown time.Duration
+}
+
 type appliedTrialConfig struct {
 	observeTimestamp    func(timestampTrialEvent)
 	observeRecovery     func(recoveryTrialEvent)
 	observeTerminalRead func(terminalReadTrialEvent)
 	observeApplied      func(group, index uint64, command, result []byte)
+	maintenance         *MaintenanceOptions
+	leaderBalance       *LeaderBalanceOptions
 }
 
 func (t *appliedTrialConfig) apply(group uint64, apply func(uint64, []byte) ([]byte, error)) func(uint64, []byte) ([]byte, error) {

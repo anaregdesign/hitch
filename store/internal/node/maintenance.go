@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"os"
 	"runtime/metrics"
@@ -21,14 +22,20 @@ import (
 )
 
 const (
-	defaultMaintenanceInterval = 30 * time.Second
-	defaultMinFreeBytes        = 64 << 20
-	maintenanceIdlePeriod      = 500 * time.Millisecond
-	maintenanceCheckPeriod     = 150 * time.Millisecond
-	maxMaintenanceApplyLag     = 8
-	maxIdleCPUUtilization      = 0.70
-	maxIdleDiskBytesPerSecond  = 8 << 20
-	historyWorkPeriod          = 2 * time.Second
+	defaultMaintenanceInterval       = 30 * time.Second
+	defaultMinFreeBytes              = 64 << 20
+	maintenanceIdlePeriod            = 500 * time.Millisecond
+	maintenanceCheckPeriod           = 150 * time.Millisecond
+	maxMaintenanceApplyLag           = 8
+	maxIdleCPUUtilization            = 0.70
+	maxIdleDiskBytesPerSecond        = 8 << 20
+	historyWorkPeriod                = 2 * time.Second
+	maxForegroundHistoryPages        = 4
+	maxForegroundTerminalPages       = 4
+	defaultForegroundMaintenancePace = 5 * time.Millisecond
+	defaultForegroundCompactBytes    = 16 << 20
+	snapshotPaceBytes                = 512 << 10
+	defaultSnapshotChunkPace         = time.Millisecond
 )
 
 type maintenanceTimestamp struct{}
@@ -38,6 +45,12 @@ type MaintenanceOptions struct {
 	Interval time.Duration
 	// MinFreeBytes reserves free space before counting checkpoint requirements.
 	MinFreeBytes uint64
+	// ForegroundPace bounds inter-page sleep when pruning history/terminal rows under active foreground load.
+	ForegroundPace time.Duration
+	// ForegroundCompactBytes triggers background compaction even under foreground load once obsolete+tombstone bytes exceed this threshold.
+	ForegroundCompactBytes uint64
+	// SnapshotChunkPace bounds sleep per 512 KiB of snapshot/seed I/O while foreground work is active.
+	SnapshotChunkPace time.Duration
 	// Suspended is optional and reports when cluster operations fence maintenance.
 	Suspended func() bool
 }
@@ -51,6 +64,7 @@ type Operations struct {
 	timestampInflight atomic.Int64
 	activity          atomic.Int64
 	sorting           atomic.Bool
+	foregroundPaces   atomic.Uint64
 
 	cancelMu sync.Mutex
 	cancel   context.CancelFunc
@@ -70,6 +84,7 @@ type Operations struct {
 	splitPreflight     map[string]uint64
 	automatic          map[string]uint64
 	applyPrecheck      map[string]uint64
+	leaderBalance      map[rpcMetricKey]uint64
 	unlinked           uint64
 	retained           uint64
 	historyReclaimed   uint64
@@ -86,6 +101,15 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 	if options.MinFreeBytes == 0 {
 		options.MinFreeBytes = defaultMinFreeBytes
 	}
+	if options.ForegroundPace == 0 {
+		options.ForegroundPace = defaultForegroundMaintenancePace
+	}
+	if options.ForegroundCompactBytes == 0 {
+		options.ForegroundCompactBytes = defaultForegroundCompactBytes
+	}
+	if options.SnapshotChunkPace == 0 {
+		options.SnapshotChunkPace = defaultSnapshotChunkPace
+	}
 	ops := &Operations{
 		node: n, options: options, started: time.Now(), rpc: make(map[rpcMetricKey]*durationMetric),
 		timestamp:          make(map[rpcMetricKey]*durationMetric),
@@ -98,11 +122,44 @@ func (n *Node) StartMaintenance(options MaintenanceOptions) *Operations {
 		splitPreflight: make(map[string]uint64),
 		automatic:      make(map[string]uint64),
 		applyPrecheck:  make(map[string]uint64),
+		leaderBalance:  make(map[rpcMetricKey]uint64),
 	}
 	if options.Interval > 0 {
 		n.worker.Go(ops.runMaintenance)
 	}
 	return ops
+}
+
+func (o *Operations) foregroundActive() bool {
+	if o == nil {
+		return false
+	}
+	if o.inflight.Load() > 0 {
+		return true
+	}
+	last := o.activity.Load()
+	if last == 0 {
+		return false
+	}
+	return time.Since(o.started)-time.Duration(last) < maintenanceIdlePeriod
+}
+
+func (o *Operations) idleDuration() time.Duration {
+	if o == nil {
+		return 0
+	}
+	if o.inflight.Load() > 0 {
+		return 0
+	}
+	now := time.Since(o.started)
+	last := time.Duration(o.activity.Load())
+	if last == 0 {
+		return now
+	}
+	if now <= last {
+		return 0
+	}
+	return now - last
 }
 
 func (o *Operations) beginForeground() func() {
@@ -152,13 +209,13 @@ func (o *Operations) runMaintenance() {
 		previous = current
 		replicas := o.node.localReplicas()
 		if pressure == "" {
-			pressure = o.operationalPressure(replicas)
+			pressure = o.hardOperationalPressure(replicas)
 		}
 		if pressure != "" {
 			o.recordDeferral(pressure)
 			continue
 		}
-		// At most one shard is compacted per tick and one is active per Store.
+		// At most one shard is visited per tick and one compaction is active per Store.
 		live := make(map[*mvcc.Machine]bool)
 		var candidates []*raftReplica
 		for _, replica := range replicas {
@@ -205,7 +262,10 @@ func (o *Operations) runMaintenance() {
 			o.recordDeferral(reason)
 			continue
 		}
-		if o.sortShard(machine) {
+		deadBytes := stats.Storage.ObsoletePutBytes + stats.Storage.TombstoneBytes
+		backlogCompact := deadBytes >= o.options.ForegroundCompactBytes &&
+			stats.Storage.SelectedDataBytes > stats.Storage.LiveRecordBytes+deadBytes/2
+		if o.sortShardMode(machine, backlogCompact) {
 			completed[machine] = checkpoint
 		}
 	}
@@ -218,10 +278,9 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		sweep = historySweep{generation: stats.Generation, target: target}
 	}
 	ctx, cancel := context.WithTimeout(o.node.ctx, historyWorkPeriod)
-	finish := o.registerMaintenance(cancel)
-	defer finish()
+	defer cancel()
 	pressure := func() string {
-		if reason := o.operationalPressure(o.node.localReplicas()); reason != "" {
+		if reason := o.hardOperationalPressure(o.node.localReplicas()); reason != "" {
 			return reason
 		}
 		return o.spacePressure(0)
@@ -257,15 +316,25 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		}
 		sweep.started, sweep.complete, sweep.mutations, sweep.before = true, false, stats.Mutations, nil
 	}
+	pages := 0
 	for {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)
 			return sweep, nil
 		}
+		if pages > 0 && o.foregroundActive() {
+			if pages >= maxForegroundHistoryPages {
+				return sweep, terminalErr
+			}
+			if err := o.paceForeground(ctx, o.options.ForegroundPace); err != nil {
+				return sweep, err
+			}
+		}
 		page, err := machine.PlanHistory(ctx, sweep.before)
 		if err != nil {
 			return sweep, err
 		}
+		pages++
 		if len(page.Command) != 0 {
 			result, err := replica.raft.Propose(ctx, page.Command)
 			if err != nil {
@@ -287,12 +356,9 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	}
 }
 
-func (o *Operations) operationalPressure(replicas []*raftReplica) string {
+func (o *Operations) hardOperationalPressure(replicas []*raftReplica) string {
 	if o.options.Suspended != nil && o.options.Suspended() {
 		return "suspended"
-	}
-	if o.inflight.Load() != 0 || time.Since(o.started)-time.Duration(o.activity.Load()) < maintenanceIdlePeriod {
-		return "foreground"
 	}
 	for _, current := range replicas {
 		if current.raft == nil {
@@ -306,6 +372,85 @@ func (o *Operations) operationalPressure(replicas []*raftReplica) string {
 		}
 	}
 	return ""
+}
+
+func (o *Operations) operationalPressure(replicas []*raftReplica) string {
+	if o.options.Suspended != nil && o.options.Suspended() {
+		return "suspended"
+	}
+	if o.foregroundActive() {
+		return "foreground"
+	}
+	return o.hardOperationalPressure(replicas)
+}
+
+func (o *Operations) paceForeground(ctx context.Context, delay time.Duration) error {
+	if o == nil || delay <= 0 || !o.foregroundActive() {
+		return ctx.Err()
+	}
+	o.foregroundPaces.Add(1)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (o *Operations) paceBackgroundIO(ctx context.Context) error {
+	if o == nil {
+		return ctx.Err()
+	}
+	return o.paceForeground(ctx, o.options.SnapshotChunkPace)
+}
+
+type pacedStream struct {
+	ctx  context.Context
+	ops  *Operations
+	dst  io.Writer
+	src  io.Reader
+	seen uint64
+	next uint64
+}
+
+func (o *Operations) paceWriter(ctx context.Context, dst io.Writer) io.Writer {
+	if o == nil || dst == nil {
+		return dst
+	}
+	return &pacedStream{ctx: ctx, ops: o, dst: dst, next: snapshotPaceBytes}
+}
+
+func (o *Operations) paceReader(ctx context.Context, src io.Reader) io.Reader {
+	if o == nil || src == nil {
+		return src
+	}
+	return &pacedStream{ctx: ctx, ops: o, src: src, next: snapshotPaceBytes}
+}
+
+func (p *pacedStream) Write(buf []byte) (int, error) {
+	if p.seen >= p.next {
+		if err := p.ops.paceBackgroundIO(p.ctx); err != nil {
+			return 0, err
+		}
+		p.next = p.seen + snapshotPaceBytes
+	}
+	n, err := p.dst.Write(buf)
+	p.seen += uint64(max(0, n))
+	return n, err
+}
+
+func (p *pacedStream) Read(buf []byte) (int, error) {
+	if p.seen >= p.next {
+		if err := p.ops.paceBackgroundIO(p.ctx); err != nil {
+			return 0, err
+		}
+		p.next = p.seen + snapshotPaceBytes
+	}
+	n, err := p.src.Read(buf)
+	p.seen += uint64(max(0, n))
+	return n, err
 }
 
 func (o *Operations) spacePressure(liveBytes uint64) string {
@@ -332,10 +477,22 @@ func (o *Operations) registerMaintenance(cancel context.CancelFunc) func() {
 }
 
 func (o *Operations) sortShard(machine *mvcc.Machine) bool {
+	return o.sortShardMode(machine, false)
+}
+
+func (o *Operations) sortShardMode(machine *mvcc.Machine, allowForeground bool) bool {
 	ctx, cancel := context.WithCancel(o.node.ctx)
-	finish := o.registerMaintenance(cancel)
-	defer finish()
-	if reason := o.operationalPressure(o.node.localReplicas()); reason != "" {
+	if !allowForeground {
+		finish := o.registerMaintenance(cancel)
+		defer finish()
+	} else {
+		defer cancel()
+	}
+	checkPressure := o.operationalPressure
+	if allowForeground {
+		checkPressure = o.hardOperationalPressure
+	}
+	if reason := checkPressure(o.node.localReplicas()); reason != "" {
 		o.recordDeferral(reason)
 		return false
 	}
@@ -351,7 +508,7 @@ func (o *Operations) sortShard(machine *mvcc.Machine) bool {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				reason := o.operationalPressure(o.node.localReplicas())
+				reason := checkPressure(o.node.localReplicas())
 				if reason == "" {
 					reason = o.spacePressure(0)
 				}

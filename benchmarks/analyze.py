@@ -265,8 +265,12 @@ def check_commit_paths(window, deltas):
                 outcomes[outcome] = outcomes.get(outcome, 0) + int(row['delta'])
     for mode in ('1pc', '2pc'):
         successful = sum(stat['successful'] for name, stat in window['operations'].items() if name.endswith('_' + mode))
+        uncertain = sum(
+            stat['outcomes'].get('unknown_commit', 0) + stat['outcomes'].get('deadline_exceeded', 0)
+            for name, stat in window['operations'].items() if name.endswith('_' + mode)
+        )
         observed = paths.get(mode, {}).get('ok', 0)
-        if successful != observed:
+        if observed < successful or observed > successful + uncertain:
             raise ValueError(f'{mode} client and {path} instrumentation counts differ: {window["profile"]}')
     if window['profile'] in ('reservation-1pc', 'reservation-2pc', 'reservation-2pc-primary-group') and len(paths) != 1:
         raise ValueError(f'reservation control used unexpected commit paths: {window["profile"]}')
@@ -369,7 +373,7 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False, readback
 
 
 def is_crud_window(window):
-    return window.get('suite') == 'crud' or bool(window.get('crud_category'))
+    return window.get('suite') in ('crud', 'crud-mixed', 'crud-openloop') or bool(window.get('crud_category'))
 
 
 def read_workload_metadata(path):
@@ -525,7 +529,7 @@ def extract_prometheus_stages(measured_window):
 
 
 def _infer_crud_category(profile_name):
-    for prefix in ('create', 'read', 'update', 'delete'):
+    for prefix in ('create', 'read', 'update', 'delete', 'mixed', 'openloop'):
         if profile_name.startswith(prefix + '-') or profile_name == prefix:
             return prefix
     return 'other'
@@ -564,13 +568,21 @@ def summarize_crud_window_entry(measured_window):
     records = 0
     value_bytes = 0
     primary_stat = None
-    for _, stat in w['operations'].items():
+    operation_breakdown = {}
+    for op_name, stat in sorted(w['operations'].items()):
         if primary_stat is None:
             primary_stat = stat
         records += int(stat.get('records', 0))
         value_bytes += int(stat.get('logical_value_bytes', 0))
         for k, count in stat.get('outcomes', {}).items():
             outcomes[k] = outcomes.get(k, 0) + int(count)
+        operation_breakdown[op_name] = {
+            'offered': int(stat.get('offered', 0)),
+            'attempted': int(stat.get('attempted', 0)),
+            'successful': int(stat.get('successful', 0)),
+            'ack_ops_s': round(float(stat.get('successful_per_sec', 0.0)), 3),
+            'ack_latency_ms': _normalize_latency(stat.get('successful_latency_ms')),
+        }
 
     ack = outcomes.get('ok', 0)
     condition_failed = outcomes.get('condition_failed', 0)
@@ -583,14 +595,17 @@ def summarize_crud_window_entry(measured_window):
 
     pct = lambda num, den: round(100.0 * num / den, 4) if den > 0 else 0.0
     stages = extract_prometheus_stages(measured_window)
+    ack_lat_raw = w.get('successful_latency_ms') or (primary_stat.get('successful_latency_ms') if primary_stat else None)
+    all_lat_raw = w.get('all_latency_ms') or (primary_stat.get('all_latency_ms') if primary_stat else None)
 
-    return {
+    entry = {
         'profile': w['profile'],
         'category': w.get('crud_category') or _infer_crud_category(w['profile']),
         'commit_mode': _infer_commit_mode(w),
         'path': w.get('path', 'gateway'),
         'repetition': int(w['repetition']),
         'workers': int(w['workers']),
+        'offer_rate': int(w.get('offer_rate', 0)),
         'batch_size': int(w.get('batch_size', 0)),
         'scan_limit': int(w.get('scan_limit', 0)),
         'payload_bytes': int(w.get('put_value_bytes', 0)),
@@ -635,10 +650,13 @@ def summarize_crud_window_entry(measured_window):
             'ack_of_offered_pct': pct(ack, offered),
             'normal_rpc_of_offered_pct': pct(normal_completed, offered),
         },
-        'ack_latency_ms': _normalize_latency(primary_stat.get('successful_latency_ms') if primary_stat else None),
-        'all_latency_ms': _normalize_latency(primary_stat.get('all_latency_ms') if primary_stat else None),
+        'ack_latency_ms': _normalize_latency(ack_lat_raw),
+        'all_latency_ms': _normalize_latency(all_lat_raw),
         'prometheus_stages': stages,
     }
+    if len(operation_breakdown) > 1:
+        entry['operation_breakdown'] = operation_breakdown
+    return entry
 
 
 def _aggregate_latencies(entries, field, weight_key):
@@ -723,13 +741,35 @@ def aggregate_crud_profiles(window_entries):
         drains = [r['prometheus_stages']['unresolved_intents']['confirmed_zero_seconds']
                   for r in runs if r['prometheus_stages']['unresolved_intents']['confirmed_zero_seconds'] is not None]
 
-        profiles.append({
+        op_breakdown = None
+        if any('operation_breakdown' in r for r in runs):
+            op_names = sorted({op for r in runs for op in r.get('operation_breakdown', {})})
+            op_breakdown = {}
+            for op in op_names:
+                op_runs = [r['operation_breakdown'][op] for r in runs if op in r.get('operation_breakdown', {})]
+                op_offered = sum(item['offered'] for item in op_runs)
+                op_attempted = sum(item['attempted'] for item in op_runs)
+                op_succ = sum(item['successful'] for item in op_runs)
+                op_lat_entries = [
+                    {'ack_latency_ms': item['ack_latency_ms'], 'counts': {'ack': item['successful']}}
+                    for item in op_runs if item.get('ack_latency_ms') is not None and item['successful'] > 0
+                ]
+                op_breakdown[op] = {
+                    'offered': op_offered,
+                    'attempted': op_attempted,
+                    'successful': op_succ,
+                    'ack_ops_s': round(op_succ / total_duration_s, 3) if total_duration_s > 0 else 0.0,
+                    'ack_latency_ms': _aggregate_latencies(op_lat_entries, 'ack_latency_ms', 'ack'),
+                }
+
+        profile_entry = {
             'profile': name,
             'category': first['category'],
             'commit_mode': first['commit_mode'],
             'path': first['path'],
             'repetitions': len(runs),
             'workers': first['workers'],
+            'offer_rate': first.get('offer_rate', 0),
             'batch_size': first['batch_size'],
             'scan_limit': first['scan_limit'],
             'payload_bytes': first['payload_bytes'],
@@ -800,7 +840,10 @@ def aggregate_crud_profiles(window_entries):
                 'raft_elections_delta': sum(r['prometheus_stages']['raft_elections_delta'] for r in runs),
                 'raft_leader_losses_delta': sum(r['prometheus_stages']['raft_leader_losses_delta'] for r in runs),
             },
-        })
+        }
+        if op_breakdown is not None:
+            profile_entry['operation_breakdown'] = op_breakdown
+        profiles.append(profile_entry)
     return profiles
 
 
@@ -814,10 +857,11 @@ def build_crud_summary(results, measured_windows=None):
     window_entries = [summarize_crud_window_entry(item) for item in measured_windows]
     profiles = aggregate_crud_profiles(window_entries)
     path = window_entries[0]['path'] if window_entries else (config or {}).get('path', 'gateway')
+    suite = (config or {}).get('suite') or 'crud'
 
     return {
         'schema_version': 1,
-        'suite': 'crud',
+        'suite': suite,
         'path': path,
         'window_count': len(window_entries),
         'profile_count': len(profiles),
@@ -864,27 +908,56 @@ def render_crud_markdown(summary):
             f'- **Leader placement (before -> after)**: '
             f'Catalog `store-{before.get("catalog_leader_store")}` -> `store-{after.get("catalog_leader_store")}`, '
             f'Lower Shard `store-{before.get("lower_shard_leader_store")}` -> `store-{after.get("lower_shard_leader_store")}`, '
-            f'Upper Shard `store-{before.get("upper_shard_leader_store")}` -> `store-{after.get("upper_shard_leader_store")}`'
+            f'Upper Shard `store-{before.get("upper_shard_leader_store")}` -> `store-{after.get("upper_shard_leader_store")}` '
+            f'(`joint_leaders_balanced={lp.get("joint_leaders_balanced")}`)'
         )
+    if lp and lp.get('simulated_latency'):
+        sim = lp['simulated_latency']
+        lines.append(
+            f'- **Simulated latency hooks**: `network_rtt={sim.get("network_rtt", "0s")}`, '
+            f'`wal_sync_delay={sim.get("wal_sync_delay", "0s")}`'
+        )
+    has_openloop = any(p.get('offer_rate', 0) > 0 or p['counts'].get('skipped_busy', 0) > 0 for p in summary['profiles'])
     lines.extend([
         '',
         '## Speed & Outcome Breakdown by Profile',
         '',
-        '| Category | Profile | Workers | Mode | ACK ops/s | Completed ops/s | ACK % | Normal RPC % | CondFail % | Conflict % | Busy % | Timeout % | Unknown % | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |',
-        '| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
     ])
-    for p in summary['profiles']:
-        lat = p['ack_latency_ms'] or p['all_latency_ms'] or {}
-        r = p['rates_pct']
-        t = p['throughput']
-        lines.append(
-            f'| {p["category"]} | `{p["profile"]}` | {p["workers"]} | `{p["commit_mode"]}` '
-            f'| {t["ack_ops_s"]:.1f} | {t["completed_ops_s"]:.1f} '
-            f'| {r["ack_rate_pct"]:.2f}% | {r["normal_rpc_rate_pct"]:.2f}% '
-            f'| {r["condition_failed_rate_pct"]:.2f}% | {r["conflict_rate_pct"]:.2f}% '
-            f'| {r["busy_rate_pct"]:.2f}% | {r["timeout_rate_pct"]:.2f}% | {r["unknown_rate_pct"]:.2f}% '
-            f'| {_fmt_ms(lat.get("p50"))} | {_fmt_ms(lat.get("p95"))} | {_fmt_ms(lat.get("p99"))} | {_fmt_ms(lat.get("mean"))} |'
-        )
+    if has_openloop:
+        lines.extend([
+            '| Category | Profile | Workers | Offer ops/s | Mode | Attempt ops/s | ACK ops/s | SkipBusy | SkipLate | ACK/Offer % | ACK % | Conflict % | Busy % | Timeout % | Unknown % | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |',
+            '| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+        ])
+        for p in summary['profiles']:
+            lat = p['ack_latency_ms'] or p['all_latency_ms'] or {}
+            r = p['rates_pct']
+            t = p['throughput']
+            c = p['counts']
+            lines.append(
+                f'| {p["category"]} | `{p["profile"]}` | {p["workers"]} | {p.get("offer_rate", 0)} | `{p["commit_mode"]}` '
+                f'| {t["attempted_ops_s"]:.1f} | {t["ack_ops_s"]:.1f} '
+                f'| {c["skipped_busy"]} | {c["skipped_late"]} '
+                f'| {r["ack_of_offered_pct"]:.2f}% | {r["ack_rate_pct"]:.2f}% '
+                f'| {r["conflict_rate_pct"]:.2f}% | {r["busy_rate_pct"]:.2f}% | {r["timeout_rate_pct"]:.2f}% | {r["unknown_rate_pct"]:.2f}% '
+                f'| {_fmt_ms(lat.get("p50"))} | {_fmt_ms(lat.get("p95"))} | {_fmt_ms(lat.get("p99"))} | {_fmt_ms(lat.get("mean"))} |'
+            )
+    else:
+        lines.extend([
+            '| Category | Profile | Workers | Mode | ACK ops/s | Completed ops/s | ACK % | Normal RPC % | CondFail % | Conflict % | Busy % | Timeout % | Unknown % | p50 (ms) | p95 (ms) | p99 (ms) | Mean (ms) |',
+            '| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
+        ])
+        for p in summary['profiles']:
+            lat = p['ack_latency_ms'] or p['all_latency_ms'] or {}
+            r = p['rates_pct']
+            t = p['throughput']
+            lines.append(
+                f'| {p["category"]} | `{p["profile"]}` | {p["workers"]} | `{p["commit_mode"]}` '
+                f'| {t["ack_ops_s"]:.1f} | {t["completed_ops_s"]:.1f} '
+                f'| {r["ack_rate_pct"]:.2f}% | {r["normal_rpc_rate_pct"]:.2f}% '
+                f'| {r["condition_failed_rate_pct"]:.2f}% | {r["conflict_rate_pct"]:.2f}% '
+                f'| {r["busy_rate_pct"]:.2f}% | {r["timeout_rate_pct"]:.2f}% | {r["unknown_rate_pct"]:.2f}% '
+                f'| {_fmt_ms(lat.get("p50"))} | {_fmt_ms(lat.get("p95"))} | {_fmt_ms(lat.get("p99"))} | {_fmt_ms(lat.get("mean"))} |'
+            )
 
     lines.extend([
         '',
@@ -1078,6 +1151,33 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
         data_balanced and catalog_leader is not None
         and len({catalog_leader, lower_leader, upper_leader}) == 3
     )
+    store_count = len(ports)
+    counts = list(local_leaders.values())
+    total_groups = sum(counts)
+    per_store_bounds_ok = (
+        store_count > 0
+        and len(counts) == store_count
+        and total_groups >= 3
+        and min(counts) >= total_groups // store_count
+        and max(counts) <= (total_groups + store_count - 1) // store_count
+    )
+    joint_balanced = bool(data_balanced and all_distinct and per_store_bounds_ok)
+    if store_count > 0 and (total_groups != 3 or lower_leader is None or upper_leader is None):
+        for port in ports:
+            bal_proc = subprocess.run(
+                [*base_cmd, '--fail', f'https://localhost:{port}/operator/topology/balance-leaders'],
+                capture_output=True, text=True, check=False,
+            )
+            if bal_proc.returncode == 0:
+                try:
+                    bal = json.loads(bal_proc.stdout)
+                except json.JSONDecodeError:
+                    bal = {}
+                if 'joint_leaders_balanced' in bal:
+                    joint_balanced = bool(bal['joint_leaders_balanced'])
+                if 'data_shards_balanced' in bal:
+                    data_balanced = bool(bal['data_shards_balanced'])
+                break
     return {
         'catalog_leader_store': catalog_leader,
         'lower_shard_id': int(lower_route['target']['shardId']) if lower_route and 'target' in lower_route else None,
@@ -1089,6 +1189,7 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
         'leader_losses_by_store': {f'store-{k}': v for k, v in sorted(losses.items())},
         'data_shards_balanced': data_balanced,
         'all_three_groups_distinct': all_distinct,
+        'joint_leaders_balanced': joint_balanced,
     }
 
 

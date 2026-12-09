@@ -1015,8 +1015,12 @@ func (g *Replica) Campaign(ctx context.Context) error {
 
 func (g *Replica) TransferLeader(ctx context.Context, replica uint64) error {
 	return g.call(ctx, func() error {
-		if !g.IsLeader() {
+		status := g.raw.BasicStatus()
+		if status.RaftState != raft.StateLeader {
 			return ErrNotLeader
+		}
+		if g.activeProposalWindow(status.GetTerm()) != nil {
+			return ErrProposalWindow
 		}
 		if replica == 0 || replica == g.cfg.ID {
 			return errors.New("invalid Raft leadership transferee")

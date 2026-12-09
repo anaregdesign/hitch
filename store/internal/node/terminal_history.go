@@ -140,15 +140,25 @@ func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, ta
 		sweep.certified = floor.Certified
 		sweep.after, sweep.complete = nil, false
 	}
+	pages := 0
 	for !sweep.complete {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)
 			return nil
 		}
+		if pages > 0 && o.foregroundActive() {
+			if pages >= maxForegroundTerminalPages {
+				return nil
+			}
+			if err := o.paceForeground(ctx, o.options.ForegroundPace); err != nil {
+				return err
+			}
+		}
 		page, err := machine.PlanTerminalHistory(ctx, sweep.certified, sweep.after)
 		if err != nil {
 			return err
 		}
+		pages++
 		if len(page.Command) != 0 {
 			result, err := replica.raft.Propose(ctx, page.Command)
 			if err != nil {

@@ -11,9 +11,10 @@ import (
 // Tarp aggregates active handles and retains their counter history after retirement.
 // It has no per-shard series and retains no references to closed handles.
 type Tarp struct {
-	mu      sync.Mutex
-	active  map[*tarp.DB]tarpRole
-	retired TarpStats
+	mu        sync.Mutex
+	active    map[*tarp.DB]tarpRole
+	retired   TarpStats
+	syncDelay time.Duration
 }
 
 type tarpRole struct{ group, database string }
@@ -35,6 +36,29 @@ type TarpDatabase struct {
 
 func (t *Tarp) Database(group, database string) TarpDatabase {
 	return TarpDatabase{metrics: t, role: tarpRole{group: group, database: database}}
+}
+
+// SetSyncDelay configures an opt-in WAL sync floor for benchmark simulation.
+// A zero or negative duration disables any delay with zero runtime overhead.
+func (t *Tarp) SetSyncDelay(delay time.Duration) {
+	if t == nil {
+		return
+	}
+	t.syncDelay = max(time.Duration(0), delay)
+}
+
+func (d TarpDatabase) Apply(db *tarp.DB, batch *tarp.WriteBatch) error {
+	if d.metrics == nil || d.metrics.syncDelay <= 0 {
+		return db.Apply(batch)
+	}
+	started := time.Now()
+	err := db.Apply(batch)
+	if err == nil {
+		if remaining := d.metrics.syncDelay - time.Since(started); remaining > 0 {
+			time.Sleep(remaining)
+		}
+	}
+	return err
 }
 
 func (d TarpDatabase) Options(options tarp.Options) tarp.Options {

@@ -37,25 +37,32 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
-	if cfg.CatalogTimestampWindow != 8192 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose {
+	if cfg.CatalogTimestampWindow != 8192 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
 		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
 	}
 	env["HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"] = "0"
 	env["HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"] = "false"
 	env["HITCH_STORE_BATCH_TERMINAL_RESOLUTION"] = "false"
 	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "false"
+	env["HITCH_STORE_RECLAIM_TRANSACTIONS"] = "false"
 	cfg, err = Parse(nil, lookup(env))
-	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution || cfg.CheckBeforePropose {
+	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution || cfg.CheckBeforePropose || cfg.ReclaimTransactions {
 		t.Fatalf("explicit Store runtime flags did not take effect: %+v, %v", cfg, err)
 	}
 	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "invalid"
 	if _, err := Parse(nil, lookup(env)); err == nil {
 		t.Fatal("accepted invalid HITCH_STORE_CHECK_BEFORE_PROPOSE")
 	}
+	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "false"
+	env["HITCH_STORE_RECLAIM_TRANSACTIONS"] = "invalid"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("accepted invalid HITCH_STORE_RECLAIM_TRANSACTIONS")
+	}
 	delete(env, "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW")
 	delete(env, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ")
 	delete(env, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION")
 	delete(env, "HITCH_STORE_CHECK_BEFORE_PROPOSE")
+	delete(env, "HITCH_STORE_RECLAIM_TRANSACTIONS")
 	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "false"
 	cfg, err = Parse(nil, lookup(env))
 	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {
@@ -99,6 +106,9 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 		{name: "oversized catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "65537"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
 		{name: "invalid resolve terminal intents on read", env: map[string]string{"HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ": "1"}, match: "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"},
 		{name: "invalid batch terminal resolution", env: map[string]string{"HITCH_STORE_BATCH_TERMINAL_RESOLUTION": "yes"}, match: "HITCH_STORE_BATCH_TERMINAL_RESOLUTION"},
+		{name: "negative benchmark network rtt", env: map[string]string{"HITCH_BENCHMARK_NETWORK_RTT": "-1ms"}, match: "HITCH_BENCHMARK_NETWORK_RTT"},
+		{name: "oversized benchmark network rtt", env: map[string]string{"HITCH_BENCHMARK_NETWORK_RTT": "2s"}, match: "HITCH_BENCHMARK_NETWORK_RTT"},
+		{name: "invalid benchmark wal sync delay", env: map[string]string{"HITCH_BENCHMARK_WAL_SYNC_DELAY": "fast"}, match: "HITCH_BENCHMARK_WAL_SYNC_DELAY"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := commonEnv()

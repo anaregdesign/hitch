@@ -191,7 +191,7 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 			m.inFlightIntents = true
 			m.readMu.Unlock()
 		}
-		if err := m.db.Apply(&batch); err != nil {
+		if err := m.dbMetrics.Apply(m.db, &batch); err != nil {
 			m.readMu.Lock()
 			m.readIntents = m.readIntents || m.inFlightIntents
 			m.inFlightIntents = false

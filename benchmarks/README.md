@@ -225,15 +225,17 @@ HITCH_WORKLOAD_SUITE=crud HITCH_WORKLOAD_PROFILES=create-8,read-hit-8,update-8,d
 ```
 
 Key environment variables:
-- `HITCH_WORKLOAD_SUITE`: `baseline` (default), `capacity`, or `crud`.
+- `HITCH_WORKLOAD_SUITE`: `baseline` (default), `capacity`, `crud` (30 core single-operation profiles), `crud-mixed` (5 concurrent `Read + 1PC/2PC Write` profiles), or `crud-openloop` (12 open-loop arrival-rate sweep & recovery profiles).
 - `HITCH_WORKLOAD_PATH`: `gateway` (2 Gateways + 3 Stores + Prometheus) or `direct` (Coordinator `sdk.Client` + 3 Stores + Prometheus); `benchmarks/run-crud.sh` also accepts `both` to execute each path in its own fresh Compose fixture and emit a cross-path comparison.
 - `HITCH_WORKLOAD_DURATION`: per-window offer duration (defaults to `5s` in `run-crud.sh`, `6s` in `run.sh`).
 - `HITCH_WORKLOAD_REPEATS`: repetitions per profile (`1`–`10`, default `2`).
 - `HITCH_WORKLOAD_PAUSE`: quiet interval around measured windows (`>= 3s`, default `3s`).
-- `HITCH_WORKLOAD_OFFER_RATE`: optional positive integer ops/s cap; `0` (default) runs closed-loop workers.
-- `HITCH_WORKLOAD_PROFILES`: optional comma-separated profile subset.
-- `HITCH_WORKLOAD_BALANCE_LEADERS`: defaults to `true` when `HITCH_WORKLOAD_SUITE=crud` so Store shard leaders are balanced before Prometheus starts scraping (`leader-layout.json` records `before` and `after` leader placements).
-- Service runtime tuning (`docs/configuration.md`): Stores enable shared Raft journaling (`HITCH_STORE_SHARED_STORE_JOURNAL`), windowed Catalog timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`, `0` to disable), read-triggered terminal intent resolution (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), and batched terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`) by default; Gateway and Direct SDK enable concurrent 2PC shard prewrites (`HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=8`) and cached primary finish routing (`HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=true`) by default, with explicit `false` / `0` / `1` overrides retained for tests.
+- `HITCH_WORKLOAD_OFFER_RATE`: optional positive integer ops/s cap; `0` (default) uses closed-loop workers (or each profile's configured `offerRate` in `crud-openloop`).
+- `HITCH_WORKLOAD_SWEEP_RATES`: optional 4-entry `subknee,nearknee,overload,recovery` integer rate override for `HITCH_WORKLOAD_SUITE=crud-openloop`.
+- `HITCH_WORKLOAD_PROFILES`: optional comma-separated profile subset across any registered suite.
+- `HITCH_WORKLOAD_BALANCE_LEADERS`: defaults to `true` when `HITCH_WORKLOAD_SUITE` is `crud`, `crud-mixed`, or `crud-openloop`, invoking `POST /operator/topology/balance-leaders` so Catalog and Data Shard leaders converge to joint `1 / 1 / 1` placement before Prometheus starts scraping (`leader-layout.json` records `before`, `after`, and `joint_leaders_balanced`).
+- `HITCH_BENCHMARK_NETWORK_RTT` & `HITCH_BENCHMARK_WAL_SYNC_DELAY`: optional simulated Store-to-Store network RTT (e.g. `2ms`) and durable WAL sync floor (e.g. `1ms`) forwarded only by `deploy/compose/benchmark.yaml` (`0` overhead when unset).
+- Service runtime tuning (`docs/configuration.md`): Stores enable shared Raft journaling (`HITCH_STORE_SHARED_STORE_JOURNAL`), windowed Catalog timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`, `0` to disable), linearizable pre-proposal precondition/absent-delete filtering (`HITCH_STORE_CHECK_BEFORE_PROPOSE=true`), foreground-paced transaction history reclamation (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), read-triggered terminal intent resolution (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), and batched terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`) by default; Gateway and Direct SDK enable concurrent 2PC shard prewrites (`HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=8`) and cached primary finish routing (`HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=true`) by default, with explicit `false` / `0` / `1` overrides retained for tests.
 
 #### CRUD profiles (30 total)
 
@@ -257,6 +259,33 @@ Key environment variables:
 | Delete | `delete-absent-8` | Idempotent unconditional `Delete` of non-existent keys (`8` workers, `1PC`) |
 | Delete | `delete-if-present-8`, `delete-if-present-hot-8` | Conditional `Check{EXISTENCE_PRESENT}` + `Delete` on unique pre-seeded `1 KiB` keys vs contested 16-key epoch pools (`8` workers, `1PC`) |
 | Delete | `delete-2pc-8` | Atomic cross-shard 2-key `Delete` of real pre-seeded `1 KiB` records (`8` workers, `2PC`) |
+
+#### Extended operational suites (`crud-mixed`, `crud-openloop`, & simulated latency)
+
+To preserve 100% apples-to-apples comparisons across core `HITCH_WORKLOAD_SUITE=crud` runs while measuring mixed read/write contention, open-loop saturation, and non-zero network/storage latency, run the extended suites:
+
+```sh
+# Concurrent mixed Read + 1PC/2PC Write profiles (both Gateway and Direct):
+HITCH_WORKLOAD_SUITE=crud-mixed HITCH_WORKLOAD_PATH=both \
+  ./benchmarks/run-crud.sh /tmp/hitch-crud-mixed
+
+# Open-loop arrival-rate sweep (sub-knee -> near-knee -> 2x+ overload -> recovery):
+HITCH_WORKLOAD_SUITE=crud-openloop HITCH_WORKLOAD_REPEATS=1 \
+  ./benchmarks/run-crud.sh /tmp/hitch-crud-openloop
+
+# Non-zero multi-zone RTT + disk WAL sync floor simulation:
+HITCH_WORKLOAD_SUITE=crud-mixed HITCH_BENCHMARK_NETWORK_RTT=2ms \
+  HITCH_BENCHMARK_WAL_SYNC_DELAY=1ms ./benchmarks/run-crud.sh /tmp/hitch-crud-latency
+```
+
+| Suite | Profiles | Description |
+| --- | --- | --- |
+| `crud-mixed` | `mixed-80r-20w-1pc-8`, `mixed-50r-50w-1pc-8` | Concurrent `Get` + ordered `Scan` (`limit=16`) + `1PC` `Put` (`80/20` and `50/50`, `8` workers) |
+| `crud-mixed` | `mixed-80r-20w-2pc-8`, `mixed-50r-50w-2pc-8` | Concurrent `Get` + ordered `Scan` (`limit=16`) + cross-shard `2PC` `Put` (`80/20` and `50/50`, `8` workers) |
+| `crud-mixed` | `mixed-read-2pc-hot-8` | Skewed (`90%` hot) concurrent `Get` (`50%`) + `Scan` (`20%`) + `2PC` `Put` (`30%`) across 16 hot records, exercising active `2PC` intent-wait and inline terminal intent drain |
+| `crud-openloop` | `openloop-1pc-{subknee,nearknee,overload-2x,recovery}` | Open-loop `1PC` `Put` sweep at `300`, `950`, `2400`, and `300` ops/s (`64` workers) |
+| `crud-openloop` | `openloop-2pc-{subknee,nearknee,overload-2x,recovery}` | Open-loop cross-shard `2PC` `Put` sweep at `120`, `380`, `1100`, and `120` ops/s (`64` workers) |
+| `crud-openloop` | `openloop-mixed-2pc-{subknee,nearknee,overload-2x,recovery}` | Open-loop `80/20` `Read + 2PC Write` sweep at `500`, `1500`, `3600`, and `500` ops/s (`64` workers) |
 
 #### CRUD output artifacts
 

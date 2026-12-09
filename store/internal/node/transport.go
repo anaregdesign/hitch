@@ -95,10 +95,54 @@ type storePeer struct {
 	snapshots    chan delivery
 }
 
-func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string, terminal, batch bool) *storePeer {
+type simulatedRTTTransport struct {
+	base http.RoundTripper
+	rtt  time.Duration
+}
+
+func (t *simulatedRTTTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	half := max(t.rtt/2, time.Nanosecond)
+	if err := sleepWithContext(req.Context(), half); err != nil {
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	// SendMessages delivers one-way Raft frames (MsgApp / MsgAppResp, MsgHeartbeat / MsgHeartbeatResp),
+	// so applying rtt/2 on each leg models a full 1x RTT per consensus round-trip.
+	// Request/response Store-to-Store RPCs pay rtt/2 outbound + rtt/2 inbound = 1x RTT.
+	if !strings.HasSuffix(req.URL.Path, "/SendMessages") {
+		if err := sleepWithContext(req.Context(), max(t.rtt-half, 0)); err != nil {
+			_ = resp.Body.Close()
+			return nil, err
+		}
+	}
+	return resp, nil
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string, terminal, batch bool, networkRTT time.Duration) *storePeer {
 	transport := credentials.ClientTransport(identity.Store(storeID))
+	roundTripper := http.RoundTripper(transport)
+	if networkRTT > 0 {
+		roundTripper = &simulatedRTTTransport{base: transport, rtt: networkRTT}
+	}
 	client := &http.Client{
-		Transport:     transport,
+		Transport:     roundTripper,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	opts := []connect.ClientOption{
@@ -476,6 +520,11 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 			return err
 		}
 		remaining -= uint64(len(chunk))
+		if remaining > 0 {
+			if err := n.operations.paceBackgroundIO(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	resp, err := stream.CloseAndReceive()
 	if err != nil {
@@ -546,6 +595,7 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 		return nil, snapshotStageError(err)
 	}
 	artifact, err := checkpoint.Stage(ctx, n.snapshotStaging, header.SizeBytes, func(w io.Writer) error {
+		w = n.paceWriter(ctx, w)
 		var size uint64
 		for stream.Receive() {
 			chunk := stream.Msg().GetData()

@@ -20,10 +20,12 @@ export HITCH_WORKLOAD_PAUSE=${HITCH_WORKLOAD_PAUSE:-3s}
 export HITCH_WORKLOAD_PATH=${HITCH_WORKLOAD_PATH:-gateway}
 default_balance=false
 default_timeout=15m
-if [[ "$HITCH_WORKLOAD_SUITE" == crud ]]; then
-    default_balance=true
-    default_timeout=30m
-fi
+case "$HITCH_WORKLOAD_SUITE" in
+    crud|crud-mixed|crud-openloop)
+        default_balance=true
+        default_timeout=30m
+        ;;
+esac
 balance_leaders=${HITCH_WORKLOAD_BALANCE_LEADERS:-$default_balance}
 store_services=(store-1 store-2 store-3)
 services=("${store_services[@]}")
@@ -86,8 +88,9 @@ PY
     docker version --format 'Docker Engine {{.Server.Version}}'
     docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
     docker compose version
-    printf 'suite=%s path=%s balance_leaders=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
-        "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$balance_leaders" "$timeout"
+    printf 'suite=%s path=%s balance_leaders=%s network_rtt=%s wal_sync_delay=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
+        "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$balance_leaders" \
+        "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}" "$timeout"
 } >"$results/environment.txt"
 
 images=(store-1)
@@ -124,24 +127,25 @@ raw_initial_layout=$(wait_store_layout)
 initial_layout="$raw_initial_layout"
 rebalanced=false
 if [[ "$balance_leaders" == true ]]; then
-    for _ in $(seq 1 10); do
-        target_store=$(python3 -c '
-import json, sys
-d = json.loads(sys.argv[1])
-if not d["data_shards_balanced"]:
-    print(d["lower_shard_leader_store"])
-' "$initial_layout")
-        if [[ -z "$target_store" ]]; then
-            break
+    if ! python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]).get("joint_leaders_balanced") else 1)' "$initial_layout"; then
+        balance_opts=(--noproxy '*' --silent --show-error --max-time 12 --cacert "$pki/ca.pem" \
+            --cert "$pki/operator/cert.pem" --key "$pki/operator/key.pem" \
+            -H 'Content-Type: application/json' -d '{"timeout_ms":10000}')
+        balanced_ok=false
+        for port in 18441 18442 18443; do
+            if curl "${balance_opts[@]}" --fail -X POST "https://localhost:$port/operator/topology/balance-leaders" >"$results/balance-leaders.json" 2>/dev/null; then
+                balanced_ok=true
+                rebalanced=true
+                break
+            fi
+        done
+        if [[ "$balanced_ok" != true ]]; then
+            echo "operator leadership balance endpoint failed to reach joint 1/1/1 placement" >&2
+            exit 1
         fi
-        compose restart "store-$target_store" >/dev/null 2>&1
-        rebalanced=true
-        sleep 2
         initial_layout=$(wait_store_layout)
-        if python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1])["data_shards_balanced"] else 1)' "$initial_layout"; then
-            break
-        fi
-    done
+        python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]).get("joint_leaders_balanced") else 1)' "$initial_layout"
+    fi
 fi
 before_layout=$(wait_store_layout)
 
@@ -195,7 +199,7 @@ docker run --rm --network "${project}_default" --cpus 2 --memory 2g \
     --env HITCH_WORKLOAD_STORE_ORIGINS=https://store-1:8443,https://store-2:8443,https://store-3:8443 \
     --env HITCH_WORKLOAD_GATEWAY_ORIGINS=https://gateway-1:8443,https://gateway-2:8443 \
     --env HITCH_WORKLOAD_SUITE --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
-    --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE \
+    --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE --env HITCH_WORKLOAD_SWEEP_RATES \
     --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
     -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
 sleep 3
@@ -208,9 +212,14 @@ after = json.loads(sys.argv[3])
 rebalanced = sys.argv[4] == "true"
 payload = {
     "rebalanced_before_prometheus": rebalanced,
+    "simulated_latency": {
+        "network_rtt": sys.argv[6] or "0s",
+        "wal_sync_delay": sys.argv[7] or "0s",
+    },
     "initial_bootstrap": raw_initial,
     "before": before,
     "after": after,
+    "joint_leaders_balanced": bool(before.get("joint_leaders_balanced") and after.get("joint_leaders_balanced")),
     "leaders_unchanged_during_run": (
         before.get("catalog_leader_store") == after.get("catalog_leader_store")
         and before.get("lower_shard_leader_store") == after.get("lower_shard_leader_store")
@@ -218,6 +227,6 @@ payload = {
     ),
 }
 pathlib.Path(sys.argv[5]).write_text(json.dumps(payload, indent=2) + "\n")
-' "$raw_initial_layout" "$before_layout" "$after_layout" "$rebalanced" "$results/leader-layout.json"
+' "$raw_initial_layout" "$before_layout" "$after_layout" "$rebalanced" "$results/leader-layout.json" "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}"
 python3 benchmarks/analyze.py collect "$prometheus" "$results"
 printf '%s\n' "$results"

@@ -48,3 +48,31 @@ func (c *Machine) SplitInspectionRoute(ctx context.Context, target *cluster.Shar
 	}
 	return proto.CloneOf(route), nil
 }
+
+// ActiveTransitionShards returns the set of shard IDs currently involved in an
+// in-progress or still-installing topology transition.
+func (c *Machine) ActiveTransitionShards() map[uint64]bool {
+	c.mu.Lock()
+	topology := c.topology
+	c.mu.Unlock()
+	if topology == nil {
+		return nil
+	}
+	var busy map[uint64]bool
+	for _, op := range topology.operations {
+		if !op.topologyActive() {
+			continue
+		}
+		if busy == nil {
+			busy = make(map[uint64]bool)
+		}
+		if source := op.step.GetSource().GetTarget().GetShardId(); source != 0 {
+			busy[source] = true
+		}
+		if child := op.step.GetChild().GetTarget().GetShardId(); child != 0 {
+			busy[child] = true
+		}
+	}
+	return busy
+}
+

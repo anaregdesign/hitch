@@ -258,6 +258,15 @@ func (o *Operations) recordApplyPrecheck(outcome string) {
 	o.mu.Unlock()
 }
 
+func (o *Operations) recordLeaderBalance(group, outcome string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.leaderBalance[rpcMetricKey{group, outcome}]++
+	o.mu.Unlock()
+}
+
 func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 	var label string
 	switch kind {
@@ -434,6 +443,11 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
 	writeSortedCounters(&output, "hitch_store_apply_precheck_total", "outcome", o.applyPrecheck)
+	const leaderBalanceMetric = "hitch_store_leader_balance_total"
+	writeType(&output, leaderBalanceMetric, "counter")
+	for _, key := range requestMetricKeys(o.leaderBalance) {
+		fmt.Fprintf(&output, "%s{%s} %d\n", leaderBalanceMetric, requestLabels("group", key), o.leaderBalance[key])
+	}
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_split_preflight_total", "outcome", o.splitPreflight)
 	writeSortedCounters(&output, "hitch_store_automatic_topology_total", "reason", o.automatic)

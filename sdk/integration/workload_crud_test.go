@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -226,6 +227,146 @@ func crudProfiles() []workloadProfile {
 			},
 		},
 	}
+}
+
+func crudMixedProfiles() []workloadProfile {
+	return []workloadProfile{
+		{
+			name: "mixed-80r-20w-1pc-8", workers: 8, payload: crudDefaultPayload,
+			mix: []workloadShare{
+				{Operation: crudOpReadHit, Percent: 65},
+				{Operation: crudOpReadScan, Percent: 15},
+				{Operation: crudOpUpdate1PC, Percent: 20},
+			},
+			crud: &crudProfileSpec{category: "mixed", commitMode: "1pc", subkind: 'u', scanLimit: 16},
+		},
+		{
+			name: "mixed-50r-50w-1pc-8", workers: 8, payload: crudDefaultPayload,
+			mix: []workloadShare{
+				{Operation: crudOpReadHit, Percent: 40},
+				{Operation: crudOpReadScan, Percent: 10},
+				{Operation: crudOpUpdate1PC, Percent: 50},
+			},
+			crud: &crudProfileSpec{category: "mixed", commitMode: "1pc", subkind: 'u', scanLimit: 16},
+		},
+		{
+			name: "mixed-80r-20w-2pc-8", workers: 8, payload: crudDefaultPayload,
+			mix: []workloadShare{
+				{Operation: crudOpReadHit, Percent: 65},
+				{Operation: crudOpReadScan, Percent: 15},
+				{Operation: crudOpUpdate2PC, Percent: 20},
+			},
+			crud: &crudProfileSpec{category: "mixed", commitMode: "2pc", subkind: 'x', scanLimit: 16},
+		},
+		{
+			name: "mixed-50r-50w-2pc-8", workers: 8, payload: crudDefaultPayload,
+			mix: []workloadShare{
+				{Operation: crudOpReadHit, Percent: 40},
+				{Operation: crudOpReadScan, Percent: 10},
+				{Operation: crudOpUpdate2PC, Percent: 50},
+			},
+			crud: &crudProfileSpec{category: "mixed", commitMode: "2pc", subkind: 'x', scanLimit: 16},
+		},
+		{
+			name: "mixed-read-2pc-hot-8", workers: 8, hotPercent: 90, fixedKeys: crudHotKeys, payload: crudDefaultPayload,
+			mix: []workloadShare{
+				{Operation: crudOpReadHit, Percent: 50},
+				{Operation: crudOpReadScan, Percent: 20},
+				{Operation: crudOpUpdate2PC, Percent: 30},
+			},
+			crud: &crudProfileSpec{category: "mixed", commitMode: "2pc", subkind: 'x', scanLimit: 16},
+		},
+	}
+}
+
+func crudOpenLoopProfiles(t testing.TB) []workloadProfile {
+	if t != nil {
+		t.Helper()
+	}
+	one := func(op string) []workloadShare { return []workloadShare{{Operation: op, Percent: 100}} }
+	mixed2PC := []workloadShare{
+		{Operation: crudOpReadHit, Percent: 65},
+		{Operation: crudOpReadScan, Percent: 15},
+		{Operation: crudOpUpdate2PC, Percent: 20},
+	}
+	rates1PC := []struct {
+		stage string
+		rate  int
+	}{
+		{"subknee", 300},
+		{"nearknee", 950},
+		{"overload-2x", 2400},
+		{"recovery", 300},
+	}
+	rates2PC := []struct {
+		stage string
+		rate  int
+	}{
+		{"subknee", 120},
+		{"nearknee", 380},
+		{"overload-2x", 1100},
+		{"recovery", 120},
+	}
+	ratesMixed := []struct {
+		stage string
+		rate  int
+	}{
+		{"subknee", 500},
+		{"nearknee", 1500},
+		{"overload-2x", 3600},
+		{"recovery", 500},
+	}
+	if raw := strings.TrimSpace(os.Getenv("HITCH_WORKLOAD_SWEEP_RATES")); raw != "" {
+		parts := strings.Split(raw, ",")
+		if len(parts) != 4 {
+			if t != nil {
+				t.Fatalf("HITCH_WORKLOAD_SWEEP_RATES must have 4 comma-separated integer rates (subknee,nearknee,overload,recovery), got %q", raw)
+			}
+		} else {
+			var parsed [4]int
+			for i, part := range parts {
+				val, err := strconv.Atoi(strings.TrimSpace(part))
+				if err != nil || val < 1 || val > 200000 {
+					if t != nil {
+						t.Fatalf("invalid HITCH_WORKLOAD_SWEEP_RATES entry %q", part)
+					}
+					break
+				}
+				parsed[i] = val
+			}
+			if parsed[0] > 0 && parsed[1] > 0 && parsed[2] > 0 && parsed[3] > 0 {
+				for i := range 4 {
+					rates1PC[i].rate = parsed[i]
+					rates2PC[i].rate = parsed[i]
+					ratesMixed[i].rate = parsed[i]
+				}
+			}
+		}
+	}
+
+	var profiles []workloadProfile
+	for _, step := range rates1PC {
+		profiles = append(profiles, workloadProfile{
+			name: "openloop-1pc-" + step.stage, workers: 64, offerRate: step.rate, payload: crudDefaultPayload,
+			mix:  one(crudOpUpdate1PC),
+			crud: &crudProfileSpec{category: "openloop", commitMode: "1pc", operation: crudOpUpdate1PC, subkind: 'u'},
+		})
+	}
+	for _, step := range rates2PC {
+		profiles = append(profiles, workloadProfile{
+			name: "openloop-2pc-" + step.stage, workers: 64, offerRate: step.rate, payload: crudDefaultPayload,
+			mix:  one(crudOpUpdate2PC),
+			crud: &crudProfileSpec{category: "openloop", commitMode: "2pc", operation: crudOpUpdate2PC, subkind: 'x'},
+		})
+	}
+	for _, step := range ratesMixed {
+		profiles = append(profiles, workloadProfile{
+			name: "openloop-mixed-2pc-" + step.stage, workers: 64, offerRate: step.rate, payload: crudDefaultPayload,
+			mix:  mixed2PC,
+			crud: &crudProfileSpec{category: "openloop", commitMode: "2pc", subkind: 'x', scanLimit: 16},
+		})
+	}
+	return profiles
 }
 
 func crudShardByte(shard int) byte {
@@ -508,6 +649,9 @@ func (w *workloadWorker) invokeCrud(ctx context.Context, profile workloadProfile
 
 	spec := profile.crud
 	operation := spec.operation
+	if len(profile.mix) > 1 || operation == "" {
+		operation = workloadSelect(w.rng.IntN(100), profile.mix)
+	}
 	var sample workloadCall
 
 	switch operation {
@@ -548,7 +692,7 @@ func (w *workloadWorker) invokeCrud(ctx context.Context, profile workloadProfile
 		}
 
 	case crudOpReadHit:
-		tenant, doc := w.rng.IntN(crudTenants), w.rng.IntN(crudDocsPerTenant)
+		tenant, doc := w.crudReadTarget(profile)
 		key := crudSeededKey(spec.subkind, tenant, doc)
 		sample = w.crudGet(ctx, key, profile.payload, nil, true)
 
@@ -577,9 +721,8 @@ func (w *workloadWorker) invokeCrud(ctx context.Context, profile workloadProfile
 		sample = w.batchGet(ctx, keys, profile.payload, nil)
 
 	case crudOpReadScan:
-		tenant := w.rng.IntN(crudTenants)
 		limit := spec.scanLimit
-		start := w.rng.IntN(crudDocsPerTenant - limit + 1)
+		tenant, start := w.crudScanTarget(profile, limit)
 		sample = w.crudScanPage(ctx, spec.subkind, tenant, start, limit, profile.payload)
 
 	case crudOpUpdate1PC, crudOpUpdateHot1PC:
@@ -596,17 +739,7 @@ func (w *workloadWorker) invokeCrud(ctx context.Context, profile workloadProfile
 
 	case crudOpUpdate2PC:
 		w.writes++
-		lane := w.id
-		if w.slot >= 0 {
-			lane = int(w.slot % int64(profile.workers))
-		}
-		pair := w.rng.IntN(crudTenants / 2)
-		doc := (w.rng.IntN(crudDocsPerTenant)/profile.workers)*profile.workers + lane
-		if doc >= crudDocsPerTenant {
-			doc = lane % crudDocsPerTenant
-		}
-		lowerKey := crudSeededKey(spec.subkind, pair*2, doc)
-		upperKey := crudSeededKey(spec.subkind, pair*2+1, doc)
+		lowerKey, upperKey := w.crudUpdate2PCTarget(profile)
 		lowerVal := workloadValue(w.rng, profile.payload)
 		upperVal := workloadValue(w.rng, profile.payload)
 		sample = w.crudOverwrite2PC(ctx, lowerKey, lowerVal, upperKey, upperVal)
@@ -641,6 +774,47 @@ func (w *workloadWorker) invokeCrud(ctx context.Context, profile workloadProfile
 
 	sample.operation, sample.latency = operation, time.Since(started)
 	w.operations = append(w.operations, sample)
+}
+
+func (w *workloadWorker) crudReadTarget(profile workloadProfile) (tenant, doc int) {
+	hot := profile.hotShare()
+	if hot > 0 && w.rng.IntN(100) < hot {
+		slot := w.rng.IntN(profile.fixedKeys)
+		shard := 0
+		if slot >= profile.fixedKeys/2 {
+			shard = 1
+		}
+		return shard, slot % (profile.fixedKeys / 2)
+	}
+	return w.rng.IntN(crudTenants), w.rng.IntN(crudDocsPerTenant)
+}
+
+func (w *workloadWorker) crudScanTarget(profile workloadProfile, limit int) (tenant, start int) {
+	hot := profile.hotShare()
+	if hot > 0 && w.rng.IntN(100) < hot {
+		return w.rng.IntN(2), 0
+	}
+	return w.rng.IntN(crudTenants), w.rng.IntN(crudDocsPerTenant - limit + 1)
+}
+
+func (w *workloadWorker) crudUpdate2PCTarget(profile workloadProfile) (lowerKey, upperKey []byte) {
+	subkind := profile.crud.subkind
+	hot := profile.hotShare()
+	if hot > 0 && w.rng.IntN(100) < hot {
+		perShard := max(1, profile.fixedKeys/2)
+		doc := w.id % perShard
+		return crudSeededKey(subkind, 0, doc), crudSeededKey(subkind, 1, doc)
+	}
+	lane := w.id
+	if w.slot >= 0 && profile.offerRate == 0 {
+		lane = int(w.slot % int64(profile.workers))
+	}
+	pair := w.rng.IntN(crudTenants / 2)
+	doc := (w.rng.IntN(crudDocsPerTenant)/profile.workers)*profile.workers + lane
+	if doc >= crudDocsPerTenant {
+		doc = lane % crudDocsPerTenant
+	}
+	return crudSeededKey(subkind, pair*2, doc), crudSeededKey(subkind, pair*2+1, doc)
 }
 
 func (w *workloadWorker) crudUpdateTarget(profile workloadProfile) (tenant, doc int) {
@@ -1132,6 +1306,69 @@ func TestCrudWorkerOperationsAndOutcomes(t *testing.T) {
 	q := workloadQuantiles([]time.Duration{1 * time.Millisecond, 2 * time.Millisecond, 3 * time.Millisecond, 6 * time.Millisecond})
 	if q == nil || q.Mean != 3.0 || q.P50 != 2.0 || q.P99 != 6.0 {
 		t.Fatalf("unexpected workloadQuantiles: %+v", q)
+	}
+}
+
+func TestCrudExtendedMixedAndOpenLoopCatalogs(t *testing.T) {
+	mixed := crudMixedProfiles()
+	if len(mixed) != 5 {
+		t.Fatalf("expected 5 crud-mixed profiles, got %d", len(mixed))
+	}
+	space := newFakeCrudSpace()
+	seedCrud(t, space, mixed)
+	verifyCrudSeed(t, space, mixed)
+
+	nonce := [8]byte{9, 8, 7, 6, 5, 4, 3, 2}
+	for window, profile := range mixed {
+		sum := 0
+		for _, share := range profile.mix {
+			sum += share.Percent
+		}
+		if sum != 100 || profile.crud == nil || profile.crud.category != "mixed" {
+			t.Fatalf("invalid mixed profile %q: sum=%d spec=%+v", profile.name, sum, profile.crud)
+		}
+		// Verify deterministic slot selection matches workloadSlotRNG(repeat, slot).IntN(100) for open-loop offer accounting.
+		for slot := range int64(25) {
+			wantOp := workloadSelect(workloadSlotRNG(1, slot).IntN(100), profile.mix)
+			w := workloadWorker{
+				space:     space,
+				rng:       workloadSlotRNG(1, slot),
+				nonce:     nonce,
+				window:    window,
+				id:        int(slot % int64(profile.workers)),
+				slot:      slot,
+				crudState: &crudWindowState{},
+			}
+			w.invoke(t.Context(), profile)
+			if len(w.operations) != 1 || w.operations[0].operation != wantOp || w.operations[0].outcome != "ok" {
+				t.Fatalf("%s slot %d: got %+v, want op=%q ok", profile.name, slot, w.operations, wantOp)
+			}
+		}
+	}
+
+	openloop := crudOpenLoopProfiles(t)
+	if len(openloop) != 12 {
+		t.Fatalf("expected 12 crud-openloop profiles, got %d", len(openloop))
+	}
+	seedCrud(t, space, openloop)
+	verifyCrudSeed(t, space, openloop)
+	for i, profile := range openloop {
+		if profile.offerRate <= 0 || profile.crud == nil || profile.crud.category != "openloop" {
+			t.Fatalf("invalid openloop profile %d (%q): offerRate=%d spec=%+v", i, profile.name, profile.offerRate, profile.crud)
+		}
+		w := workloadWorker{
+			space:     space,
+			rng:       workloadSlotRNG(1, int64(i)),
+			nonce:     nonce,
+			window:    i,
+			id:        i % profile.workers,
+			slot:      int64(i),
+			crudState: &crudWindowState{},
+		}
+		w.invoke(t.Context(), profile)
+		if len(w.operations) != 1 || w.operations[0].outcome != "ok" {
+			t.Fatalf("openloop profile %q failed on fake space: %+v", profile.name, w.operations)
+		}
 	}
 }
 

@@ -9,7 +9,14 @@ if [[ $# != 1 ]]; then
     exit 2
 fi
 
-export HITCH_WORKLOAD_SUITE=crud
+export HITCH_WORKLOAD_SUITE=${HITCH_WORKLOAD_SUITE:-crud}
+case "$HITCH_WORKLOAD_SUITE" in
+    crud|crud-mixed|crud-openloop) ;;
+    *)
+        echo 'HITCH_WORKLOAD_SUITE for run-crud.sh must be crud, crud-mixed, or crud-openloop' >&2
+        exit 2
+        ;;
+esac
 export HITCH_WORKLOAD_DURATION=${HITCH_WORKLOAD_DURATION:-5s}
 export HITCH_WORKLOAD_REPEATS=${HITCH_WORKLOAD_REPEATS:-2}
 export HITCH_WORKLOAD_PAUSE=${HITCH_WORKLOAD_PAUSE:-3s}

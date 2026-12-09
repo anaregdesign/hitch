@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -310,9 +311,9 @@ func (t *topology) validateStep(op *operation) error {
 	return nil
 }
 
-func applyRows(db *tarp.DB, rows []catalogRow, batch *tarp.WriteBatch) error {
+func applyRows(metrics telemetry.TarpDatabase, db *tarp.DB, rows []catalogRow, batch *tarp.WriteBatch) error {
 	for _, row := range rows {
 		batch.Put(row.key, row.value)
 	}
-	return db.Apply(batch)
+	return metrics.Apply(db, batch)
 }
