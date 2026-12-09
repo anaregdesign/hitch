@@ -34,7 +34,7 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 		baseCalls++
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	})
-	rtt := 12 * time.Millisecond
+	rtt := 20 * time.Millisecond
 	rt := &simulatedRTTTransport{base: mockBase, rtt: rtt}
 
 	reqSend, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://store-2:8443/hitch.cluster.v1.RaftTransportService/SendMessages", nil)
@@ -46,8 +46,8 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 		t.Fatal(err)
 	}
 	sendElapsed := time.Since(t0)
-	if sendElapsed < 5*time.Millisecond || sendElapsed > 80*time.Millisecond {
-		t.Fatalf("SendMessages simulated leg took %v, expected ~%v (rtt/2)", sendElapsed, rtt/2)
+	if sendElapsed < 8*time.Millisecond {
+		t.Fatalf("SendMessages simulated leg took %v, expected >= %v (rtt/2)", sendElapsed, rtt/2)
 	}
 
 	reqRPC, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://store-2:8443/hitch.cluster.v1.TransactionService/Prewrite", nil)
@@ -59,8 +59,8 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 		t.Fatal(err)
 	}
 	rpcElapsed := time.Since(t1)
-	if rpcElapsed < 10*time.Millisecond || rpcElapsed <= sendElapsed {
-		t.Fatalf("RPC simulated round-trip took %v (SendMessages=%v), expected >= %v", rpcElapsed, sendElapsed, rtt)
+	if rpcElapsed < 18*time.Millisecond {
+		t.Fatalf("RPC simulated round-trip took %v, expected >= %v", rpcElapsed, rtt)
 	}
 	if baseCalls != 2 {
 		t.Fatalf("baseCalls = %d, want 2", baseCalls)

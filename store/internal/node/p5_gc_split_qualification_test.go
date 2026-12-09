@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"sync"
@@ -31,31 +32,35 @@ func TestPacedStreamZeroWhenIdleAndBoundedUnderForegroundLoad(t *testing.T) {
 
 	payload := bytes.Repeat([]byte{0x5a}, 3*snapshotPaceBytes) // 1.5 MiB -> 2 pace boundaries after first 512 KiB
 
-	// 1. Idle Store: 0ms pacing overhead.
-	var sink bytes.Buffer
-	w := ops.paceWriter(t.Context(), &sink)
-	idleStart := time.Now()
+	// 1. Idle Store: 0 foreground pace sleeps on both writer and reader.
+	w := ops.paceWriter(t.Context(), io.Discard)
 	for offset := 0; offset < len(payload); offset += 64 << 10 {
 		end := min(len(payload), offset+(64<<10))
 		if _, err := w.Write(payload[offset:end]); err != nil {
 			t.Fatalf("idle write: %v", err)
 		}
 	}
-	if elapsed := time.Since(idleStart); elapsed >= 10*time.Millisecond {
-		t.Fatalf("idle snapshot writer unexpectedly slept: %v", elapsed)
+	idleReader := ops.paceReader(t.Context(), bytes.NewReader(payload))
+	if _, err := io.Copy(io.Discard, idleReader); err != nil {
+		t.Fatalf("idle read: %v", err)
+	}
+	if got := ops.foregroundPaces.Load(); got != 0 {
+		t.Fatalf("idle snapshot stream unexpectedly paced %d times", got)
 	}
 
-	// 2. Active foreground RPC: paced at ~12ms per 512 KiB crossed after first 512 KiB (>= 20ms total).
+	// 2. Active foreground RPC: paced at ~12ms per 512 KiB crossed after first 512 KiB (exactly 2 pace sleeps, >= 20ms total).
 	finish := ops.beginForeground()
 	defer finish()
-	sink.Reset()
-	w = ops.paceWriter(t.Context(), &sink)
+	w = ops.paceWriter(t.Context(), io.Discard)
 	busyStart := time.Now()
 	for offset := 0; offset < len(payload); offset += 64 << 10 {
 		end := min(len(payload), offset+(64<<10))
 		if _, err := w.Write(payload[offset:end]); err != nil {
 			t.Fatalf("paced write: %v", err)
 		}
+	}
+	if got := ops.foregroundPaces.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 foreground pace sleeps for 1.5 MiB write, got %d", got)
 	}
 	if elapsed := time.Since(busyStart); elapsed < 20*time.Millisecond {
 		t.Fatalf("expected foreground snapshot pacing >= 20ms, got %v", elapsed)
@@ -345,6 +350,9 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 			Target:           parentRoute.Target,
 			PhysicalSplitKey: mvcc.PhysicalPosition(1, []byte("bk-")),
 		}},
+	})
+	f.wait("all split child voters bootstrapped before MoveReplica", func() bool {
+		return len(f.leader(catalogGroupID).node.catalog.ActiveTransitionShards()) == 0
 	})
 	childRoute := lookupRoute([]byte("bk-2pc-00"))
 	f.topology(&cluster.SubmitTopologyChangeRequest{

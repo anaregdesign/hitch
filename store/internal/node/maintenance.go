@@ -64,6 +64,7 @@ type Operations struct {
 	timestampInflight atomic.Int64
 	activity          atomic.Int64
 	sorting           atomic.Bool
+	foregroundPaces   atomic.Uint64
 
 	cancelMu sync.Mutex
 	cancel   context.CancelFunc
@@ -369,6 +370,7 @@ func (o *Operations) paceForeground(ctx context.Context, delay time.Duration) er
 	if o == nil || delay <= 0 || !o.foregroundActive() {
 		return ctx.Err()
 	}
+	o.foregroundPaces.Add(1)
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
