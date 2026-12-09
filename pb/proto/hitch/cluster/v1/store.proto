@@ -62,18 +62,20 @@ message ScanResponse {
 message ApplyRequest {
   ShardTarget target = 1;
   hitch.kv.v1.ApplyRequest request = 2;
-  // Must select the same Keyspace as request.
+  // Must select the same Keyspace as request and identify a one-phase attempt
+  // with a 16-byte attempt_id and zero start_ts.
   TxnRef transaction = 3;
-  // The proposed commit timestamp from the same incarnation as the start
-  // timestamp. Ordered application fences it against read and write ordering.
-  uint64 proposed_commit_ts = 4;
+  // Optional causal lower bound. When nonzero, the shard leader assigns a
+  // commit timestamp strictly greater than min_after_ts.
+  uint64 min_after_ts = 4;
 }
 
 message ApplyResponse {
   oneof result {
     hitch.kv.v1.ApplyResponse response = 1;
-    // The primary durably rolled back this attempt because the proposed commit
-    // timestamp failed the read fence. The Gateway may start a new transaction.
+    // The attempt was rolled back before committing, such as after an earlier
+    // coordinator timeout fence or a shard fence retry. The coordinator may
+    // start a new attempt.
     OnePhaseRetry retry = 2;
   }
 }

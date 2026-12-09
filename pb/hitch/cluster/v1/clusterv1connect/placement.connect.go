@@ -41,9 +41,6 @@ const (
 	// PlacementServiceAllocateTimestampProcedure is the fully-qualified name of the PlacementService's
 	// AllocateTimestamp RPC.
 	PlacementServiceAllocateTimestampProcedure = "/hitch.cluster.v1.PlacementService/AllocateTimestamp"
-	// PlacementServiceAllocateOnePhaseTimestampsProcedure is the fully-qualified name of the
-	// PlacementService's AllocateOnePhaseTimestamps RPC.
-	PlacementServiceAllocateOnePhaseTimestampsProcedure = "/hitch.cluster.v1.PlacementService/AllocateOnePhaseTimestamps"
 	// PlacementServiceReconcileStoreProcedure is the fully-qualified name of the PlacementService's
 	// ReconcileStore RPC.
 	PlacementServiceReconcileStoreProcedure = "/hitch.cluster.v1.PlacementService/ReconcileStore"
@@ -58,10 +55,9 @@ const (
 // PlacementServiceClient is a client for the hitch.cluster.v1.PlacementService service.
 type PlacementServiceClient interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
+	// Allocate one or more contiguous timestamps from the cluster-wide monotonic
+	// transaction clock, optionally above a causal lower bound.
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
-	// An authenticated Gateway reserves two adjacent timestamps in one durable
-	// catalog Raft operation for one single-shard transaction attempt.
-	AllocateOnePhaseTimestamps(context.Context, *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error)
 	// A registered Store polls for work and may acknowledge its previous step.
 	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)
 }
@@ -89,12 +85,6 @@ func NewPlacementServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
 			connect.WithClientOptions(opts...),
 		),
-		allocateOnePhaseTimestamps: connect.NewClient[v1.AllocateOnePhaseTimestampsRequest, v1.AllocateOnePhaseTimestampsResponse](
-			httpClient,
-			baseURL+PlacementServiceAllocateOnePhaseTimestampsProcedure,
-			connect.WithSchema(placementServiceMethods.ByName("AllocateOnePhaseTimestamps")),
-			connect.WithClientOptions(opts...),
-		),
 		reconcileStore: connect.NewClient[v1.ReconcileStoreRequest, v1.ReconcileStoreResponse](
 			httpClient,
 			baseURL+PlacementServiceReconcileStoreProcedure,
@@ -106,10 +96,9 @@ func NewPlacementServiceClient(httpClient connect.HTTPClient, baseURL string, op
 
 // placementServiceClient implements PlacementServiceClient.
 type placementServiceClient struct {
-	lookupShard                *connect.Client[v1.LookupShardRequest, v1.LookupShardResponse]
-	allocateTimestamp          *connect.Client[v1.AllocateTimestampRequest, v1.AllocateTimestampResponse]
-	allocateOnePhaseTimestamps *connect.Client[v1.AllocateOnePhaseTimestampsRequest, v1.AllocateOnePhaseTimestampsResponse]
-	reconcileStore             *connect.Client[v1.ReconcileStoreRequest, v1.ReconcileStoreResponse]
+	lookupShard       *connect.Client[v1.LookupShardRequest, v1.LookupShardResponse]
+	allocateTimestamp *connect.Client[v1.AllocateTimestampRequest, v1.AllocateTimestampResponse]
+	reconcileStore    *connect.Client[v1.ReconcileStoreRequest, v1.ReconcileStoreResponse]
 }
 
 // LookupShard calls hitch.cluster.v1.PlacementService.LookupShard.
@@ -122,11 +111,6 @@ func (c *placementServiceClient) AllocateTimestamp(ctx context.Context, req *con
 	return c.allocateTimestamp.CallUnary(ctx, req)
 }
 
-// AllocateOnePhaseTimestamps calls hitch.cluster.v1.PlacementService.AllocateOnePhaseTimestamps.
-func (c *placementServiceClient) AllocateOnePhaseTimestamps(ctx context.Context, req *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error) {
-	return c.allocateOnePhaseTimestamps.CallUnary(ctx, req)
-}
-
 // ReconcileStore calls hitch.cluster.v1.PlacementService.ReconcileStore.
 func (c *placementServiceClient) ReconcileStore(ctx context.Context, req *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error) {
 	return c.reconcileStore.CallUnary(ctx, req)
@@ -135,10 +119,9 @@ func (c *placementServiceClient) ReconcileStore(ctx context.Context, req *connec
 // PlacementServiceHandler is an implementation of the hitch.cluster.v1.PlacementService service.
 type PlacementServiceHandler interface {
 	LookupShard(context.Context, *connect.Request[v1.LookupShardRequest]) (*connect.Response[v1.LookupShardResponse], error)
+	// Allocate one or more contiguous timestamps from the cluster-wide monotonic
+	// transaction clock, optionally above a causal lower bound.
 	AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error)
-	// An authenticated Gateway reserves two adjacent timestamps in one durable
-	// catalog Raft operation for one single-shard transaction attempt.
-	AllocateOnePhaseTimestamps(context.Context, *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error)
 	// A registered Store polls for work and may acknowledge its previous step.
 	ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error)
 }
@@ -162,12 +145,6 @@ func NewPlacementServiceHandler(svc PlacementServiceHandler, opts ...connect.Han
 		connect.WithSchema(placementServiceMethods.ByName("AllocateTimestamp")),
 		connect.WithHandlerOptions(opts...),
 	)
-	placementServiceAllocateOnePhaseTimestampsHandler := connect.NewUnaryHandler(
-		PlacementServiceAllocateOnePhaseTimestampsProcedure,
-		svc.AllocateOnePhaseTimestamps,
-		connect.WithSchema(placementServiceMethods.ByName("AllocateOnePhaseTimestamps")),
-		connect.WithHandlerOptions(opts...),
-	)
 	placementServiceReconcileStoreHandler := connect.NewUnaryHandler(
 		PlacementServiceReconcileStoreProcedure,
 		svc.ReconcileStore,
@@ -180,8 +157,6 @@ func NewPlacementServiceHandler(svc PlacementServiceHandler, opts ...connect.Han
 			placementServiceLookupShardHandler.ServeHTTP(w, r)
 		case PlacementServiceAllocateTimestampProcedure:
 			placementServiceAllocateTimestampHandler.ServeHTTP(w, r)
-		case PlacementServiceAllocateOnePhaseTimestampsProcedure:
-			placementServiceAllocateOnePhaseTimestampsHandler.ServeHTTP(w, r)
 		case PlacementServiceReconcileStoreProcedure:
 			placementServiceReconcileStoreHandler.ServeHTTP(w, r)
 		default:
@@ -199,10 +174,6 @@ func (UnimplementedPlacementServiceHandler) LookupShard(context.Context, *connec
 
 func (UnimplementedPlacementServiceHandler) AllocateTimestamp(context.Context, *connect.Request[v1.AllocateTimestampRequest]) (*connect.Response[v1.AllocateTimestampResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.AllocateTimestamp is not implemented"))
-}
-
-func (UnimplementedPlacementServiceHandler) AllocateOnePhaseTimestamps(context.Context, *connect.Request[v1.AllocateOnePhaseTimestampsRequest]) (*connect.Response[v1.AllocateOnePhaseTimestampsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.PlacementService.AllocateOnePhaseTimestamps is not implemented"))
 }
 
 func (UnimplementedPlacementServiceHandler) ReconcileStore(context.Context, *connect.Request[v1.ReconcileStoreRequest]) (*connect.Response[v1.ReconcileStoreResponse], error) {

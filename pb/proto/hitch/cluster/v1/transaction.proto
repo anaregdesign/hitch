@@ -21,18 +21,25 @@ service TransactionService {
   rpc ResolveLocks(ResolveLocksRequest) returns (ResolveLocksResponse);
 }
 
-// TxnRef identifies a transaction independently of shard placement. All fields
-// are required. The start timestamp is nonzero and belongs to this incarnation.
+// TxnRef identifies a transaction attempt independently of shard placement.
+// Two-phase transactions set a nonzero start_ts and leave attempt_id empty.
+// One-phase transactions set a 16-byte caller-generated attempt_id and leave
+// start_ts zero so the primary shard leader assigns commit_ts in Raft order.
 message TxnRef {
   // All primary, check, mutation, participant and resolution keys are logical
   // keys scoped to this nonzero Keyspace ID.
   uint32 keyspace_id = 1;
+  // Nonzero catalog start timestamp for two-phase transactions; zero for
+  // one-phase transactions identified by attempt_id.
   uint64 start_ts = 2;
   bytes primary_key = 3;
   bytes cluster_incarnation = 4;
-  // Stable Gateway ID. The primary shard's serving Store verifies it against
-  // mTLS when the coordinator prewrites the primary or requests a decision.
+  // Stable coordinator ID. The primary shard's serving Store verifies it
+  // against mTLS when the coordinator executes or resolves an attempt.
   string coordinator_id = 5;
+  // Caller-generated 16-byte attempt identifier for one-phase transactions;
+  // empty for two-phase transactions.
+  bytes attempt_id = 6;
 }
 
 message IndexedCheck {

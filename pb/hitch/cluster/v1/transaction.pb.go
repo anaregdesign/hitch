@@ -71,19 +71,26 @@ func (RollbackMode) EnumDescriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{0}
 }
 
-// TxnRef identifies a transaction independently of shard placement. All fields
-// are required. The start timestamp is nonzero and belongs to this incarnation.
+// TxnRef identifies a transaction attempt independently of shard placement.
+// Two-phase transactions set a nonzero start_ts and leave attempt_id empty.
+// One-phase transactions set a 16-byte caller-generated attempt_id and leave
+// start_ts zero so the primary shard leader assigns commit_ts in Raft order.
 type TxnRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// All primary, check, mutation, participant and resolution keys are logical
 	// keys scoped to this nonzero Keyspace ID.
-	KeyspaceId         uint32 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	KeyspaceId uint32 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	// Nonzero catalog start timestamp for two-phase transactions; zero for
+	// one-phase transactions identified by attempt_id.
 	StartTs            uint64 `protobuf:"varint,2,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
 	PrimaryKey         []byte `protobuf:"bytes,3,opt,name=primary_key,json=primaryKey,proto3" json:"primary_key,omitempty"`
 	ClusterIncarnation []byte `protobuf:"bytes,4,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
-	// Stable Gateway ID. The primary shard's serving Store verifies it against
-	// mTLS when the coordinator prewrites the primary or requests a decision.
+	// Stable coordinator ID. The primary shard's serving Store verifies it
+	// against mTLS when the coordinator executes or resolves an attempt.
 	CoordinatorId string `protobuf:"bytes,5,opt,name=coordinator_id,json=coordinatorId,proto3" json:"coordinator_id,omitempty"`
+	// Caller-generated 16-byte attempt identifier for one-phase transactions;
+	// empty for two-phase transactions.
+	AttemptId     []byte `protobuf:"bytes,6,opt,name=attempt_id,json=attemptId,proto3" json:"attempt_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -151,6 +158,13 @@ func (x *TxnRef) GetCoordinatorId() string {
 		return x.CoordinatorId
 	}
 	return ""
+}
+
+func (x *TxnRef) GetAttemptId() []byte {
+	if x != nil {
+		return x.AttemptId
+	}
+	return nil
 }
 
 type IndexedCheck struct {
@@ -1210,7 +1224,7 @@ var File_hitch_cluster_v1_transaction_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\n" +
-	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\xbd\x01\n" +
+	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\xdc\x01\n" +
 	"\x06TxnRef\x12\x1f\n" +
 	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
 	"keyspaceId\x12\x19\n" +
@@ -1218,7 +1232,9 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\vprimary_key\x18\x03 \x01(\fR\n" +
 	"primaryKey\x12/\n" +
 	"\x13cluster_incarnation\x18\x04 \x01(\fR\x12clusterIncarnation\x12%\n" +
-	"\x0ecoordinator_id\x18\x05 \x01(\tR\rcoordinatorId\"]\n" +
+	"\x0ecoordinator_id\x18\x05 \x01(\tR\rcoordinatorId\x12\x1d\n" +
+	"\n" +
+	"attempt_id\x18\x06 \x01(\fR\tattemptId\"]\n" +
 	"\fIndexedCheck\x12#\n" +
 	"\rrequest_index\x18\x01 \x01(\rR\frequestIndex\x12(\n" +
 	"\x05check\x18\x02 \x01(\v2\x12.hitch.kv.v1.CheckR\x05check\"z\n" +

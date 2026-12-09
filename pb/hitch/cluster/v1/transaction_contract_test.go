@@ -72,6 +72,53 @@ func TestSecondaryResolutionKeyspaceRoundTrip(t *testing.T) {
 	}
 }
 
+func TestOnePhaseAttemptAndTimestampBlockRoundTrip(t *testing.T) {
+	attemptID := []byte("0123456789abcdef")
+	applyReq := &clusterv1.ApplyRequest{
+		Target: &clusterv1.ShardTarget{
+			ShardId:            2,
+			RangeEpoch:         3,
+			MembershipVersion:  1,
+			ClusterIncarnation: []byte("incarnation-1"),
+		},
+		Request: &kvv1.ApplyRequest{
+			KeyspaceId: 7,
+			Mutations:  []*kvv1.Mutation{{Key: []byte("k"), Operation: &kvv1.Mutation_PutValue{PutValue: []byte("v")}}},
+		},
+		Transaction: &clusterv1.TxnRef{
+			KeyspaceId:         7,
+			PrimaryKey:         []byte("k"),
+			ClusterIncarnation: []byte("incarnation-1"),
+			CoordinatorId:      "gateway-a",
+			AttemptId:          attemptID,
+		},
+		MinAfterTs: 105,
+	}
+	var decodedApply clusterv1.ApplyRequest
+	roundTripTransactionMessage(t, applyReq, &decodedApply)
+	if !proto.Equal(applyReq, &decodedApply) {
+		t.Fatalf("decoded ApplyRequest %v, want %v", &decodedApply, applyReq)
+	}
+
+	tsReq := &clusterv1.AllocateTimestampRequest{Count: 64, MinAfterTs: 500}
+	var decodedTsReq clusterv1.AllocateTimestampRequest
+	roundTripTransactionMessage(t, tsReq, &decodedTsReq)
+	if !proto.Equal(tsReq, &decodedTsReq) {
+		t.Fatalf("decoded AllocateTimestampRequest %v, want %v", &decodedTsReq, tsReq)
+	}
+
+	tsResp := &clusterv1.AllocateTimestampResponse{
+		FirstTimestamp:     501,
+		LastTimestamp:      564,
+		ClusterIncarnation: []byte("incarnation-1"),
+	}
+	var decodedTsResp clusterv1.AllocateTimestampResponse
+	roundTripTransactionMessage(t, tsResp, &decodedTsResp)
+	if !proto.Equal(tsResp, &decodedTsResp) {
+		t.Fatalf("decoded AllocateTimestampResponse %v, want %v", &decodedTsResp, tsResp)
+	}
+}
+
 func roundTripTransactionMessage(t *testing.T, original, decoded proto.Message) {
 	t.Helper()
 	data, err := proto.Marshal(original)
