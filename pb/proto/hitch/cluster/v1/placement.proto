@@ -11,10 +11,9 @@ option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1
 // timestamps according to each procedure's authorization rules.
 service PlacementService {
   rpc LookupShard(LookupShardRequest) returns (LookupShardResponse);
+  // Allocate one or more contiguous timestamps from the cluster-wide monotonic
+  // transaction clock, optionally above a causal lower bound.
   rpc AllocateTimestamp(AllocateTimestampRequest) returns (AllocateTimestampResponse);
-  // An authenticated Gateway reserves two adjacent timestamps in one durable
-  // catalog Raft operation for one single-shard transaction attempt.
-  rpc AllocateOnePhaseTimestamps(AllocateOnePhaseTimestampsRequest) returns (AllocateOnePhaseTimestampsResponse);
   // A registered Store polls for work and may acknowledge its previous step.
   rpc ReconcileStore(ReconcileStoreRequest) returns (ReconcileStoreResponse);
 }
@@ -30,22 +29,20 @@ message LookupShardResponse {
   ShardRoute route = 1;
 }
 
-message AllocateTimestampRequest {}
-
-message AllocateTimestampResponse {
-  // A nonzero allocation from the cluster-wide monotonic transaction clock.
-  uint64 timestamp = 1;
-  // Opaque identity of the clock and transaction state for this incarnation.
-  bytes cluster_incarnation = 2;
+message AllocateTimestampRequest {
+  // Number of contiguous timestamps to allocate. Zero defaults to one.
+  uint32 count = 1;
+  // Optional causal lower bound. Every allocated timestamp is strictly greater
+  // than min_after_ts.
+  uint64 min_after_ts = 2;
 }
 
-message AllocateOnePhaseTimestampsRequest {}
-
-message AllocateOnePhaseTimestampsResponse {
-  // The nonzero start timestamp for the transaction attempt.
-  uint64 start_timestamp = 1;
-  // The immediately following catalog timestamp, reserved in the same operation.
-  uint64 commit_timestamp = 2;
+message AllocateTimestampResponse {
+  // First nonzero timestamp in the contiguous allocation
+  // [first_timestamp, last_timestamp].
+  uint64 first_timestamp = 1;
+  // Inclusive upper bound of the contiguous allocation.
+  uint64 last_timestamp = 2;
   // Opaque identity of the clock and transaction state for this incarnation.
   bytes cluster_incarnation = 3;
 }

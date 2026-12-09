@@ -369,13 +369,14 @@ type ApplyRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	Target  *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
 	Request *v1.ApplyRequest       `protobuf:"bytes,2,opt,name=request,proto3" json:"request,omitempty"`
-	// Must select the same Keyspace as request.
+	// Must select the same Keyspace as request and identify a one-phase attempt
+	// with a 16-byte attempt_id and zero start_ts.
 	Transaction *TxnRef `protobuf:"bytes,3,opt,name=transaction,proto3" json:"transaction,omitempty"`
-	// The proposed commit timestamp from the same incarnation as the start
-	// timestamp. Ordered application fences it against read and write ordering.
-	ProposedCommitTs uint64 `protobuf:"varint,4,opt,name=proposed_commit_ts,json=proposedCommitTs,proto3" json:"proposed_commit_ts,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Optional causal lower bound. When nonzero, the shard leader assigns a
+	// commit timestamp strictly greater than min_after_ts.
+	MinAfterTs    uint64 `protobuf:"varint,4,opt,name=min_after_ts,json=minAfterTs,proto3" json:"min_after_ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ApplyRequest) Reset() {
@@ -429,9 +430,9 @@ func (x *ApplyRequest) GetTransaction() *TxnRef {
 	return nil
 }
 
-func (x *ApplyRequest) GetProposedCommitTs() uint64 {
+func (x *ApplyRequest) GetMinAfterTs() uint64 {
 	if x != nil {
-		return x.ProposedCommitTs
+		return x.MinAfterTs
 	}
 	return 0
 }
@@ -511,8 +512,9 @@ type ApplyResponse_Response struct {
 }
 
 type ApplyResponse_Retry struct {
-	// The primary durably rolled back this attempt because the proposed commit
-	// timestamp failed the read fence. The Gateway may start a new transaction.
+	// The attempt was rolled back before committing, such as after an earlier
+	// coordinator timeout fence or a shard fence retry. The coordinator may
+	// start a new attempt.
 	Retry *OnePhaseRetry `protobuf:"bytes,2,opt,name=retry,proto3,oneof"`
 }
 
@@ -584,12 +586,13 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"\xe4\x01\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"\xd8\x01\n" +
 	"\fApplyRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x123\n" +
 	"\arequest\x18\x02 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\x12:\n" +
-	"\vtransaction\x18\x03 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x12,\n" +
-	"\x12proposed_commit_ts\x18\x04 \x01(\x04R\x10proposedCommitTs\"\x8c\x01\n" +
+	"\vtransaction\x18\x03 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x12 \n" +
+	"\fmin_after_ts\x18\x04 \x01(\x04R\n" +
+	"minAfterTs\"\x8c\x01\n" +
 	"\rApplyResponse\x128\n" +
 	"\bresponse\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseH\x00R\bresponse\x127\n" +
 	"\x05retry\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.OnePhaseRetryH\x00R\x05retryB\b\n" +
