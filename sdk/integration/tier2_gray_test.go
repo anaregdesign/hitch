@@ -3,6 +3,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -26,7 +27,7 @@ func TestTier2GrayFailure(t *testing.T) {
 		f := newTierFixture(ctx, t, dir, true, false, false, true)
 		key := []byte{0x10, 'g'}
 		put(t, ctx, f.direct, key, key)
-		catalog, route := f.placement(ctx, key)
+		_, route := f.placement(ctx, key)
 		old := f.leader(ctx, route, key, 0)
 		base, err := f.rawGet(ctx, old, route, key)
 		if err != nil || len(base.GetRecord().GetRevision()) == 0 {
@@ -35,9 +36,13 @@ func TestTier2GrayFailure(t *testing.T) {
 		guard := &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: base.Record.Revision}}
 		minority, majority := []byte("minority"), []byte("majority")
 		oldReceipt := []byte{0x10, 'g', 'm'}
-		ref := f.allocateRef(ctx, catalog, route, key)
-		commit := f.allocateRef(ctx, catalog, route, key).StartTs
-		proposal := &cluster.ApplyRequest{Target: route.Target, Transaction: ref, ProposedCommitTs: commit,
+		attemptID := make([]byte, 16)
+		if _, err := rand.Read(attemptID); err != nil {
+			t.Fatal(err)
+		}
+		ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, AttemptId: attemptID,
+			ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "test-coordinator"}
+		proposal := &cluster.ApplyRequest{Target: route.Target, Transaction: ref,
 			Request: &kv.ApplyRequest{KeyspaceId: 1, Checks: []*kv.Check{guard},
 				Mutations: []*kv.Mutation{tierMutation(key, minority), tierMutation(oldReceipt, minority)}}}
 
@@ -210,9 +215,9 @@ func (f *tierFixture) allocateRef(ctx context.Context, catalog uint64, route *cl
 	f.t.Helper()
 	client := clusterv1connect.NewPlacementServiceClient(f.coord, f.storeOrigin(catalog))
 	reply, err := client.AllocateTimestamp(ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
-	if err != nil || reply.Msg.GetTimestamp() == 0 {
+	if err != nil || reply.Msg.GetFirstTimestamp() == 0 {
 		f.t.Fatalf("fixture timestamp allocation: %v, %v", reply, err)
 	}
-	return &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, StartTs: reply.Msg.GetTimestamp(),
+	return &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, StartTs: reply.Msg.GetFirstTimestamp(),
 		ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "test-coordinator"}
 }

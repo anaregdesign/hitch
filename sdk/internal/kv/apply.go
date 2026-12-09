@@ -3,6 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"slices"
 	"time"
 
@@ -50,22 +51,17 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 		}
 		mode = "1pc"
 		incarnation := route.Target.ClusterIncarnation
-		start, commit, err := h.routes.AllocateOnePhaseTimestamps(ctx, incarnation)
-		if err != nil {
-			if effectFreeApplyError(err) {
-				return nil, err
-			}
-			if pause(ctx, attempt) != nil {
-				break
-			}
-			continue
+		var attemptID [16]byte
+		if _, err := rand.Read(attemptID[:]); err != nil {
+			return nil, status(CodeInternal, "unable to generate one-phase attempt identity")
 		}
 		ref := &cluster.TxnRef{
-			KeyspaceId: input.KeyspaceId, StartTs: start, PrimaryKey: keys[0],
+			KeyspaceId: input.KeyspaceId, PrimaryKey: keys[0],
 			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
+			AttemptId: attemptID[:],
 		}
 		result, retryWithNewAttempt, err := h.applyOnePhase(ctx, route, keys, &cluster.ApplyRequest{
-			Transaction: ref, Request: input, ProposedCommitTs: commit,
+			Transaction: ref, Request: input,
 		}, retry)
 		if retryWithNewAttempt {
 			retry = true
@@ -121,6 +117,9 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 				if failure.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 					continue
 				}
+				break
+			}
+			if failure := failureOf(err); failure != nil && failure.StoreReplied && failure.Code == CodeFailedPrecondition {
 				break
 			}
 			if effectFreeApplyError(err) {

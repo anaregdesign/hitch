@@ -355,7 +355,7 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 			return err
 		}
 		txn := request.GetTransaction()
-		if err := validateTxn(request.Target, txn); err != nil {
+		if err := validateAnyTxn(request.Target, txn); err != nil {
 			return err
 		}
 		return m.owns(txn.KeyspaceId, txn.PrimaryKey)

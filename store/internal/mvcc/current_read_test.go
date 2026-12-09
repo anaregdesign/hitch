@@ -350,7 +350,7 @@ func TestConcurrentApplyBatchAndPinCurrentRead(t *testing.T) {
 	for batchNum := range 40 {
 		entries := make([]BatchEntry, 0, 8)
 		for j := range 6 {
-			cmd, err := ApplyCommand(singlePut(machine, 1, hotKey, fmt.Appendf(nil, "v-%d-%d", batchNum, j), nextTS, nextTS+1))
+			cmd, err := ApplyCommand(singlePut(machine, 1, hotKey, fmt.Appendf(nil, "v-%d-%d", batchNum, j), nextTS), nextTS+1)
 			requireNoError(t, err)
 			entries = append(entries, BatchEntry{Index: nextIndex, Data: cmd})
 			nextIndex++

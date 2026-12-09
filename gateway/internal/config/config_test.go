@@ -24,9 +24,28 @@ func TestGatewayStartupSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.ReadinessAddr != "" {
+	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.ReadinessAddr != "" ||
+		cfg.ParallelSecondaryPrewriteLimit != 0 || cfg.CachedPrimaryFinishRoute {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
+	vars["HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT"] = "8"
+	vars["HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE"] = "true"
+	cfg, err = Parse(nil, lookup)
+	if err != nil || cfg.ParallelSecondaryPrewriteLimit != 8 || !cfg.CachedPrimaryFinishRoute {
+		t.Fatalf("explicit Gateway 2PC tuning did not apply: %+v, %v", cfg, err)
+	}
+	for _, invalid := range []string{"", "-1", "01", "9", "eight"} {
+		vars["HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT"] = invalid
+		if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT") {
+			t.Fatalf("expected prewrite limit %q to be rejected, got %v", invalid, err)
+		}
+	}
+	delete(vars, "HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT")
+	vars["HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE"] = "1"
+	if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE") {
+		t.Fatalf("expected invalid HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE to be rejected, got %v", err)
+	}
+	delete(vars, "HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE")
 	if cfg.SeedStores[0].Origin != "https://a" || cfg.SeedStores[2].Origin != "https://[::1]:18443" {
 		t.Fatalf("noncanonical seed Store origins: %v", cfg.SeedStores)
 	}

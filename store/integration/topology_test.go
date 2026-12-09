@@ -87,8 +87,7 @@ func TestOnlineTopology(t *testing.T) {
 		t.Fatalf("first child page skipped the boundary key or continued outside the range: %v", boundary)
 	}
 	legacy := proto.CloneOf(original)
-	legacy.Transaction.StartTs = f.allocate()
-	legacy.ProposedCommitTs = f.allocate()
+	legacy.Transaction.AttemptId = newAttemptID(t)
 	if answer, err := f.storeApply(parent, legacy); err == nil {
 		t.Fatalf("previous parent accepted a write at the child boundary: %v", answer)
 	}

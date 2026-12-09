@@ -90,10 +90,10 @@ func TestTier1SafetyWindowIsolation(t *testing.T) {
 		return false
 	})
 	fresh := tier1Placement(f, replacement)
-	after, err := fresh.AllocateOnePhaseTimestamps(f.ctx, connect.NewRequest(new(cluster.AllocateOnePhaseTimestampsRequest)))
+	after, err := fresh.AllocateTimestamp(f.ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{Count: 2}))
 	tier1Must(t, err)
-	upper := first.Msg.Timestamp + window - 1
-	if after.Msg.StartTimestamp <= upper || after.Msg.CommitTimestamp != after.Msg.StartTimestamp+1 || dropped.Load() == 0 {
+	upper := first.Msg.FirstTimestamp + window - 1
+	if after.Msg.FirstTimestamp <= upper || after.Msg.LastTimestamp != after.Msg.FirstTimestamp+1 || dropped.Load() == 0 {
 		t.Fatalf("replacement reused the old range or failed to exercise the cut: old upper %d, next %v", upper, after.Msg)
 	}
 	isolated.Store(false)
@@ -111,11 +111,11 @@ func TestTier1SafetyWindowIsolation(t *testing.T) {
 	}
 	reopened, err := tier1Placement(f, f.leader(1)).AllocateTimestamp(f.ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 	tier1Must(t, err)
-	if reopened.Msg.Timestamp <= max(after.Msg.StartTimestamp+window-1, after.Msg.CommitTimestamp) {
+	if reopened.Msg.FirstTimestamp <= max(after.Msg.FirstTimestamp+window-1, after.Msg.LastTimestamp) {
 		t.Fatalf("reopened journal reused a retired reservation: %v", reopened.Msg)
 	}
 	t.Logf("tier1_fault window_isolation old_upper=%d replacement_start=%d restarted=%d dropped=%d",
-		upper, after.Msg.StartTimestamp, reopened.Msg.Timestamp, dropped.Load())
+		upper, after.Msg.FirstTimestamp, reopened.Msg.FirstTimestamp, dropped.Load())
 }
 
 func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
@@ -153,7 +153,7 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	clock := tier1Placement(f, f.stores[3])
 	begin, err := clock.AllocateTimestamp(f.ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 	tier1Must(t, err)
-	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: pk, StartTs: begin.Msg.Timestamp,
+	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: pk, StartTs: begin.Msg.FirstTimestamp,
 		ClusterIncarnation: pTarget.ClusterIncarnation, CoordinatorId: "test-coordinator"}
 	value := []byte("published")
 	prewrite := func(store *qualificationStore, target *cluster.ShardTarget, key []byte, manifest *cluster.PrimaryPrewrite) {
@@ -185,10 +185,10 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	decision, err := clock.AllocateTimestamp(f.ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 	tier1Must(t, err)
 	reply, err := tier1Txn(f, primary).FinishPrimary(f.ctx, connect.NewRequest(&cluster.FinishPrimaryRequest{
-		Target: pTarget, Transaction: ref, Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: decision.Msg.Timestamp}},
+		Target: pTarget, Transaction: ref, Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: decision.Msg.FirstTimestamp}},
 	}))
 	tier1Must(t, err)
-	if reply.Msg.GetStatus().GetCommitted().GetCommitTs() != decision.Msg.Timestamp {
+	if reply.Msg.GetStatus().GetCommitted().GetCommitTs() != decision.Msg.FirstTimestamp {
 		t.Fatalf("incorrect primary decision: %v", reply.Msg)
 	}
 	before := sReplica.raft.Applied()
@@ -198,7 +198,7 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	}
 	exact, err := get(nil)
 	tier1Must(t, err)
-	want := &pb.Record{Key: sk, Value: value, Revision: mvcc.Revision(pTarget.ClusterIncarnation, decision.Msg.Timestamp)}
+	want := &pb.Record{Key: sk, Value: value, Revision: mvcc.Revision(pTarget.ClusterIncarnation, decision.Msg.FirstTimestamp)}
 	intents := uint64(1)
 	if secondary.cfg.ResolveTerminalIntentsOnRead {
 		intents = 0

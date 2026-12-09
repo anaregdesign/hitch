@@ -42,7 +42,11 @@ func run(ctx context.Context) error {
 	}
 	observability := metrics.New()
 	credentials, err := identity.Load(cfg.TLS, cfg.GatewayID, sdk.Config{
-		SeedStores: seedStores, OperationTimeout: cfg.RequestTimeout, Observe: observability.Observe,
+		SeedStores:                     seedStores,
+		OperationTimeout:               cfg.RequestTimeout,
+		Observe:                        observability.Observe,
+		ParallelSecondaryPrewriteLimit: cfg.ParallelSecondaryPrewriteLimit,
+		CachedPrimaryFinishRoute:       cfg.CachedPrimaryFinishRoute,
 	})
 	if err != nil {
 		return err

@@ -356,11 +356,15 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 		timestamp, err := m.applyReadFence(next, kind, payload)
 		return nil, timestamp, err
 	case onePhase:
+		if len(payload) < 8 {
+			return nil, 0, errCorrupt
+		}
+		commitTs := binary.BigEndian.Uint64(payload[:8])
 		request := new(cluster.ApplyRequest)
-		if err := unmarshalCommand(payload, request); err != nil {
+		if err := unmarshalCommand(payload[8:], request); err != nil {
 			return nil, 0, err
 		}
-		result, err := m.applyOnePhase(batch, next, request)
+		result, err := m.applyOnePhase(batch, next, request, commitTs)
 		return result, 0, err
 	case prewrite:
 		request := new(cluster.PrewriteRequest)

@@ -467,6 +467,129 @@ func (g *Replica) ProposeAt(ctx context.Context, value []byte) ([]byte, uint64, 
 	return result.value, result.index, result.err
 }
 
+// OrderedCommand carries one encoded state-machine command in an ordered batch.
+type OrderedCommand struct {
+	Context context.Context
+	Value   []byte
+}
+
+// OrderedFuture delivers the outcome of one command submitted via EnqueueOrderedProposals.
+type OrderedFuture struct {
+	g       *Replica
+	ctx     context.Context
+	reply   chan proposalResult
+	release sync.Once
+}
+
+// Release marks the caller as no longer awaiting this proposal.
+func (f *OrderedFuture) Release() {
+	f.release.Do(func() {
+		f.g.inFlightProposals.Add(-1)
+	})
+}
+
+// Wait awaits the applied command outcome or context cancellation.
+func (f *OrderedFuture) Wait() ([]byte, error) {
+	defer f.Release()
+	select {
+	case result := <-f.reply:
+		return result.value, result.err
+	case <-f.ctx.Done():
+		return nil, f.ctx.Err()
+	case <-f.g.done:
+		return nil, errors.Join(ErrOutcomeUnknown, f.g.Err())
+	}
+}
+
+// EnqueueOrderedProposals submits commands in exact slice order within a single
+// RawNode turn and returns futures without waiting for replication.
+func (g *Replica) EnqueueOrderedProposals(ctx context.Context, commands []OrderedCommand) ([]*OrderedFuture, error) {
+	if len(commands) == 0 {
+		return nil, nil
+	}
+	type preparedItem struct {
+		ctx      context.Context
+		id       proposalID
+		data     []byte
+		rawBytes int64
+		reply    chan proposalResult
+	}
+	items := make([]preparedItem, len(commands))
+	futures := make([]*OrderedFuture, len(commands))
+	var totalBytes int64
+	for i, cmd := range commands {
+		if len(cmd.Value) > MaxCommandBytes {
+			return nil, ErrCommandSize
+		}
+		id, data := encodeProposal(cmd.Value)
+		rawBytes := int64(len(data))
+		totalBytes += rawBytes
+		reply := make(chan proposalResult, 1)
+		itemCtx := cmd.Context
+		if itemCtx == nil {
+			itemCtx = ctx
+		}
+		items[i] = preparedItem{ctx: itemCtx, id: id, data: data, rawBytes: rawBytes, reply: reply}
+		futures[i] = &OrderedFuture{g: g, ctx: itemCtx, reply: reply}
+	}
+	if g.pendingCount.Load()+int64(len(items)) > maxPendingProposals || g.pendingBytes.Load()+totalBytes > maxPendingProposalBytes {
+		return nil, ErrBusy
+	}
+	measure := g.cfg.ProposalTiming != nil
+	var queued time.Time
+	if measure {
+		queued = time.Now()
+	}
+	g.inFlightProposals.Add(int64(len(items)))
+	work := func() {
+		failAll := func(start int, err error) {
+			for i := start; i < len(items); i++ {
+				items[i].reply <- proposalResult{err: err}
+			}
+		}
+		status := g.raw.BasicStatus()
+		if status.RaftState != raft.StateLeader {
+			failAll(0, ErrNotLeader)
+			return
+		}
+		if g.activeProposalWindow(status.GetTerm()) != nil {
+			failAll(0, ErrProposalWindow)
+			return
+		}
+		if g.retentionPressure() {
+			failAll(0, ErrCheckpointPressure)
+			return
+		}
+		if g.pendingCount.Load()+int64(len(items)) > maxPendingProposals || g.pendingBytes.Load()+totalBytes > maxPendingProposalBytes {
+			failAll(0, ErrBusy)
+			return
+		}
+		var accepted time.Time
+		if measure {
+			accepted = time.Now()
+		}
+		for i := range items {
+			if err := items[i].ctx.Err(); err != nil {
+				items[i].reply <- proposalResult{err: err}
+				continue
+			}
+			if err := g.raw.Propose(items[i].data); err != nil {
+				failAll(i, fmt.Errorf("%w: %v", ErrOutcomeUnknown, err))
+				return
+			}
+			g.addPending(items[i].id, pendingProposal{
+				context: items[i].ctx, reply: items[i].reply,
+				queued: queued, accepted: accepted, rawBytes: items[i].rawBytes,
+			})
+		}
+	}
+	if err := g.enqueueProposal(ctx, work); err != nil {
+		g.inFlightProposals.Add(-int64(len(items)))
+		return nil, err
+	}
+	return futures, nil
+}
+
 func (g *Replica) proposeCommandAt(ctx context.Context, term uint64, window *ProposalWindow, value []byte) proposalResult {
 	if len(value) > MaxCommandBytes {
 		return proposalResult{err: ErrCommandSize}

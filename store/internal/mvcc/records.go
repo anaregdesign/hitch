@@ -17,6 +17,10 @@ const (
 	unpreparedMode = 0
 	onePhaseMode   = 1
 	twoPhaseMode   = 2
+
+	onePhasePrimarySuffixTag   byte = 1
+	onePhasePrimarySuffixBytes      = 1 + sha256.Size
+	maxPrimaryKeyBytes              = 7 + 2*MaxKeyBytes + onePhasePrimarySuffixBytes
 )
 
 var deterministic = proto.MarshalOptions{Deterministic: true}
@@ -38,7 +42,15 @@ type intentRecord struct {
 }
 
 func primaryKey(txn *cluster.TxnRef) []byte {
-	return keyedTimestamp(primaryFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+	if txn.GetStartTs() != 0 {
+		return keyedTimestamp(primaryFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+	}
+	sum := sha256.Sum256(appendField(appendField(nil, []byte(txn.GetCoordinatorId())), txn.GetAttemptId()))
+	prefix := orderedKey(primaryFamily, txn.KeyspaceId, txn.PrimaryKey)
+	out := make([]byte, 0, len(prefix)+onePhasePrimarySuffixBytes)
+	out = append(out, prefix...)
+	out = append(out, onePhasePrimarySuffixTag)
+	return append(out, sum[:]...)
 }
 
 func decidedKey(txn *cluster.TxnRef, key []byte) []byte {

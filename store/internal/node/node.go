@@ -47,6 +47,7 @@ const (
 type raftReplica struct {
 	raft       *consensus.Replica
 	shardState *mvcc.Machine
+	onePhase   onePhaseBatcher
 	replicaID  uint64
 	joining    bool
 	route      atomic.Pointer[cluster.ShardRoute]
@@ -108,11 +109,12 @@ type Node struct {
 	automaticSplitCursor     int
 	automaticNext            time.Time
 
-	mu         sync.RWMutex
-	replicas   map[uint64]*raftReplica
-	storePeers map[uint64]*storePeer
-	seedStores []*storePeer
-	closed     bool
+	mu                sync.RWMutex
+	replicas          map[uint64]*raftReplica
+	storePeers        map[uint64]*storePeer
+	seedStores        []*storePeer
+	catalogLeaderPeer atomic.Pointer[storePeer]
+	closed            bool
 
 	lifecycle   sync.Mutex
 	assignments *tarp.DB
@@ -675,6 +677,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		}
 	}
 	local := &raftReplica{shardState: data, replicaID: record.ReplicaID, joining: record.Joining, replicaStores: make(map[uint64]uint64)}
+	local.onePhase.init(n, local)
 	local.route.Store(proto.CloneOf(record.Observed))
 	if err := n.updateReplicaStores(local, route); err != nil {
 		return nil, err
@@ -792,6 +795,7 @@ func (n *Node) retireReplica(id, replicaID uint64, record *replicaAssignment) er
 	delete(n.replicas, id)
 	n.mu.Unlock()
 	if local != nil {
+		local.onePhase.stop()
 		return errors.Join(local.raft.Close(), local.shardState.Close())
 	}
 	return nil
@@ -945,8 +949,9 @@ func (n *Node) Close() error {
 	n.closed = true
 	n.mu.Unlock()
 	n.cancel()
-	if n.cfg.CatalogTimestampWindow > 1 {
-		n.timestamps.stop()
+	n.timestamps.stop()
+	for _, replica := range n.localReplicas() {
+		replica.onePhase.stop()
 	}
 	if n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution {
 		n.terminalResolutions.stop()
@@ -1010,31 +1015,73 @@ func routeFor(local *raftReplica) *cluster.ShardRoute {
 }
 
 func (n *Node) allocate(ctx context.Context) (uint64, error) {
+	return n.allocateRange(ctx, 1, 0)
+}
+
+func (n *Node) allocateRange(ctx context.Context, count uint32, minAfter uint64) (uint64, error) {
+	if count == 0 {
+		count = 1
+	}
 	local := n.localReplica(catalogGroupID)
 	var leaderStoreID uint64
 	if local != nil {
 		if local.raft.IsLeader() {
-			return n.allocateLocal(ctx)
+			first, err := n.allocateLocalRange(ctx, uint64(count), minAfter)
+			if err == nil || connect.CodeOf(err) == connect.CodeInvalidArgument || connect.CodeOf(err) == connect.CodeResourceExhausted {
+				return first, err
+			}
+			if ctx.Err() != nil {
+				return 0, err
+			}
 		}
 		leaderStoreID = local.storeForReplica(local.raft.Leader())
 	}
 	var failure error
-	if peer := n.storePeer(leaderStoreID); peer != nil {
-		ts, err := n.allocatePeer(ctx, peer)
+	var triedPeer *storePeer
+	if peer := n.storePeer(leaderStoreID); peer != nil && leaderStoreID != n.cfg.StoreID {
+		triedPeer = peer
+		ts, err := n.allocatePeerRange(ctx, peer, count, minAfter)
 		if err == nil {
+			n.catalogLeaderPeer.Store(peer)
 			return ts, nil
+		}
+		if connect.CodeOf(err) == connect.CodeInvalidArgument || connect.CodeOf(err) == connect.CodeResourceExhausted {
+			return 0, err
 		}
 		failure = err
 	}
-	for _, peer := range n.catalogSeedStores() {
-		if peer.storeID == leaderStoreID {
-			continue
-		}
-		ts, err := n.allocatePeer(ctx, peer)
+	if cached := n.catalogLeaderPeer.Load(); cached != nil && cached != triedPeer && cached.storeID != n.cfg.StoreID {
+		ts, err := n.allocatePeerRange(ctx, cached, count, minAfter)
 		if err == nil {
 			return ts, nil
 		}
+		n.catalogLeaderPeer.CompareAndSwap(cached, nil)
+		if connect.CodeOf(err) == connect.CodeInvalidArgument || connect.CodeOf(err) == connect.CodeResourceExhausted {
+			return 0, err
+		}
 		failure = errors.Join(failure, err)
+		triedPeer = cached
+	}
+	for _, peer := range n.catalogSeedStores() {
+		if peer == triedPeer || peer.storeID == leaderStoreID || peer.storeID == n.cfg.StoreID {
+			continue
+		}
+		ts, err := n.allocatePeerRange(ctx, peer, count, minAfter)
+		if err == nil {
+			n.catalogLeaderPeer.Store(peer)
+			return ts, nil
+		}
+		if connect.CodeOf(err) == connect.CodeInvalidArgument || connect.CodeOf(err) == connect.CodeResourceExhausted {
+			return 0, err
+		}
+		failure = errors.Join(failure, err)
+	}
+	if local != nil && failure == nil {
+		first, err := n.allocateLocalRange(ctx, uint64(count), minAfter)
+		if err == nil || connect.CodeOf(err) == connect.CodeInvalidArgument || connect.CodeOf(err) == connect.CodeResourceExhausted {
+			return first, err
+		}
+		failure = err
 	}
 	if failure == nil {
 		failure = errors.New("catalog is unavailable")
@@ -1042,49 +1089,60 @@ func (n *Node) allocate(ctx context.Context) (uint64, error) {
 	return 0, proposalError(failure)
 }
 
-func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (_ uint64, err error) {
+func (n *Node) allocatePeer(ctx context.Context, peer *storePeer) (uint64, error) {
+	return n.allocatePeerRange(ctx, peer, 1, 0)
+}
+
+func (n *Node) allocatePeerRange(ctx context.Context, peer *storePeer, count uint32, minAfter uint64) (_ uint64, err error) {
+	if count == 0 {
+		count = 1
+	}
 	finish := n.operations.startTimestampRequest(ctx, "peer")
 	defer func() { finish(err) }()
-	resp, err := peer.placement.AllocateTimestamp(ctx, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
+	req := &cluster.AllocateTimestampRequest{MinAfterTs: minAfter}
+	if count > 1 {
+		req.Count = count
+	}
+	resp, err := peer.placement.AllocateTimestamp(ctx, connect.NewRequest(req))
 	if err != nil {
 		return 0, err
 	}
-	if !bytes.Equal(resp.Msg.ClusterIncarnation, n.cfg.Incarnation) || resp.Msg.Timestamp == 0 {
+	first, last := resp.Msg.GetFirstTimestamp(), resp.Msg.GetLastTimestamp()
+	if !bytes.Equal(resp.Msg.ClusterIncarnation, n.cfg.Incarnation) || first == 0 || first <= minAfter ||
+		last < first || last-first+1 != uint64(count) {
 		return 0, errors.New("invalid timestamp allocation")
 	}
-	return resp.Msg.Timestamp, nil
+	return first, nil
 }
 
-func (n *Node) allocateLocal(ctx context.Context) (_ uint64, err error) {
+func (n *Node) allocateLocal(ctx context.Context) (uint64, error) {
+	return n.allocateLocalRange(ctx, 1, 0)
+}
+
+func (n *Node) allocateLocalRange(ctx context.Context, count, minAfter uint64) (_ uint64, err error) {
+	if count == 0 {
+		count = 1
+	}
 	finish := n.operations.startTimestampRequest(ctx, "local")
 	defer func() { finish(err) }()
-	return n.allocateTimestamps(ctx, 1)
+	return n.allocateTimestamps(ctx, count, minAfter)
 }
 
-func (n *Node) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+func (n *Node) AllocateTimestamp(ctx context.Context, req *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
 	if _, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole); err != nil {
 		return nil, err
 	}
-	ts, err := n.allocateLocal(ctx)
+	count := uint64(req.Msg.GetCount())
+	if count == 0 {
+		count = 1
+	}
+	first, err := n.allocateLocalRange(ctx, count, req.Msg.GetMinAfterTs())
 	if err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(&cluster.AllocateTimestampResponse{
-		Timestamp: ts, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
-	}), nil
-}
-
-func (n *Node) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (_ *connect.Response[cluster.AllocateOnePhaseTimestampsResponse], err error) {
-	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
-		return nil, err
-	}
-	finish := n.operations.startTimestampRequest(ctx, "local")
-	defer func() { finish(err) }()
-	start, err := n.allocateTimestamps(ctx, 2)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(&cluster.AllocateOnePhaseTimestampsResponse{
-		StartTimestamp: start, CommitTimestamp: start + 1, ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
+		FirstTimestamp:     first,
+		LastTimestamp:      first + count - 1,
+		ClusterIncarnation: bytes.Clone(n.cfg.Incarnation),
 	}), nil
 }

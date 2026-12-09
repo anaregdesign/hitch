@@ -97,6 +97,16 @@ func decodeKeyDecision(raw []byte) (keyDecision, error) {
 	return d, nil
 }
 
+func primaryDecisionTimestamp(p *primaryRecord) uint64 {
+	if commit := p.status.GetCommitted(); commit != nil {
+		return commit.CommitTs
+	}
+	if p.txn.GetStartTs() != 0 {
+		return p.txn.StartTs
+	}
+	return p.minimum
+}
+
 func encodeCompactPrimary(p *primaryRecord) ([]byte, error) {
 	raw := []byte{compactPrimaryVersion, p.mode}
 	if p.mode == onePhaseMode {
@@ -112,6 +122,9 @@ func encodeCompactPrimary(p *primaryRecord) ([]byte, error) {
 	if p.mode == twoPhaseMode && p.status.GetCommitted() != nil {
 		// Prepared replays still compare the exact normalized manifest.
 		return deterministic.MarshalAppend(raw, p.manifest)
+	}
+	if p.txn.GetStartTs() == 0 && p.status.GetCommitted() == nil {
+		raw = binary.AppendUvarint(raw, p.minimum)
 	}
 	return raw, nil
 }
@@ -144,6 +157,12 @@ func decodeCompactPrimary(raw []byte) (*primaryRecord, error) {
 		if err := proto.Unmarshal(raw, p.manifest); err != nil || len(p.manifest.ParticipantKeys) == 0 {
 			return nil, errCorrupt
 		}
+	} else if p.txn.GetStartTs() == 0 && p.status.GetCommitted() == nil {
+		minimum, n := binary.Uvarint(raw)
+		if n <= 0 || n != len(raw) {
+			return nil, errCorrupt
+		}
+		p.minimum = minimum
 	} else if len(raw) != 0 {
 		return nil, errCorrupt
 	}
@@ -156,17 +175,17 @@ type terminalRewrite struct {
 	changed  bool
 }
 
-func planTerminalRow(ctx context.Context, view *tarp.Snapshot, key []byte) (terminalRewrite, error) {
+func planTerminalRow(ctx context.Context, view *tarp.Snapshot, key []byte, floor uint64) (terminalRewrite, bool, error) {
 	raw, err := lookup(ctx, view, key)
 	if err != nil || raw == nil {
-		return terminalRewrite{}, err
+		return terminalRewrite{}, true, err
 	}
 	r := terminalRewrite{original: len(raw)}
 	switch key[0] {
 	case decidedFamily:
 		d, err := decodeKeyDecision(raw)
 		if err != nil {
-			return r, err
+			return r, false, err
 		}
 		if d.commit != 0 {
 			r.compact = append(binary.AppendUvarint(binary.AppendUvarint([]byte{2}, d.commit), d.minimum), d.hash[:]...)
@@ -174,28 +193,33 @@ func planTerminalRow(ctx context.Context, view *tarp.Snapshot, key []byte) (term
 	case primaryFamily:
 		p, err := decodePrimary(raw)
 		if err != nil || !bytes.Equal(key, primaryKey(p.txn)) {
-			return r, errors.Join(err, errCorrupt)
+			return r, false, errors.Join(err, errCorrupt)
+		}
+		if primaryDecisionTimestamp(p) > floor {
+			return r, false, nil
 		}
 		if raw[0] == compactPrimaryVersion || (p.status.GetCommitted() == nil && p.status.GetRolledBack() == nil) {
-			return r, nil
+			return r, true, nil
 		}
-		work, err := lookup(ctx, view, workKey(p.txn))
-		if err != nil || work != nil {
-			return r, err
+		if p.txn.GetStartTs() != 0 {
+			work, err := lookup(ctx, view, workKey(p.txn))
+			if err != nil || work != nil {
+				return r, true, err
+			}
 		}
 		r.compact, err = encodeCompactPrimary(p)
 		if err != nil {
-			return r, err
+			return r, false, err
 		}
 	case resolvedFamily:
 		if !bytes.Equal(raw, []byte{1}) {
-			return r, errCorrupt
+			return r, false, errCorrupt
 		}
 	default:
-		return r, errCorrupt
+		return r, false, errCorrupt
 	}
 	r.changed = len(r.compact) < r.original
-	return r, nil
+	return r, true, nil
 }
 
 // PlanTerminalHistory scans one bounded page under a pinned view, using a
@@ -235,20 +259,21 @@ scan:
 				more = true
 				break scan
 			}
-			if err := terminalKeyInRange(key, bounds); err != nil {
+			keyTs, onePhaseReceipt, err := terminalKeyInRange(key, bounds)
+			if err != nil {
 				return HistoryPage{}, err
 			}
 			scanned++
 			last = append(last[:0], key...)
-			if binary.BigEndian.Uint64(key[len(key)-8:]) > floor {
+			if !onePhaseReceipt && keyTs > floor {
 				continue
 			}
-			r, err := planTerminalRow(ctx, view, key)
+			r, belowFloor, err := planTerminalRow(ctx, view, key, floor)
 			if err != nil {
 				return HistoryPage{}, err
 			}
 			valueBytes += r.original
-			if r.changed {
+			if belowFloor && r.changed {
 				candidates = appendField(candidates, key)
 				changed++
 			}
@@ -272,17 +297,39 @@ scan:
 	return page, nil
 }
 
-func terminalKeyInRange(key []byte, bounds *cluster.PhysicalKeyRange) error {
-	if len(key) < 16 || len(key) > 2*MaxKeyBytes+15 ||
-		(key[0] != primaryFamily && key[0] != decidedFamily && key[0] != resolvedFamily) ||
-		binary.BigEndian.Uint64(key[len(key)-8:]) == 0 {
-		return ErrInvalid
+func terminalKeyInRange(key []byte, bounds *cluster.PhysicalKeyRange) (uint64, bool, error) {
+	if len(key) < 16 ||
+		(key[0] != primaryFamily && key[0] != decidedFamily && key[0] != resolvedFamily) {
+		return 0, false, ErrInvalid
 	}
-	address, err := physicalRecordKey(key)
-	if err != nil || !Contains(bounds, address) {
-		return ErrWrongShard
+	limit := 2*MaxKeyBytes + 15
+	if key[0] == primaryFamily {
+		limit = maxPrimaryKeyBytes
 	}
-	return nil
+	if len(key) > limit {
+		return 0, false, ErrInvalid
+	}
+	address, suffix, err := splitOrderedRecordKey(key)
+	if err != nil {
+		return 0, false, ErrInvalid
+	}
+	var keyTs uint64
+	var onePhaseReceipt bool
+	switch {
+	case len(suffix) == 8:
+		keyTs = binary.BigEndian.Uint64(suffix)
+		if keyTs == 0 {
+			return 0, false, ErrInvalid
+		}
+	case key[0] == primaryFamily && len(suffix) == onePhasePrimarySuffixBytes && suffix[0] == onePhasePrimarySuffixTag:
+		onePhaseReceipt = true
+	default:
+		return 0, false, ErrInvalid
+	}
+	if !Contains(bounds, address) {
+		return 0, false, ErrWrongShard
+	}
+	return keyTs, onePhaseReceipt, nil
 }
 
 func (m *Machine) applyTerminalPrune(batch *tarp.WriteBatch, next *state, data []byte) (*wrapperspb.UInt64Value, error) {
@@ -315,19 +362,23 @@ func (m *Machine) applyTerminalPrune(batch *tarp.WriteBatch, next *state, data [
 		if !ok || count >= maxTerminalChanges || (previous != nil && bytes.Compare(previous, key) >= 0) {
 			return nil, ErrInvalid
 		}
-		if err := terminalKeyInRange(key, m.bounds); err != nil {
+		keyTs, onePhaseReceipt, err := terminalKeyInRange(key, m.bounds)
+		if err != nil {
 			return nil, err
 		}
-		if binary.BigEndian.Uint64(key[len(key)-8:]) > floor {
+		if !onePhaseReceipt && keyTs > floor {
 			return nil, ErrInvalid
 		}
 		previous = key
 		if valueBytes >= maxRecordSize {
 			break // An intervening apply grew a candidate; revisit next sweep.
 		}
-		r, err := planTerminalRow(context.Background(), view, key)
+		r, belowFloor, err := planTerminalRow(context.Background(), view, key, floor)
 		if err != nil {
 			return nil, err
+		}
+		if !belowFloor {
+			return nil, ErrInvalid
 		}
 		valueBytes += r.original
 		if !r.changed {

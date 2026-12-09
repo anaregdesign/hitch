@@ -21,9 +21,9 @@ import (
 
 type catalogFixture struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
-	lookup       func(context.Context, []byte) (*cluster.ShardRoute, error)
-	allocate     func() *cluster.AllocateTimestampResponse
-	allocatePair func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error)
+	lookup      func(context.Context, []byte) (*cluster.ShardRoute, error)
+	allocate    func() *cluster.AllocateTimestampResponse
+	allocateErr func(context.Context) (*cluster.AllocateTimestampResponse, error)
 }
 
 func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
@@ -34,16 +34,15 @@ func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[c
 	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
 }
 
-func (f *catalogFixture) AllocateTimestamp(context.Context, *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
-	return connect.NewResponse(f.allocate()), nil
-}
-
-func (f *catalogFixture) AllocateOnePhaseTimestamps(ctx context.Context, _ *connect.Request[cluster.AllocateOnePhaseTimestampsRequest]) (*connect.Response[cluster.AllocateOnePhaseTimestampsResponse], error) {
-	value, err := f.allocatePair(ctx)
-	if err != nil {
-		return nil, err
+func (f *catalogFixture) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+	if f.allocateErr != nil {
+		value, err := f.allocateErr(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(value), nil
 	}
-	return connect.NewResponse(value), nil
+	return connect.NewResponse(f.allocate()), nil
 }
 
 func serveCatalog(t *testing.T, fixture *catalogFixture) *httptest.Server {
@@ -163,7 +162,7 @@ func TestRefreshReplacesOverlappingRouteAndInvalidatesOldIncarnation(t *testing.
 			return testRoute(9, 1, "new", position('m'), nil), nil
 		}
 	}, allocate: func() *cluster.AllocateTimestampResponse {
-		return &cluster.AllocateTimestampResponse{Timestamp: 17, ClusterIncarnation: []byte("new")}
+		return &cluster.AllocateTimestampResponse{FirstTimestamp: 17, LastTimestamp: 17, ClusterIncarnation: []byte("new")}
 	}}
 	router := newFixtureRouter(t, serveCatalog(t, f))
 	assertRoute(t, router.Lookup, position('z'), 2, "old")
@@ -213,48 +212,48 @@ func TestCatalogDeadlinePreservesOpportunityToTryAlternateSeed(t *testing.T) {
 	}
 }
 
-func TestOnePhaseTimestampsSkipTimedOutAndInvalidSeedReplies(t *testing.T) {
+func TestAllocateTimestampSkipsTimedOutAndInvalidSeedReplies(t *testing.T) {
 	incarnation := []byte("current")
-	first := serveCatalog(t, &catalogFixture{allocatePair: func(ctx context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+	first := serveCatalog(t, &catalogFixture{allocateErr: func(ctx context.Context) (*cluster.AllocateTimestampResponse, error) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}})
-	second := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
-		return &cluster.AllocateOnePhaseTimestampsResponse{
-			StartTimestamp: math.MaxUint64 - 1, CommitTimestamp: math.MaxUint64, ClusterIncarnation: incarnation,
+	second := serveCatalog(t, &catalogFixture{allocateErr: func(context.Context) (*cluster.AllocateTimestampResponse, error) {
+		return &cluster.AllocateTimestampResponse{
+			FirstTimestamp: math.MaxUint64, LastTimestamp: math.MaxUint64, ClusterIncarnation: incarnation,
 		}, nil
 	}})
-	third := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
-		return &cluster.AllocateOnePhaseTimestampsResponse{StartTimestamp: 27, CommitTimestamp: 28, ClusterIncarnation: incarnation}, nil
+	third := serveCatalog(t, &catalogFixture{allocateErr: func(context.Context) (*cluster.AllocateTimestampResponse, error) {
+		return &cluster.AllocateTimestampResponse{FirstTimestamp: 27, LastTimestamp: 27, ClusterIncarnation: incarnation}, nil
 	}})
 	router := newFixtureRouter(t, first, second, third)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	firstTS, lastTS, err := router.AllocateOnePhaseTimestamps(ctx, incarnation)
-	if err != nil || firstTS != 27 || lastTS != 28 || router.preferredSeedStore.Load() != 2 {
-		t.Fatalf("allocation did not wait for the first valid pair: (%d,%d), %v", firstTS, lastTS, err)
+	ts, err := router.AllocateTimestamp(ctx, incarnation)
+	if err != nil || ts != 27 || router.preferredSeedStore.Load() != 2 {
+		t.Fatalf("allocation did not wait for the first valid timestamp: %d, %v", ts, err)
 	}
-	firstTS, lastTS, err = router.AllocateOnePhaseTimestamps(ctx, []byte("old"))
-	if !errors.Is(err, ErrClusterIncarnationChanged) || firstTS != 0 || lastTS != 0 {
-		t.Fatalf("allocation accepted a different incarnation: (%d,%d), %v", firstTS, lastTS, err)
+	ts, err = router.AllocateTimestamp(ctx, []byte("old"))
+	if !errors.Is(err, ErrClusterIncarnationChanged) || ts != 0 {
+		t.Fatalf("allocation accepted a different incarnation: %d, %v", ts, err)
 	}
 }
 
 func TestCatalogResourceExhaustedReturnsEffectFreeBusyWithoutPollingFollowers(t *testing.T) {
 	incarnation := []byte("current")
 	var followerCalls int
-	leader := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+	leader := serveCatalog(t, &catalogFixture{allocateErr: func(context.Context) (*cluster.AllocateTimestampResponse, error) {
 		return nil, connect.NewError(connect.CodeResourceExhausted, errors.New("catalog proposal queue full"))
 	}})
-	follower := serveCatalog(t, &catalogFixture{allocatePair: func(context.Context) (*cluster.AllocateOnePhaseTimestampsResponse, error) {
+	follower := serveCatalog(t, &catalogFixture{allocateErr: func(context.Context) (*cluster.AllocateTimestampResponse, error) {
 		followerCalls++
 		return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("not catalog leader"))
 	}})
 	router := newFixtureRouter(t, leader, follower)
-	_, _, err := router.AllocateOnePhaseTimestamps(t.Context(), incarnation)
+	_, err := router.AllocateTimestamp(t.Context(), incarnation)
 	var failure *kv.Failure
 	if !errors.As(err, &failure) || failure.Code != kv.CodeResourceExhausted || !failure.StoreReplied {
-		t.Fatalf("AllocateOnePhaseTimestamps error = %v, want effect-free CodeResourceExhausted", err)
+		t.Fatalf("AllocateTimestamp error = %v, want effect-free CodeResourceExhausted", err)
 	}
 	if followerCalls != 0 {
 		t.Fatalf("resource_exhausted on leader polled %d follower seeds", followerCalls)
@@ -270,7 +269,7 @@ func TestMetricsDistinguishLogicalCatalogCallsFromSeedAttemptsAndCacheHits(t *te
 			return testRoute(2, 1, "test", nil, nil), nil
 		},
 		allocate: func() *cluster.AllocateTimestampResponse {
-			return &cluster.AllocateTimestampResponse{Timestamp: 8, ClusterIncarnation: []byte("test")}
+			return &cluster.AllocateTimestampResponse{FirstTimestamp: 8, LastTimestamp: 8, ClusterIncarnation: []byte("test")}
 		},
 	})
 	router := newFixtureRouter(t, first, second)

@@ -339,18 +339,28 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if requestBytes > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
+	if err := current.shardState.ValidateApply(req.Msg); err != nil {
+		return nil, stateError(err, current)
+	}
 	observation := n.startSplitObservation(current, req.Msg.Target, req)
-	command, err := mvcc.ApplyCommand(req.Msg)
-	if err != nil {
-		return nil, stateError(err, current)
-	}
-	result, err := current.raft.Propose(ctx, command)
-	if err != nil {
-		return nil, proposalError(err)
-	}
-	resp, err := mvcc.DecodeApply(result)
-	if err != nil {
-		return nil, stateError(err, current)
+	var resp *cluster.ApplyResponse
+	const maxStaleTimestampRetries = 8
+	for attempt := range maxStaleTimestampRetries {
+		result, err := current.onePhase.submit(ctx, req.Msg)
+		if err != nil {
+			return nil, err
+		}
+		resp, err = mvcc.DecodeApply(result)
+		if errors.Is(err, mvcc.ErrStaleOnePhaseCommitTs) || errors.Is(err, mvcc.ErrPhaseSealed) {
+			if attempt+1 == maxStaleTimestampRetries {
+				return nil, connect.NewError(connect.CodeUnavailable, err)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, stateError(err, current)
+		}
+		break
 	}
 	if observation.sampler != nil {
 		var span splitKeySpan
@@ -448,11 +458,13 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	if resp.GetStatus().GetPending() == nil {
-		n.txnRecovery.forget(current, req.Msg.Transaction)
-	}
-	if resp.GetStatus().GetCommitted() != nil || resp.GetStatus().GetRolledBack() != nil {
-		n.notifyRecovery(current, req.Msg.Transaction)
+	if req.Msg.Transaction.GetStartTs() != 0 {
+		if resp.GetStatus().GetPending() == nil {
+			n.txnRecovery.forget(current, req.Msg.Transaction)
+		}
+		if resp.GetStatus().GetCommitted() != nil || resp.GetStatus().GetRolledBack() != nil {
+			n.notifyRecovery(current, req.Msg.Transaction)
+		}
 	}
 	return connect.NewResponse(resp), nil
 }

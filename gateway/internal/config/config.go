@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	defaultListenAddr     = ":8443"
-	defaultRequestTimeout = 10 * time.Second
+	defaultListenAddr                    = ":8443"
+	defaultRequestTimeout                = 10 * time.Second
+	maxParallelSecondaryPrewriteLimit    = 8
 )
 
 type SeedStore struct {
@@ -26,12 +27,14 @@ type SeedStore struct {
 }
 
 type Config struct {
-	GatewayID      string
-	ListenAddr     string
-	ReadinessAddr  string
-	RequestTimeout time.Duration
-	SeedStores     []SeedStore
-	TLS            identity.Files
+	GatewayID                      string
+	ListenAddr                     string
+	ReadinessAddr                  string
+	RequestTimeout                 time.Duration
+	SeedStores                     []SeedStore
+	TLS                            identity.Files
+	ParallelSecondaryPrewriteLimit int
+	CachedPrimaryFinishRoute       bool
 }
 
 func Load() (Config, error) {
@@ -87,6 +90,22 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 			return Config{}, errors.New("HITCH_GATEWAY_REQUEST_TIMEOUT must be a positive Go duration")
 		}
 		cfg.RequestTimeout = timeout
+	}
+	if limitText, ok := lookup("HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT"); ok {
+		limit, err := strconv.ParseUint(limitText, 10, 64)
+		if err != nil || strconv.FormatUint(limit, 10) != limitText || limit > maxParallelSecondaryPrewriteLimit {
+			return Config{}, fmt.Errorf("HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT must be a canonical integer in 0..%d", maxParallelSecondaryPrewriteLimit)
+		}
+		cfg.ParallelSecondaryPrewriteLimit = int(limit)
+	}
+	if cached, ok := lookup("HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE"); ok {
+		switch cached {
+		case "true":
+			cfg.CachedPrimaryFinishRoute = true
+		case "false":
+		default:
+			return Config{}, errors.New("HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE must be true or false")
+		}
 	}
 	return cfg, nil
 }

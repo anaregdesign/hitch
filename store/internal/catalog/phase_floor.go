@@ -24,14 +24,22 @@ type phaseSeal struct {
 }
 
 type PhaseRequest struct {
-	Store   uint64
-	Target  *cluster.ShardTarget
-	Through uint64
+	Store         uint64
+	Target        *cluster.ShardTarget
+	Through       uint64
+	HasMaxThrough bool   `json:"has_max_through,omitempty"`
+	MaxThrough    uint64 `json:"max_through,omitempty"`
 }
 
 func PhaseCommand(request PhaseRequest) ([]byte, error) {
 	raw, err := json.Marshal(request)
 	return append([]byte{phaseCommand}, raw...), err
+}
+
+func (c *Machine) TimestampHighWater() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.timestampHighWater
 }
 
 func (c *Machine) PhaseFloor() PhaseFloor {
@@ -65,13 +73,17 @@ func (t *topology) advancePhase(request PhaseRequest, highWater uint64) (*topolo
 		if request.Through != 0 {
 			return t, PhaseFloor{}, ErrInvalid
 		}
-		if old.Certified != old.Through || highWater <= old.Through {
+		cut := highWater
+		if request.HasMaxThrough && request.MaxThrough < cut {
+			cut = request.MaxThrough
+		}
+		if old.Certified != old.Through || cut <= old.Through {
 			return t, old.PhaseFloor, nil
 		}
-		// The allocator and this command share one Raft order. Every
-		// subsequently allocated start is strictly above this cut.
+		// Every timestamp already issued is <= cut, and every future
+		// allocation is strictly above cut.
 		next := *t
-		next.phase = &phaseSeal{PhaseFloor: PhaseFloor{Through: highWater, Certified: old.Certified}}
+		next.phase = &phaseSeal{PhaseFloor: PhaseFloor{Through: cut, Certified: old.Certified}}
 		return &next, next.phase.PhaseFloor, nil
 	}
 	route, err := t.checkedRoute(request.Target)

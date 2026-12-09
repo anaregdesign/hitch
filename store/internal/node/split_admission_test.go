@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -104,15 +105,17 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	}
 	write := func(start uint64, value []byte) []byte {
 		t.Helper()
+		attempt := make([]byte, 16)
+		binary.BigEndian.PutUint64(attempt[8:], start)
 		command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
-			Target: target, ProposedCommitTs: start + 1,
+			Target: target,
 			Transaction: &cluster.TxnRef{
-				StartTs: start, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
+				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
 			},
 			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: value},
 			}}},
-		})
+		}, start+1)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -15,16 +15,18 @@ import (
 	"strings"
 
 	"github.com/anaregdesign/hitch/store/internal/backup"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 )
 
 const (
-	defaultListenAddr = ":8443"
-	defaultSplit      = "0000000180"
-	seedCount         = 3
-	incarnationSize   = 16
-	maxSplits         = 32
-	maxPhysicalKey    = 4 + 16*1024
+	defaultListenAddr             = ":8443"
+	defaultSplit                  = "0000000180"
+	defaultCatalogTimestampWindow = 8192
+	seedCount                     = 3
+	incarnationSize               = 16
+	maxSplits                     = 32
+	maxPhysicalKey                = 4 + 16*1024
 )
 
 type Config struct {
@@ -65,6 +67,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	cfg := Config{
 		SharedStoreJournal:     true,
 		AutoDetectStoreJournal: true,
+		CatalogTimestampWindow: defaultCatalogTimestampWindow,
 	}
 	var err error
 	if shared, explicit := lookup("HITCH_STORE_SHARED_STORE_JOURNAL"); explicit {
@@ -77,6 +80,27 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		default:
 			return Config{}, errors.New("HITCH_STORE_SHARED_STORE_JOURNAL must be true or false")
 		}
+	}
+	if windowText, explicit := lookup("HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"); explicit {
+		window, err := strconv.ParseUint(windowText, 10, 64)
+		if err != nil || strconv.FormatUint(window, 10) != windowText || window > catalog.MaxTimestampWindow {
+			return Config{}, fmt.Errorf("HITCH_STORE_CATALOG_TIMESTAMP_WINDOW must be a canonical integer in 0..%d", catalog.MaxTimestampWindow)
+		}
+		cfg.CatalogTimestampWindow = int(window)
+	}
+	switch resolveOnRead, _ := valueOrDefault(lookup, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ", "false"); resolveOnRead {
+	case "true":
+		cfg.ResolveTerminalIntentsOnRead = true
+	case "false":
+	default:
+		return Config{}, errors.New("HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ must be true or false")
+	}
+	switch batchResolve, _ := valueOrDefault(lookup, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION", "false"); batchResolve {
+	case "true":
+		cfg.BatchTerminalResolution = true
+	case "false":
+	default:
+		return Config{}, errors.New("HITCH_STORE_BATCH_TERMINAL_RESOLUTION must be true or false")
 	}
 	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "false"); reclaim {
 	case "true":

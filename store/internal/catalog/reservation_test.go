@@ -111,3 +111,43 @@ func TestTimestampReservationRejectsBadCountsAndPreservesLastScalar(t *testing.T
 		t.Fatal("the exhaustion sentinel was not preserved")
 	}
 }
+
+func TestTimestampReservationFloorAdvancesMonotonically(t *testing.T) {
+	m, err := Open(t.TempDir(), []byte("reservation floor"), false, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Canonical zero-floor encoding uses the 9-byte command; explicit 0 floor in 17-byte payload is rejected.
+	badZeroFloor := append(TimestampReservationCommand(4), make([]byte, 8)...)
+	if _, err := m.Apply(1, badZeroFloor); err == nil {
+		t.Fatal("accepted non-canonical 17-byte zero floor command")
+	}
+
+	out, err := m.Apply(1, TimestampReservationFloorCommand(8192, 500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, upper, err := TimestampReservationAfter(out, 8192, 500)
+	if err != nil || first != 501 || upper != 8692 {
+		t.Fatalf("floor reservation = [%d,%d], %v; want [501,8692]", first, upper, err)
+	}
+
+	// Lower floor than high-water still advances strictly above high-water.
+	out, err = m.Apply(2, TimestampReservationFloorCommand(4, 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, upper, err = TimestampReservationAfter(out, 4, 100)
+	if err != nil || first != 8693 || upper != 8696 {
+		t.Fatalf("sub-highwater floor reservation = [%d,%d], %v; want [8693,8696]", first, upper, err)
+	}
+
+	// Exhaustion when minAfter leaves insufficient room before MaxUint64 sentinel.
+	exhausted, err := m.Apply(3, TimestampReservationFloorCommand(4, math.MaxUint64-4))
+	if err != nil || !bytes.Equal(exhausted, []byte{0}) || m.timestampHighWater != 8696 {
+		t.Fatalf("near-limit floor = %x, %v, highWater=%d", exhausted, err, m.timestampHighWater)
+	}
+}
+

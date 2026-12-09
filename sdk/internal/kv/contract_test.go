@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -145,19 +146,10 @@ func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
 type restoredRouter struct {
 	testRouter
 	restored *cluster.ShardRoute
-	clock    uint64
 }
 
 func (r restoredRouter) Refresh(context.Context, []byte) (*cluster.ShardRoute, error) {
 	return r.restored, nil
-}
-
-func (r *restoredRouter) AllocateOnePhaseTimestamps(_ context.Context, expected []byte) (uint64, uint64, error) {
-	if !bytes.Equal(expected, r.restored.Target.ClusterIncarnation) {
-		return 0, 0, status(CodeFailedPrecondition, "old incarnation")
-	}
-	r.clock += 2
-	return r.clock - 1, r.clock, nil
 }
 
 type applyStore struct {
@@ -176,16 +168,24 @@ func (s applyStore) Apply(_ context.Context, request *cluster.ApplyRequest) (*cl
 	}, nil
 }
 
-func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.T) {
+func TestApplyRefreshesAndGeneratesNewAttemptWhenStoreRejectsStaleIncarnation(t *testing.T) {
 	old := makeRoute(2, nil, nil)
 	fresh := makeRoute(2, nil, nil)
 	fresh.Target.ClusterIncarnation = []byte("restored")
-	dispatches := 0
-	h := &Coordinator{routes: &restoredRouter{
+	var dispatches int
+	var staleAttempt []byte
+	h := &Coordinator{coordinatorID: "gateway", routes: &restoredRouter{
 		restored: fresh, testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{old}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 			dispatches++
+			if !bytes.Equal(req.Target.ClusterIncarnation, fresh.Target.ClusterIncarnation) {
+				staleAttempt = bytes.Clone(req.Transaction.AttemptId)
+				return &Failure{Code: CodeFailedPrecondition, StoreReplied: true, Cause: errors.New("different cluster incarnation")}
+			}
 			if !bytes.Equal(req.Transaction.ClusterIncarnation, fresh.Target.ClusterIncarnation) {
 				t.Fatal("Apply dispatched with a stale transaction incarnation")
+			}
+			if len(req.Transaction.AttemptId) != 16 || bytes.Equal(req.Transaction.AttemptId, staleAttempt) {
+				t.Fatalf("Apply reused stale attempt ID across incarnation refresh: %x", req.Transaction.AttemptId)
 			}
 			return nil
 		}}},
@@ -193,88 +193,93 @@ func TestApplyRefreshesBeforeDispatchWhenTimestampIncarnationChanges(t *testing.
 	reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
 		KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 	})
-	if err != nil || reply.GetApplied() == nil || dispatches != 1 {
+	if err != nil || reply.GetApplied() == nil || dispatches != 2 {
 		t.Fatalf("first Apply after restore = %v, %v, dispatches %d", reply, err, dispatches)
 	}
 }
 
 type onePhaseFixtureRouter struct {
 	testRouter
-	reserve func() (uint64, uint64, error)
-	status  func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
-}
-
-func (r onePhaseFixtureRouter) AllocateOnePhaseTimestamps(context.Context, []byte) (uint64, uint64, error) {
-	return r.reserve()
+	status func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
+	finish func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error)
 }
 
 func (r onePhaseFixtureRouter) Replica(*cluster.ShardReplica) (Replica, error) {
-	return transactionStore{Replica: r.store, status: r.status}, nil
+	return transactionStore{Replica: r.store, status: r.status, finish: r.finish}, nil
 }
 
-func TestOnePhasePairTimeoutPreservesApplyDispatchBoundary(t *testing.T) {
-	for _, afterDispatch := range []bool{false, true} {
-		name := "lost allocation response"
-		if afterDispatch {
-			name = "lost mutation response"
+func TestOnePhaseTimeoutReconcilesExactAttemptIdentity(t *testing.T) {
+	for _, unknownThenRetry := range []bool{false, true} {
+		name := "reconcile committed receipt"
+		if unknownThenRetry {
+			name = "coordinator rollback then fresh attempt"
 		}
 		t.Run(name, func(t *testing.T) {
-			var reservations, dispatches, lookups int
-			var dispatched *cluster.TxnRef
+			var dispatches, lookups, rollbacks int
+			var firstAttempt, secondAttempt *cluster.TxnRef
 			r := onePhaseFixtureRouter{
 				testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, nil)}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
 					dispatches++
-					dispatched = proto.CloneOf(req.Transaction)
-					if req.ProposedCommitTs != req.Transaction.StartTs+1 {
-						t.Fatalf("dispatch did not preserve the adjacent allocation: %v", req)
+					if len(req.Transaction.AttemptId) != 16 || req.Transaction.StartTs != 0 || req.MinAfterTs != 0 {
+						t.Fatalf("unexpected 1PC Apply request: %v", req)
 					}
-					if afterDispatch {
+					if dispatches == 1 {
+						firstAttempt = proto.CloneOf(req.Transaction)
 						return context.DeadlineExceeded
+					}
+					secondAttempt = proto.CloneOf(req.Transaction)
+					if bytes.Equal(secondAttempt.AttemptId, firstAttempt.AttemptId) {
+						t.Fatalf("retried 1PC reused rolled-back attempt ID %x", secondAttempt.AttemptId)
 					}
 					return nil
 				}}},
-				reserve: func() (uint64, uint64, error) {
-					reservations++
-					if reservations == 1 && !afterDispatch {
-						return 0, 0, context.DeadlineExceeded
-					}
-					start := 2*uint64(reservations) - 1
-					return start, start + 1, nil
-				},
 				status: func(req *cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
 					lookups++
-					if !proto.Equal(req.Transaction, dispatched) {
-						t.Fatalf("reconciliation used a different transaction: %v, want %v", req.Transaction, dispatched)
+					if !proto.Equal(req.Transaction, firstAttempt) {
+						t.Fatalf("reconciliation used a different transaction: %v, want %v", req.Transaction, firstAttempt)
 					}
-					decision := committed(dispatched.StartTs + 1)
+					if unknownThenRetry {
+						return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Unknown{Unknown: new(cluster.Unknown)}}, nil
+					}
+					decision := committed(42)
 					decision.OnePhaseResult = &pb.ApplyResponse{Result: &pb.ApplyResponse_Applied{Applied: new(pb.Applied)}}
 					return decision, nil
+				},
+				finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+					rollbacks++
+					if !proto.Equal(req.Transaction, firstAttempt) || req.GetRollback().GetMode() != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+						t.Fatalf("unexpected 1PC coordinator rollback: %v", req)
+					}
+					return rolledBack(), nil
 				},
 			}
 			h := &Coordinator{routes: r, coordinatorID: "gateway"}
 			response, err := h.Apply(t.Context(), &pb.ApplyRequest{
 				KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 			})
-			if err != nil || response.GetApplied() == nil || dispatches != 1 {
-				t.Fatalf("Apply returned %v, %v after %d dispatches", response, err, dispatches)
+			if err != nil || response.GetApplied() == nil {
+				t.Fatalf("Apply returned %v, %v", response, err)
 			}
-			if afterDispatch && (reservations != 1 || lookups != 1 || dispatched.StartTs != 1) {
-				t.Fatalf("lost mutation response changed the dispatched identity: reservations=%d lookups=%d start=%d", reservations, lookups, dispatched.StartTs)
+			if !unknownThenRetry && (dispatches != 1 || lookups != 1 || rollbacks != 0) {
+				t.Fatalf("reconciled committed receipt mismatch: dispatches=%d lookups=%d rollbacks=%d", dispatches, lookups, rollbacks)
 			}
-			if !afterDispatch && (reservations != 2 || lookups != 0 || dispatched.StartTs != 3) {
-				t.Fatalf("lost allocation response crossed the mutation boundary: reservations=%d lookups=%d start=%d", reservations, lookups, dispatched.StartTs)
+			if unknownThenRetry && (dispatches != 2 || lookups != 1 || rollbacks != 1) {
+				t.Fatalf("rollback-and-retry mismatch: dispatches=%d lookups=%d rollbacks=%d", dispatches, lookups, rollbacks)
 			}
 		})
 	}
 }
 
-func TestApplySurfacesEffectFreeBusyFromTimestampAllocation(t *testing.T) {
+func TestApplySurfacesEffectFreeBusyFromShardStore(t *testing.T) {
 	var attempts int
 	r := onePhaseFixtureRouter{
-		testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, nil)}},
-		reserve: func() (uint64, uint64, error) {
+		testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, nil)}, store: applyStore{apply: func(*cluster.ApplyRequest) error {
 			attempts++
-			return 0, 0, &Failure{Code: CodeResourceExhausted, StoreReplied: true, Cause: errors.New("busy")}
+			return &Failure{Code: CodeResourceExhausted, StoreReplied: true, Cause: errors.New("busy")}
+		}}},
+		status: func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+			t.Fatal("effect-free busy response triggered primary status reconciliation")
+			return nil, nil
 		},
 	}
 	h := &Coordinator{routes: r, coordinatorID: "direct"}
@@ -284,5 +289,147 @@ func TestApplySurfacesEffectFreeBusyFromTimestampAllocation(t *testing.T) {
 	var failure *Failure
 	if !errors.As(err, &failure) || failure.Code != CodeResourceExhausted || attempts != 1 {
 		t.Fatalf("Apply returned %v after %d attempts, want immediate CodeResourceExhausted", err, attempts)
+	}
+}
+
+type dynamicSplitRouter struct {
+	routes
+	mu      sync.Mutex
+	split   bool
+	initial []*cluster.ShardRoute
+	after   []*cluster.ShardRoute
+	store   Replica
+}
+
+func (r *dynamicSplitRouter) Lookup(_ context.Context, key []byte) (*cluster.ShardRoute, error) {
+	r.mu.Lock()
+	list := r.initial
+	if r.split {
+		list = r.after
+	}
+	r.mu.Unlock()
+	for _, route := range list {
+		if contains(route.Range, key) {
+			return route, nil
+		}
+	}
+	return nil, status(CodeUnavailable, "no fixture shard")
+}
+
+func (r *dynamicSplitRouter) Refresh(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	return r.Lookup(ctx, key)
+}
+
+func (r *dynamicSplitRouter) Replica(*cluster.ShardReplica) (Replica, error) {
+	return r.store, nil
+}
+
+func (*dynamicSplitRouter) ObserveLeaderHint(*cluster.ShardRoute, uint64) {}
+func (*dynamicSplitRouter) ObserveRouteHint(*cluster.ShardRoute)          {}
+
+func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
+	split := physicalPosition(1, []byte("m"))
+	left := makeRoute(2, nil, split)
+	right := makeRoute(3, split, nil)
+
+	var mu sync.Mutex
+	var appliedBatches []*cluster.ApplyRequest
+	h := &Coordinator{
+		coordinatorID: "direct",
+		routes: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}, store: applyStore{apply: func(req *cluster.ApplyRequest) error {
+			mu.Lock()
+			appliedBatches = append(appliedBatches, proto.CloneOf(req))
+			mu.Unlock()
+			return nil
+		}}},
+		applyTwoPhase: func(context.Context, *pb.ApplyRequest, bool) (*pb.ApplyResponse, error) {
+			t.Fatal("batch helper unexpectedly invoked 2PC")
+			return nil, nil
+		},
+	}
+
+	_, err := h.ApplySingleShard(t.Context(), &pb.ApplyRequest{
+		KeyspaceId: 1,
+		Mutations: []*pb.Mutation{
+			{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("1")}},
+			{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("2")}},
+		},
+	})
+	if failure := failureOf(err); failure == nil || failure.Code != CodeFailedPrecondition || failure.Reason != pb.ErrorReason_ERROR_REASON_CROSS_SHARD {
+		t.Fatalf("cross-shard ApplySingleShard error = %v, want ERROR_REASON_CROSS_SHARD", err)
+	}
+	if len(appliedBatches) != 0 {
+		t.Fatalf("cross-shard ApplySingleShard dispatched %d Store calls", len(appliedBatches))
+	}
+
+	var bulk []*pb.Mutation
+	for i := range 150 {
+		bulk = append(bulk,
+			&pb.Mutation{Key: []byte{'z', byte(i)}, Operation: &pb.Mutation_PutValue{PutValue: []byte("r")}},
+			&pb.Mutation{Key: []byte{'a', byte(i)}, Operation: &pb.Mutation_Delete{Delete: new(pb.Delete)}},
+		)
+	}
+	results, err := h.ApplyMutations(t.Context(), 1, bulk)
+	if err != nil {
+		t.Fatalf("ApplyMutations: %v", err)
+	}
+	// 150 keys on left shard (128 + 22) + 150 keys on right shard (128 + 22) = 4 1PC batches.
+	if len(results) != 4 {
+		t.Fatalf("partitioned batch count = %d, want 4", len(results))
+	}
+	totalMutations := 0
+	for i, batch := range results {
+		if batch.Err != nil || batch.Applied == nil || len(batch.Mutations) == 0 || len(batch.Mutations) > maxOperations {
+			t.Fatalf("batch %d invalid: len=%d err=%v applied=%v", i, len(batch.Mutations), batch.Err, batch.Applied)
+		}
+		totalMutations += len(batch.Mutations)
+	}
+	if totalMutations != 300 {
+		t.Fatalf("total committed mutations = %d, want 300", totalMutations)
+	}
+
+	// Verify mid-flight shard split re-partitions without triggering 2PC.
+	parent := makeRoute(2, nil, nil)
+	childLeft := makeRoute(2, nil, split)
+	childLeft.Target.RangeEpoch = 2
+	childRight := makeRoute(4, split, nil)
+	childRight.Target.RangeEpoch = 2
+	var splitRouter *dynamicSplitRouter
+	var committedAfterSplit int
+	splitRouter = &dynamicSplitRouter{
+		initial: []*cluster.ShardRoute{parent},
+		after:   []*cluster.ShardRoute{childLeft, childRight},
+		store: applyStore{apply: func(req *cluster.ApplyRequest) error {
+			if req.Target.RangeEpoch == 1 {
+				splitRouter.mu.Lock()
+				splitRouter.split = true
+				splitRouter.mu.Unlock()
+				return &Failure{
+					Code:         CodeFailedPrecondition,
+					StoreReplied: true,
+					Routing:      &cluster.RoutingFailure{Reason: cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET},
+					Cause:        errors.New("stale target"),
+				}
+			}
+			mu.Lock()
+			committedAfterSplit += len(req.Request.Mutations)
+			mu.Unlock()
+			return nil
+		}},
+	}
+	splitCoord := &Coordinator{
+		coordinatorID: "direct",
+		routes:        splitRouter,
+		applyTwoPhase: func(context.Context, *pb.ApplyRequest, bool) (*pb.ApplyResponse, error) {
+			t.Fatal("mid-split ApplyMutations unexpectedly invoked 2PC")
+			return nil, nil
+		},
+	}
+	splitResults, err := splitCoord.ApplyMutations(t.Context(), 1, []*pb.Mutation{
+		{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("left")}},
+		{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("right")}},
+	})
+	if err != nil || len(splitResults) != 2 || committedAfterSplit != 2 {
+		t.Fatalf("mid-split ApplyMutations = len(%d), committed=%d, err=%v", len(splitResults), committedAfterSplit, err)
 	}
 }

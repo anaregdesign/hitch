@@ -142,8 +142,6 @@ func metricOperation(procedure string) string {
 		return "lookup_shard"
 	case "AllocateTimestamp":
 		return "allocate_timestamp"
-	case "AllocateOnePhaseTimestamps":
-		return "allocate_one_phase_timestamps"
 	case "Prewrite":
 		return "prewrite"
 	case "FinishPrimary":

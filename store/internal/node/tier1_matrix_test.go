@@ -614,7 +614,7 @@ func tier1CutAndRestore(f *qualificationCluster, row *tier1Trial, expected map[s
 	client := clusterv1connect.NewPlacementServiceClient(restored.client(leader, restored.writer), leader.origin)
 	post, err := client.AllocateTimestamp(restored.ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 	tier1Must(t, err)
-	row.PostRestoreTimestamp = post.Msg.Timestamp
+	row.PostRestoreTimestamp = post.Msg.FirstTimestamp
 	if row.PostRestoreTimestamp <= row.BackupClock {
 		t.Fatal("restored allocator is behind stopped backup clock")
 	}
