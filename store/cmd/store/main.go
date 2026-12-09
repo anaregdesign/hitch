@@ -55,6 +55,7 @@ func run(ctx context.Context) (err error) {
 	case err := <-result:
 		return err
 	case <-ctx.Done():
+		instance.BeginShutdown()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {

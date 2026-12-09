@@ -4,8 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1129,3 +1134,93 @@ func TestCrudWorkerOperationsAndOutcomes(t *testing.T) {
 		t.Fatalf("unexpected workloadQuantiles: %+v", q)
 	}
 }
+
+func (f *workloadFixture) waitCrudRecoveryIdle(t *testing.T) {
+	t.Helper()
+	if f == nil || f.metrics == nil || len(f.origins) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	prevCompleted := -1.0
+	for ctx.Err() == nil {
+		intents, completed, ok := f.sampleCrudRecoveryMetrics(ctx)
+		if ok && intents == 0 {
+			if prevCompleted == completed {
+				return
+			}
+			prevCompleted = completed
+		} else {
+			prevCompleted = -1.0
+		}
+		if !workloadQuiet(ctx, 100*time.Millisecond) {
+			break
+		}
+	}
+	t.Fatalf("CRUD pre-window recovery drain did not settle within budget")
+}
+
+func (f *workloadFixture) sampleCrudRecoveryMetrics(ctx context.Context) (intents, completed float64, ok bool) {
+	for _, origin := range f.origins {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/metrics", nil)
+		if err != nil {
+			return 0, 0, false
+		}
+		resp, err := f.metrics.Do(req)
+		if err != nil {
+			return 0, 0, false
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			return 0, 0, false
+		}
+		storeIntents, hasIntents := parseCrudScalarMetric(raw, "hitch_store_unresolved_intents")
+		storeCompleted, hasCompleted := parseCrudScalarMetric(raw, "hitch_store_recovery_completed_total")
+		if !hasIntents || !hasCompleted {
+			return 0, 0, false
+		}
+		intents += storeIntents
+		completed += storeCompleted
+	}
+	return intents, completed, true
+}
+
+func parseCrudScalarMetric(raw []byte, metric string) (float64, bool) {
+	prefix := metric + " "
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if value, found := strings.CutPrefix(line, prefix); found {
+			num, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			if err != nil {
+				return 0, false
+			}
+			return num, true
+		}
+	}
+	return 0, false
+}
+
+func TestWaitCrudRecoveryIdle(t *testing.T) {
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := polls.Add(1)
+		switch {
+		case n == 1:
+			_, _ = w.Write([]byte("hitch_store_unresolved_intents 4\nhitch_store_recovery_completed_total 10\n"))
+		case n == 2:
+			_, _ = w.Write([]byte("hitch_store_unresolved_intents 0\nhitch_store_recovery_completed_total 14\n"))
+		default:
+			_, _ = w.Write([]byte("hitch_store_unresolved_intents 0\nhitch_store_recovery_completed_total 18\n"))
+		}
+	}))
+	defer srv.Close()
+	fixture := &workloadFixture{
+		origins: []string{srv.URL},
+		metrics: srv.Client(),
+	}
+	fixture.waitCrudRecoveryIdle(t)
+	if got := polls.Load(); got < 4 {
+		t.Fatalf("expected waitCrudRecoveryIdle to wait for both intents=0 and stable completed count, got %d polls", got)
+	}
+}
+

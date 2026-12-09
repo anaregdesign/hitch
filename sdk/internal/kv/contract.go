@@ -51,10 +51,12 @@ type Coordinator struct {
 	routes                         routes
 	coordinatorID                  string
 	applyTwoPhase                  twoPhaseApply
+	defaultTwoPhase                bool
 	observeApply                   func(string, time.Duration, *pb.ApplyResponse, error)
 	observePhase                   func(string, time.Duration, string, error)
 	parallelSecondaryPrewriteLimit int
 	cachedPrimaryFinishRoute       bool
+	recentConflicts                recentConflictTracker
 }
 
 // SetParallelSecondaryPrewriteLimit configures the per-Apply limit before use.
@@ -77,7 +79,7 @@ func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.
 }
 
 func New(router routes, coordinatorID string) *Coordinator {
-	coordinator := &Coordinator{routes: router, coordinatorID: coordinatorID}
+	coordinator := &Coordinator{routes: router, coordinatorID: coordinatorID, defaultTwoPhase: true}
 	coordinator.applyTwoPhase = coordinator.coordinateTwoPhaseApply
 	return coordinator
 }

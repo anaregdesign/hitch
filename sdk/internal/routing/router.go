@@ -323,6 +323,8 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 	var attempted []error
 	count := len(r.seedStores)
 	start := int(r.preferredSeedStore.Load()) % count
+	preferredUnreachable := false
+	firstResponsive := -1
 	for offset := range count {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -349,8 +351,18 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 			r.preferredSeedStore.Store(uint32(index))
 			return storeFailure(err)
 		default:
+			if connect.CodeOf(err) == connect.CodeFailedPrecondition && connect.IsWireError(err) {
+				if firstResponsive < 0 {
+					firstResponsive = index
+				}
+			} else if offset == 0 && (!connect.IsWireError(err) || connect.CodeOf(err) == connect.CodeUnavailable) {
+				preferredUnreachable = true
+			}
 			attempted = append(attempted, fmt.Errorf("Store %d: %w", seedStore.storeID, err))
 		}
+	}
+	if preferredUnreachable && firstResponsive >= 0 {
+		r.preferredSeedStore.Store(uint32(firstResponsive))
 	}
 	if err := ctx.Err(); err != nil {
 		return err

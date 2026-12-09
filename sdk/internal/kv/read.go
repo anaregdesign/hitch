@@ -72,55 +72,76 @@ func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (
 func readReplica[R any](ctx context.Context, routes routes, position []byte,
 	call func(context.Context, *cluster.ShardRoute, Replica) (*R, error),
 ) (*R, error) {
+	var initialBudget time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		initialBudget = time.Until(deadline)
+	}
 	lookup := routes.Lookup
 	var retry bool
-	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
+	var lastValidRoute *cluster.ShardRoute
+	for attempt := 0; ctx.Err() == nil; attempt++ {
+		sawTransient := false
 		route, err := lookup(ctx, position)
 		lookup = routes.Refresh
 		if err != nil {
-			continue
+			if effectFreeApplyError(err) {
+				return nil, err
+			}
+			sawTransient = true
+			if lastValidRoute != nil {
+				route, err = fallbackLeaderlessRoute(lastValidRoute), nil
+			}
+		} else if route != nil {
+			lastValidRoute = route
 		}
-		for _, replica := range candidateReplicas(route) {
-			if ctx.Err() != nil {
-				return nil, unavailable(ctx)
-			}
-			store, err := routes.Replica(replica)
-			if err != nil {
-				continue
-			}
-			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			answer, err := call(withWorkloadAttempt(hop, retry), route, store)
-			cancel()
-			if err == nil {
-				if answer == nil {
-					return nil, status(CodeInternal, "Store returned an empty response")
+		if err == nil && route != nil {
+			for _, replica := range candidateReplicas(route) {
+				if ctx.Err() != nil {
+					return nil, unavailable(ctx)
 				}
-				if message, ok := any(answer).(proto.Message); ok && proto.Size(message) > MaxMessageBytes {
-					return nil, status(CodeResourceExhausted, "response exceeds the encoded budget")
-				}
-				routes.ObserveLeaderHint(route, replica.ReplicaId)
-				return answer, nil
-			}
-			if failure := failureOf(err); failure != nil {
-				if routing := failure.Routing; routing != nil {
-					routes.ObserveRouteHint(routing.RouteHint)
-					if routing.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
-						continue
-					}
-					break
-				}
-				if failure.Code == CodeUnavailable || failure.Code == CodeDeadlineExceeded {
-					retry = true
+				store, err := routes.Replica(replica)
+				if err != nil {
 					continue
 				}
-				if failure.Code == CodeFailedPrecondition && failure.Reason == pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
-					retry = true
-					break
+				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
+				answer, err := call(withWorkloadAttempt(hop, retry), route, store)
+				cancel()
+				if err == nil {
+					if answer == nil {
+						return nil, status(CodeInternal, "Store returned an empty response")
+					}
+					if message, ok := any(answer).(proto.Message); ok && proto.Size(message) > MaxMessageBytes {
+						return nil, status(CodeResourceExhausted, "response exceeds the encoded budget")
+					}
+					routes.ObserveLeaderHint(route, replica.ReplicaId)
+					return answer, nil
 				}
+				if failure := failureOf(err); failure != nil {
+					if routing := failure.Routing; routing != nil {
+						routes.ObserveRouteHint(routing.RouteHint)
+						if routing.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
+							sawTransient = true
+							continue
+						}
+						break
+					}
+					if failure.Code == CodeUnavailable || failure.Code == CodeDeadlineExceeded {
+						sawTransient = true
+						retry = true
+						continue
+					}
+					if failure.Code == CodeFailedPrecondition && failure.Reason == pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
+						retry = true
+						break
+					}
+				}
+				return nil, err
 			}
-			return nil, err
 		}
-		if err := pause(ctx, attempt); err != nil {
+		if attempt+1 >= maxAttempts && (!sawTransient || !electionRetryAllowed(ctx, initialBudget, 100*time.Millisecond)) {
+			break
+		}
+		if err := pause(ctx, min(attempt, 2)); err != nil {
 			break
 		}
 	}

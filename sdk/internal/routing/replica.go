@@ -50,6 +50,10 @@ func (s storeClients) GetPrimaryStatus(ctx context.Context, req *cluster.GetPrim
 	return callReplica(ctx, s.transactions.GetPrimaryStatus, req)
 }
 
+func (s storeClients) ResolveLocks(ctx context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
+	return callReplica(ctx, s.transactions.ResolveLocks, req)
+}
+
 func callReplica[Req, Resp any](ctx context.Context,
 	call func(context.Context, *connect.Request[Req]) (*connect.Response[Resp], error), req *Req,
 ) (*Resp, error) {

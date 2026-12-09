@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -548,6 +549,207 @@ func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
 	})
 }
 
+func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes(t *testing.T) {
+	const keyspace = 22
+	midpoint := physicalPosition(keyspace, []byte("m"))
+	routes := []*cluster.ShardRoute{makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil)}
+	conflictErr := &Failure{
+		Code:         CodeAborted,
+		Reason:       pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT,
+		StoreReplied: true,
+		Cause:        io.ErrUnexpectedEOF,
+	}
+
+	t.Run("unconditional_conflict_converges_to_applied", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts, rollbacks, commits atomic.Uint64
+		router.allocate = func() uint64 {
+			return ts.Add(10)
+		}
+		router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if req.Transaction.StartTs < 30 && req.Target.ShardId == 3 {
+				return nil, conflictErr
+			}
+			return prepared(req.Transaction.StartTs + 1), nil
+		}
+		router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			if req.GetRollback() != nil {
+				rollbacks.Add(1)
+				return rolledBack(), nil
+			}
+			commits.Add(1)
+			return committed(req.GetCommit().GetCommitTs()), nil
+		}
+		h := transactionHandler(router)
+		h.SetParallelSecondaryPrewriteLimit(8)
+		h.SetCachedPrimaryFinishRoute(true)
+		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
+			},
+		})
+		// StartTs=10 (conflict), StartTs=20 (conflict), StartTs=30 (prepared) + CommitTs=40.
+		if err != nil || reply.GetApplied() == nil || ts.Load() != 40 || rollbacks.Load() != 2 || commits.Load() != 1 {
+			t.Fatalf("Apply = %v, %v (ts=%d, rollbacks=%d, commits=%d)", reply, err, ts.Load(), rollbacks.Load(), commits.Load())
+		}
+	})
+
+	t.Run("conditional_conflict_converges_to_condition_failed", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts atomic.Uint64
+		router.allocate = func() uint64 {
+			return ts.Add(10)
+		}
+		router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if req.Transaction.StartTs == 10 && req.Target.ShardId == 3 {
+				return nil, conflictErr
+			}
+			if req.Transaction.StartTs == 20 && req.Target.ShardId == 3 {
+				return &cluster.PrewriteResponse{
+					Result: &cluster.PrewriteResponse_ConditionFailed{
+						ConditionFailed: &pb.ConditionFailed{CheckIndex: 1},
+					},
+				}, nil
+			}
+			return prepared(req.Transaction.StartTs + 1), nil
+		}
+		router.transactions.finish = func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			return rolledBack(), nil
+		}
+		h := transactionHandler(router)
+		h.SetParallelSecondaryPrewriteLimit(8)
+		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Checks:     []*pb.Check{absent("a"), absent("z")},
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+			},
+		})
+		if err != nil || reply.GetConditionFailed().GetCheckIndex() != 1 || ts.Load() != 20 {
+			t.Fatalf("conditional Apply = %v, %v (ts=%d)", reply, err, ts.Load())
+		}
+	})
+
+	t.Run("tight_deadline_surfaces_definite_conflict_not_unknown", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts atomic.Uint64
+		router.allocate = func() uint64 { return ts.Add(10) }
+		router.transactions.prewrite = func(*cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			return nil, conflictErr
+		}
+		router.transactions.finish = func(*cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			return rolledBack(), nil
+		}
+		h := transactionHandler(router)
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
+		defer cancel()
+		_, err := h.Apply(ctx, &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
+			},
+		})
+		if !retryableTwoPhaseConflict(err) {
+			t.Fatalf("tight deadline Apply error = %v, want definite transaction conflict", err)
+		}
+	})
+
+	t.Run("hot_key_recent_conflict_orders_primary_before_secondary", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts, secondaryPrewrites atomic.Uint64
+		router.allocate = func() uint64 { return ts.Add(10) }
+		router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if req.Target.ShardId == 3 {
+				secondaryPrewrites.Add(1)
+			}
+			if req.Transaction.StartTs == 10 || req.Transaction.StartTs == 40 {
+				if req.Target.ShardId == 2 {
+					return nil, conflictErr
+				}
+			}
+			return prepared(req.Transaction.StartTs + 1), nil
+		}
+		router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			if req.GetRollback() != nil {
+				return rolledBack(), nil
+			}
+			return committed(req.GetCommit().GetCommitTs()), nil
+		}
+		h := transactionHandler(router)
+		h.SetParallelSecondaryPrewriteLimit(8)
+		h.SetCachedPrimaryFinishRoute(true)
+		hotReq := &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+				{Key: []byte("b-hot"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vh")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
+			},
+		}
+		// First Apply: StartTs=10 runs concurrent wave (1 secondary prewrite), conflicts on primary,
+		// marks "b-hot" hot, then StartTs=20 succeeds (2nd secondary prewrite, CommitTs=30).
+		if reply, err := h.Apply(t.Context(), hotReq); err != nil || reply.GetApplied() == nil {
+			t.Fatalf("first hot Apply = %v, %v", reply, err)
+		}
+		beforeSecond := secondaryPrewrites.Load()
+		// Second Apply sharing "b-hot": StartTs=40 runs primary-first because "b-hot" is hot,
+		// so primary conflict at StartTs=40 dispatches ZERO secondary prewrites before retrying at StartTs=50.
+		secondReq := &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a-other"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va2")}},
+				{Key: []byte("b-hot"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vh2")}},
+				{Key: []byte("z-other"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz2")}},
+			},
+		}
+		if reply, err := h.Apply(t.Context(), secondReq); err != nil || reply.GetApplied() == nil {
+			t.Fatalf("second hot Apply = %v, %v", reply, err)
+		}
+		if gotDelta := secondaryPrewrites.Load() - beforeSecond; gotDelta != 1 {
+			t.Fatalf("expected 1 secondary prewrite on hot second Apply (none on failed primary attempt), got %d", gotDelta)
+		}
+	})
+
+	t.Run("pre_commit_failover_rollback_retries_cleanly", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts, rollbacks atomic.Uint64
+		router.allocate = func() uint64 { return ts.Add(10) }
+		router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if req.Transaction.StartTs == 10 && req.Target.ShardId == 3 {
+				return nil, status(CodeUnavailable, "store shutting down")
+			}
+			return prepared(req.Transaction.StartTs + 1), nil
+		}
+		router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			if req.GetRollback() != nil {
+				rollbacks.Add(1)
+				return rolledBack(), nil
+			}
+			return committed(req.GetCommit().GetCommitTs()), nil
+		}
+		h := transactionHandler(router)
+		h.SetParallelSecondaryPrewriteLimit(8)
+		h.SetCachedPrimaryFinishRoute(true)
+		req := &pb.ApplyRequest{
+			KeyspaceId: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
+			},
+		}
+		reply, err := h.Apply(t.Context(), req)
+		if err != nil || reply.GetApplied() == nil {
+			t.Fatalf("Apply after pre-commit failover rollback = %v, %v", reply, err)
+		}
+		if rollbacks.Load() != 1 {
+			t.Fatalf("expected 1 pre-commit rollback before retry succeeded, got %d", rollbacks.Load())
+		}
+	})
+}
+
 func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 	for _, settle := range []bool{true, false} {
 		t.Run(map[bool]string{true: "durable rollback", false: "unknown rollback"}[settle], func(t *testing.T) {
@@ -637,3 +839,120 @@ func TestTwoPhaseRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
 		t.Fatalf("committed check-only transaction lost its terminal outcome: %v, %v", result, err)
 	}
 }
+
+type electionContinuityRouter struct {
+	routes
+	shardRoutes []*cluster.ShardRoute
+	refresh     func(context.Context, []byte) (*cluster.ShardRoute, error)
+	allocate    func(context.Context, []byte) (uint64, error)
+	replica     func(*cluster.ShardReplica) (Replica, error)
+}
+
+func (r *electionContinuityRouter) Lookup(_ context.Context, key []byte) (*cluster.ShardRoute, error) {
+	for _, route := range r.shardRoutes {
+		if contains(route.Range, key) {
+			return route, nil
+		}
+	}
+	return nil, status(CodeUnavailable, "no fixture shard")
+}
+
+func (r *electionContinuityRouter) Refresh(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
+	return r.refresh(ctx, key)
+}
+
+func (r *electionContinuityRouter) AllocateTimestamp(ctx context.Context, inc []byte) (uint64, error) {
+	return r.allocate(ctx, inc)
+}
+
+func (r *electionContinuityRouter) Replica(rep *cluster.ShardReplica) (Replica, error) {
+	return r.replica(rep)
+}
+
+func (*electionContinuityRouter) ObserveLeaderHint(*cluster.ShardRoute, uint64) {}
+func (*electionContinuityRouter) ObserveRouteHint(*cluster.ShardRoute)          {}
+
+func TestTwoPhaseApplyRidesAcrossCatalogAndShardElection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		midpoint := physicalPosition(1, []byte("m"))
+		multiReplicaRoute := func(id uint64, lo, hi []byte) *cluster.ShardRoute {
+			return &cluster.ShardRoute{
+				Target:          &cluster.ShardTarget{ShardId: id, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("incarnation")},
+				Range:           &cluster.PhysicalKeyRange{Start: lo, End: hi},
+				Replicas:        []*cluster.ShardReplica{{ReplicaId: 1}, {ReplicaId: 2}},
+				LeaderReplicaId: 1,
+			}
+		}
+		shard2 := multiReplicaRoute(2, nil, midpoint)
+		shard3 := multiReplicaRoute(3, midpoint, nil)
+
+		var nextTS atomic.Uint64
+		var rollbacks atomic.Int32
+		notLeaderErr := &Failure{
+			Code: CodeUnavailable, StoreReplied: true,
+			Routing: &cluster.RoutingFailure{Reason: cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER},
+		}
+
+		router := &electionContinuityRouter{
+			shardRoutes: []*cluster.ShardRoute{shard2, shard3},
+			refresh: func(_ context.Context, key []byte) (*cluster.ShardRoute, error) {
+				if time.Since(start) < 450*time.Millisecond {
+					return nil, status(CodeUnavailable, "catalog electing")
+				}
+				if contains(shard2.Range, key) {
+					return shard2, nil
+				}
+				return shard3, nil
+			},
+			allocate: func(context.Context, []byte) (uint64, error) {
+				if n := nextTS.Load(); n >= 1 && time.Since(start) < 450*time.Millisecond {
+					return 0, status(CodeUnavailable, "catalog electing")
+				}
+				return nextTS.Add(1) * 10, nil
+			},
+			replica: func(rep *cluster.ShardReplica) (Replica, error) {
+				return transactionStore{
+					prewrite: func(*cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+						if rep.ReplicaId == 1 || time.Since(start) < 200*time.Millisecond {
+							return nil, notLeaderErr
+						}
+						return prepared(15), nil
+					},
+					finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+						if req.GetRollback() != nil {
+							rollbacks.Add(1)
+							return rolledBack(), nil
+						}
+						if rep.ReplicaId == 1 {
+							return nil, notLeaderErr
+						}
+						return committed(req.GetCommit().GetCommitTs()), nil
+					},
+					status: func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+						return &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Pending{Pending: new(cluster.Pending)}}, nil
+					},
+				}, nil
+			},
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		coord := New(router, "direct")
+		coord.SetCachedPrimaryFinishRoute(true)
+		resp, err := coord.Apply(ctx, &pb.ApplyRequest{
+			KeyspaceId: 1,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v1")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v2")}},
+			},
+		})
+		if err != nil || resp.GetApplied() == nil {
+			t.Fatalf("Apply across simultaneous Catalog + Shard election = %v, %v", resp, err)
+		}
+		if got := rollbacks.Load(); got != 0 {
+			t.Fatalf("prepared 2PC transaction unnecessarily rolled back %d times during Catalog election", got)
+		}
+	})
+}
+

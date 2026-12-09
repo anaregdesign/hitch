@@ -41,12 +41,17 @@ func run(ctx context.Context) error {
 		seedStores = append(seedStores, sdk.SeedStore(seedStore))
 	}
 	observability := metrics.New()
+	prewriteLimit := cfg.ParallelSecondaryPrewriteLimit
+	if prewriteLimit <= 1 {
+		prewriteLimit = 1
+	}
 	credentials, err := identity.Load(cfg.TLS, cfg.GatewayID, sdk.Config{
-		SeedStores:                     seedStores,
-		OperationTimeout:               cfg.RequestTimeout,
-		Observe:                        observability.Observe,
-		ParallelSecondaryPrewriteLimit: cfg.ParallelSecondaryPrewriteLimit,
-		CachedPrimaryFinishRoute:       cfg.CachedPrimaryFinishRoute,
+		SeedStores:                      seedStores,
+		OperationTimeout:                cfg.RequestTimeout,
+		Observe:                         observability.Observe,
+		ParallelSecondaryPrewriteLimit:  prewriteLimit,
+		CachedPrimaryFinishRoute:        cfg.CachedPrimaryFinishRoute,
+		DisableCachedPrimaryFinishRoute: !cfg.CachedPrimaryFinishRoute,
 	})
 	if err != nil {
 		return err

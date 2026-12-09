@@ -13,7 +13,10 @@ import (
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
-const defaultOperationTimeout = 10 * time.Second
+const (
+	defaultOperationTimeout               = 10 * time.Second
+	defaultParallelSecondaryPrewriteLimit = 8
+)
 
 // SeedStore names a Catalog voter and its HTTPS origin.
 type SeedStore struct {
@@ -40,15 +43,20 @@ type Config struct {
 	// concurrent calls and should not block.
 	Observe func(Event)
 
-	// ParallelSecondaryPrewriteLimit bounds concurrent secondary prewrites
-	// per Apply. Values of one or less retain serial prewrites (the default).
-	// Values above eight are capped at eight.
+	// ParallelSecondaryPrewriteLimit bounds concurrent shard prewrites per
+	// two-phase Apply. Zero uses the default limit (8). Values of 1 (or
+	// negative) retain serial prewrites. Values above eight are capped at eight.
 	ParallelSecondaryPrewriteLimit int
 
-	// CachedPrimaryFinishRoute tries the cached owner for two-phase commit
-	// and coordinator rollback. The zero value refreshes first. Recovery of
-	// an ambiguous decision always refreshes.
+	// CachedPrimaryFinishRoute is retained for source compatibility; cached
+	// primary finish routing is enabled by default unless
+	// DisableCachedPrimaryFinishRoute is true.
 	CachedPrimaryFinishRoute bool
+
+	// DisableCachedPrimaryFinishRoute forces a fresh Catalog lookup before
+	// FinishPrimary on two-phase commit and coordinator rollback instead of
+	// consulting the cached primary owner first.
+	DisableCachedPrimaryFinishRoute bool
 }
 
 // Client owns route and connection state for one Hitch cluster. It is safe for
@@ -84,8 +92,12 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, err
 	}
 	coordinator := kv.New(router, credentials.id)
-	coordinator.SetParallelSecondaryPrewriteLimit(cfg.ParallelSecondaryPrewriteLimit)
-	coordinator.SetCachedPrimaryFinishRoute(cfg.CachedPrimaryFinishRoute)
+	prewriteLimit := cfg.ParallelSecondaryPrewriteLimit
+	if prewriteLimit == 0 {
+		prewriteLimit = defaultParallelSecondaryPrewriteLimit
+	}
+	coordinator.SetParallelSecondaryPrewriteLimit(prewriteLimit)
+	coordinator.SetCachedPrimaryFinishRoute(!cfg.DisableCachedPrimaryFinishRoute)
 	if cfg.Observe != nil {
 		configureObservers(router, coordinator, cfg.Observe)
 	}

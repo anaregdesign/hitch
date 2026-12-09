@@ -18,6 +18,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
@@ -507,3 +508,161 @@ func commitRecoveryTestPrimary(t *testing.T, ctx context.Context, group *consens
 		t.Fatalf("did not commit primary: %v, %v", finished, err)
 	}
 }
+
+func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+
+	incarnation := []byte("test incarnation")
+	primaryBounds := &cluster.PhysicalKeyRange{End: mvcc.PhysicalPosition(1, []byte("m"))}
+	secondaryBounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, []byte("m"))}
+	primaryTarget := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
+	secondaryTarget := &cluster.ShardTarget{ShardId: 3, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
+
+	openShard := func(target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange) *raftReplica {
+		dir := t.TempDir()
+		db, err := mvcc.Open(filepath.Join(dir, "data"), target, bounds, telemetry.TarpDatabase{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		group, err := consensus.Open(consensus.Config{
+			ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
+			Apply: db.Apply, RecoverApplied: func() (uint64, error) { return db.Applied(), nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = group.Close() })
+		campaignForMetricsTest(t, ctx, group)
+		return &raftReplica{raft: group, shardState: db, replicaID: 1}
+	}
+
+	primary := openShard(primaryTarget, primaryBounds)
+	secondary := openShard(secondaryTarget, secondaryBounds)
+	endpoint := &cluster.StoreEndpoint{StoreId: 1, Origin: "https://local.test"}
+	catalogState, err := catalog.Open(filepath.Join(t.TempDir(), "catalog"), incarnation, false, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = catalogState.Close() })
+	if err := catalogState.BootstrapTopology(incarnation, []*cluster.ShardRoute{
+		{Target: primaryTarget, Range: primaryBounds, LeaderReplicaId: 1, Replicas: []*cluster.ShardReplica{{ReplicaId: 1, Store: endpoint}}},
+		{Target: secondaryTarget, Range: secondaryBounds, LeaderReplicaId: 1, Replicas: []*cluster.ShardReplica{{ReplicaId: 1, Store: endpoint}}},
+	}, []*cluster.StoreEndpoint{endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	instance := &Node{
+		ctx: ctx,
+		cfg: config.Config{
+			StoreID:                      1,
+			Incarnation:                  incarnation,
+			ResolveTerminalIntentsOnRead: true,
+			BatchTerminalResolution:      true,
+		},
+		catalog: catalogState,
+		replicas: map[uint64]*raftReplica{
+			2: primary,
+			3: secondary,
+		},
+	}
+	instance.txnRecovery.prepare()
+
+	txn := &cluster.TxnRef{
+		ClusterIncarnation: incarnation,
+		KeyspaceId:         1,
+		StartTs:            7,
+		PrimaryKey:         []byte("a"),
+		CoordinatorId:      "crashed-coordinator",
+	}
+	secondaryPrewrite, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
+		Target:      secondaryTarget,
+		Transaction: txn,
+		WriteSet: &cluster.TxnWriteSet{
+			Mutations: []*kv.Mutation{{Key: []byte("z"), Operation: &kv.Mutation_PutValue{PutValue: []byte("orphan")}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secondary.raft.Propose(ctx, secondaryPrewrite); err != nil {
+		t.Fatal(err)
+	}
+	if secondary.shardState.AppliedIntents() != 1 {
+		t.Fatalf("expected 1 secondary intent, got %d", secondary.shardState.AppliedIntents())
+	}
+
+	var cursor recoveryCursor
+	instance.scanRecovery(ctx, secondary, &cursor)
+	if len(instance.txnRecovery.secondaryQueue) != 0 {
+		t.Fatal("fresh secondary intent should wait for orphan grace window before probing")
+	}
+
+	// Simulate orphan grace elapsed on secondary; first probe starts primary lease without expiring yet.
+	instance.txnRecovery.mu.Lock()
+	instance.txnRecovery.secondaryObserved[leaseKey{replica: secondary, startTs: txn.StartTs}] = time.Now().Add(-2 * secondaryOrphanGrace)
+	instance.txnRecovery.mu.Unlock()
+	cursor.intentAfter = nil
+	instance.scanRecovery(ctx, secondary, &cursor)
+	tasks, ok := instance.txnRecovery.nextSecondaryBatch(ctx)
+	if !ok || len(tasks) != 1 {
+		t.Fatalf("expected 1 queued orphan secondary task, got %v", tasks)
+	}
+	instance.recoverSecondaryBatch(tasks)
+	instance.txnRecovery.finishSecondaryBatch(tasks)
+	if secondary.shardState.AppliedIntents() != 1 {
+		t.Fatal("orphan secondary intent resolved before primaryLease elapsed")
+	}
+
+	// Simulate primaryLease elapsed on primary in the same (term, rangeEpoch).
+	instance.txnRecovery.mu.Lock()
+	obsKey := leaseKey{replica: primary, startTs: txn.StartTs}
+	obs := instance.txnRecovery.observed[obsKey]
+	obs.expiresAt = time.Now().Add(-time.Millisecond)
+	instance.txnRecovery.observed[obsKey] = obs
+	instance.txnRecovery.mu.Unlock()
+
+	cursor.intentAfter = nil
+	instance.scanRecovery(ctx, secondary, &cursor)
+	tasks, ok = instance.txnRecovery.nextSecondaryBatch(ctx)
+	if !ok || len(tasks) != 1 {
+		t.Fatalf("expected orphan secondary task re-queued after lease expiry, got %v", tasks)
+	}
+	instance.recoverSecondaryBatch(tasks)
+	instance.txnRecovery.finishSecondaryBatch(tasks)
+
+	if secondary.shardState.AppliedIntents() != 0 {
+		t.Fatalf("expected orphan secondary intent cleared after primary expiry, got %d", secondary.shardState.AppliedIntents())
+	}
+	terminal, err := primary.shardState.TerminalPrimary(ctx, primaryTarget, txn)
+	if err != nil || terminal.GetRolledBack() == nil {
+		t.Fatalf("expected primary durably rolled back, got %v, %v", terminal, err)
+	}
+
+	// Verify late Prewrite(Primary) from a delayed network packet is fenced with CodeAborted.
+	coordinatorCtx := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{
+		Role: identity.CoordinatorRole,
+		ID:   "crashed-coordinator",
+	})
+	_, err = instance.Prewrite(coordinatorCtx, connect.NewRequest(&cluster.PrewriteRequest{
+		Target:      primaryTarget,
+		Transaction: txn,
+		Primary:     &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("z")}},
+		WriteSet: &cluster.TxnWriteSet{
+			Mutations: []*kv.Mutation{{Key: []byte("a"), Operation: &kv.Mutation_PutValue{PutValue: []byte("late")}}},
+		},
+	}))
+	if connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected late primary prewrite to fail with CodeAborted, got %v", err)
+	}
+
+	// Verify reader sees zero partial commit on secondary.
+	got, err := instance.Get(coordinatorCtx, connect.NewRequest(&cluster.GetRequest{
+		Target:  secondaryTarget,
+		Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("z")},
+	}))
+	if err != nil || got.Msg.GetResponse().GetRecord() != nil {
+		t.Fatalf("expected clean empty read on secondary after orphan recovery, got %v, %v", got, err)
+	}
+}
+

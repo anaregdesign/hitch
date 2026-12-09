@@ -109,6 +109,9 @@ type Machine struct {
 	readPins        map[uint64]*ReadPin
 	currentPins     map[*ReadPin]struct{}
 	appliedIntents  atomic.Uint64
+	stateWaitMu     sync.Mutex
+	stateWaitCh     chan struct{}
+	hasStateWaiter  atomic.Bool
 }
 
 func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
@@ -214,6 +217,34 @@ func (m *Machine) publishState(next state) {
 	if changed {
 		m.appliedIntents.Store(next.intents)
 	}
+	m.notifyStateWaiters()
+}
+
+// SubscribeStateChange returns a channel closed the next time durable MVCC
+// state is published or the machine closes. Callers should subscribe before
+// inspecting a snapshot to avoid missing concurrent updates.
+func (m *Machine) SubscribeStateChange() <-chan struct{} {
+	m.stateWaitMu.Lock()
+	if m.stateWaitCh == nil {
+		m.stateWaitCh = make(chan struct{})
+	}
+	ch := m.stateWaitCh
+	m.hasStateWaiter.Store(true)
+	m.stateWaitMu.Unlock()
+	return ch
+}
+
+func (m *Machine) notifyStateWaiters() {
+	if !m.hasStateWaiter.Load() {
+		return
+	}
+	m.stateWaitMu.Lock()
+	if m.stateWaitCh != nil {
+		close(m.stateWaitCh)
+		m.stateWaitCh = nil
+	}
+	m.hasStateWaiter.Store(false)
+	m.stateWaitMu.Unlock()
 }
 
 // AppliedIntents is the last published local count. Read admission must
@@ -281,6 +312,7 @@ func (m *Machine) Close() error {
 	}
 	err = errors.Join(err, m.dbMetrics.Close(db))
 	m.appliedIntents.Store(0)
+	m.notifyStateWaiters()
 	return err
 }
 

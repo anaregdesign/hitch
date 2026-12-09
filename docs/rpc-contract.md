@@ -188,14 +188,17 @@ route on the catalog and group the remaining keys under that route.
 
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
 
-The SDK's optional `CachedPrimaryFinishRoute` uses its current route for
-the first coordinator decision attempt. The Store still verifies the target
-and ownership; a structured stale-route rejection goes to a fresh Catalog
-lookup without spending a fresh-route retry. An ambiguous decision still
-uses authoritative routing for `GetPrimaryStatus`. Optional parallel secondary
-prewrite starts only after the primary has persisted its participant manifest.
-With default SDK options, callers (including Gateway) refresh the primary
-route first and prewrite secondaries serially.
+By default, `sdk.NewClient` and Gateway enable cached primary finish routing
+and up to eight concurrent shard prewrites per two-phase `Apply`
+(`DisableCachedPrimaryFinishRoute` / `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=false`
+and `ParallelSecondaryPrewriteLimit=1` /
+`HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=0` restore fresh-route lookup
+and serial prewrites). The Store always verifies target ownership; a structured
+stale-route rejection goes to a fresh Catalog lookup without spending a
+fresh-route retry. An ambiguous decision still uses authoritative routing for
+`GetPrimaryStatus`. Concurrent primary and secondary prewrites join completely
+before `FinishPrimary` commits or rolls back, and aged orphan secondary intents
+whose primary never prepared expire deterministically after the primary lease.
 
 Private terminal probing and batch resolution are Store-authenticated
 procedures outside the public Protobuf module. A missing terminal record
@@ -205,8 +208,11 @@ Batch resolution and reserved timestamps introduce private Raft commands:
 do not enable them on groups with voters that cannot replay the commands.
 The private shared-journal mode likewise requires a fresh Store or a logical
 restore; it does not migrate existing per-replica journals in place.
-Store startup does not enable shared journaling, terminal resolution on reads,
-batch terminal resolution, or Catalog timestamp windows by default.
+Store startup enables shared journaling on new Stores, terminal resolution on
+reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal
+resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog
+timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default;
+each has an explicit environment opt-out for mixed-version or fallback testing.
 
 With opt-in transaction retirement, a replicated allocator seal prevents an
 old start from creating new work once the shard has drained. An unknown

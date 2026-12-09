@@ -216,6 +216,9 @@ func TestComposeWorkloads(t *testing.T) {
 				} else if profile.crud != nil {
 					crudState = &crudWindowState{}
 				}
+				if window > 0 && profile.crud != nil {
+					fixture.waitCrudRecoveryIdle(t)
+				}
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}

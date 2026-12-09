@@ -19,8 +19,8 @@ reject command-line arguments. The Go configuration applies the defaults below.
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `false` | Candidate-only opt-in for [terminal metadata retirement](operations.md#mvcc-history-reclamation). Requires the same compatible build and opt-in on all Catalog and shard voters. Disabling maintenance does not reopen a sealed transaction start. |
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Explicit `true` or `false` override for the per-Store shared Raft journal (`raft-wal`). When unset, new Stores create a shared journal and existing Stores preserve their layout. |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Canonical integer in `0..65536`. Reserves durable Catalog timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation. Set `0` (or `1`) to commit every timestamp individually through Catalog Raft. |
-| `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `false` | Set to `true` to resolve committed or rolled-back secondary 2PC intents inline on point and batch reads. |
-| `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `false` | Set to `true` to enable batched secondary lock resolution and recovery-completion RPCs. |
+| `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Resolves committed or rolled-back secondary 2PC intents inline on point and batch reads. Set to `false` to disable read-triggered secondary resolution. |
+| `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `true` | Enables batched secondary lock resolution and recovery-completion RPCs. Set to `false` to resolve recovery locks individually. |
 | `HITCH_STORE_BACKUP_CUT_ID` | Unset | Shared source backup cut identifier. Use 1 to 128 ASCII letters, digits, dots, dashes or underscores. Rejects Store coordinator KV, transaction and timestamp RPCs from Direct SDKs and ordinary Gateways, and `SubmitTopologyChange`, while allowing Raft and recovery to drain. See [quiesced backup and restore](operations.md#quiesced-backup-and-restore). |
 | `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout, but needs external network isolation before verification. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
@@ -85,8 +85,8 @@ keys or values. Treat a limit or deadline failure as a closed gate, not a pass.
 | `HITCH_GATEWAY_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. The Gateway binds the listener after catalog discovery. |
 | `HITCH_GATEWAY_READINESS_ADDR` | Unset | Optional `host:port` address for the dedicated HTTP `GET /readyz` listener. The Kubernetes reference uses `:8080` and keeps the port outside the client Service. |
 | `HITCH_GATEWAY_REQUEST_TIMEOUT` | `10s` | Positive Go duration. It bounds each accepted public operation, including routing and retries. |
-| `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT` | `0` | Canonical integer in `0..8`. Bounds concurrent secondary shard prewrites per two-phase `Apply` (`0` or `1` retains serial prewrites). |
-| `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE` | `false` | Set to `true` to try the cached primary shard route before refreshing on two-phase commit and coordinator rollback. |
+| `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT` | `8` | Canonical integer in `0..8`. Bounds concurrent shard prewrites per two-phase `Apply` (`0` or `1` retains serial prewrites). |
+| `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE` | `true` | Tries the cached primary shard route before refreshing on two-phase commit and coordinator rollback. Set to `false` to refresh first. |
 | `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list as the Stores. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |

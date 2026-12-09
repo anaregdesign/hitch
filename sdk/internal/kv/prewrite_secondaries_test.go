@@ -92,8 +92,12 @@ func TestSecondaryPrewritePrimaryBarrierAndConcurrencyLimit(t *testing.T) {
 	for _, c := range []struct {
 		name          string
 		limit, active int
+		concurrent    bool
 	}{
-		{"default", 0, 1}, {"limit_one", 1, 1}, {"bounded", 2, 2}, {"all_secondaries", 8, 3},
+		{"default", 0, 1, false},
+		{"limit_one", 1, 1, false},
+		{"bounded", 2, 2, true},
+		{"all_shards_one_wave", 8, 4, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -116,6 +120,8 @@ func TestSecondaryPrewritePrimaryBarrierAndConcurrencyLimit(t *testing.T) {
 							func(got []byte, want string) bool { return string(got) == want }) {
 							t.Errorf("primary manifest = %q", keys)
 						}
+					} else if p.GetPrimary() != nil {
+						t.Errorf("secondary shard %d received primary manifest: %v", id, p.GetPrimary())
 					}
 					entered <- id
 					select {
@@ -129,18 +135,14 @@ func TestSecondaryPrewritePrimaryBarrierAndConcurrencyLimit(t *testing.T) {
 			h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
 			h.SetParallelSecondaryPrewriteLimit(c.limit)
 			result := asyncSecondaryApply(ctx, h, req)
-			if id := takeSecondary(t, entered); id != 2 {
-				t.Fatalf("first prewrite reached shard %d", id)
-			}
 			assertBlocked := func() {
 				t.Helper()
 				select {
 				case id := <-entered:
-					t.Fatalf("shard %d exceeded the prewrite barrier", id)
+					t.Fatalf("shard %d exceeded concurrency limit", id)
 				case <-time.After(15 * time.Millisecond):
 				}
 			}
-			assertBlocked()
 			takeRelease := func() {
 				select {
 				case release <- struct{}{}:
@@ -148,25 +150,38 @@ func TestSecondaryPrewritePrimaryBarrierAndConcurrencyLimit(t *testing.T) {
 					t.Fatal("no prewrite waiting for release")
 				}
 			}
-			takeRelease()
 			seen := make(map[uint64]bool)
-			receive := func() {
+			receiveAny := func() {
 				id := takeSecondary(t, entered)
-				if id == 2 || seen[id] {
+				if seen[id] {
 					t.Fatalf("duplicate prewrite for shard %d", id)
 				}
 				seen[id] = true
 			}
-			for range c.active {
-				receive()
-			}
-			assertBlocked()
-			for len(seen) < 3 {
+			if !c.concurrent {
+				if id := takeSecondary(t, entered); id != 2 {
+					t.Fatalf("first serial prewrite reached shard %d", id)
+				}
+				seen[2] = true
+				assertBlocked()
+				for len(seen) < 4 {
+					takeRelease()
+					receiveAny()
+					assertBlocked()
+				}
 				takeRelease()
-				receive()
-			}
-			for range c.active {
-				takeRelease()
+			} else {
+				for range c.active {
+					receiveAny()
+				}
+				assertBlocked()
+				for len(seen) < 4 {
+					takeRelease()
+					receiveAny()
+				}
+				for range c.active {
+					takeRelease()
+				}
 			}
 			reply := takeSecondary(t, result)
 			if rev := reply.response.GetApplied().GetRevision(); reply.err != nil || len(rev) < 8 ||
@@ -326,3 +341,140 @@ func TestParallelSecondaryPrewriteJoinsCanceledSiblingBeforeRollback(t *testing.
 		})
 	}
 }
+
+type resolvingSecondaryTestStore struct {
+	secondaryTestStore
+	resolve func(context.Context, *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error)
+}
+
+func (s resolvingSecondaryTestStore) ResolveLocks(ctx context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
+	return s.resolve(ctx, req)
+}
+
+func TestConcurrentWavePrimaryFailureJoinsSecondariesAndResolves(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	secondaryPrepared, secondaryWaiting, secondaryCanceled, released, rollback := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(released) })
+	defer unblock()
+	var alloc atomic.Int32
+	r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("d", "h")}}
+	r.allocate = func() uint64 { return uint64(alloc.Add(1)) }
+	conflict := &Failure{Code: CodeAborted, Reason: pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT,
+		StoreReplied: true, Cause: context.DeadlineExceeded}
+	var resolvedMu sync.Mutex
+	var resolvedShards []uint64
+	store := resolvingSecondaryTestStore{
+		secondaryTestStore: secondaryTestStore{
+			transactionStore: transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				if req.GetRollback() == nil {
+					t.Errorf("rollback was not ordered: %v", req)
+				}
+				close(rollback)
+				return rolledBack(), nil
+			}},
+			send: func(ctx context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				switch req.Target.ShardId {
+				case 2:
+					<-secondaryPrepared
+					<-secondaryWaiting
+					return nil, conflict
+				case 3:
+					close(secondaryPrepared)
+					return prepared(25), nil
+				default:
+					close(secondaryWaiting)
+					<-ctx.Done()
+					close(secondaryCanceled)
+					<-released
+					return nil, ctx.Err()
+				}
+			},
+		},
+		resolve: func(_ context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
+			resolvedMu.Lock()
+			resolvedShards = append(resolvedShards, req.GetTarget().GetShardId())
+			resolvedMu.Unlock()
+			return &cluster.ResolveLocksResponse{}, nil
+		},
+	}
+	h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
+	h.SetParallelSecondaryPrewriteLimit(8)
+	result := asyncSecondaryApply(ctx, h, secondaryApply("a", "d", "h"))
+	takeSecondary(t, secondaryCanceled)
+	select {
+	case <-rollback:
+		t.Fatal("rollback overtook an in-flight secondary when primary failed")
+	case <-time.After(15 * time.Millisecond):
+	}
+	unblock()
+	got := takeSecondary(t, result)
+	takeSecondary(t, rollback)
+	if got.err != conflict {
+		t.Fatalf("expected primary conflict error, got %v", got.err)
+	}
+	resolvedMu.Lock()
+	slices.Sort(resolvedShards)
+	gotResolved := slices.Clone(resolvedShards)
+	resolvedMu.Unlock()
+	if !slices.Equal(gotResolved, []uint64{3, 4}) {
+		t.Fatalf("expected prompt secondary lock cleanup on shards [3 4], got %v", gotResolved)
+	}
+}
+
+func TestConcurrentWaveConditionFailedResolvesCheckOnlySecondaries(t *testing.T) {
+	var alloc atomic.Int32
+	r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("d", "h")}}
+	r.allocate = func() uint64 { return uint64(alloc.Add(1)) }
+	secondaryPrepared := make(chan struct{})
+	var resolvedMu sync.Mutex
+	var resolvedKeys []string
+	store := resolvingSecondaryTestStore{
+		secondaryTestStore: secondaryTestStore{
+			transactionStore: transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				if req.GetRollback() == nil {
+					t.Errorf("rollback was not ordered: %v", req)
+				}
+				return rolledBack(), nil
+			}},
+			send: func(_ context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				if req.Target.ShardId == 2 {
+					<-secondaryPrepared
+					return &cluster.PrewriteResponse{
+						Result: &cluster.PrewriteResponse_ConditionFailed{
+							ConditionFailed: &pb.ConditionFailed{CheckIndex: 0},
+						},
+					}, nil
+				}
+				close(secondaryPrepared)
+				return prepared(25), nil
+			},
+		},
+		resolve: func(_ context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
+			resolvedMu.Lock()
+			for _, k := range req.GetKeys() {
+				resolvedKeys = append(resolvedKeys, string(k))
+			}
+			resolvedMu.Unlock()
+			return &cluster.ResolveLocksResponse{}, nil
+		},
+	}
+	h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
+	h.SetParallelSecondaryPrewriteLimit(8)
+	resp, err := h.Apply(t.Context(), &pb.ApplyRequest{
+		KeyspaceId: 1,
+		Checks:     []*pb.Check{absent("a"), absent("e")},
+		Mutations:  []*pb.Mutation{{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v")}}},
+	})
+	if err != nil || resp.GetConditionFailed() == nil || resp.GetConditionFailed().GetCheckIndex() != 0 {
+		t.Fatalf("expected ConditionFailed(0), got resp=%v err=%v", resp, err)
+	}
+	resolvedMu.Lock()
+	gotKeys := slices.Clone(resolvedKeys)
+	resolvedMu.Unlock()
+	if !slices.Equal(gotKeys, []string{"e"}) {
+		t.Fatalf("expected check-only secondary key [e] to be resolved on rollback, got %v", gotKeys)
+	}
+}
+
+
