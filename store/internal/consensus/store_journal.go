@@ -337,7 +337,7 @@ func (w *StoreJournal) run() {
 				timer.Stop()
 			}
 		}
-		failed = w.db.Apply(&batch)
+		failed = w.metrics.Apply(w.db, &batch)
 		for _, reply := range replies[:count] {
 			reply <- failed
 		}

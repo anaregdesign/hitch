@@ -36,6 +36,7 @@ const (
 type workloadProfile struct {
 	name            string
 	workers         int
+	offerRate       int
 	batch           int
 	readKind        byte
 	skew            bool
@@ -136,12 +137,18 @@ func TestComposeWorkloads(t *testing.T) {
 		profiles = capacityProfiles()
 	case "crud":
 		profiles = crudProfiles()
+	case "crud-mixed":
+		profiles = crudMixedProfiles()
+	case "crud-openloop":
+		profiles = crudOpenLoopProfiles(t)
 	default:
-		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity or crud, got %q", suite)
+		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity, crud, crud-mixed or crud-openloop, got %q", suite)
 	}
 	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
 	if sequence != "" {
 		catalog := append(append(workloadProfiles(), capacityProfiles()...), crudProfiles()...)
+		catalog = append(catalog, crudMixedProfiles()...)
+		catalog = append(catalog, crudOpenLoopProfiles(t)...)
 		var selected []workloadProfile
 		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
@@ -205,6 +212,13 @@ func TestComposeWorkloads(t *testing.T) {
 				index = len(profiles) - 1 - offset
 			}
 			profile := profiles[index]
+			effectiveOfferRate := offerRate
+			if effectiveOfferRate == 0 {
+				effectiveOfferRate = profile.offerRate
+			}
+			if (duration > time.Minute && effectiveOfferRate == 0) || workloadOfferCount(int64(effectiveOfferRate), duration) > workloadOfferLimit {
+				t.Fatalf("longer windows require pacing; at most %d paced offers per window", workloadOfferLimit)
+			}
 			name := fmt.Sprintf("%s/run-%d", profile.name, repeat+1)
 			t.Run(name, func(t *testing.T) {
 				var crudState *crudWindowState
@@ -212,7 +226,7 @@ func TestComposeWorkloads(t *testing.T) {
 					if window > 0 && !workloadQuiet(t.Context(), pause) {
 						t.Fatal(t.Context().Err())
 					}
-					crudState = profile.crud.prepare(t, spaces[0], duration, offerRate, nonce, window)
+					crudState = profile.crud.prepare(t, spaces[0], duration, effectiveOfferRate, nonce, window)
 				} else if profile.crud != nil {
 					crudState = &crudWindowState{}
 				}
@@ -222,7 +236,7 @@ func TestComposeWorkloads(t *testing.T) {
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}
-				runWorkloadWithCrud(t, fixture, profile, crudState, repeat+1, duration, pause, nonce, window, offerRate, &readbacks)
+				runWorkloadWithCrud(t, fixture, profile, crudState, repeat+1, duration, pause, nonce, window, effectiveOfferRate, &readbacks)
 				window++
 			})
 		}
@@ -657,6 +671,8 @@ type workloadResult struct {
 	AttemptedPerSec float64                   `json:"attempted_per_sec"`
 	SkippedBusy     int64                     `json:"skipped_busy"`
 	SkippedLate     int64                     `json:"skipped_late"`
+	SuccessLatency  *workloadQuantile         `json:"successful_latency_ms,omitempty"`
+	AllLatency      *workloadQuantile         `json:"all_latency_ms,omitempty"`
 	Operations      map[string]*workloadStats `json:"operations"`
 	RPC             map[string]*workloadStats `json:"rpc"`
 	SDK             map[string]*workloadStats `json:"sdk_events,omitempty"`
@@ -825,10 +841,19 @@ func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloa
 		offers.scheduled = int64(len(operations))
 	}
 	skippedLate := offers.scheduled - int64(len(operations)) - offers.busy
+	allLatencies := make([]time.Duration, 0, len(operations))
+	successLatencies := make([]time.Duration, 0, len(operations))
+	for _, sample := range operations {
+		allLatencies = append(allLatencies, sample.latency)
+		if sample.outcome == "ok" {
+			successLatencies = append(successLatencies, sample.latency)
+		}
+	}
 	result := workloadResult{workloadTiming: meta, EndedUnixMS: ended.UnixMilli(), ElapsedMS: float64(elapsed) / float64(time.Millisecond),
 		LimitedWorkers: limited, Offered: offers.scheduled, Attempted: len(operations),
 		AttemptedPerSec: float64(len(operations)) / duration.Seconds(),
 		SkippedBusy:     offers.busy, SkippedLate: skippedLate,
+		SuccessLatency:  workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
 		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
 		SDK: summarizeWorkload(sdkCalls, duration)}
 	if jobs == nil {
@@ -837,7 +862,12 @@ func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloa
 		}
 	} else {
 		for slot := range offers.scheduled {
-			op := workloadSelect(workloadSlotRNG(repeat, slot).IntN(100), profile.mix)
+			var op string
+			if len(profile.mix) > 0 {
+				op = workloadSelect(workloadSlotRNG(repeat, slot).IntN(100), profile.mix)
+			} else if profile.crud != nil {
+				op = profile.crud.operation
+			}
 			if result.Operations[op] == nil {
 				result.Operations[op] = &workloadStats{Outcomes: make(map[string]int)}
 			}

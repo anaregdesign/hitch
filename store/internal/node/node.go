@@ -110,9 +110,13 @@ type Node struct {
 	splitProbeBusy           atomic.Bool
 	automaticBusy            atomic.Bool
 	automaticPlacementCursor   int
-	automaticSplitCursor       int
-	automaticNext              time.Time
-	prewriteIntentWaitOverride time.Duration
+	automaticSplitCursor         int
+	automaticNext                time.Time
+	leaderBalancing              atomic.Bool
+	leaderBalanceTickOverride     time.Duration
+	leaderBalanceHoldOverride     time.Duration
+	leaderBalanceCooldownOverride time.Duration
+	prewriteIntentWaitOverride   time.Duration
 	shuttingDown               atomic.Bool
 	shutdownOnce               sync.Once
 
@@ -179,6 +183,7 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
 		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
 	}
+	node.tarpMetrics.SetSyncDelay(cfg.BenchmarkWALSyncDelay)
 	if cfg.RecommendSplits {
 		node.splitSampler = newSplitSampler(time.Now, splitWindowDuration)
 	}
@@ -236,11 +241,22 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 			}
 		}
 	}
-	node.operations = node.StartMaintenance(MaintenanceOptions{
-		Suspended: func() bool { return cfg.BackupCutID != "" },
-	})
+	maintOpts := MaintenanceOptions{
+		Suspended: func() bool {
+			return cfg.BackupCutID != "" || node.inspection.Load() || node.isShuttingDown()
+		},
+	}
+	if trial != nil && trial.maintenance != nil {
+		override := *trial.maintenance
+		if override.Suspended == nil {
+			override.Suspended = maintOpts.Suspended
+		}
+		maintOpts = override
+	}
+	node.operations = node.StartMaintenance(maintOpts)
 	node.startTopology()
 	node.startRecovery()
+	node.startLeaderBalancer()
 	node.backupReady = true
 	if controller != nil {
 		node.startAutomaticController(controller)
@@ -500,7 +516,7 @@ func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 		}
 		return nil
 	}
-	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution, n.cfg.BatchTerminalResolution)
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution, n.cfg.BatchTerminalResolution, n.cfg.BenchmarkNetworkRTT)
 	n.storePeers[endpoint.StoreId] = peer
 	n.startStorePeer(peer)
 	return nil
@@ -671,7 +687,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		if err != nil {
 			return nil, err
 		}
-		err = data.RestoreFrom(n.ctx, 0, seed, [32]byte(record.Seed))
+		err = data.RestoreFrom(n.ctx, 0, n.paceReader(n.ctx, seed), [32]byte(record.Seed))
 		if err = errors.Join(err, seed.Close()); err != nil {
 			return nil, fmt.Errorf("restore staged shard seed: %w", err)
 		}
@@ -703,10 +719,16 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 			}
 			return data.ApplyBatch(batch)
 		}),
-		CaptureSlots:  n.captureSlots,
-		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) { return data.PinCheckpoint(index) },
+		CaptureSlots: n.captureSlots,
+		PinCheckpoint: func(index uint64) (consensus.CheckpointPin, error) {
+			pin, err := data.PinCheckpoint(index)
+			if err != nil {
+				return nil, err
+			}
+			return pacedCheckpointPin{node: n, pin: pin}, nil
+		},
 		PrepareRestore: func(ctx context.Context, index uint64, r io.Reader, digest [32]byte) (consensus.PreparedRestore, error) {
-			staged, err := data.PrepareRestore(ctx, index, r, digest)
+			staged, err := data.PrepareRestore(ctx, index, n.paceReader(ctx, r), digest)
 			if err != nil {
 				return nil, err
 			}
@@ -737,6 +759,31 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 	n.replicas[id] = local
 	n.mu.Unlock()
 	return local, nil
+}
+
+type pacedCheckpointPin struct {
+	node *Node
+	pin  *mvcc.CheckpointPin
+}
+
+func (p pacedCheckpointPin) Write(ctx context.Context, w io.Writer) error {
+	return p.pin.Write(ctx, p.node.paceWriter(ctx, w))
+}
+
+func (p pacedCheckpointPin) Close() error { return p.pin.Close() }
+
+func (n *Node) paceWriter(ctx context.Context, w io.Writer) io.Writer {
+	if n == nil || n.operations == nil {
+		return w
+	}
+	return n.operations.paceWriter(ctx, w)
+}
+
+func (n *Node) paceReader(ctx context.Context, r io.Reader) io.Reader {
+	if n == nil || n.operations == nil {
+		return r
+	}
+	return n.operations.paceReader(ctx, r)
 }
 
 func (n *Node) ObserveRoute(route *cluster.ShardRoute) error {
@@ -960,6 +1007,9 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST "+automaticAssessmentPath, n.serveAutomaticAssessment)
 	mux.HandleFunc("POST "+automaticFencePath, n.serveAutomaticFence)
 	mux.HandleFunc("POST "+phaseFloorPath, n.servePhaseFloor)
+	mux.HandleFunc("GET "+leaderBalancePath, n.serveOperatorBalanceLeaders)
+	mux.HandleFunc("POST "+leaderBalancePath, n.serveOperatorBalanceLeaders)
+	mux.HandleFunc("POST "+internalLeaderBalancePath, n.serveInternalLeaderBalance)
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)
@@ -1107,6 +1157,16 @@ func (n *Node) evacuateLeadership(budget time.Duration) {
 		return cmp.Compare(aID, bID)
 	})
 	assignedByStore := make(map[uint64]int)
+	for _, r := range replicas {
+		if r == nil || r.raft == nil {
+			continue
+		}
+		if lead := r.raft.Leader(); lead != 0 && lead != r.replicaID {
+			if storeID := replicaStoreID(r, lead); storeID != 0 {
+				assignedByStore[storeID]++
+			}
+		}
+	}
 	var leaders []*raftReplica
 	for _, r := range replicas {
 		if r == nil || r.raft == nil || !r.raft.IsLeader() {

@@ -630,7 +630,7 @@ func (j *journal) writeBatchable(batch *journalBatch, next diskState, batchable 
 	if j.shared != nil {
 		err = j.shared.commitBatchable(batch.ops, batchable)
 	} else {
-		err = j.db.Apply(batch.dedicated)
+		err = j.metrics.Apply(j.db, batch.dedicated)
 	}
 	if err != nil {
 		return fmt.Errorf("persist Raft journal: %w", err)

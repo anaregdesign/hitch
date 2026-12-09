@@ -15,6 +15,7 @@ type appliedTrialConfig struct {
 	observeRecovery     func(recoveryTrialEvent)
 	observeTerminalRead func(terminalReadTrialEvent)
 	observeApplied      func(group, index uint64, command, result []byte)
+	maintenance         *MaintenanceOptions
 }
 
 func (t *appliedTrialConfig) apply(group uint64, apply func(uint64, []byte) ([]byte, error)) func(uint64, []byte) ([]byte, error) {

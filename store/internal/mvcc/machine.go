@@ -367,7 +367,7 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	next.lastOutcome = outcome
 	batch.Put(stateKey, next.encode())
 	m.readMu.Lock()
-	if err := m.db.Apply(&batch); err != nil {
+	if err := m.dbMetrics.Apply(m.db, &batch); err != nil {
 		m.readMu.Unlock()
 		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
 	}

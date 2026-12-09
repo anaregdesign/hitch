@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import unittest.mock
 
 import analyze
 
@@ -213,6 +214,186 @@ class CrudSummaryTest(unittest.TestCase):
             ],
         }
         self.assertEqual(analyze._leader_store_from_route(route), 2)
+
+    def test_inspect_leader_layout_joint_balance(self):
+        lower_route = {
+            'target': {'shardId': '2'},
+            'leaderReplicaId': '2',
+            'replicas': [
+                {'replicaId': '1', 'store': {'storeId': '1'}},
+                {'replicaId': '2', 'store': {'storeId': '2'}},
+                {'replicaId': '3', 'store': {'storeId': '3'}},
+            ],
+        }
+        upper_route = {
+            'target': {'shardId': '3'},
+            'leaderReplicaId': '3',
+            'replicas': [
+                {'replicaId': '1', 'store': {'storeId': '1'}},
+                {'replicaId': '2', 'store': {'storeId': '2'}},
+                {'replicaId': '3', 'store': {'storeId': '3'}},
+            ],
+        }
+
+        def make_runner(leaders_per_store, upper_leader_replica):
+            upper = dict(upper_route, leaderReplicaId=str(upper_leader_replica))
+
+            def fake_run(cmd, **_kwargs):
+                url = cmd[-1]
+                res = unittest.mock.Mock()
+                if url.endswith('/metrics'):
+                    port = int(url.split(':')[-1].split('/')[0])
+                    idx = port - 18440
+                    res.returncode = 0
+                    res.stdout = (
+                        f'hitch_store_raft_local_leaders {leaders_per_store[idx]}\n'
+                        'hitch_store_raft_elections_observed_total 1\n'
+                        'hitch_store_raft_leader_losses_total 0\n'
+                    )
+                    return res
+                if url.endswith('/LookupShard'):
+                    if 'localhost:18441' not in url:
+                        res.returncode = 1
+                        res.stdout = ''
+                        return res
+                    res.returncode = 0
+                    payload = lower_route if any('AAAAASQ=' in arg for arg in cmd) else upper
+                    res.stdout = json.dumps({'route': payload})
+                    return res
+                res.returncode = 1
+                res.stdout = ''
+                return res
+
+            return fake_run
+
+        with unittest.mock.patch.object(analyze.subprocess, 'run', side_effect=make_runner({1: 1, 2: 1, 3: 1}, 3)):
+            balanced = analyze.inspect_leader_layout(self.results)
+        self.assertTrue(balanced['data_shards_balanced'])
+        self.assertTrue(balanced['all_three_groups_distinct'])
+        self.assertTrue(balanced['joint_leaders_balanced'])
+        self.assertEqual(balanced['local_leaders_by_store'], {'store-1': 1, 'store-2': 1, 'store-3': 1})
+
+        # Data shards balanced on stores 1 & 2 (2/1/0 total) is NOT jointly balanced!
+        lower_on_1 = dict(lower_route, leaderReplicaId='1')
+        with unittest.mock.patch.object(
+            analyze.subprocess, 'run',
+            side_effect=lambda cmd, **kw: (
+                unittest.mock.Mock(returncode=0, stdout=json.dumps({'route': lower_on_1 if any('AAAAASQ=' in arg for arg in cmd) else dict(upper_route, leaderReplicaId='2')}))
+                if cmd[-1].endswith('/LookupShard') and 'localhost:18441' in cmd[-1]
+                else make_runner({1: 2, 2: 1, 3: 0}, 2)(cmd, **kw)
+            ),
+        ):
+            skewed = analyze.inspect_leader_layout(self.results)
+        self.assertTrue(skewed['data_shards_balanced'])
+        self.assertFalse(skewed['joint_leaders_balanced'])
+
+    def test_mixed_and_openloop_crud_summary_and_uncertain_commit_accounting(self):
+        mixed_measured = {
+            'workload': {
+                'path': 'gateway',
+                'suite': 'crud-mixed',
+                'crud_category': 'mixed',
+                'commit_mode': '2pc',
+                'profile': 'mixed-80r-20w-2pc-8',
+                'repetition': 1,
+                'workers': 8,
+                'scan_limit': 16,
+                'put_value_bytes': 1024,
+                'requested_duration_ms': 5000,
+                'elapsed_ms': 5004.0,
+                'offered': 1000,
+                'attempted': 1000,
+                'skipped_busy': 0,
+                'skipped_late': 0,
+                'successful_latency_ms': {'p50': 1.5, 'p95': 9.0, 'p99': 14.0, 'mean': 3.2},
+                'all_latency_ms': {'p50': 1.5, 'p95': 9.0, 'p99': 14.0, 'mean': 3.2},
+                'operations': {
+                    'read_hit': {
+                        'offered': 650, 'attempted': 650, 'successful': 650, 'successful_per_sec': 130.0,
+                        'records': 650, 'logical_value_bytes': 665600, 'outcomes': {'ok': 650},
+                        'successful_latency_ms': {'p50': 0.9, 'p95': 1.8, 'p99': 2.5, 'mean': 1.0},
+                    },
+                    'read_scan': {
+                        'offered': 150, 'attempted': 150, 'successful': 150, 'successful_per_sec': 30.0,
+                        'records': 2400, 'logical_value_bytes': 2457600, 'outcomes': {'ok': 150},
+                        'successful_latency_ms': {'p50': 1.6, 'p95': 3.0, 'p99': 4.1, 'mean': 1.8},
+                    },
+                    'update_2pc': {
+                        'offered': 200, 'attempted': 200, 'successful': 200, 'successful_per_sec': 40.0,
+                        'records': 400, 'logical_value_bytes': 409600, 'outcomes': {'ok': 200},
+                        'successful_latency_ms': {'p50': 9.2, 'p95': 13.5, 'p99': 16.0, 'mean': 10.1},
+                    },
+                },
+            },
+            'counters': [],
+            'gauges': [],
+        }
+        openloop_measured = {
+            'workload': {
+                'path': 'gateway',
+                'suite': 'crud-openloop',
+                'crud_category': 'openloop',
+                'commit_mode': '1pc',
+                'profile': 'openloop-1pc-overload-2x',
+                'repetition': 1,
+                'workers': 64,
+                'offer_rate': 2400,
+                'put_value_bytes': 1024,
+                'requested_duration_ms': 5000,
+                'elapsed_ms': 5120.0,
+                'offered': 12000,
+                'attempted': 5200,
+                'skipped_busy': 6780,
+                'skipped_late': 20,
+                'successful_latency_ms': {'p50': 42.0, 'p95': 85.0, 'p99': 110.0, 'mean': 48.0},
+                'all_latency_ms': {'p50': 43.0, 'p95': 90.0, 'p99': 140.0, 'mean': 50.0},
+                'operations': {
+                    'update_1pc': {
+                        'offered': 12000, 'attempted': 5200, 'successful': 5190, 'successful_per_sec': 1038.0,
+                        'records': 5190, 'logical_value_bytes': 5314560,
+                        'outcomes': {'ok': 5190, 'deadline_exceeded': 6, 'unknown_commit': 4},
+                        'successful_latency_ms': {'p50': 42.0, 'p95': 85.0, 'p99': 110.0, 'mean': 48.0},
+                    },
+                },
+            },
+            'counters': [],
+            'gauges': [],
+        }
+        # Uncertain commit outcomes allow gateway ok count up to successful + uncertain, but no higher.
+        analyze.check_commit_paths(
+            openloop_measured['workload'],
+            [{'labels': {'__name__': 'hitch_gateway_apply_total', 'mode': '1pc', 'outcome': 'ok'}, 'delta': 5195}],
+        )
+        with self.assertRaises(ValueError):
+            analyze.check_commit_paths(
+                openloop_measured['workload'],
+                [{'labels': {'__name__': 'hitch_gateway_apply_total', 'mode': '1pc', 'outcome': 'ok'}, 'delta': 5201}],
+            )
+
+        (self.results / 'workloads.log').write_text(
+            'HITCH_WORKLOAD_CONFIG {"suite":"crud-openloop","path":"gateway","duration_ms":5000,"quiet_ms":3000,"repetitions":1,"offer_rate":0}\n'
+        )
+        (self.results / 'leader-layout.json').write_text(json.dumps({
+            'rebalanced_before_prometheus': True,
+            'joint_leaders_balanced': True,
+            'simulated_latency': {'network_rtt': '2ms', 'wal_sync_delay': '1ms'},
+            'before': {'catalog_leader_store': 1, 'lower_shard_leader_store': 2, 'upper_shard_leader_store': 3},
+            'after': {'catalog_leader_store': 1, 'lower_shard_leader_store': 2, 'upper_shard_leader_store': 3},
+        }))
+        summary = analyze.build_crud_summary(self.results, measured_windows=[mixed_measured, openloop_measured])
+        self.assertEqual(summary['suite'], 'crud-openloop')
+        self.assertEqual(summary['profile_count'], 2)
+        mixed_profile = summary['profiles'][0]
+        self.assertEqual(mixed_profile['ack_latency_ms']['p99'], 14.0)
+        self.assertIn('operation_breakdown', mixed_profile)
+        self.assertEqual(set(mixed_profile['operation_breakdown'].keys()), {'read_hit', 'read_scan', 'update_2pc'})
+        openloop_profile = summary['profiles'][1]
+        self.assertEqual(openloop_profile['offer_rate'], 2400)
+        self.assertEqual(openloop_profile['counts']['skipped_busy'], 6780)
+        md = analyze.render_crud_markdown(summary)
+        self.assertIn('Offer ops/s', md)
+        self.assertIn('SkipBusy', md)
+        self.assertIn('network_rtt=2ms', md)
 
 
 if __name__ == '__main__':

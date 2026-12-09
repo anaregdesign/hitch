@@ -385,12 +385,67 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 }
 
 type workloadLayout struct {
-	Catalog uint64                `json:"catalog_store"`
-	Routes  []*cluster.ShardRoute `json:"routes"`
+	Catalog              uint64                `json:"catalog_store"`
+	Routes               []*cluster.ShardRoute `json:"routes"`
+	DataShardsBalanced   bool                  `json:"data_shards_balanced"`
+	JointLeadersBalanced bool                  `json:"joint_leaders_balanced"`
+}
+
+func (l *workloadLayout) populateBalance() {
+	l.DataShardsBalanced = false
+	l.JointLeadersBalanced = false
+	if l.Catalog == 0 || len(l.Routes) == 0 {
+		return
+	}
+	voterSet := map[uint64]bool{l.Catalog: true}
+	dataByStore := make(map[uint64]int)
+	totalByStore := map[uint64]int{l.Catalog: 1}
+	for _, route := range l.Routes {
+		leadID := route.GetLeaderReplicaId()
+		if leadID == 0 {
+			return
+		}
+		var leadStore uint64
+		for _, replica := range route.GetReplicas() {
+			storeID := replica.GetStore().GetStoreId()
+			if !replica.GetLearner() && storeID != 0 {
+				voterSet[storeID] = true
+			}
+			if replica.GetReplicaId() == leadID {
+				leadStore = storeID
+			}
+		}
+		if leadStore == 0 {
+			return
+		}
+		dataByStore[leadStore]++
+		totalByStore[leadStore]++
+	}
+	numStores := len(voterSet)
+	if numStores == 0 {
+		return
+	}
+	numData := len(l.Routes)
+	numTotal := numData + 1
+	minData, maxData := numData, 0
+	minTotal, maxTotal := numTotal, 0
+	for storeID := range voterSet {
+		d := dataByStore[storeID]
+		tot := totalByStore[storeID]
+		minData = min(minData, d)
+		maxData = max(maxData, d)
+		minTotal = min(minTotal, tot)
+		maxTotal = max(maxTotal, tot)
+	}
+	l.DataShardsBalanced = minData >= numData/numStores && maxData <= (numData+numStores-1)/numStores
+	l.JointLeadersBalanced = l.DataShardsBalanced &&
+		minTotal >= numTotal/numStores && maxTotal <= (numTotal+numStores-1)/numStores
 }
 
 func (l workloadLayout) equal(other workloadLayout) bool {
-	if l.Catalog != other.Catalog || len(l.Routes) != len(other.Routes) {
+	if l.Catalog != other.Catalog || len(l.Routes) != len(other.Routes) ||
+		l.DataShardsBalanced != other.DataShardsBalanced ||
+		l.JointLeadersBalanced != other.JointLeadersBalanced {
 		return false
 	}
 	for i, route := range l.Routes {
@@ -437,6 +492,7 @@ func (f *workloadFixture) layout(t *testing.T) workloadLayout {
 	if len(layout.Routes) != 2 || layout.Routes[0].Target.ShardId == layout.Routes[1].Target.ShardId {
 		t.Fatalf("capacity fixture requires separately placed lower and upper workload keys: %+v", layout)
 	}
+	layout.populateBalance()
 	return layout
 }
 

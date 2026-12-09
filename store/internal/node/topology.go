@@ -295,7 +295,7 @@ func (n *Node) installSplitSeed(parent *raftReplica, route *cluster.ShardRoute) 
 	}()
 	// Export can outlast a topology poll, but not the owning Store.
 	seed, err := checkpoint.Stage(n.ctx, n.snapshotStaging, mvcc.MaxSplitSeedBytes, func(w io.Writer) error {
-		return parent.shardState.WriteSplitSeed(n.ctx, route, w)
+		return parent.shardState.WriteSplitSeed(n.ctx, route, n.paceWriter(n.ctx, w))
 	})
 	if err != nil {
 		return nil, err

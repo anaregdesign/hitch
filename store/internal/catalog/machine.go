@@ -398,10 +398,10 @@ func (c *Machine) persist(index, value uint64, command byte, outcome []byte, nex
 		if err != nil {
 			return err
 		}
-		if err := applyRows(c.db, rows, batch); err != nil {
+		if err := applyRows(c.dbMetrics, c.db, rows, batch); err != nil {
 			return err
 		}
-	} else if err := c.db.Apply(batch); err != nil {
+	} else if err := c.dbMetrics.Apply(c.db, batch); err != nil {
 		return err
 	}
 	c.applied, c.timestampHighWater, c.command = index, value, command
