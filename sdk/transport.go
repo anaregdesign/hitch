@@ -79,10 +79,17 @@ func (c *storeCredentials) storeClient(storeID uint64, _ string) (*http.Client, 
 	transport := &http.Transport{
 		TLSClientConfig:     tlsConfig,
 		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 8,
+		ReadBufferSize:      64 << 10,
+		WriteBufferSize:     64 << 10,
+		MaxIdleConns:        128,
+		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: defaultOperationTimeout,
+		HTTP2: &http.HTTP2Config{
+			MaxReadFrameSize:              64 << 10,
+			MaxReceiveBufferPerConnection: 3 << 20,
+			MaxReceiveBufferPerStream:     1 << 20,
+		},
 	}
 	return &http.Client{Transport: storeTransport{transport}}, nil
 }

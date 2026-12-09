@@ -60,6 +60,29 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 				return err
 			}
 		}
+	case *cluster.ApplyRequest:
+		input := request.GetRequest()
+		seen := make(map[string]struct{}, len(input.GetChecks())+len(input.GetMutations()))
+		for _, check := range input.GetChecks() {
+			key := check.GetKey()
+			if _, ok := seen[string(key)]; ok {
+				continue
+			}
+			seen[string(key)] = struct{}{}
+			if err := point(input.GetKeyspaceId(), key); err != nil {
+				return err
+			}
+		}
+		for _, mutation := range input.GetMutations() {
+			key := mutation.GetKey()
+			if _, ok := seen[string(key)]; ok {
+				continue
+			}
+			seen[string(key)] = struct{}{}
+			if err := point(input.GetKeyspaceId(), key); err != nil {
+				return err
+			}
+		}
 	case *cluster.ScanRequest:
 		lower, upper := scanKeyRange(intentFamily, request)
 		for entry, err := range snapshot.ScanRange(ctx, lower, upper) {

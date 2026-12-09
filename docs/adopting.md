@@ -10,6 +10,11 @@ applications that should have only client mTLS credentials. Give them one
 Gateway endpoint or redundant Gateway ingress; the Gateways coordinate through
 the Stores. Never give untrusted apps coordinator credentials.
 
+| Path | Best fit | Operational and runtime trade-offs |
+| --- | --- | --- |
+| Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Single-hop mTLS to data shard leaders, delivering ~1.39x–1.51x higher linearizable read throughput (~0.2–0.3 ms lower median point/batch/scan read latency) than Gateway while Raft-bound 1PC/2PC writes remain within ~1.0x–1.1x; requires network reachability to all Store origins and coordinator certificate lifecycle management. |
+| Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Isolates coordinator credentials inside Gateway pods, aggregates Store HTTP/2 connections, and forwards binary Protobuf `Get`/`BatchGet`/`Scan` responses without inner `Record` re-marshaling; adds one extra TLS/HTTP/2 proxy hop (~28%–34% lower read throughput vs Direct, near-identical durable write throughput). |
+
 A nonzero **Keyspace is an implicit prefix, not an ACL or tenant security
 boundary**. It separates keys with identical bytes; it does not restrict which
 Keyspace an authenticated coordinator or Gateway client can request. Use a
@@ -47,6 +52,34 @@ the same absence or revision check and mutate that resource. A failed
 condition or typed transaction conflict is not an unknown commit; reconcile the
 receipt when a condition could also indicate that this ID's previous request
 already succeeded.
+
+For optimistic read-modify-write loops where a `ConditionFailed` result simply
+means another writer updated the key first, Go SDK callers can opt into bounded
+retry with jittered exponential backoff via `Keyspace.RetryCAS` while keeping
+`Keyspace.Apply` single-attempt:
+
+```go
+resp, err := space.RetryCAS(ctx, sdk.CASOptions{MaxAttempts: 8}, func(ctx context.Context, attempt int) (*kv.ApplyRequest, error) {
+    cur, err := space.Get(ctx, &kv.GetRequest{Key: key})
+    if err != nil {
+        return nil, err
+    }
+    var check *kv.Check
+    if cur.GetRecord() == nil {
+        check = &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}
+    } else {
+        check = &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: cur.Record.Revision}}
+    }
+    return &kv.ApplyRequest{
+        Checks:    []*kv.Check{check},
+        Mutations: []*kv.Mutation{sdk.PutMutation(key, nextValue(cur.GetRecord()))},
+    }, nil
+})
+```
+
+Returning `(nil, nil)` from the callback stops cleanly when observed state needs
+no write, and exhausting `MaxAttempts` returns the last `ConditionFailed`
+response alongside `sdk.ErrCASMaxAttemptsExceeded`.
 
 After an unknown outcome, `Get` the receipt in the same Keyspace. A receipt
 matching the original resource and action proves that the write committed.

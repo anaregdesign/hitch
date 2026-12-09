@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,6 +52,9 @@ type storeClients struct {
 	placement    clusterv1connect.PlacementServiceClient
 	storeKV      clusterv1connect.StoreKVServiceClient
 	transactions clusterv1connect.TransactionServiceClient
+	rawGet       *connect.Client[cluster.GetRequest, kv.RawBufferSlot]
+	rawBatchGet  *connect.Client[cluster.BatchGetRequest, kv.RawBufferSlot]
+	rawScan      *connect.Client[cluster.ScanRequest, kv.RawBufferSlot]
 }
 
 type cachedRoute struct {
@@ -159,15 +163,26 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 	}
 	direct := *client
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxMessageBytes), connect.WithSendMaxBytes(maxMessageBytes)}
+	opts := []connect.ClientOption{
+		connect.WithCodec(kv.PooledProtoCodec{}),
+		connect.WithAcceptCompression("gzip", nil, nil),
+		connect.WithReadMaxBytes(maxMessageBytes),
+		connect.WithSendMaxBytes(maxMessageBytes),
+	}
 	if r.observe.InterceptStore != nil {
 		opts = append(opts, connect.WithInterceptors(r.observe.InterceptStore))
 	}
+	rawOpts := append(slices.Clone(opts), connect.WithResponseInitializer(func(_ connect.Spec, _ any) error {
+		return nil
+	}))
 	result := storeClients{
 		http:         &direct,
 		placement:    clusterv1connect.NewPlacementServiceClient(&direct, key.origin, opts...),
 		storeKV:      clusterv1connect.NewStoreKVServiceClient(&direct, key.origin, opts...),
 		transactions: clusterv1connect.NewTransactionServiceClient(&direct, key.origin, opts...),
+		rawGet:       connect.NewClient[cluster.GetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceGetProcedure, rawOpts...),
+		rawBatchGet:  connect.NewClient[cluster.BatchGetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceBatchGetProcedure, rawOpts...),
+		rawScan:      connect.NewClient[cluster.ScanRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceScanProcedure, rawOpts...),
 	}
 	r.clients[key] = result
 	return result, nil
@@ -221,7 +236,7 @@ func (r *Router) Lookup(ctx context.Context, position []byte) (*cluster.ShardRou
 	if index >= 0 {
 		entry := r.routes[index]
 		if time.Now().Before(entry.expires) && contains(entry.route.Range, position) {
-			route := proto.CloneOf(entry.route)
+			route := cloneCachedRoute(entry.route)
 			r.routesMu.RUnlock()
 			if r.observe.RouteCache != nil {
 				r.observe.RouteCache("hit")
@@ -421,15 +436,91 @@ func (r *Router) remember(route *cluster.ShardRoute, sequence uint64) {
 // ObserveLeaderHint updates the leader replica hint on a cached shard route
 // with the same target and range.
 func (r *Router) ObserveLeaderHint(route *cluster.ShardRoute, replicaID uint64) {
-	r.routesMu.Lock()
-	defer r.routesMu.Unlock()
-	for _, entry := range r.routes {
-		if proto.Equal(entry.route.Target, route.GetTarget()) && proto.Equal(entry.route.Range, route.GetRange()) &&
-			validLeaderReplica(entry.route, replicaID) {
-			entry.route.LeaderReplicaId = replicaID
+	if route == nil || replicaID == 0 {
+		return
+	}
+	r.routesMu.RLock()
+	if idx := r.findCachedRouteIndex(route); idx >= 0 {
+		matched := r.routes[idx].route
+		if matched.LeaderReplicaId == replicaID || !validLeaderReplica(matched, replicaID) {
+			r.routesMu.RUnlock()
 			return
 		}
+	} else {
+		r.routesMu.RUnlock()
+		return
 	}
+	r.routesMu.RUnlock()
+
+	r.routesMu.Lock()
+	defer r.routesMu.Unlock()
+	if idx := r.findCachedRouteIndex(route); idx >= 0 {
+		matched := r.routes[idx].route
+		if matched.LeaderReplicaId != replicaID && validLeaderReplica(matched, replicaID) {
+			updated := cloneCachedRoute(matched)
+			updated.LeaderReplicaId = replicaID
+			r.routes[idx].route = updated
+		}
+	}
+}
+
+func (r *Router) findCachedRouteIndex(route *cluster.ShardRoute) int {
+	target := route.GetTarget()
+	bounds := route.GetRange()
+	if target == nil || bounds == nil {
+		return -1
+	}
+	index := sort.Search(len(r.routes), func(i int) bool {
+		return bytes.Compare(r.routes[i].route.Range.Start, bounds.Start) > 0
+	}) - 1
+	if index >= 0 && index < len(r.routes) {
+		candidate := r.routes[index].route
+		if sameTarget(candidate.Target, target) && sameRange(candidate.Range, bounds) {
+			return index
+		}
+	}
+	for i := range r.routes {
+		candidate := r.routes[i].route
+		if sameTarget(candidate.Target, target) && sameRange(candidate.Range, bounds) {
+			return i
+		}
+	}
+	return -1
+}
+
+func cloneCachedRoute(route *cluster.ShardRoute) *cluster.ShardRoute {
+	if route == nil {
+		return nil
+	}
+	return &cluster.ShardRoute{
+		Target:          route.Target,
+		Range:           route.Range,
+		Replicas:        slices.Clone(route.Replicas),
+		LeaderReplicaId: route.LeaderReplicaId,
+	}
+}
+
+func sameTarget(a, b *cluster.ShardTarget) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.ShardId == b.ShardId &&
+		a.RangeEpoch == b.RangeEpoch &&
+		a.MembershipVersion == b.MembershipVersion &&
+		bytes.Equal(a.ClusterIncarnation, b.ClusterIncarnation)
+}
+
+func sameRange(a, b *cluster.PhysicalKeyRange) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return bytes.Equal(a.Start, b.Start) && bytes.Equal(a.End, b.End)
 }
 
 // ObserveRouteHint uses only the hint's leader replica ID to update a match.

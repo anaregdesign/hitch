@@ -45,8 +45,16 @@ func run(ctx context.Context) (err error) {
 		return err
 	}
 	server := &http.Server{
-		Handler: instance.Handler(), TLSConfig: credentials.ServerTLS(),
-		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute,
+		Handler:           instance.Handler(),
+		TLSConfig:         credentials.ServerTLS(),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          1024,
+			MaxReadFrameSize:              64 << 10,
+			MaxReceiveBufferPerConnection: 3 << 20,
+			MaxReceiveBufferPerStream:     1 << 20,
+		},
 	}
 	result := make(chan error, 1)
 	go func() { result <- server.ServeTLS(listener, "", "") }()

@@ -232,6 +232,7 @@ func TestOnePhaseBatcherOrderingReceiptsAndIntentIsolation(t *testing.T) {
 	f := newQualificationCluster(t, "off", true, "")
 	for _, p := range f.stores[1:4] {
 		p.cfg.CatalogTimestampWindow = 64
+		p.cfg.CheckBeforePropose = false
 		f.start(p.ID)
 	}
 	catLeader := f.leader(catalogGroupID)

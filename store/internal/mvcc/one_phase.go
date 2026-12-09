@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -132,4 +133,231 @@ func retryResult() *cluster.ApplyResponse {
 
 func publicResult(result *kv.ApplyResponse) *cluster.ApplyResponse {
 	return &cluster.ApplyResponse{Result: &cluster.ApplyResponse_Response{Response: result}}
+}
+
+// ApplyPrecheckOutcome classifies a read-only leader pre-check before 1PC proposal.
+type ApplyPrecheckOutcome uint8
+
+const (
+	ApplyPrecheckPass ApplyPrecheckOutcome = iota
+	ApplyPrecheckConditionFailed
+	ApplyPrecheckNoopDelete
+	ApplyPrecheckFallthroughTerminal
+	ApplyPrecheckFallthroughMinAfterTs
+	ApplyPrecheckFallthroughIntent
+)
+
+func (o ApplyPrecheckOutcome) String() string {
+	switch o {
+	case ApplyPrecheckPass:
+		return "pass"
+	case ApplyPrecheckConditionFailed:
+		return "condition_failed"
+	case ApplyPrecheckNoopDelete:
+		return "noop_delete"
+	case ApplyPrecheckFallthroughTerminal:
+		return "fallthrough_terminal"
+	case ApplyPrecheckFallthroughMinAfterTs:
+		return "fallthrough_min_after_ts"
+	case ApplyPrecheckFallthroughIntent:
+		return "fallthrough_intent"
+	default:
+		return "unknown"
+	}
+}
+
+// ApplyPrecheckResult carries the outcome of PrecheckApply and any short-circuit response.
+type ApplyPrecheckResult struct {
+	Outcome  ApplyPrecheckOutcome
+	Response *cluster.ApplyResponse
+}
+
+// CanPrecheckApply reports whether an ApplyRequest has preconditions or consists
+// solely of Delete mutations that may short-circuit on an atomic leader snapshot.
+func CanPrecheckApply(request *cluster.ApplyRequest) bool {
+	in := request.GetRequest()
+	if in == nil {
+		return false
+	}
+	if len(in.Checks) > 0 {
+		return true
+	}
+	if len(in.Mutations) == 0 {
+		return false
+	}
+	for _, mutation := range in.Mutations {
+		if _, ok := mutation.GetOperation().(*kv.Mutation_Delete); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// PrecheckApply evaluates 1PC preconditions and absent-only Delete mutations on a
+// pinned MVCC snapshot captured after the shard Raft group's quorum read barrier.
+// When any terminal receipt/fence exists, causal MinAfterTs is not yet satisfied
+// by the shard's durable state, or an active intent overlaps a target key, it
+// reports a fallthrough outcome (or ReadIntentOverlap when collectSecondaryIntents
+// finds exclusively secondary intents) without mutating state.
+func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyRequest, collectSecondaryIntents bool) (ApplyPrecheckResult, error) {
+	if err := validateApply(request); err != nil {
+		return ApplyPrecheckResult{}, err
+	}
+	txn := request.Transaction
+	in := request.Request
+
+	m.readMu.Lock()
+	if m.db == nil {
+		m.readMu.Unlock()
+		return ApplyPrecheckResult{}, tarp.ErrClosed
+	}
+	if err := checkTarget(request.Target, m.target); err != nil {
+		m.readMu.Unlock()
+		return ApplyPrecheckResult{}, err
+	}
+	for _, check := range in.Checks {
+		if err := m.owns(txn.KeyspaceId, check.Key); err != nil {
+			m.readMu.Unlock()
+			return ApplyPrecheckResult{}, err
+		}
+	}
+	for _, mutation := range in.Mutations {
+		if err := m.owns(txn.KeyspaceId, mutation.Key); err != nil {
+			m.readMu.Unlock()
+			return ApplyPrecheckResult{}, err
+		}
+	}
+	if minAfter := request.GetMinAfterTs(); minAfter > 0 && (m.state.lastCommit < minAfter || m.state.readFence < minAfter) {
+		m.readMu.Unlock()
+		return ApplyPrecheckResult{Outcome: ApplyPrecheckFallthroughMinAfterTs}, nil
+	}
+	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
+		m.readMu.Unlock()
+		return ApplyPrecheckResult{}, ErrTooLarge
+	}
+	shardIntents := m.readIntents || m.inFlightIntents
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		m.readMu.Unlock()
+		return ApplyPrecheckResult{}, err
+	}
+	pin := &ReadPin{
+		m:            m,
+		timestamp:    math.MaxUint64,
+		snapshot:     snapshot,
+		current:      true,
+		shardIntents: shardIntents,
+	}
+	if m.currentPins == nil {
+		m.currentPins = make(map[*ReadPin]struct{})
+	}
+	m.currentPins[pin] = struct{}{}
+	m.readMu.Unlock()
+	defer pin.Close()
+
+	reader := snapshotReader{snapshot}
+	terminal, err := loadPrimary(ctx, reader, txn)
+	if err != nil {
+		return ApplyPrecheckResult{}, err
+	}
+	if terminal != nil {
+		return ApplyPrecheckResult{Outcome: ApplyPrecheckFallthroughTerminal}, nil
+	}
+
+	if shardIntents {
+		if collectSecondaryIntents {
+			if err := collectReadIntents(ctx, snapshot, request); err != nil {
+				if errors.Is(err, ErrReadIntentOverlap) {
+					var overlap *ReadIntentOverlap
+					if errors.As(err, &overlap) {
+						return ApplyPrecheckResult{}, err
+					}
+					return ApplyPrecheckResult{Outcome: ApplyPrecheckFallthroughIntent}, nil
+				}
+				return ApplyPrecheckResult{}, err
+			}
+		} else {
+			seen := make(map[string]struct{}, len(in.Checks)+len(in.Mutations))
+			checkKeyIntent := func(key []byte) (bool, error) {
+				if _, ok := seen[string(key)]; ok {
+					return false, nil
+				}
+				seen[string(key)] = struct{}{}
+				intent, err := loadIntent(ctx, reader, txn.KeyspaceId, key)
+				return intent != nil, err
+			}
+			for _, check := range in.Checks {
+				overlaps, err := checkKeyIntent(check.Key)
+				if err != nil {
+					return ApplyPrecheckResult{}, err
+				}
+				if overlaps {
+					return ApplyPrecheckResult{Outcome: ApplyPrecheckFallthroughIntent}, nil
+				}
+			}
+			for _, mutation := range in.Mutations {
+				overlaps, err := checkKeyIntent(mutation.Key)
+				if err != nil {
+					return ApplyPrecheckResult{}, err
+				}
+				if overlaps {
+					return ApplyPrecheckResult{Outcome: ApplyPrecheckFallthroughIntent}, nil
+				}
+			}
+		}
+	}
+
+	versions := make(map[string]version, len(in.Checks)+len(in.Mutations))
+	getVersion := func(key []byte) (version, error) {
+		if cached, ok := versions[string(key)]; ok {
+			return cached, nil
+		}
+		current, err := reader.latestVersion(ctx, txn.KeyspaceId, key, math.MaxUint64)
+		if err != nil {
+			return version{}, err
+		}
+		versions[string(key)] = current
+		return current, nil
+	}
+
+	for index, check := range in.Checks {
+		current, err := getVersion(check.Key)
+		if err != nil {
+			return ApplyPrecheckResult{}, err
+		}
+		if !matchesCheck(check, current, txn.ClusterIncarnation) {
+			return ApplyPrecheckResult{
+				Outcome: ApplyPrecheckConditionFailed,
+				Response: publicResult(&kv.ApplyResponse{
+					Result: &kv.ApplyResponse_ConditionFailed{
+						ConditionFailed: &kv.ConditionFailed{CheckIndex: uint32(index)},
+					},
+				}),
+			}, nil
+		}
+	}
+
+	if len(in.Mutations) == 0 {
+		return ApplyPrecheckResult{Outcome: ApplyPrecheckPass}, nil
+	}
+	for _, mutation := range in.Mutations {
+		if _, ok := mutation.GetOperation().(*kv.Mutation_Delete); !ok {
+			return ApplyPrecheckResult{Outcome: ApplyPrecheckPass}, nil
+		}
+	}
+	for _, mutation := range in.Mutations {
+		current, err := getVersion(mutation.Key)
+		if err != nil {
+			return ApplyPrecheckResult{}, err
+		}
+		if current.timestamp != 0 && !current.deleted {
+			return ApplyPrecheckResult{Outcome: ApplyPrecheckPass}, nil
+		}
+	}
+	return ApplyPrecheckResult{
+		Outcome: ApplyPrecheckNoopDelete,
+		Response: publicResult(&kv.ApplyResponse{
+			Result: &kv.ApplyResponse_Applied{Applied: &kv.Applied{}},
+		}),
+	}, nil
 }

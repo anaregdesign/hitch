@@ -16,7 +16,6 @@ import (
 	"github.com/anaregdesign/hitch/gateway/internal/config"
 	"github.com/anaregdesign/hitch/gateway/internal/identity"
 	"github.com/anaregdesign/hitch/gateway/internal/metrics"
-	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
@@ -58,7 +57,7 @@ func run(ctx context.Context) error {
 	}
 	defer credentials.Close()
 
-	path, service := kvv1connect.NewKVServiceHandler(kvService{credentials},
+	path, service := newKVServiceHandler(kvService{credentials},
 		connect.WithReadMaxBytes(maxPublicMessageBytes),
 		connect.WithSendMaxBytes(maxPublicMessageBytes),
 		connect.WithInterceptors(observability.Interceptor()),
@@ -78,6 +77,12 @@ func run(ctx context.Context) error {
 		TLSConfig:         credentials.ServerTLS(),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       time.Minute,
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams:          1024,
+			MaxReadFrameSize:              64 << 10,
+			MaxReceiveBufferPerConnection: 3 << 20,
+			MaxReceiveBufferPerStream:     1 << 20,
+		},
 	}
 	var probeListener net.Listener
 	if cfg.ReadinessAddr != "" {

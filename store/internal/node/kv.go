@@ -348,23 +348,33 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	}
 	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	var resp *cluster.ApplyResponse
-	const maxStaleTimestampRetries = 8
-	for attempt := range maxStaleTimestampRetries {
-		result, err := current.onePhase.submit(ctx, req.Msg)
+	var shortCircuited bool
+	if n.cfg.CheckBeforePropose && mvcc.CanPrecheckApply(req.Msg) {
+		resp, err = n.precheckApply(ctx, current, req.Msg)
 		if err != nil {
 			return nil, err
 		}
-		resp, err = mvcc.DecodeApply(result)
-		if errors.Is(err, mvcc.ErrStaleOnePhaseCommitTs) || errors.Is(err, mvcc.ErrPhaseSealed) {
-			if attempt+1 == maxStaleTimestampRetries {
-				return nil, connect.NewError(connect.CodeUnavailable, err)
+		shortCircuited = resp != nil
+	}
+	if !shortCircuited {
+		const maxStaleTimestampRetries = 8
+		for attempt := range maxStaleTimestampRetries {
+			result, err := current.onePhase.submit(ctx, req.Msg)
+			if err != nil {
+				return nil, err
 			}
-			continue
+			resp, err = mvcc.DecodeApply(result)
+			if errors.Is(err, mvcc.ErrStaleOnePhaseCommitTs) || errors.Is(err, mvcc.ErrPhaseSealed) {
+				if attempt+1 == maxStaleTimestampRetries {
+					return nil, connect.NewError(connect.CodeUnavailable, err)
+				}
+				continue
+			}
+			if err != nil {
+				return nil, stateError(err, current)
+			}
+			break
 		}
-		if err != nil {
-			return nil, stateError(err, current)
-		}
-		break
 	}
 	if observation.sampler != nil {
 		var span splitKeySpan
@@ -375,10 +385,14 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 			span.add(mutation.GetKey())
 		}
 		writes := 0
-		if resp.GetResponse().GetApplied() != nil {
+		reads := len(req.Msg.Request.Checks)
+		if shortCircuited {
+			if resp.GetResponse().GetApplied() != nil {
+				reads += len(req.Msg.Request.Mutations)
+			}
+		} else if resp.GetResponse().GetApplied() != nil {
 			writes = len(req.Msg.Request.Mutations)
 		}
-		reads := len(req.Msg.Request.Checks)
 		if resp.GetRetry() != nil {
 			observation.attempt = splitRetry
 			reads = 0
@@ -386,6 +400,49 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 		observation.keys(splitOnePhase, req.Msg.Request.KeyspaceId, span, reads, writes, requestBytes)
 	}
 	return connect.NewResponse(resp), nil
+}
+
+func (n *Node) precheckApply(ctx context.Context, current *raftReplica, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+	const operation = "apply_precheck"
+	start := time.Now()
+	err := current.raft.QuorumReadBarrier(ctx)
+	if o := n.operations; o != nil {
+		o.recordDuration(o.readBarrier, operation, rpcOutcome(nil, err), time.Since(start))
+	}
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	if err := n.validateExactReadReplica(current, req.Target); err != nil {
+		return nil, err
+	}
+	res, err := current.shardState.PrecheckApply(ctx, req, n.cfg.ResolveTerminalIntentsOnRead)
+	if n.cfg.ResolveTerminalIntentsOnRead {
+		var overlap *mvcc.ReadIntentOverlap
+		if errors.As(err, &overlap) {
+			if resolveErr := n.resolveReadOverlaps(ctx, current, req.Target, operation, overlap); resolveErr != nil {
+				if routeErr := n.validateExactReadReplica(current, req.Target); routeErr != nil {
+					return nil, routeErr
+				}
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, proposalError(ctxErr)
+				}
+				n.operations.recordApplyPrecheck(mvcc.ApplyPrecheckFallthroughIntent.String())
+				return nil, nil
+			}
+			if routeErr := n.validateExactReadReplica(current, req.Target); routeErr != nil {
+				return nil, routeErr
+			}
+			res, err = current.shardState.PrecheckApply(ctx, req, false)
+		}
+	}
+	if err != nil {
+		return nil, stateError(err, current)
+	}
+	if err := n.validateExactReadReplica(current, req.Target); err != nil {
+		return nil, err
+	}
+	n.operations.recordApplyPrecheck(res.Outcome.String())
+	return res.Response, nil
 }
 
 func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.PrewriteRequest]) (*connect.Response[cluster.PrewriteResponse], error) {

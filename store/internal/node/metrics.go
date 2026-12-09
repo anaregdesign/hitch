@@ -249,6 +249,15 @@ func (o *Operations) recordReadFallback(operation, reason string) {
 	o.mu.Unlock()
 }
 
+func (o *Operations) recordApplyPrecheck(outcome string) {
+	if o == nil {
+		return
+	}
+	o.mu.Lock()
+	o.applyPrecheck[outcome]++
+	o.mu.Unlock()
+}
+
 func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 	var label string
 	switch kind {
@@ -424,6 +433,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeRequestMetrics(&output, o.readTimestamp, "", "hitch_store_read_timestamp_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readFence, "", "hitch_store_read_fence_duration_seconds", "operation")
 	writeRequestMetrics(&output, o.readSnapshot, "", "hitch_store_read_snapshot_duration_seconds", "operation")
+	writeSortedCounters(&output, "hitch_store_apply_precheck_total", "outcome", o.applyPrecheck)
 	writeSortedCounters(&output, "hitch_store_topology_reports_total", "step", o.topology)
 	writeSortedCounters(&output, "hitch_store_split_preflight_total", "outcome", o.splitPreflight)
 	writeSortedCounters(&output, "hitch_store_automatic_topology_total", "reason", o.automatic)

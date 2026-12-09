@@ -52,6 +52,7 @@ type Config struct {
 	AutoDetectStoreJournal       bool
 	ResolveTerminalIntentsOnRead bool
 	BatchTerminalResolution      bool
+	CheckBeforePropose           bool
 	CatalogTimestampWindow       int
 }
 
@@ -101,6 +102,13 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	case "false":
 	default:
 		return Config{}, errors.New("HITCH_STORE_BATCH_TERMINAL_RESOLUTION must be true or false")
+	}
+	switch checkBeforePropose, _ := valueOrDefault(lookup, "HITCH_STORE_CHECK_BEFORE_PROPOSE", "true"); checkBeforePropose {
+	case "true":
+		cfg.CheckBeforePropose = true
+	case "false":
+	default:
+		return Config{}, errors.New("HITCH_STORE_CHECK_BEFORE_PROPOSE must be true or false")
 	}
 	switch reclaim, _ := valueOrDefault(lookup, "HITCH_STORE_RECLAIM_TRANSACTIONS", "false"); reclaim {
 	case "true":
