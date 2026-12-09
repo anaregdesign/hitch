@@ -253,6 +253,11 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 		}
 		maintOpts = override
 	}
+	if trial != nil && trial.leaderBalance != nil {
+		node.leaderBalanceTickOverride = trial.leaderBalance.Tick
+		node.leaderBalanceHoldOverride = trial.leaderBalance.Hold
+		node.leaderBalanceCooldownOverride = trial.leaderBalance.Cooldown
+	}
 	node.operations = node.StartMaintenance(maintOpts)
 	node.startTopology()
 	node.startRecovery()
@@ -1036,12 +1041,13 @@ func (n *Node) isShuttingDown() bool {
 const maxBalancedShutdownLag = 64
 
 type shutdownCandidate struct {
-	replicaID uint64
-	storeID   uint64
-	replicate bool
-	caughtUp  bool
-	match     uint64
-	assigned  int
+	replicaID     uint64
+	storeID       uint64
+	replicate     bool
+	caughtUp      bool
+	match         uint64
+	dataAssigned  int
+	totalAssigned int
 }
 
 func replicaGroupID(r *raftReplica) uint64 {
@@ -1063,7 +1069,7 @@ func replicaStoreID(r *raftReplica, replicaID uint64) uint64 {
 	return replicaID
 }
 
-func selectShutdownTransferee(state raft.Status, r *raftReplica, localReplicaID, localStoreID uint64, assignedByStore map[uint64]int) (uint64, uint64) {
+func selectShutdownTransferee(state raft.Status, r *raftReplica, localReplicaID, localStoreID uint64, dataAssignedByStore, totalAssignedByStore map[uint64]int) (uint64, uint64) {
 	voters := state.Config.Voters.IDs()
 	var maxMatch uint64
 	for id := range voters {
@@ -1091,12 +1097,13 @@ func selectShutdownTransferee(state raft.Status, r *raftReplica, localReplicaID,
 		replicate := pr.State == tracker.StateReplicate
 		caughtUp := replicate && (maxMatch-pr.Match <= maxBalancedShutdownLag)
 		candidates = append(candidates, shutdownCandidate{
-			replicaID: id,
-			storeID:   storeID,
-			replicate: replicate,
-			caughtUp:  caughtUp,
-			match:     pr.Match,
-			assigned:  assignedByStore[storeID],
+			replicaID:     id,
+			storeID:       storeID,
+			replicate:     replicate,
+			caughtUp:      caughtUp,
+			match:         pr.Match,
+			dataAssigned:  dataAssignedByStore[storeID],
+			totalAssigned: totalAssignedByStore[storeID],
 		})
 	}
 	if len(candidates) == 0 {
@@ -1109,23 +1116,33 @@ func selectShutdownTransferee(state raft.Status, r *raftReplica, localReplicaID,
 		return cmp.Compare(a.replicaID, b.replicaID)
 	})
 	groupID := replicaGroupID(r)
+	isCatalog := groupID == catalogGroupID
 	start := int((groupID + localStoreID) % uint64(len(candidates)))
 	best := candidates[start]
 	for i := 1; i < len(candidates); i++ {
 		cand := candidates[(start+i)%len(candidates)]
-		if shutdownCandidateBetter(cand, best) {
+		if shutdownCandidateBetter(cand, best, isCatalog) {
 			best = cand
 		}
 	}
 	return best.replicaID, best.storeID
 }
 
-func shutdownCandidateBetter(cand, best shutdownCandidate) bool {
+func shutdownCandidateBetter(cand, best shutdownCandidate, isCatalog bool) bool {
+	compareLoad := func() bool {
+		if !isCatalog && cand.dataAssigned != best.dataAssigned {
+			return cand.dataAssigned < best.dataAssigned
+		}
+		if cand.totalAssigned != best.totalAssigned {
+			return cand.totalAssigned < best.totalAssigned
+		}
+		return cand.dataAssigned < best.dataAssigned
+	}
 	if cand.caughtUp != best.caughtUp {
 		return cand.caughtUp
 	}
 	if cand.caughtUp {
-		return cand.assigned < best.assigned
+		return compareLoad()
 	}
 	if cand.replicate != best.replicate {
 		return cand.replicate
@@ -1133,7 +1150,7 @@ func shutdownCandidateBetter(cand, best shutdownCandidate) bool {
 	if cand.match != best.match {
 		return cand.match > best.match
 	}
-	return cand.assigned < best.assigned
+	return compareLoad()
 }
 
 func (n *Node) evacuateLeadership(budget time.Duration) {
@@ -1156,14 +1173,18 @@ func (n *Node) evacuateLeadership(budget time.Duration) {
 		}
 		return cmp.Compare(aID, bID)
 	})
-	assignedByStore := make(map[uint64]int)
+	dataAssignedByStore := make(map[uint64]int)
+	totalAssignedByStore := make(map[uint64]int)
 	for _, r := range replicas {
 		if r == nil || r.raft == nil {
 			continue
 		}
 		if lead := r.raft.Leader(); lead != 0 && lead != r.replicaID {
 			if storeID := replicaStoreID(r, lead); storeID != 0 {
-				assignedByStore[storeID]++
+				totalAssignedByStore[storeID]++
+				if replicaGroupID(r) != catalogGroupID {
+					dataAssignedByStore[storeID]++
+				}
 			}
 		}
 	}
@@ -1176,12 +1197,15 @@ func (n *Node) evacuateLeadership(budget time.Duration) {
 		if err != nil {
 			continue
 		}
-		targetReplicaID, targetStoreID := selectShutdownTransferee(state, r, r.replicaID, n.cfg.StoreID, assignedByStore)
+		targetReplicaID, targetStoreID := selectShutdownTransferee(state, r, r.replicaID, n.cfg.StoreID, dataAssignedByStore, totalAssignedByStore)
 		if targetReplicaID == 0 {
 			continue
 		}
 		if err := r.raft.TransferLeader(ctx, targetReplicaID); err == nil {
-			assignedByStore[targetStoreID]++
+			totalAssignedByStore[targetStoreID]++
+			if replicaGroupID(r) != catalogGroupID {
+				dataAssignedByStore[targetStoreID]++
+			}
 			leaders = append(leaders, r)
 		}
 	}

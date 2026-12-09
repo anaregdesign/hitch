@@ -107,7 +107,17 @@ func TestLeaderBalanceSolverCases(t *testing.T) {
 
 func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 	ensureTestPKI(t)
-	f := openQualificationCluster(t, "off", true, "000000016d")
+	f := newQualificationCluster(t, "off", true, "000000016d")
+	trial := &appliedTrialConfig{
+		leaderBalance: &LeaderBalanceOptions{
+			Tick:     100 * time.Millisecond,
+			Hold:     300 * time.Millisecond,
+			Cooldown: 400 * time.Millisecond,
+		},
+	}
+	for id := uint64(1); id <= 3; id++ {
+		f.startWith(id, trial, nil)
+	}
 
 	// 1. Authz check: non-operator is rejected with 403; operator dry-run succeeds with 200.
 	f.call(f.stores[1], f.writer, http.MethodPost, leaderBalancePath, leaderBalanceInput{DryRun: true}, nil, http.StatusForbidden)
@@ -124,7 +134,9 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 		}
 	}
 
-	// 3. Concentrate all 3 groups onto Store 1 manually, verify dry-run reports imbalance, then stabilize back to 1/1/1.
+	// 3. Hold foreground active so background auto-rebalancing waits for a quiet window while we manually
+	// concentrate all 3 groups onto Store 1, verify dry-run reports imbalance, and verify the lag guard.
+	doneForeground := f.stores[1].node.operations.beginForeground()
 	for _, groupID := range []uint64{catalogGroupID, 2, 3} {
 		owner := f.leader(groupID)
 		if owner.ID != 1 {
@@ -159,8 +171,9 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 		t.Fatalf("expected 1/1/1 balance to defer while Store 3 has replication lag > 0: %+v", deferredReport)
 	}
 	f.stores[3].pauseRaftMessages.Store(false)
+	doneForeground()
 
-	// Background reconciler or operator call now converges cleanly to 1/1/1!
+	// Background reconciler now sees a quiet window + caught-up Store 3 and converges cleanly to 1/1/1!
 	f.wait("background or operator convergence to 1/1/1 after Store 3 catches up", func() bool {
 		var check leaderBalanceReport
 		f.call(f.stores[2], f.operator, http.MethodGet, leaderBalancePath, nil, &check, http.StatusOK)
@@ -186,7 +199,7 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 	}
 
 	// 4. SplitShard (Shard 2 -> Shard 2 + Shard 4) + RegisterStore(4) + MoveReplica(Shard 4 -> Store 4) -> 1/1/1/1 across 4 Stores!
-	f.start(4)
+	f.startWith(4, trial, nil)
 	catLeader := f.leader(catalogGroupID)
 	incarnation := catLeader.node.catalog.Route(2).Target.ClusterIncarnation
 	if _, err := f.admin(catLeader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(&cluster.SubmitTopologyChangeRequest{
@@ -268,7 +281,7 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 	f.stop(restarting)
 	restarting.cfg.DataDir = dir2
 	restarting.cfg.Bootstrap = true
-	f.start(2)
+	f.startWith(2, trial, nil)
 
 	f.wait("rolling restart Store 2 re-converges to 1/1/1/1", func() bool {
 		var check leaderBalanceReport
@@ -298,7 +311,7 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 	})
 	crashing.cfg.DataDir = dir3
 	crashing.cfg.Bootstrap = true
-	f.start(3)
+	f.startWith(3, trial, nil)
 	f.wait("post-crash recovery re-converges to 1/1/1/1", func() bool {
 		var check leaderBalanceReport
 		f.call(f.stores[1], f.operator, http.MethodGet, leaderBalancePath, nil, &check, http.StatusOK)

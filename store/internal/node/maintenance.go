@@ -144,6 +144,24 @@ func (o *Operations) foregroundActive() bool {
 	return time.Since(o.started)-time.Duration(last) < maintenanceIdlePeriod
 }
 
+func (o *Operations) idleDuration() time.Duration {
+	if o == nil {
+		return 0
+	}
+	if o.inflight.Load() > 0 {
+		return 0
+	}
+	now := time.Since(o.started)
+	last := time.Duration(o.activity.Load())
+	if last == 0 {
+		return now
+	}
+	if now <= last {
+		return 0
+	}
+	return now - last
+}
+
 func (o *Operations) beginForeground() func() {
 	o.inflight.Add(1)
 	o.activity.Store(time.Since(o.started).Nanoseconds())

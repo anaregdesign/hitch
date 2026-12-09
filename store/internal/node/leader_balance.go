@@ -24,9 +24,9 @@ const (
 	maxLeaderBalanceTimeout      = 30 * time.Second
 	leaderBalanceStepWait        = 1500 * time.Millisecond
 	leaderBalancePollInterval    = 75 * time.Millisecond
-	defaultLeaderBalanceTick     = 250 * time.Millisecond
-	defaultLeaderBalanceHold     = 750 * time.Millisecond
-	defaultLeaderBalanceCooldown = 1500 * time.Millisecond
+	defaultLeaderBalanceTick     = 2 * time.Second
+	defaultLeaderBalanceHold     = 15 * time.Second
+	defaultLeaderBalanceCooldown = 15 * time.Second
 	leaderBalanceLoadWeight      = int64(1_000_000)
 )
 
@@ -111,6 +111,7 @@ type internalStoreInspection struct {
 	StoreID          uint64                    `json:"store_id"`
 	Fenced           bool                      `json:"fenced"`
 	ForegroundActive bool                      `json:"foreground_active"`
+	IdleNanos        int64                     `json:"idle_nanos"`
 	Groups           []internalGroupInspection `json:"groups"`
 }
 
@@ -470,9 +471,20 @@ func (n *Node) fetchCatalogSnapshot(ctx context.Context) (internalCatalogSnapsho
 	return snap, nil
 }
 
+func (n *Node) leaderBalanceHoldDuration() time.Duration {
+	if n.leaderBalanceHoldOverride > 0 {
+		return n.leaderBalanceHoldOverride
+	}
+	return defaultLeaderBalanceHold
+}
+
 func (n *Node) inspectLocalLeaderState(ctx context.Context) internalStoreInspection {
 	fenced := n.leaderTransferFenced()
 	fg := n.operations != nil && n.operations.foregroundActive()
+	var idleNanos int64
+	if n.operations != nil {
+		idleNanos = n.operations.idleDuration().Nanoseconds()
+	}
 	replicas := n.localReplicas()
 	groups := make([]internalGroupInspection, 0, len(replicas))
 	for _, local := range replicas {
@@ -542,6 +554,7 @@ func (n *Node) inspectLocalLeaderState(ctx context.Context) internalStoreInspect
 		StoreID:          n.cfg.StoreID,
 		Fenced:           fenced,
 		ForegroundActive: fg,
+		IdleNanos:        idleNanos,
 		Groups:           groups,
 	}
 }
@@ -555,7 +568,7 @@ func (n *Node) executeLocalLeaderTransfer(ctx context.Context, groupID, targetSt
 		n.recordLeaderBalance(metricGroup, "deferred")
 		return internalTransferResult{Outcome: "deferred", Reason: "fenced"}
 	}
-	if requireQuiet && n.operations != nil && n.operations.foregroundActive() {
+	if requireQuiet && n.operations != nil && (n.operations.foregroundActive() || n.operations.idleDuration() < n.leaderBalanceHoldDuration()) {
 		n.recordLeaderBalance(metricGroup, "deferred")
 		return internalTransferResult{Outcome: "deferred", Reason: "foreground_active"}
 	}
@@ -814,6 +827,7 @@ func (n *Node) collectClusterLeaderPlan(ctx context.Context, requireQuiet bool) 
 	}
 
 	plan := evaluateLeaderBalance(voterStores, models)
+	holdDuration := n.leaderBalanceHoldDuration()
 	reason := "deferred"
 	switch {
 	case plan.JointLeadersBalanced:
@@ -825,6 +839,9 @@ func (n *Node) collectClusterLeaderPlan(ctx context.Context, requireQuiet bool) 
 			if ins.Fenced {
 				reason = "fenced"
 				break
+			}
+			if requireQuiet && (ins.ForegroundActive || time.Duration(ins.IdleNanos) < holdDuration) {
+				reason = "foreground_active"
 			}
 		}
 	}
@@ -1090,10 +1107,7 @@ func (n *Node) startLeaderBalancer() {
 	if n.leaderBalanceTickOverride > 0 {
 		tickInterval = n.leaderBalanceTickOverride
 	}
-	holdDuration := defaultLeaderBalanceHold
-	if n.leaderBalanceHoldOverride > 0 {
-		holdDuration = n.leaderBalanceHoldOverride
-	}
+	holdDuration := n.leaderBalanceHoldDuration()
 	cooldownDuration := defaultLeaderBalanceCooldown
 	if n.leaderBalanceCooldownOverride > 0 {
 		cooldownDuration = n.leaderBalanceCooldownOverride
@@ -1127,11 +1141,12 @@ func (n *Node) startLeaderBalancer() {
 			if now.Before(cooldownUntil) {
 				continue
 			}
-			if n.operations != nil && n.operations.foregroundActive() {
+			if n.operations != nil && (n.operations.foregroundActive() || n.operations.idleDuration() < holdDuration) {
+				imbalancedSince = time.Time{}
 				continue
 			}
 			ctx, cancel := context.WithTimeout(n.ctx, 2500*time.Millisecond)
-			plan, _, err := n.collectClusterLeaderPlan(ctx, true)
+			plan, reason, err := n.collectClusterLeaderPlan(ctx, true)
 			if err != nil {
 				cancel()
 				continue
@@ -1139,6 +1154,11 @@ func (n *Node) startLeaderBalancer() {
 			if plan.JointLeadersBalanced {
 				imbalancedSince = time.Time{}
 				n.recordLeaderBalance("cluster", "balanced")
+				cancel()
+				continue
+			}
+			if reason == "foreground_active" {
+				imbalancedSince = time.Time{}
 				cancel()
 				continue
 			}
