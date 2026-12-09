@@ -254,6 +254,15 @@ func (c *Credentials) ClientTLS(expected Identity) *tls.Config {
 func (c *Credentials) ClientTransport(expected Identity) *http.Transport {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.ReadBufferSize = 64 << 10
+	transport.WriteBufferSize = 64 << 10
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 16
+	transport.HTTP2 = &http.HTTP2Config{
+		MaxReadFrameSize:              64 << 10,
+		MaxReceiveBufferPerConnection: 3 << 20,
+		MaxReceiveBufferPerStream:     1 << 20,
+	}
 	transport.DialTLSContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		config := c.ClientTLS(expected)
 		config.NextProtos = []string{"h2", "http/1.1"}

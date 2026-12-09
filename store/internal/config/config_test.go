@@ -37,19 +37,25 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
-	if cfg.CatalogTimestampWindow != 8192 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution {
+	if cfg.CatalogTimestampWindow != 8192 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose {
 		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
 	}
 	env["HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"] = "0"
 	env["HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"] = "false"
 	env["HITCH_STORE_BATCH_TERMINAL_RESOLUTION"] = "false"
+	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "false"
 	cfg, err = Parse(nil, lookup(env))
-	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution {
+	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution || cfg.CheckBeforePropose {
 		t.Fatalf("explicit Store runtime flags did not take effect: %+v, %v", cfg, err)
+	}
+	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "invalid"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("accepted invalid HITCH_STORE_CHECK_BEFORE_PROPOSE")
 	}
 	delete(env, "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW")
 	delete(env, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ")
 	delete(env, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION")
+	delete(env, "HITCH_STORE_CHECK_BEFORE_PROPOSE")
 	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "false"
 	cfg, err = Parse(nil, lookup(env))
 	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {

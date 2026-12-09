@@ -274,7 +274,7 @@ be correlated with a change in its series.
 | Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
-| Store read barrier, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
+| Store read barrier, pre-proposal check, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_apply_precheck_total`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
 | Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
 | Raft Ready journal persistence on every replica | `hitch_store_raft_ready_persist_duration_seconds` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
@@ -287,8 +287,14 @@ be correlated with a change in its series.
 Track condition failures (`condition_failed`) as definite rejections. A transaction
 conflict (`transaction_conflict`) also publishes no mutations. An unknown
 commit (`unknown_commit`) requires receipt reconciliation before retrying the
-business operation. Compare Gateway Apply paths independently to the Store
-timestamp allocation histogram and Raft lag when investigating tail latency.
+business operation. When `HITCH_STORE_CHECK_BEFORE_PROPOSE=true` (default),
+data shard leaders evaluate 1PC `Apply` preconditions and absent unconditional
+deletes at a quorum `ReadIndex` cut (`operation="apply_precheck"` in
+`hitch_store_read_barrier_duration_seconds`) before timestamp allocation and
+Raft proposal, recording `condition_failed`, `noop_delete`, `proceed`, or
+`fallback` in `hitch_store_apply_precheck_total`. Compare Gateway Apply paths
+independently to the Store timestamp allocation histogram and Raft lag when
+investigating tail latency.
 A forwarded request can appear in both timestamp paths. Count allocations using
 the local path.
 

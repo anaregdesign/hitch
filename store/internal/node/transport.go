@@ -101,7 +101,12 @@ func newStorePeer(credentials *identity.Credentials, storeID uint64, origin stri
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	opts := []connect.ClientOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
+	opts := []connect.ClientOption{
+		connect.WithCodec(pooledProtoCodec{}),
+		connect.WithAcceptCompression("gzip", nil, nil),
+		connect.WithReadMaxBytes(maxInternal),
+		connect.WithSendMaxBytes(maxInternal),
+	}
 	peer := &storePeer{
 		storeID: storeID, origin: origin, client: client, transport: transport,
 		raft:      clusterv1connect.NewRaftTransportServiceClient(client, origin, opts...),

@@ -10,11 +10,12 @@ import (
 )
 
 var (
-	ErrUnknownCommit       = errors.New("Apply may have committed")
-	ErrReadViewChanged     = errors.New("read view changed")
-	ErrCrossShard          = errors.New("the keys span more than one shard")
-	ErrInvalidCursor       = errors.New("invalid scan cursor")
-	ErrTransactionConflict = errors.New("transaction conflict")
+	ErrUnknownCommit          = errors.New("Apply may have committed")
+	ErrReadViewChanged        = errors.New("read view changed")
+	ErrCrossShard             = errors.New("the keys span more than one shard")
+	ErrInvalidCursor          = errors.New("invalid scan cursor")
+	ErrTransactionConflict    = errors.New("transaction conflict")
+	ErrCASMaxAttemptsExceeded = errors.New("CAS retry limit exceeded")
 )
 
 // RPCError retains the Connect error and its public Hitch reason. Use

@@ -34,6 +34,18 @@ func (s storeClients) Scan(ctx context.Context, req *cluster.ScanRequest) (*clus
 	return callReplica(ctx, s.storeKV.Scan, req)
 }
 
+func (s storeClients) GetRaw(ctx context.Context, req *cluster.GetRequest) (*kv.RawBuffer, error) {
+	return callReplicaRaw(ctx, s.rawGet, req)
+}
+
+func (s storeClients) BatchGetRaw(ctx context.Context, req *cluster.BatchGetRequest) (*kv.RawBuffer, error) {
+	return callReplicaRaw(ctx, s.rawBatchGet, req)
+}
+
+func (s storeClients) ScanRaw(ctx context.Context, req *cluster.ScanRequest) (*kv.RawBuffer, error) {
+	return callReplicaRaw(ctx, s.rawScan, req)
+}
+
 func (s storeClients) Apply(ctx context.Context, req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
 	return callReplica(ctx, s.storeKV.Apply, req)
 }
@@ -70,6 +82,27 @@ func callReplica[Req, Resp any](ctx context.Context,
 		return nil, storeFailure(err)
 	}
 	return reply.Msg, nil
+}
+
+func callReplicaRaw[Req any](ctx context.Context,
+	client *connect.Client[Req, kv.RawBufferSlot], req *Req,
+) (*kv.RawBuffer, error) {
+	request := connect.NewRequest(req)
+	if retry, ok := kv.WorkloadAttempt(ctx); ok {
+		attempt := "first"
+		if retry {
+			attempt = "retry"
+		}
+		request.Header().Set("Hitch-Workload-Attempt", attempt)
+	}
+	reply, err := client.CallUnary(ctx, request)
+	if err != nil {
+		return nil, storeFailure(err)
+	}
+	if reply.Msg.Buf == nil {
+		return kv.AcquireRawBuffer(0), nil
+	}
+	return reply.Msg.Buf, nil
 }
 
 func storeFailure(err error) error {

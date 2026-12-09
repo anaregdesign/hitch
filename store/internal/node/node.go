@@ -922,6 +922,8 @@ func (n *Node) Handler() http.Handler {
 		mux.Handle("/metrics", n.operations.MetricsHandler())
 	}
 	limits := []connect.HandlerOption{
+		connect.WithCodec(pooledProtoCodec{}),
+		connect.WithCompressMinBytes(minCompressResponseBytes),
 		connect.WithReadMaxBytes(maxInternal),
 		connect.WithSendMaxBytes(maxInternal),
 		connect.WithInterceptors(interceptors...),
