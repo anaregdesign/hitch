@@ -87,6 +87,19 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 		store.node.mu.RUnlock()
 	}
 
+	_ = delayedCluster.leader(catalogGroupID)
+	_ = delayedCluster.leader(2)
+	_ = delayedCluster.leader(3)
+	delayedCluster.wait("all Stores know Catalog leader", func() bool {
+		for id := uint64(1); id <= 3; id++ {
+			rep := delayedCluster.stores[id].node.localReplica(catalogGroupID)
+			if rep == nil || rep.raft.Leader() == 0 {
+				return false
+			}
+		}
+		return true
+	})
+
 	target := delayedCluster.leader(2).node.localReplica(2).shardState.Target()
 	writeStarted := time.Now()
 	_ = delayedCluster.apply(2, delayedCluster.onePhase(target, []byte{0x10, 0x01}, []byte("latency-hook-value")))
