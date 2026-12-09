@@ -12,8 +12,8 @@ the Stores. Never give untrusted apps coordinator credentials.
 
 | Path | Best fit | Operational and runtime trade-offs |
 | --- | --- | --- |
-| Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Single-hop mTLS to data shard leaders, lowest tail latency and highest read/write throughput; requires network reachability to all Store origins and coordinator certificate lifecycle management. |
-| Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Isolates coordinator credentials inside Gateway pods, aggregates Store HTTP/2 connections, and forwards binary Protobuf `Get`/`BatchGet`/`Scan` responses without inner `Record` re-marshaling; adds one extra TLS/HTTP/2 proxy hop between client and Store. |
+| Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Single-hop mTLS to data shard leaders, delivering ~1.39x–1.51x higher linearizable read throughput (~0.2–0.3 ms lower median point/batch/scan read latency) than Gateway while Raft-bound 1PC/2PC writes remain within ~1.0x–1.1x; requires network reachability to all Store origins and coordinator certificate lifecycle management. |
+| Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Isolates coordinator credentials inside Gateway pods, aggregates Store HTTP/2 connections, and forwards binary Protobuf `Get`/`BatchGet`/`Scan` responses without inner `Record` re-marshaling; adds one extra TLS/HTTP/2 proxy hop (~28%–34% lower read throughput vs Direct, near-identical durable write throughput). |
 
 A nonzero **Keyspace is an implicit prefix, not an ACL or tenant security
 boundary**. It separates keys with identical bytes; it does not restrict which
