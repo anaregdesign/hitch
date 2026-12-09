@@ -25,13 +25,13 @@ func TestGatewayStartupSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.ReadinessAddr != "" ||
-		cfg.ParallelSecondaryPrewriteLimit != 0 || cfg.CachedPrimaryFinishRoute {
+		cfg.ParallelSecondaryPrewriteLimit != 8 || !cfg.CachedPrimaryFinishRoute {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
-	vars["HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT"] = "8"
-	vars["HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE"] = "true"
+	vars["HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT"] = "0"
+	vars["HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE"] = "false"
 	cfg, err = Parse(nil, lookup)
-	if err != nil || cfg.ParallelSecondaryPrewriteLimit != 8 || !cfg.CachedPrimaryFinishRoute {
+	if err != nil || cfg.ParallelSecondaryPrewriteLimit != 0 || cfg.CachedPrimaryFinishRoute {
 		t.Fatalf("explicit Gateway 2PC tuning did not apply: %+v, %v", cfg, err)
 	}
 	for _, invalid := range []string{"", "-1", "01", "9", "eight"} {

@@ -22,6 +22,114 @@ type RecoveryItem struct {
 	Keys [][]byte
 }
 
+// SecondaryIntentItem groups secondary intent keys owned by this shard for one
+// two-phase transaction so recovery can resolve orphan secondary intents even
+// when the primary shard never recorded a manifest.
+type SecondaryIntentItem struct {
+	Transaction *cluster.TxnRef
+	Keys        [][]byte
+}
+
+func intentBound(address []byte, unbounded byte) []byte {
+	if address == nil {
+		return []byte{unbounded}
+	}
+	return append([]byte{intentFamily}, address...)
+}
+
+// SecondaryIntentWork scans up to maxRecovery applied intents inside the
+// shard's owned range and groups up to limit distinct secondary transactions.
+func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit int) ([]SecondaryIntentItem, []byte, error) {
+	if limit < 1 || limit > maxRecovery ||
+		(after != nil && (len(after) < 6 || len(after) > 5+MaxKeyBytes || after[0] != intentFamily)) {
+		return nil, nil, ErrInvalid
+	}
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return nil, nil, tarp.ErrClosed
+	}
+	if m.state.intents == 0 {
+		m.mu.Unlock()
+		return nil, nil, nil
+	}
+	lower := intentBound(m.bounds.GetStart(), intentFamily)
+	upper := intentBound(m.bounds.GetEnd(), intentFamily+1)
+	snapshot, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer snapshot.Close()
+	if after != nil && bytes.Compare(after, lower) >= 0 {
+		lower = append(bytes.Clone(after), 0)
+	}
+	if bytes.Compare(lower, upper) >= 0 {
+		return nil, nil, nil
+	}
+	type txnGroupKey struct {
+		keyspace uint32
+		startTs  uint64
+		primary  string
+	}
+	indexByTxn := make(map[txnGroupKey]int, limit)
+	items := make([]SecondaryIntentItem, 0, limit)
+	var cursor []byte
+	scanned := 0
+	for rawKey, err := range snapshot.KeysRange(ctx, lower, upper) {
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(rawKey) < 6 || rawKey[0] != intentFamily || !ValidPhysicalPosition(rawKey[1:]) {
+			return nil, nil, errCorrupt
+		}
+		keyspace := binary.BigEndian.Uint32(rawKey[1:5])
+		logicalKey := rawKey[5:]
+		rawVal, err := snapshot.GetContext(ctx, rawKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		intent, err := decodeIntent(rawVal, keyspace, logicalKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		if bytes.Equal(logicalKey, intent.txn.PrimaryKey) {
+			cursor = bytes.Clone(rawKey)
+			scanned++
+			if scanned == maxRecovery {
+				return items, cursor, nil
+			}
+			continue
+		}
+		groupKey := txnGroupKey{
+			keyspace: intent.txn.KeyspaceId,
+			startTs:  intent.txn.StartTs,
+			primary:  string(intent.txn.PrimaryKey),
+		}
+		if idx, exists := indexByTxn[groupKey]; exists {
+			if len(items[idx].Keys) == MaxOperations {
+				return items, cursor, nil
+			}
+			items[idx].Keys = append(items[idx].Keys, bytes.Clone(logicalKey))
+		} else {
+			if len(items) == limit {
+				return items, cursor, nil
+			}
+			indexByTxn[groupKey] = len(items)
+			items = append(items, SecondaryIntentItem{
+				Transaction: intent.txn,
+				Keys:        [][]byte{bytes.Clone(logicalKey)},
+			})
+		}
+		cursor = bytes.Clone(rawKey)
+		scanned++
+		if scanned == maxRecovery {
+			return items, cursor, nil
+		}
+	}
+	return items, nil, nil
+}
+
 func workKey(txn *cluster.TxnRef) []byte {
 	return keyedTimestamp(workFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
 }

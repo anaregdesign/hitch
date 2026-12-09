@@ -9,11 +9,13 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
 	primaryLease             = 5 * time.Second
+	secondaryOrphanGrace     = time.Second
 	recoveryInterval         = 150 * time.Millisecond
 	recoveryShardBudget      = 1200 * time.Millisecond
 	recoveryCompletionBudget = 1200 * time.Millisecond
@@ -36,21 +38,31 @@ type leaseObservation struct {
 }
 
 type recoveryState struct {
-	mu             sync.Mutex
-	observed       map[leaseKey]leaseObservation
-	queue          []recoveryTask
-	wake           chan struct{}
-	active         map[leaseKey]struct{}
-	outstanding    map[*raftReplica]int
-	running        map[*raftReplica]int
-	queued         [recoverySources][recoveryAdmissions]uint64
-	latency        [recoverySources][recoveryStages]durationMetric
-	statusTerminal atomic.Uint64
-	statusFenced   atomic.Uint64
-	routes         [txnRouteOperations][txnRouteOutcomes]atomic.Uint64
-	expiryResolved atomic.Uint64
-	completed      atomic.Uint64
-	retries        atomic.Uint64
+	mu                sync.Mutex
+	observed          map[leaseKey]leaseObservation
+	queue             []recoveryTask
+	wake              chan struct{}
+	active            map[leaseKey]struct{}
+	outstanding       map[*raftReplica]int
+	running           map[*raftReplica]int
+	secondaryObserved map[leaseKey]time.Time
+	secondaryQueue    []secondaryIntentTask
+	secondaryWake     chan struct{}
+	secondaryActive   map[leaseKey]struct{}
+	queued            [recoverySources][recoveryAdmissions]uint64
+	latency           [recoverySources][recoveryStages]durationMetric
+	statusTerminal    atomic.Uint64
+	statusFenced      atomic.Uint64
+	routes            [txnRouteOperations][txnRouteOutcomes]atomic.Uint64
+	expiryResolved    atomic.Uint64
+	completed         atomic.Uint64
+	retries           atomic.Uint64
+}
+
+type secondaryIntentTask struct {
+	replica *raftReplica
+	target  *cluster.ShardTarget
+	item    mvcc.SecondaryIntentItem
 }
 
 // RecoveryStats contains monotonic per-process counters for Store recovery.
@@ -98,11 +110,112 @@ func (r *recoveryState) prune(live map[*raftReplica]struct{}) {
 			delete(r.observed, key)
 		}
 	}
+	for key := range r.secondaryObserved {
+		if _, found := live[key.replica]; !found || !key.replica.raft.IsLeader() || key.replica.shardState.AppliedIntents() == 0 {
+			delete(r.secondaryObserved, key)
+		}
+	}
+}
+
+func (r *recoveryState) clearSecondaryReplica(replica *raftReplica) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key := range r.secondaryObserved {
+		if key.replica == replica {
+			delete(r.secondaryObserved, key)
+		}
+	}
+}
+
+func (r *recoveryState) forgetSecondary(replica *raftReplica, txn *cluster.TxnRef) {
+	r.mu.Lock()
+	delete(r.secondaryObserved, leaseKey{replica: replica, startTs: txn.GetStartTs()})
+	r.mu.Unlock()
+}
+
+func (r *recoveryState) scheduleSecondaryIfAged(replica *raftReplica, target *cluster.ShardTarget, item mvcc.SecondaryIntentItem) {
+	key := leaseKey{replica: replica, startTs: item.Transaction.GetStartTs()}
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.secondaryObserved == nil {
+		r.secondaryObserved = make(map[leaseKey]time.Time)
+	}
+	firstSeen, exists := r.secondaryObserved[key]
+	if !exists {
+		r.secondaryObserved[key] = now
+		return
+	}
+	if now.Sub(firstSeen) < secondaryOrphanGrace {
+		return
+	}
+	if r.secondaryWake == nil || len(r.secondaryActive) >= recoveryQueueLimit {
+		return
+	}
+	if _, active := r.secondaryActive[key]; active {
+		return
+	}
+	r.secondaryQueue = append(r.secondaryQueue, secondaryIntentTask{
+		replica: replica,
+		target:  proto.CloneOf(target),
+		item:    item,
+	})
+	r.secondaryActive[key] = struct{}{}
+	select {
+	case r.secondaryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (r *recoveryState) nextSecondaryBatch(ctx context.Context) ([]secondaryIntentTask, bool) {
+	for ctx.Err() == nil {
+		r.mu.Lock()
+		if len(r.secondaryQueue) != 0 {
+			first := r.secondaryQueue[0]
+			batch := make([]secondaryIntentTask, 0, min(recoveryBatch, len(r.secondaryQueue)))
+			remaining := r.secondaryQueue[:0]
+			for _, task := range r.secondaryQueue {
+				if task.replica == first.replica && len(batch) < recoveryBatch && proto.Equal(task.target, first.target) {
+					batch = append(batch, task)
+				} else {
+					remaining = append(remaining, task)
+				}
+			}
+			for i := len(remaining); i < len(r.secondaryQueue); i++ {
+				r.secondaryQueue[i] = secondaryIntentTask{}
+			}
+			r.secondaryQueue = remaining
+			if len(r.secondaryQueue) != 0 {
+				select {
+				case r.secondaryWake <- struct{}{}:
+				default:
+				}
+			}
+			r.mu.Unlock()
+			return batch, true
+		}
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, false
+		case <-r.secondaryWake:
+		}
+	}
+	return nil, false
+}
+
+func (r *recoveryState) finishSecondaryBatch(tasks []secondaryIntentTask) {
+	r.mu.Lock()
+	for _, task := range tasks {
+		delete(r.secondaryActive, leaseKey{replica: task.replica, startTs: task.item.Transaction.GetStartTs()})
+	}
+	r.mu.Unlock()
 }
 
 type recoveryCursor struct {
-	target *cluster.ShardTarget
-	after  []byte
+	target      *cluster.ShardTarget
+	after       []byte
+	intentAfter []byte
 }
 
 type recoverySource int
@@ -295,6 +408,10 @@ func (r *recoveryState) prepare() {
 	r.active = make(map[leaseKey]struct{})
 	r.outstanding = make(map[*raftReplica]int)
 	r.running = make(map[*raftReplica]int)
+	r.secondaryObserved = make(map[leaseKey]time.Time)
+	r.secondaryQueue = make([]secondaryIntentTask, 0, recoveryQueueLimit)
+	r.secondaryWake = make(chan struct{}, 1)
+	r.secondaryActive = make(map[leaseKey]struct{})
 }
 
 func (n *Node) startRecovery() {
@@ -313,6 +430,18 @@ func (n *Node) startRecovery() {
 				}
 				more, err := n.recoverTransaction(&task)
 				r.finishTurn(task, more, err)
+			}
+		})
+	}
+	for range recoveryShardWorkers {
+		n.worker.Go(func() {
+			for {
+				tasks, ok := r.nextSecondaryBatch(n.ctx)
+				if !ok {
+					return
+				}
+				n.recoverSecondaryBatch(tasks)
+				r.finishSecondaryBatch(tasks)
 			}
 		})
 	}
@@ -370,6 +499,91 @@ func (n *Node) scanRecovery(ctx context.Context, current *raftReplica, cursor *r
 	cursor.after = next
 	for _, item := range work {
 		n.txnRecovery.schedule(recoveryTask{replica: current, txn: item.Transaction, source: recoveryScan, queuedAt: time.Now()})
+	}
+	if current.shardState.AppliedIntents() == 0 {
+		cursor.intentAfter = nil
+		n.txnRecovery.clearSecondaryReplica(current)
+		return
+	}
+	intents, nextIntent, err := current.shardState.SecondaryIntentWork(ctx, cursor.intentAfter, recoveryBatch)
+	if err != nil {
+		n.txnRecovery.retries.Add(1)
+		return
+	}
+	cursor.intentAfter = nextIntent
+	for _, item := range intents {
+		n.txnRecovery.scheduleSecondaryIfAged(current, target, item)
+	}
+}
+
+func (n *Node) recoverSecondaryBatch(tasks []secondaryIntentTask) {
+	if len(tasks) == 0 {
+		return
+	}
+	current := tasks[0].replica
+	target := tasks[0].target
+	if current.shardState == nil || !current.raft.IsLeader() || !proto.Equal(current.shardState.Target(), target) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, recoveryShardBudget)
+	defer cancel()
+	txns := make([]*cluster.TxnRef, len(tasks))
+	for i, task := range tasks {
+		txns[i] = task.item.Transaction
+	}
+	statuses, failures := n.lookupTerminalPrimaries(ctx, txns, resolveLocksOperation, target.ShardId)
+	for i, task := range tasks {
+		if ctx.Err() != nil {
+			return
+		}
+		if failures[i] != nil {
+			n.txnRecovery.retries.Add(1)
+			continue
+		}
+		if statuses[i] != nil {
+			continue
+		}
+		status, err := n.expireRemotePrimary(ctx, task.item.Transaction)
+		if err != nil {
+			n.txnRecovery.retries.Add(1)
+			continue
+		}
+		if status.GetCommitted() != nil || status.GetRolledBack() != nil {
+			statuses[i] = status
+		}
+	}
+	var batchItems []*terminalpb.SecondaryKeys
+	for i, task := range tasks {
+		status := statuses[i]
+		if status == nil || (status.GetCommitted() == nil && status.GetRolledBack() == nil) {
+			continue
+		}
+		if n.cfg.BatchTerminalResolution {
+			batchItems = append(batchItems, &terminalpb.SecondaryKeys{
+				Transaction: task.item.Transaction,
+				Keys:        task.item.Keys,
+			})
+			continue
+		}
+		_, err := n.proposeResolution(ctx, current, &cluster.ResolveLocksRequest{
+			Target:      target,
+			Transaction: task.item.Transaction,
+			Keys:        task.item.Keys,
+		}, status)
+		if err != nil {
+			n.txnRecovery.retries.Add(1)
+			continue
+		}
+		n.txnRecovery.forgetSecondary(current, task.item.Transaction)
+	}
+	if len(batchItems) != 0 {
+		if err := n.resolveTerminalItems(ctx, current, target, batchItems, resolveLocksOperation, false); err != nil {
+			n.txnRecovery.retries.Add(1)
+			return
+		}
+		for _, item := range batchItems {
+			n.txnRecovery.forgetSecondary(current, item.Transaction)
+		}
 	}
 }
 

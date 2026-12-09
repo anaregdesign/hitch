@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -32,7 +33,9 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"github.com/anaregdesign/tarp"
+	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
+	"go.etcd.io/raft/v3/tracker"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -45,12 +48,13 @@ const (
 
 // raftReplica is a local member of a Raft group. Only shard replicas have MVCC state.
 type raftReplica struct {
-	raft       *consensus.Replica
-	shardState *mvcc.Machine
-	onePhase   onePhaseBatcher
-	replicaID  uint64
-	joining    bool
-	route      atomic.Pointer[cluster.ShardRoute]
+	raft            *consensus.Replica
+	shardState      *mvcc.Machine
+	onePhase        onePhaseBatcher
+	prewriteLatches keyLatchTable
+	replicaID       uint64
+	joining         bool
+	route           atomic.Pointer[cluster.ShardRoute]
 
 	replicaStoresMu sync.RWMutex
 	replicaStores   map[uint64]uint64 // Raft replica ID to Store ID.
@@ -105,9 +109,12 @@ type Node struct {
 	splitAssessing           atomic.Bool
 	splitProbeBusy           atomic.Bool
 	automaticBusy            atomic.Bool
-	automaticPlacementCursor int
-	automaticSplitCursor     int
-	automaticNext            time.Time
+	automaticPlacementCursor   int
+	automaticSplitCursor       int
+	automaticNext              time.Time
+	prewriteIntentWaitOverride time.Duration
+	shuttingDown               atomic.Bool
+	shutdownOnce               sync.Once
 
 	mu                sync.RWMutex
 	replicas          map[uint64]*raftReplica
@@ -886,12 +893,38 @@ func requireDir(path string) error {
 	return nil
 }
 
+func (n *Node) shutdownInterceptor() connect.UnaryInterceptorFunc {
+	return func(next connect.UnaryFunc) connect.UnaryFunc {
+		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+			if n.ctx == nil || n.ctx.Err() != nil {
+				return next(ctx, req)
+			}
+			reqCtx, reqCancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(n.ctx, reqCancel)
+			defer func() {
+				stop()
+				reqCancel()
+			}()
+			resp, err := next(reqCtx, req)
+			if err != nil && ctx.Err() == nil && n.ctx.Err() != nil && connect.CodeOf(err) == connect.CodeCanceled {
+				return nil, rpcError(connect.CodeUnavailable, "Store is shutting down")
+			}
+			return resp, err
+		}
+	}
+}
+
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
-	limits := []connect.HandlerOption{connect.WithReadMaxBytes(maxInternal), connect.WithSendMaxBytes(maxInternal)}
+	interceptors := []connect.Interceptor{n.shutdownInterceptor()}
 	if n.operations != nil {
-		limits = append(limits, connect.WithInterceptors(n.operations.Interceptor()))
+		interceptors = append(interceptors, n.operations.Interceptor())
 		mux.Handle("/metrics", n.operations.MetricsHandler())
+	}
+	limits := []connect.HandlerOption{
+		connect.WithReadMaxBytes(maxInternal),
+		connect.WithSendMaxBytes(maxInternal),
+		connect.WithInterceptors(interceptors...),
 	}
 	mux.Handle(clusterv1connect.NewPlacementServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
@@ -944,11 +977,198 @@ func (n *Node) Handler() http.Handler {
 	})
 }
 
-func (n *Node) Close() error {
+func (n *Node) isShuttingDown() bool {
+	return n.shuttingDown.Load() || (n.ctx != nil && n.ctx.Err() != nil)
+}
+
+const maxBalancedShutdownLag = 64
+
+type shutdownCandidate struct {
+	replicaID uint64
+	storeID   uint64
+	replicate bool
+	caughtUp  bool
+	match     uint64
+	assigned  int
+}
+
+func replicaGroupID(r *raftReplica) uint64 {
+	if r == nil {
+		return 0
+	}
+	if r.shardState == nil {
+		return catalogGroupID
+	}
+	return r.route.Load().GetTarget().GetShardId()
+}
+
+func replicaStoreID(r *raftReplica, replicaID uint64) uint64 {
+	if r != nil {
+		if storeID := r.storeForReplica(replicaID); storeID != 0 {
+			return storeID
+		}
+	}
+	return replicaID
+}
+
+func selectShutdownTransferee(state raft.Status, r *raftReplica, localReplicaID, localStoreID uint64, assignedByStore map[uint64]int) (uint64, uint64) {
+	voters := state.Config.Voters.IDs()
+	var maxMatch uint64
+	for id := range voters {
+		if id == 0 || id == localReplicaID {
+			continue
+		}
+		pr, ok := state.Progress[id]
+		if !ok || pr.IsLearner || !pr.RecentActive {
+			continue
+		}
+		if pr.Match > maxMatch {
+			maxMatch = pr.Match
+		}
+	}
+	var candidates []shutdownCandidate
+	for id := range voters {
+		if id == 0 || id == localReplicaID {
+			continue
+		}
+		pr, ok := state.Progress[id]
+		if !ok || pr.IsLearner || !pr.RecentActive {
+			continue
+		}
+		storeID := replicaStoreID(r, id)
+		replicate := pr.State == tracker.StateReplicate
+		caughtUp := replicate && (maxMatch-pr.Match <= maxBalancedShutdownLag)
+		candidates = append(candidates, shutdownCandidate{
+			replicaID: id,
+			storeID:   storeID,
+			replicate: replicate,
+			caughtUp:  caughtUp,
+			match:     pr.Match,
+			assigned:  assignedByStore[storeID],
+		})
+	}
+	if len(candidates) == 0 {
+		return 0, 0
+	}
+	slices.SortFunc(candidates, func(a, b shutdownCandidate) int {
+		if a.storeID != b.storeID {
+			return cmp.Compare(a.storeID, b.storeID)
+		}
+		return cmp.Compare(a.replicaID, b.replicaID)
+	})
+	groupID := replicaGroupID(r)
+	start := int((groupID + localStoreID) % uint64(len(candidates)))
+	best := candidates[start]
+	for i := 1; i < len(candidates); i++ {
+		cand := candidates[(start+i)%len(candidates)]
+		if shutdownCandidateBetter(cand, best) {
+			best = cand
+		}
+	}
+	return best.replicaID, best.storeID
+}
+
+func shutdownCandidateBetter(cand, best shutdownCandidate) bool {
+	if cand.caughtUp != best.caughtUp {
+		return cand.caughtUp
+	}
+	if cand.caughtUp {
+		return cand.assigned < best.assigned
+	}
+	if cand.replicate != best.replicate {
+		return cand.replicate
+	}
+	if cand.match != best.match {
+		return cand.match > best.match
+	}
+	return cand.assigned < best.assigned
+}
+
+func (n *Node) evacuateLeadership(budget time.Duration) {
+	if n.ctx == nil || n.ctx.Err() != nil || budget <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, budget)
+	defer cancel()
+	replicas := n.localReplicas()
+	slices.SortFunc(replicas, func(a, b *raftReplica) int {
+		aID := replicaGroupID(a)
+		bID := replicaGroupID(b)
+		aCatalog := aID == catalogGroupID
+		bCatalog := bID == catalogGroupID
+		if aCatalog != bCatalog {
+			if aCatalog {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(aID, bID)
+	})
+	assignedByStore := make(map[uint64]int)
+	var leaders []*raftReplica
+	for _, r := range replicas {
+		if r == nil || r.raft == nil || !r.raft.IsLeader() {
+			continue
+		}
+		state, err := r.raft.Status(ctx)
+		if err != nil {
+			continue
+		}
+		targetReplicaID, targetStoreID := selectShutdownTransferee(state, r, r.replicaID, n.cfg.StoreID, assignedByStore)
+		if targetReplicaID == 0 {
+			continue
+		}
+		if err := r.raft.TransferLeader(ctx, targetReplicaID); err == nil {
+			assignedByStore[targetStoreID]++
+			leaders = append(leaders, r)
+		}
+	}
+	if len(leaders) == 0 {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		handedOff := true
+		for _, r := range leaders {
+			lead := r.raft.Leader()
+			if lead == 0 || lead == r.replicaID {
+				handedOff = false
+				break
+			}
+		}
+		if handedOff {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (n *Node) stopServing() {
+	n.shuttingDown.Store(true)
 	n.mu.Lock()
 	n.closed = true
 	n.mu.Unlock()
 	n.cancel()
+}
+
+// BeginShutdown evacuates local Raft leadership to live peers, stops outbound
+// Raft heartbeats, and unblocks in-flight RPCs before HTTP server drain closes
+// inbound Raft transport.
+func (n *Node) BeginShutdown() {
+	n.shutdownOnce.Do(func() {
+		n.shuttingDown.Store(true)
+		n.evacuateLeadership(450 * time.Millisecond)
+		n.stopServing()
+	})
+}
+
+func (n *Node) Close() error {
+	n.stopServing()
 	n.timestamps.stop()
 	for _, replica := range n.localReplicas() {
 		replica.onePhase.stop()

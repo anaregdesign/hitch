@@ -343,7 +343,9 @@ func tier1Client(f *qualificationCluster, opt tier1Options, observe func(sdk.Eve
 		{StoreID: 1, Origin: f.stores[1].origin}, {StoreID: 2, Origin: f.stores[2].origin}, {StoreID: 3, Origin: f.stores[3].origin},
 	}, Credentials: sdk.Credentials{Certificate: cert, RootCAs: roots}, Observe: observe}
 	if !opt.Shipping {
-		cfg.CachedPrimaryFinishRoute, cfg.ParallelSecondaryPrewriteLimit = opt.Cache, opt.Parallel
+		cfg.CachedPrimaryFinishRoute = opt.Cache
+		cfg.DisableCachedPrimaryFinishRoute = !opt.Cache
+		cfg.ParallelSecondaryPrewriteLimit = max(opt.Parallel, 1)
 	}
 	client, err := sdk.NewClient(cfg)
 	tier1Must(t, err)

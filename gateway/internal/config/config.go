@@ -45,7 +45,12 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	if len(args) > 0 {
 		return Config{}, errors.New("Gateway configuration uses environment variables and rejects command-line arguments")
 	}
-	cfg := Config{ListenAddr: defaultListenAddr, RequestTimeout: defaultRequestTimeout}
+	cfg := Config{
+		ListenAddr:                     defaultListenAddr,
+		RequestTimeout:                 defaultRequestTimeout,
+		ParallelSecondaryPrewriteLimit: maxParallelSecondaryPrewriteLimit,
+		CachedPrimaryFinishRoute:       true,
+	}
 	id, _ := lookup("HITCH_GATEWAY_ID")
 	if !identity.ValidName(id) {
 		return Config{}, errors.New("HITCH_GATEWAY_ID must name a valid Hitch Gateway identity")
@@ -103,6 +108,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		case "true":
 			cfg.CachedPrimaryFinishRoute = true
 		case "false":
+			cfg.CachedPrimaryFinishRoute = false
 		default:
 			return Config{}, errors.New("HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE must be true or false")
 		}

@@ -88,14 +88,14 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		}
 		cfg.CatalogTimestampWindow = int(window)
 	}
-	switch resolveOnRead, _ := valueOrDefault(lookup, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ", "false"); resolveOnRead {
+	switch resolveOnRead, _ := valueOrDefault(lookup, "HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ", "true"); resolveOnRead {
 	case "true":
 		cfg.ResolveTerminalIntentsOnRead = true
 	case "false":
 	default:
 		return Config{}, errors.New("HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ must be true or false")
 	}
-	switch batchResolve, _ := valueOrDefault(lookup, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION", "false"); batchResolve {
+	switch batchResolve, _ := valueOrDefault(lookup, "HITCH_STORE_BATCH_TERMINAL_RESOLUTION", "true"); batchResolve {
 	case "true":
 		cfg.BatchTerminalResolution = true
 	case "false":

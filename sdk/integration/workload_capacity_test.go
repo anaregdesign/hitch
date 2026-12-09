@@ -324,6 +324,7 @@ type workloadFixture struct {
 	origins  []string
 	spaces   []kvKeyspace
 	probes   []clusterv1connect.PlacementServiceClient
+	metrics  *http.Client
 	observer workloadObserver
 }
 
@@ -344,6 +345,7 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 	roots := loadRoots(t, dir)
 	admin := newFixtureTransport(roots, loadCertificate(t, filepath.Join(dir, "operator")))
 	t.Cleanup(admin.CloseIdleConnections)
+	f.metrics = &http.Client{Transport: admin, Timeout: 2 * time.Second}
 	for _, origin := range f.origins {
 		f.probes = append(f.probes, clusterv1connect.NewPlacementServiceClient(&http.Client{Transport: admin}, origin))
 	}

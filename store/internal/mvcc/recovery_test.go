@@ -9,6 +9,7 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -230,3 +231,160 @@ func prepareTest(t *testing.T, machine *Machine, index uint64, txn *cluster.TxnR
 		t.Fatalf("prepare failed: %v", response)
 	}
 }
+
+func TestUnpreparedPrimaryExpiryFencesLatePrewriteAndScansOrphanSecondaries(t *testing.T) {
+	ctx := t.Context()
+	primary := openTestMachine(t, filepath.Join(t.TempDir(), "primary"))
+	secondary, err := Open(
+		filepath.Join(t.TempDir(), "secondary"),
+		primary.Target(),
+		&cluster.PhysicalKeyRange{Start: PhysicalPosition(1, []byte("m"))},
+		telemetry.TarpDatabase{},
+	)
+	requireNoError(t, err)
+	t.Cleanup(func() { _ = secondary.Close() })
+
+	txn := transaction(primary, 1, []byte("a"), 10)
+	prepareTest(t, secondary, 1, txn, nil, &cluster.TxnWriteSet{
+		Mutations: []*kv.Mutation{
+			put([]byte("n"), []byte("v1")),
+			put([]byte("z"), []byte("v2")),
+		},
+	})
+	items, next, err := secondary.SecondaryIntentWork(ctx, nil, 8)
+	requireNoError(t, err)
+	if next != nil || len(items) != 1 || !proto.Equal(items[0].Transaction, txn) || len(items[0].Keys) != 2 {
+		t.Fatalf("unexpected secondary intent scan: items=%v next=%x", items, next)
+	}
+
+	expiryReq := &cluster.FinishPrimaryRequest{
+		Target:      primary.Target(),
+		Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
+			Mode: cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED,
+		}},
+	}
+	if early := finishTest(t, primary, 1, expiryReq, false); early.GetUnknown() == nil {
+		t.Fatalf("expected un-expired absent primary to stay unknown, got %v", early)
+	}
+	if fenced := finishTest(t, primary, 2, expiryReq, true); fenced.GetRolledBack() == nil {
+		t.Fatalf("expected expired absent primary to roll back durably, got %v", fenced)
+	}
+
+	latePrewrite, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target:      primary.Target(),
+		Transaction: txn,
+		Primary:     &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("n"), []byte("z")}},
+		WriteSet: &cluster.TxnWriteSet{
+			Mutations: []*kv.Mutation{put([]byte("a"), []byte("late"))},
+		},
+	})
+	requireNoError(t, err)
+	lateOutcome, err := primary.Apply(3, latePrewrite)
+	requireNoError(t, err)
+	if _, err := DecodePrewrite(lateOutcome); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("expected late primary prewrite to be fenced with ErrTxnConflict, got %v", err)
+	}
+
+	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
+		Target:      secondary.Target(),
+		Transaction: txn,
+		Keys:        items[0].Keys,
+	}, &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_RolledBack{RolledBack: new(cluster.RolledBack)}})
+	requireNoError(t, err)
+	_, err = secondary.Apply(2, resolveCmd)
+	requireNoError(t, err)
+	if secondary.AppliedIntents() != 0 {
+		t.Fatalf("expected orphan secondary intents cleared, got %d", secondary.AppliedIntents())
+	}
+	readReq := getRequest(secondary, 1, []byte("n"))
+	pin, err := secondary.PinCurrentRead(ctx, readReq)
+	requireNoError(t, err)
+	defer pin.Close()
+	got, err := pin.Get(ctx, readReq)
+	requireNoError(t, err)
+	if got.GetResponse().GetRecord() != nil {
+		t.Fatalf("expected zero partial commit after orphan expiry, got %v", got)
+	}
+}
+
+func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
+	ctx := t.Context()
+	primary := openTestMachine(t, filepath.Join(t.TempDir(), "primary"))
+	secondary := openTestMachine(t, filepath.Join(t.TempDir(), "secondary"))
+
+	applyTestPut(t, secondary, 1, 1, []byte("s"), []byte("before"), 2)
+	readReq := getRequest(secondary, 1, []byte("s"))
+	pin0, err := secondary.PinCurrentRead(ctx, readReq)
+	requireNoError(t, err)
+	baselineRead, err := pin0.Get(ctx, readReq)
+	pin0.Close()
+	requireNoError(t, err)
+	baselineView := baselineRead.GetResponse().GetReadView()
+	if len(baselineView) == 0 {
+		t.Fatal("missing baseline read view")
+	}
+
+	txn := transaction(primary, 1, []byte("p"), 5)
+	// Secondary prewrite lands before primary prewrite.
+	prepareTest(t, secondary, 2, txn, nil, &cluster.TxnWriteSet{
+		Mutations: []*kv.Mutation{put([]byte("s"), []byte("wave"))},
+	})
+	pin1, currentErr := secondary.PinCurrentRead(ctx, readReq)
+	if pin1 != nil {
+		pin1.Close()
+	}
+	if !errors.Is(currentErr, ErrReadIntentOverlap) {
+		t.Fatalf("expected undecided secondary intent to reject current read with ErrReadIntentOverlap, got %v", currentErr)
+	}
+	fencedPin := pinTestRead(t, secondary, 3, 6, readReq)
+	_, pendingErr := fencedPin.Get(ctx, readReq)
+	requireNoError(t, fencedPin.Close())
+	if !errors.Is(pendingErr, ErrPending) {
+		t.Fatalf("expected undecided secondary intent to block fenced read with ErrPending, got %v", pendingErr)
+	}
+
+	prepareTest(t, primary, 1, txn, [][]byte{[]byte("p"), []byte("s")}, &cluster.TxnWriteSet{
+		Mutations: []*kv.Mutation{put([]byte("p"), []byte("wave"))},
+	})
+	committed := finishTest(t, primary, 2, &cluster.FinishPrimaryRequest{
+		Target:      primary.Target(),
+		Transaction: txn,
+		Decision:    &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 12}},
+	}, false)
+	if committed.GetCommitted().GetCommitTs() != 12 {
+		t.Fatalf("expected commit at 12, got %v", committed)
+	}
+
+	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
+		Target:      secondary.Target(),
+		Transaction: txn,
+		Keys:        [][]byte{[]byte("s")},
+	}, committed)
+	requireNoError(t, err)
+	_, err = secondary.Apply(4, resolveCmd)
+	requireNoError(t, err)
+
+	// Earlier ReadView must reject newer commit (no skewed/fractured snapshot), while fresh read sees it.
+	guardedReq := &cluster.GetRequest{
+		Target:  secondary.Target(),
+		Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("s"), ReadView: baselineView},
+	}
+	pin2, err := secondary.PinCurrentRead(ctx, guardedReq)
+	requireNoError(t, err)
+	_, viewErr := pin2.Get(ctx, guardedReq)
+	pin2.Close()
+	if !errors.Is(viewErr, ErrReadView) {
+		t.Fatalf("expected earlier ReadView to detect newer commit with ErrReadView, got %v", viewErr)
+	}
+	pin3, err := secondary.PinCurrentRead(ctx, readReq)
+	requireNoError(t, err)
+	defer pin3.Close()
+	fresh, err := pin3.Get(ctx, readReq)
+	requireNoError(t, err)
+	if string(fresh.GetResponse().GetRecord().GetValue()) != "wave" {
+		t.Fatalf("expected fresh read to observe committed wave value, got %v", fresh)
+	}
+}
+
+

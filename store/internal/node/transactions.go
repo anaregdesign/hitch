@@ -65,8 +65,14 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 }
 
 func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
-	if _, err := permit(ctx, identity.StoreRole); err != nil {
+	id, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole)
+	if err != nil {
 		return nil, err
+	}
+	if id.Role == identity.CoordinatorRole {
+		if err := requireCoordinator(req.Msg.GetTransaction(), id.ID); err != nil {
+			return nil, err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
 	defer cancel()
@@ -339,6 +345,9 @@ func (n *Node) txnReplicas(route *cluster.ShardRoute) []*cluster.ShardReplica {
 func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.FinishPrimaryRequest) (*connect.Response[cluster.FinishPrimaryResponse], error) {
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
 	defer cancel()
+	if err := n.checkRecoveryRef(request.GetTransaction()); err != nil {
+		return nil, err
+	}
 	current, err := n.routeTarget(request.GetTarget())
 	if err != nil {
 		return nil, err
@@ -350,15 +359,13 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 	if state.Lead != current.replicaID {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
-	snapshot, err := n.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{
-		Target: request.Target, Transaction: request.Transaction,
-	}))
+	terminal, err := current.shardState.TerminalPrimary(ctx, request.Target, request.Transaction)
 	if err != nil {
-		return nil, err
+		return nil, stateError(err, current)
 	}
-	status := snapshot.Msg.GetStatus()
-	if status.GetPending() == nil {
-		return connect.NewResponse(&cluster.FinishPrimaryResponse{Status: status}), nil
+	if terminal != nil {
+		n.txnRecovery.forget(current, request.Transaction)
+		return connect.NewResponse(&cluster.FinishPrimaryResponse{Status: terminal}), nil
 	}
 	response, err := n.expirePending(ctx, current, request, state.GetTerm())
 	if err != nil {
@@ -368,6 +375,36 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 		n.notifyRecovery(current, request.Transaction)
 	}
 	return connect.NewResponse(response), nil
+}
+
+func (n *Node) expireRemotePrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+	if err := n.checkRecoveryRef(txn); err != nil {
+		return nil, err
+	}
+	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey, txnOwnerRoute{},
+		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
+			request := connect.NewRequest(&cluster.FinishPrimaryRequest{
+				Target:      route.Target,
+				Transaction: txn,
+				Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
+					Mode: cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED,
+				}},
+			})
+			var response *connect.Response[cluster.FinishPrimaryResponse]
+			var err error
+			if remote == nil {
+				response, err = n.FinishPrimary(n.storeCaller(ctx), request)
+			} else {
+				response, err = remote.txn.FinishPrimary(ctx, request)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if status := response.Msg.GetStatus(); status.GetState() != nil {
+				return status, nil
+			}
+			return nil, rpcError(connect.CodeDataLoss, "primary owner returned no transaction status")
+		})
 }
 
 func (n *Node) expirePending(ctx context.Context, current *raftReplica, request *cluster.FinishPrimaryRequest, term uint64) (*cluster.FinishPrimaryResponse, error) {

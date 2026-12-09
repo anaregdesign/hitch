@@ -103,6 +103,140 @@ func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cl
 	return m.applyPrewriteWithView(batch, next, snapshotReader{snapshot}, request)
 }
 
+// BlockingIntentGroup summarizes conflicting intents held by another
+// transaction on keys touched by a Prewrite request.
+type BlockingIntentGroup struct {
+	Transaction *cluster.TxnRef
+	Keys        [][]byte
+	Secondary   bool
+}
+
+// PrewritePrecheck reports active conflicting intents discovered on the local
+// MVCC snapshot when no monotonic Snapshot Isolation conflict already rejects
+// the transaction.
+type PrewritePrecheck struct {
+	Blocking []BlockingIntentGroup
+}
+
+// CheckPrewriteLocal inspects the local applied MVCC snapshot before proposing
+// Prewrite to Raft. It returns ErrTxnConflict only when committed/durable MVCC
+// state already proves an irreversible conflict for request.Transaction.
+func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.PrewriteRequest) (PrewritePrecheck, error) {
+	if err := validatePrewrite(request); err != nil {
+		return PrewritePrecheck{}, err
+	}
+	txn := request.Transaction
+	ops := prewriteOperations(request)
+	keys := slices.Sorted(maps.Keys(ops))
+
+	m.mu.Lock()
+	if m.db == nil {
+		m.mu.Unlock()
+		return PrewritePrecheck{}, tarp.ErrClosed
+	}
+	if checkTarget(request.Target, m.target) != nil {
+		m.mu.Unlock()
+		return PrewritePrecheck{}, nil
+	}
+	for _, key := range keys {
+		if m.owns(txn.KeyspaceId, []byte(key)) != nil {
+			m.mu.Unlock()
+			return PrewritePrecheck{}, nil
+		}
+	}
+	phaseFloor := m.state.phaseFloor
+	snapshot, err := m.db.Snapshot()
+	m.mu.Unlock()
+	if err != nil {
+		return PrewritePrecheck{}, err
+	}
+	defer snapshot.Close()
+
+	reader := snapshotReader{snapshot}
+	var existing *primaryRecord
+	if request.Primary != nil {
+		manifest := proto.CloneOf(request.Primary)
+		slices.SortFunc(manifest.ParticipantKeys, bytes.Compare)
+		existing, err = loadPrimary(ctx, reader, txn)
+		if err != nil {
+			return PrewritePrecheck{}, err
+		}
+		if existing != nil && (existing.mode != twoPhaseMode || existing.status.GetRolledBack() != nil ||
+			!proto.Equal(existing.manifest, manifest)) {
+			return PrewritePrecheck{}, ErrTxnConflict
+		}
+	}
+
+	type txnGroupKey struct {
+		keyspace uint32
+		startTs  uint64
+		primary  string
+	}
+	var blocking []BlockingIntentGroup
+	groupIdx := make(map[txnGroupKey]int)
+
+	for _, key := range keys {
+		op := ops[key]
+		keyBytes := []byte(key)
+		hash, err := hashFields(txn, op.check, op.mutation)
+		if err != nil {
+			return PrewritePrecheck{}, err
+		}
+		hold, err := loadIntent(ctx, reader, txn.KeyspaceId, keyBytes)
+		if err != nil {
+			return PrewritePrecheck{}, err
+		}
+		if hold != nil {
+			if proto.Equal(hold.txn, txn) {
+				if hold.hash != hash {
+					return PrewritePrecheck{}, ErrTxnConflict
+				}
+				continue
+			}
+			latest, err := reader.latestVersion(ctx, txn.KeyspaceId, keyBytes, math.MaxUint64)
+			if err != nil {
+				return PrewritePrecheck{}, err
+			}
+			if latest.timestamp > txn.StartTs || txn.StartTs <= phaseFloor {
+				return PrewritePrecheck{}, ErrTxnConflict
+			}
+			gk := txnGroupKey{
+				keyspace: hold.txn.KeyspaceId,
+				startTs:  hold.txn.StartTs,
+				primary:  string(hold.txn.PrimaryKey),
+			}
+			if idx, ok := groupIdx[gk]; ok {
+				blocking[idx].Keys = append(blocking[idx].Keys, bytes.Clone(keyBytes))
+				if bytes.Equal(keyBytes, hold.txn.PrimaryKey) {
+					blocking[idx].Secondary = false
+				}
+			} else {
+				groupIdx[gk] = len(blocking)
+				blocking = append(blocking, BlockingIntentGroup{
+					Transaction: hold.txn,
+					Keys:        [][]byte{bytes.Clone(keyBytes)},
+					Secondary:   !bytes.Equal(keyBytes, hold.txn.PrimaryKey),
+				})
+			}
+			continue
+		}
+		decidedMinimum, err := decidedIntent(reader, txn, keyBytes, hash)
+		if err != nil {
+			return PrewritePrecheck{}, err
+		}
+		if decidedMinimum != 0 {
+			continue
+		}
+		if txn.StartTs <= phaseFloor || (existing != nil && existing.status.GetCommitted() != nil) {
+			return PrewritePrecheck{}, ErrTxnConflict
+		}
+		if _, err := checkCurrent(ctx, reader, txn, keyBytes); err != nil {
+			return PrewritePrecheck{}, err
+		}
+	}
+	return PrewritePrecheck{Blocking: blocking}, nil
+}
+
 func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot mvccReader, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
 	if err := validatePrewrite(request); err != nil {
 		return nil, err
@@ -250,7 +384,8 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 	}
 	mode := req.GetRollback().GetMode()
 	if record == nil {
-		if mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+		if mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR &&
+			!(mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && expired && txn.GetStartTs() != 0) {
 			return &cluster.FinishPrimaryResponse{Status: unknownStatus()}, nil
 		}
 		var minimum uint64

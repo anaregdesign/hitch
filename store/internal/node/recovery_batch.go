@@ -108,10 +108,50 @@ func (n *Node) runRecoveryBatches() {
 		if len(tasks) == 0 {
 			return
 		}
+		current := tasks[0].replica
 		results := n.recoverTransactionBatch(tasks)
+		hadErr := false
 		for i, task := range tasks {
+			if results[i].err != nil {
+				hadErr = true
+			}
 			r.finishTurn(task, results[i].more, results[i].err)
 		}
+		if !hadErr && current.shardState != nil && current.raft.IsLeader() && n.ctx.Err() == nil {
+			n.refillRecoveryAfterBatch(current)
+		}
+	}
+}
+
+func (n *Node) refillRecoveryAfterBatch(current *raftReplica) {
+	ctx, cancel := context.WithTimeout(n.ctx, recoveryShardBudget)
+	defer cancel()
+	var after []byte
+	scheduled := 0
+	for range 4 {
+		work, next, err := current.shardState.RecoveryWork(ctx, after, recoveryBatch)
+		if err != nil || len(work) == 0 {
+			return
+		}
+		now := time.Now()
+		for _, item := range work {
+			if item.Status.GetCommitted() != nil || item.Status.GetRolledBack() != nil {
+				n.txnRecovery.schedule(recoveryTask{
+					replica:  current,
+					txn:      item.Transaction,
+					source:   recoveryScan,
+					queuedAt: now,
+				})
+				scheduled++
+				if scheduled >= recoveryBatch {
+					return
+				}
+			}
+		}
+		if len(next) == 0 {
+			return
+		}
+		after = next
 	}
 }
 

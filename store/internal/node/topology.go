@@ -63,7 +63,7 @@ func (n *Node) LookupShard(ctx context.Context, req *connect.Request[cluster.Loo
 
 func (n *Node) catalogBarrier(ctx context.Context) error {
 	local := n.localReplica(catalogGroupID)
-	if local == nil || !local.raft.IsLeader() {
+	if n.isShuttingDown() || local == nil || !local.raft.IsLeader() {
 		return rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
 	if err := local.raft.QuorumReadBarrier(ctx); err != nil {

@@ -19,7 +19,7 @@ func (n *Node) routeTarget(target *cluster.ShardTarget) (*raftReplica, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !current.raft.IsLeader() {
+	if n.isShuttingDown() || !current.raft.IsLeader() {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, current)
 	}
 	return current, nil
@@ -46,6 +46,10 @@ func routingError(reason cluster.RoutingFailureReason, current *raftReplica) err
 	data := &cluster.RoutingFailure{Reason: reason}
 	if current != nil {
 		data.RouteHint = routeFor(current)
+		if reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER &&
+			data.RouteHint != nil && data.RouteHint.LeaderReplicaId == current.replicaID {
+			data.RouteHint.LeaderReplicaId = 0
+		}
 	}
 	err := connect.NewError(connect.CodeFailedPrecondition, errors.New(reason.String()))
 	detail, detailErr := connect.NewErrorDetail(data)
@@ -401,13 +405,9 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	result, err := current.raft.Propose(ctx, command)
+	resp, err := n.executeLatchedPrewrite(ctx, current, req.Msg, command)
 	if err != nil {
-		return nil, proposalError(err)
-	}
-	resp, err := mvcc.DecodePrewrite(result)
-	if err != nil {
-		return nil, stateError(err, current)
+		return nil, err
 	}
 	if observation.sampler != nil {
 		var span splitKeySpan

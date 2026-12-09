@@ -160,6 +160,9 @@ func (n *Node) allocateTimestamps(ctx context.Context, count, minAfter uint64) (
 	if current == nil {
 		return 0, rpcError(connect.CodeUnavailable, "this Store is not a catalog voter")
 	}
+	if n.isShuttingDown() {
+		return 0, proposalError(consensus.ErrNotLeader)
+	}
 	size := min(n.cfg.CatalogTimestampWindow, catalog.MaxTimestampWindow)
 	if size <= 1 {
 		return n.proposeTimestamp(ctx, current, 0, count, minAfter)
