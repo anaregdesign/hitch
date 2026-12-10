@@ -2,7 +2,9 @@
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
-See the [glossary](glossary.md) for the terms used in this specification and in the implementation.
+See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
+
+This specification includes the string Keyspace contract in [#88](https://github.com/anaregdesign/hitch/issues/88) for service `v0.5.0`. Releases through `v0.4.0` use numeric Keyspaces. See the migration procedure for moving a stopped backup cut between those versions.
 
 ## First integration
 
@@ -39,21 +41,59 @@ Define the domain model and RPC contracts in Protobuf before implementing the se
 
 ### Keyspaces
 
-A Keyspace is a logical namespace identified by a nonzero `uint32`. Each public request selects exactly one Keyspace. Applications choose an ID out of band and can use it immediately. Two applications that choose the same ID share the same records. Any client authorized for the public KV service over mTLS can select any ID. v0.1 has no per-Keyspace ACL.
+A Keyspace is an implicit logical namespace selected by a case-sensitive string.
+Each request selects exactly one Keyspace. Clients selecting the same name share
+records immediately. The Catalog requires no Keyspace registration. Accept 1–64
+ASCII bytes matching `^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$` and compare the bytes
+as supplied. Reject omitted or invalid names with `InvalidArgument`. Public KV
+authorization over mTLS allows a client to select every valid Keyspace name.
 
-Hitch routes a physical key consisting of the four-byte big-endian Keyspace ID followed by the caller's logical key. For example, Keyspaces 1 and 2 can both store `job/42` with independent values, intents and revisions. This prefix preserves unsigned byte order within the namespace. A full scan of Keyspace 1 starts at `00 00 00 01` and stops before `00 00 00 02`. For the maximum ID, the upper endpoint is unbounded in the physical key domain. The 16 KiB key limit applies to the logical key. [TiKV API V2 key encoding](https://github.com/tikv/rfcs/blob/master/text/0069-api-v2.md#key-encoding)
+**Namespace isolation requirement.** Distinct names define disjoint record
+namespaces even when a shard serves both. Get, BatchGet and Scan return records
+only from the selected Keyspace. Apply checks, locks, writes and deletes only
+within its selected Keyspace, including the primary key, receipt and secondary
+intents. Equal logical keys in different Keyspaces remain independent. Scan
+continuations and read views reject reuse in a different Keyspace. These
+guarantees apply across splits, replica moves and retries.
 
-Shard boundaries partition the physical key domain. A shard can hold multiple Keyspaces, and one Keyspace can span several shards. An SDK handle can bind the selector once. Scan continuations and read views bind it on every use. Each Apply, including its receipt, primary key, checked keys and mutations, belongs to one Keyspace.
+For name `K` and logical key `L`, encode a physical position as
+`bytes(K) || 00 || L` and recover it by splitting at the first zero byte.
+Record keys have 1–16,384 logical bytes and occupy 3–16,449 physical bytes.
+An empty logical suffix gives a bare Keyspace boundary of 2–65 bytes. The
+full range for `K` is `[bytes(K) || 00, bytes(K) || 01)`, ordered by unsigned
+byte comparison. This range is finite for every valid name. When one name is
+a prefix of another, as for `app` and `app-v2`, the next name byte is above
+`01`, so their ranges remain disjoint. Within a Keyspace, the encoding
+preserves logical byte order.
+
+Shard boundaries partition the physical position domain. A shard can hold
+multiple Keyspaces and one Keyspace can span multiple shards. The global
+minimum physical position is `30 00` (the bare `0` Keyspace). An explicit
+split boundary must be a valid physical position strictly above that minimum
+and inside the parent range. A Scan interval must be contained in both the
+selected Keyspace and target shard. Its exclusive end may be the Keyspace's
+`01` sentinel or a valid physical position within the selected Keyspace.
+
+An SDK client binds a name with `(*Client).Keyspace(name string) (*Keyspace, error)`
+and returns the bound name from `(*Keyspace).Name()`. Charge the Protobuf tag,
+length and name bytes when the SDK inserts a missing selector. Reject a request
+that supplies a different name. The Gateway forwards the validated name through
+this SDK path for all four public operations. Public requests and `TxnRef` carry
+`string keyspace` at field 1, and internal Store Scan carries it at field 2.
+A version 2 Scan continuation includes the one-byte name length and name bytes.
+A version 2 read view hashes the four-byte big-endian name length followed by the name bytes.
+Validate both formats and reject obsolete tokens. See the
+[RPC contract](rpc-contract.md#keyspaces-keys-and-ranges) for binding details.
 
 ### Operations
 
-| Public operation | v0.1 guarantee |
+| Public operation | Guarantee |
 | --- | --- |
 | `Get`, `BatchGet` | One linearizable read point per call. A batch preserves input order, duplicates and misses. A batch spanning current shards produces a typed rejection. |
 | `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or client restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use one Raft command for 1PC when the shard still owns all keys and can enforce timestamp ordering at apply time. For Percolator 2PC, persist locks and provisional writes in each participating shard's Raft group before committing the decision at the logical primary key. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply persists the user effects and terminal receipt atomically. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For Percolator 2PC, the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
@@ -74,7 +114,7 @@ The catalog publishes a nonoverlapping partition of the physical key domain. Bef
 The operator can submit and inspect a split or replica move through the catalog. Repeating an operation with its original identity after a timeout returns the recorded operation. The catalog persists progress across elections.
 
 - To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Initialize the child from that seed. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
-- To move a replica, register the destination Store, catch up a learner, promote it through Raft and transfer leadership when moving the leader. Retire the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
+- To move a replica, register the destination Store, catch up a learner and promote it through Raft. Transfer leadership to the incoming voter and advance its applied log before it retires the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
 
 ### Traffic-aware shard splitting
 
@@ -82,8 +122,7 @@ Implement and qualify load-based automatic shard splitting for production use
 in Hitch. Read-only recommendations alone do not satisfy this requirement:
 Hitch must execute safe splits automatically when enabled.
 
-The published Hitch v0.3.0 supports operator-initiated splits only. Unreleased
-`main` implements a candidate with
+Hitch v0.3.0 supported operator-initiated splits. The current implementation supports
 [read-only recommendations](operations.md#traffic-based-split-recommendations)
 and [opt-in execution](operations.md#automatic-split-execution-and-placement).
 Both manual and automatic splits use the same ownership protocol: fence the
@@ -95,8 +134,8 @@ traffic are measured at the same point. Track read and write rates, bytes, and
 Scan work (such as records or bytes examined) separately across the physical
 key range. Account for retry work separately from new demand, and exclude
 Raft peer traffic and replay from client measurements. Bound sampling
-overhead and retention; keep keys and Keyspace IDs out of metric and log
-labels. Existing Store RPC metrics are aggregate signals, not enough to
+overhead and retention. Keep logical keys and Keyspace names out of metric
+and structured operational log labels. Existing Store RPC metrics are aggregate signals, not enough to
 choose a boundary.
 
 Choose a valid physical boundary strictly inside the current range where both
@@ -113,9 +152,7 @@ and explicit, current capacity and topology evidence. Expose recommendations
 without changing topology in `recommend` mode. In `execute` mode require a
 replicated operator opt-in, cooldowns for both resulting ranges, and shared
 limits on active work per cluster and Store and on total shards. Account
-for manual work and incomplete child bootstrap. The emergency stop serializes
-with admission: it blocks new automatic splits and placement steps without
-rolling back or stopping reconciliation of already accepted operations.
+for manual work and incomplete child bootstrap. The emergency stop serializes with Catalog admission. It blocks new automatic split and relocation operations. Already journaled operations continue reconciliation under the applicable checks.
 
 The split controller's mTLS role can wake reconciliation, not supply
 arbitrary topology changes. Only the Catalog constructs the new split or
@@ -149,21 +186,21 @@ expected to help.
 Retain the original bootstrap placement; do not admit relocation until
 every child voter has finished bootstrapping. Recheck both groups, exact
 targets and membership, distinct placement, checkpoint fit and staging space.
-Then use Catalog `MoveReplica`: catch up a learner, promote it, transfer
-leadership when required for removal, and commit removal of the source.
+Use Catalog `MoveReplica` to catch up and promote a learner, transfer leadership to it,
+and commit removal of the source voter. Manual relocation can retire an outstanding
+assignment after publication under the placement contract.
 If there is no useful eligible destination, omit the move. A deferral or an
 intervening operator change does not undo the committed split. Neither split
 nor relocation guarantees leader placement, host independence, or lower
 shared load. General rebalancing, moving the Catalog group, merge and
 provisioning are out of scope.
 
-The source candidate is not qualified for production. Before claiming
-production support or setting deployment thresholds, require
+Production support and deployment thresholds require
 [bounded transfer](https://github.com/anaregdesign/hitch/issues/54),
 [split progress under writes](https://github.com/anaregdesign/hitch/issues/61)
 and safety and performance evidence on independent Linux hosts from
 [matched workload and fault runs](https://github.com/anaregdesign/hitch/issues/57)
-and the [split-policy comparison](https://github.com/anaregdesign/hitch/issues/66).
+and the split-policy comparison tracked under [#57](https://github.com/anaregdesign/hitch/issues/57) after [#66](https://github.com/anaregdesign/hitch/issues/66).
 Use the comparison to verify release-ready behavior and thresholds and
 identify needed improvements, not to decide whether automatic splitting is
 required. A dry run is not that evidence. No workload-specific defaults or
@@ -200,7 +237,23 @@ snapshot on completion or cancellation and keeps authorization and assignment
 lifetime in the Raft topology state. If the local database closes during an
 export, a subsequent reconciliation attempt can fetch the seed again.
 
-Include the namespace in every Store record identified by a user key, including locks, versions, tombstones, and primary decisions. Keep Raft and catalog records in separate record families. For versioned user data, use a record-family byte, the four-byte Keyspace prefix, the logical key with each zero byte escaped as `00 ff`, a `00 00` terminator, and an eight-byte big-endian timestamp. This keeps versions of one key contiguous and preserves the order of keys such as `61`, `61 00` and `61 ff`. A 16 KiB key consisting entirely of zero bytes expands to 32,783 bytes in this layout.
+Include the name in every Store record identified by a user key and keep
+Raft and Catalog records in separate families. Index (`i`) and intent (`l`)
+records use the family byte followed by the physical key. Version (`v`),
+primary (`p`), decided (`d`), resolved (`r`), and work (`w`) records use the
+family byte, the Keyspace name and zero delimiter, the logical key with each
+zero byte escaped as `00 ff`, a `00 00` terminator, and a family-specific
+suffix. A version record's suffix is its eight-byte big-endian timestamp.
+A 16 KiB all-zero logical key with a 64-byte name gives a 32,844-byte version
+key. Use the 65-byte maximum framed Keyspace prefix when checking internal key
+and cursor limits. Decode the name at the first zero after the family byte.
+
+For a seed split at a physical position, use the family byte and physical
+boundary for the two address-keyed families. Use the family byte, Keyspace
+prefix and zero-escaped logical boundary without its record terminator or
+suffix for the ordered families. A bare Keyspace boundary uses just its framed
+prefix after the family byte. These bounds put earlier records on the parent
+side and every version of the boundary key on the child side.
 
 Persist the Raft log, hard state and snapshot metadata before sending dependent peer acknowledgements. Apply each committed command in index order. Publish its user records, transaction metadata and applied index in one durable Tarp batch. If Tarp reports an uncertain write, stop serving that replica, reopen storage and use the recovered applied index to decide whether to replay. A committed log entry must remain applicable on every replica. Verify that snapshot installation survives interruption with either the prior state or the fully installed new state.
 
@@ -218,7 +271,7 @@ File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/
 
 Each shard has three voters on separate Stores by default. The quorum is two. Place voting replicas on separate hosts. Place the two high-availability Gateways on separate hosts and route requests automatically to a healthy Gateway through client failover or a redundant endpoint. Shard elections can briefly interrupt requests to the affected shards.
 
-At three Stores, every Store hosts a replica of the catalog Raft group and of every shard Raft group. A minority partition cannot acknowledge a write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
+At three Stores, every Store hosts a replica of the catalog Raft group and of every shard Raft group. A minority partition cannot commit a new write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
 
 Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure public Connect clients with Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
 
@@ -235,6 +288,12 @@ failure. [Kubernetes readiness probes](https://kubernetes.io/docs/concepts/workl
 Read command startup configuration from `HITCH_*` environment variables. Each command reads and validates the variables it uses before opening storage or binding listeners. Reject any command-line arguments, including flags and positional parameters. Applications supply SDK configuration when constructing a client.
 
 Define and apply all startup defaults in Go when the corresponding optional variable is unset. Supply deployment-specific values through the environment. Report missing required variables and invalid values as startup errors.
+
+Parse `HITCH_STORE_SPLITS` as comma-separated `<keyspace>:<even-hex-logical-key>`
+positions. An empty hex suffix selects the bare Keyspace boundary. Validate name
+and key length. Allow up to 32 strictly ordered positions above `30 00`. When this
+setting is unset, use `default:80`. SDK Ping and Store incarnation discovery
+look up the minimum physical position. Split sampling uses the same encoding.
 
 Maintain a single configuration reference at `docs/configuration.md` covering every Hitch command. List each environment variable, the commands that use it, its purpose and accepted format, and whether it is required or has a default. Keep the reference aligned with the Go configuration.
 
@@ -260,17 +319,51 @@ When the minimum implementation works, benchmark it under read-heavy, write-heav
 
 Compare each tuning change against its baseline under the same conditions. Use workload variants that were held out from tuning to check for improvement and regressions. Choose performance targets, split thresholds, and background resource budgets with the benefit of these measurements.
 
-For v0.1, report healthy throughput and p50/p95/p99 latency separately for reads, 1PC and cross-shard 2PC. Count condition failures, transaction conflicts, unavailable responses and unknown outcomes separately. Correlate tails with quorum loss, commit-to-apply lag, unresolved intents, disk pressure and time spent in physical sorting. Bound labels by operation, outcome or role. Keep Keyspace IDs, individual keys, transaction IDs and shard IDs out of metric labels. Defer physical sorting when free space, disk I/O or Raft catch-up budget is insufficient. Cancel or yield active work under pressure and verify that repeated maintenance on already ordered data is inexpensive.
+For v0.1, report healthy throughput and p50/p95/p99 latency separately for reads, 1PC and cross-shard 2PC. Count condition failures, transaction conflicts, unavailable responses and unknown outcomes separately. Correlate tails with quorum loss, commit-to-apply lag, unresolved intents, disk pressure and time spent in physical sorting. Bound labels by operation, outcome or role. Keep Keyspace names, individual keys, transaction IDs and shard IDs out of metric labels. Defer physical sorting when free space, disk I/O or Raft catch-up budget is insufficient. Cancel or yield active work under pressure and verify that repeated maintenance on already ordered data is inexpensive.
 
 ## Cluster backup and restore
 
 v0.1 uses an operator-controlled maintenance procedure for a quiesced backup. Use deployment controls to withdraw client ingress and block new client and topology admission at every Gateway and Store, including traffic on existing connections. Keep Raft and recovery available while draining. Resolve outstanding transactions and finish topology work at a stable, published shard map. Then seal the timestamp allocator and each group at its applied cut. Check the same backup identifier and the exact applied position in every captured image. Keep maintenance admission in force across process restarts until capture completes. Abandon the cut if a group or transaction cannot be accounted for. The initial procedure can use maintenance-mode configuration and local operator tools.
 
-Publish a versioned manifest last. Include the source incarnation, catalog state, timestamp high-water mark, full set of active shard ranges and replica configurations, each group's applied index and term, and the size and digest of each immutable image. The manifest identifies the last complete backup after an interruption. A collection of independently timed live Store backups cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
+Publish a versioned manifest last. Include the source incarnation, catalog state, timestamp high-water mark, full set of active shard ranges and replica configurations, each group's applied index and term, and the size and digest of each immutable image. Publish the manifest only after a matching durable majority confirms the cut for the catalog and every active shard and all image files and directory entries are durable. A cut with its published manifest remains identifiable after an interruption. A collection of independently timed live Store backups cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
 
-Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source backup cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Compare a digest over ordered (Keyspace ID, logical key, value) tuples with length-delimited byte fields against the backup cut before admitting clients. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
+Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source backup cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Keep the destination isolated from ordinary SDK and Gateway traffic, including existing connections and cached Store origins, throughout verification. Compare the live incarnation, ordered shard map, and each shard’s count and digest against the backup cut, with a Catalog recheck before reporting success. Digest input uses ordered (Keyspace name, logical key, value) tuples and length-delimited byte fields. Run an isolated revision-guarded write, then restart from the restored directories and read it through both client paths before opening ingress. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 
 Bind the effective restore incarnation to the verified backup manifest, the operator's new incarnation input, and the new bootstrap voter origins and range layout. A Store initialized from a different cut, configuration, or ordinary bootstrap cannot participate in the restored quorum. Persist the effective incarnation so the restored Store can reopen without the backup directory.
+
+### Numeric Keyspace backup migration
+
+The string Keyspace release uses `pb/v0.6.0`, `sdk/v0.4.0`, and service
+`v0.5.0`. Increment Store compatibility from 4 to 5 for bootstrap, assignment
+and snapshot formats. Increment cluster backup format from 1 to 2 and logical
+shard magic from `hitch-logical-shard\x02` to `hitch-logical-shard\x03`.
+Use the live string contract throughout the Store, SDK and Gateway. Handle the
+old wire types and formats in the offline `hitch-migrate-backup` tool shipped
+in the Store image.
+
+1. Verify the stopped `v0.4.0` format-1 backup before emitting output. Check the
+   manifest, Catalog and shard image SHA-256 digests, logical and terminal-decision
+   hashes, timestamp floor and contiguous source range coverage.
+2. Map every source ID in records, decisions and boundary metadata to a valid
+   name. Use comma-separated `<id>=<name>` entries in `HITCH_MIGRATE_KEYSPACE_MAP`.
+   For remaining IDs, permit decimal ASCII names when
+   `HITCH_MIGRATE_UNMAPPED_KEYSPACES=decimal`. Reject missing mappings or
+   collisions, including collisions between explicit names and fallback names.
+3. Translate visible records and settled primary decisions, including the
+   original `TxnRef` and primary key, into bounded Tarp staging with 16 MiB
+   index and 16 MiB value cache budgets. Rewrite embedded numeric transaction
+   references. Iterate the translated cut in global physical key order and
+   repartition it across `HITCH_MIGRATE_SPLITS` using the bootstrap split syntax
+   and ordering rules. When the setting is unset, sort and deduplicate the
+   translated source boundaries above the minimum position. Numeric
+   order `1, 2, 17` becomes byte order `"1", "17", "2"` under decimal naming.
+   Publish the format-2 manifest after verifying the new images and digests.
+   Leave the source cut usable.
+4. Restore with `HITCH_STORE_RESTORE_BACKUP_DIR` and a new
+   `HITCH_CLUSTER_INCARNATION`. Verify the live restored state and run the
+   isolated restart checks before opening ingress. Rehearse the migration
+   against published artifacts and check out-of-order mappings, prefix-adjacent
+   names, binary keys, bare boundaries and interior splits.
 
 ## Repository structure and dependencies
 
@@ -288,6 +381,7 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 ## Development and releases
 
 - Track specification and implementation work in GitHub Issues. Use GitHub Flow and short, descriptive English branch names that include the Issue number, such as `123-add-range-scan`.
+- Run the required `Lean specification` CI check on pull requests to `main`, including specification updates. Maintain the requirement-to-proof links whenever the contract changes.
 - Write documentation, pull requests, and commit messages in English. Use Conventional Commits, such as `feat(store): add range scan`. [GitHub Flow](https://docs.github.com/en/get-started/using-github/github-flow) · [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
 - Use Buf to lint the Protobuf definitions and generate Go and Connect RPC code. Release `github.com/anaregdesign/hitch/pb` as an independent Go module using `pb/vX.Y.Z` tags. Consumer `go.mod` files select a released version.
 - Publish the SDK as `sdk/vX.Y.Z` with a released `pb` dependency. A repository `vX.Y.Z` tag triggers GitHub Actions to publish Gateway and Store images to GitHub Container Registry. Record the two image digests, source commit and module versions in the release evidence.
@@ -310,7 +404,7 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 
 | Owner | Interleaving or boundary | Required result |
 | --- | --- | --- |
-| #7, #14 | Allocate a 1PC commit timestamp, apply a later read fence, then deliver the original 1PC twice. | The earlier timestamp never changes user state. The Gateway can start a fresh attempt only after it sees a durable no-effect outcome. |
+| #7, #14 | Allocate a 1PC commit timestamp, apply a later read fence, then deliver the stale command twice. | Neither stale command changes user state. The Store can retry with a newer timestamp under the same attempt ID. After an ambiguous dispatch, a fresh attempt requires definitive no-effect evidence for the original attempt. |
 | #14 | Prepare two shards, allocate commit timestamp 20, start a read at 21 and delay the primary decision. | The read waits or fails while the primary is pending. After commit, reads at 21 see the secondary value even before local cleanup. Repeat with a delete and an absent key in a Scan. |
 | #8, #14 | Allocate read timestamp 20, apply a user mutation at 21, then take the snapshot for the read at 20. Repeat with a remote primary commit and with a quiet shard. | The first two reads cannot certify an obsolete view. On the quiet shard a guarded follow-up succeeds even though it applies another read fence. |
 | #14 | Commit an eligible expiry proposal from an old leader after a new leader takes over, with a delayed commit request queued. | Both paths agree on the first terminal decision in log order. Replica clocks cannot change the outcome. |
