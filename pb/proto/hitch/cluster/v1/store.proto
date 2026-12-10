@@ -39,9 +39,9 @@ message BatchGetResponse {
 
 message ScanRequest {
   ShardTarget target = 1;
-  uint32 keyspace_id = 2;
+  string keyspace = 2;
   // Intersect the public range in physical key order with the applied shard bounds.
-  // A prefix-only endpoint can denote a Keyspace boundary.
+  // KeyspaceEnd (keyspace || 0x01) denotes the exclusive upper bound of a Keyspace.
   PhysicalKeyRange physical_range = 3;
   uint32 limit = 4;
   // Resume strictly after this physical key.

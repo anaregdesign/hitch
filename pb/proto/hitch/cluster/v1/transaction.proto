@@ -27,8 +27,8 @@ service TransactionService {
 // start_ts zero so the primary shard leader assigns commit_ts in Raft order.
 message TxnRef {
   // All primary, check, mutation, participant and resolution keys are logical
-  // keys scoped to this nonzero Keyspace ID.
-  uint32 keyspace_id = 1;
+  // keys scoped to this Keyspace name.
+  string keyspace = 1;
   // Nonzero catalog start timestamp for two-phase transactions; zero for
   // one-phase transactions identified by attempt_id.
   uint64 start_ts = 2;

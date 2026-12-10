@@ -32,12 +32,13 @@ message ShardTarget {
 }
 
 // Half-open range in unsigned byte order across the cluster. A physical
-// position is a four-byte, big-endian, nonzero Keyspace ID followed by up to
-// 16 KiB of logical key bytes. The bare prefix is a legal boundary.
+// position is a valid Keyspace name (1 to 64 ASCII bytes) followed by a 0x00
+// separator and up to 16 KiB of logical key bytes. An empty logical key is a
+// legal boundary.
 message PhysicalKeyRange {
-  // Omission starts at the beginning of the physical key domain (prefix 1).
+  // Omission starts at the beginning of the physical key domain ("0\x00").
   optional bytes start = 1;
-  // Omission extends through the last Keyspace (0xffffffff).
+  // Omission extends through the end of the physical key domain.
   optional bytes end = 2;
 }
 

@@ -78,8 +78,8 @@ func (RollbackMode) EnumDescriptor() ([]byte, []int) {
 type TxnRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// All primary, check, mutation, participant and resolution keys are logical
-	// keys scoped to this nonzero Keyspace ID.
-	KeyspaceId uint32 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	// keys scoped to this Keyspace name.
+	Keyspace string `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Nonzero catalog start timestamp for two-phase transactions; zero for
 	// one-phase transactions identified by attempt_id.
 	StartTs            uint64 `protobuf:"varint,2,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
@@ -125,11 +125,11 @@ func (*TxnRef) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *TxnRef) GetKeyspaceId() uint32 {
+func (x *TxnRef) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *TxnRef) GetStartTs() uint64 {
@@ -1224,10 +1224,9 @@ var File_hitch_cluster_v1_transaction_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\n" +
-	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\xdc\x01\n" +
-	"\x06TxnRef\x12\x1f\n" +
-	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
-	"keyspaceId\x12\x19\n" +
+	"\"hitch/cluster/v1/transaction.proto\x12\x10hitch.cluster.v1\x1a\x1ehitch/cluster/v1/routing.proto\x1a\x14hitch/kv/v1/kv.proto\"\xd7\x01\n" +
+	"\x06TxnRef\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\bstart_ts\x18\x02 \x01(\x04R\astartTs\x12\x1f\n" +
 	"\vprimary_key\x18\x03 \x01(\fR\n" +
 	"primaryKey\x12/\n" +
