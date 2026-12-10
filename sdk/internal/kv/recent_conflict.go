@@ -1,7 +1,6 @@
 package kv
 
 import (
-	"encoding/binary"
 	"sync"
 	"time"
 )
@@ -28,18 +27,20 @@ type recentConflictSlot struct {
 	hits      uint32
 }
 
-func conflictKeyHash(keyspaceID uint32, key []byte) uint64 {
+func conflictKeyHash(keyspace string, key []byte) uint64 {
 	const (
 		offset64 = 14695981039346656037
 		prime64  = 1099511628211
 	)
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], keyspaceID)
 	h := uint64(offset64)
-	for _, b := range hdr {
-		h ^= uint64(b)
+	h ^= uint64(byte(len(keyspace)))
+	h *= prime64
+	for i := 0; i < len(keyspace); i++ {
+		h ^= uint64(keyspace[i])
 		h *= prime64
 	}
+	h ^= 0
+	h *= prime64
 	for _, b := range key {
 		h ^= uint64(b)
 		h *= prime64
@@ -57,11 +58,11 @@ func (t *recentConflictTracker) shardFor(h uint64) *recentConflictShard {
 // beginKeys registers keys as in-flight and reports whether any key is already
 // contended (either another 2PC on this coordinator is concurrently touching
 // the same key, or the key conflicted recently).
-func (t *recentConflictTracker) beginKeys(keyspaceID uint32, keys [][]byte, now time.Time) (contended bool, release func()) {
+func (t *recentConflictTracker) beginKeys(keyspace string, keys [][]byte, now time.Time) (contended bool, release func()) {
 	nowNano := now.UnixNano()
 	hashes := make([]uint64, len(keys))
 	for i, key := range keys {
-		h := conflictKeyHash(keyspaceID, key)
+		h := conflictKeyHash(keyspace, key)
 		hashes[i] = h
 		if t.shardFor(h).enterKey(h, nowNano) {
 			contended = true
@@ -77,10 +78,10 @@ func (t *recentConflictTracker) beginKeys(keyspaceID uint32, keys [][]byte, now 
 	}
 }
 
-func (t *recentConflictTracker) isContended(keyspaceID uint32, keys [][]byte, now time.Time) bool {
+func (t *recentConflictTracker) isContended(keyspace string, keys [][]byte, now time.Time) bool {
 	nowNano := now.UnixNano()
 	for _, key := range keys {
-		h := conflictKeyHash(keyspaceID, key)
+		h := conflictKeyHash(keyspace, key)
 		if t.shardFor(h).hasContention(h, nowNano) {
 			return true
 		}
@@ -88,11 +89,11 @@ func (t *recentConflictTracker) isContended(keyspaceID uint32, keys [][]byte, no
 	return false
 }
 
-func (t *recentConflictTracker) mark(keyspaceID uint32, keys [][]byte, now time.Time) {
+func (t *recentConflictTracker) mark(keyspace string, keys [][]byte, now time.Time) {
 	nowNano := now.UnixNano()
 	untilNano := now.Add(recentConflictTTL).UnixNano()
 	for _, key := range keys {
-		h := conflictKeyHash(keyspaceID, key)
+		h := conflictKeyHash(keyspace, key)
 		t.shardFor(h).markKey(h, nowNano, untilNano)
 	}
 }

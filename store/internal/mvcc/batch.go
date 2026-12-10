@@ -24,14 +24,14 @@ type keyGetter interface {
 
 type mvccReader interface {
 	keyGetter
-	latestVersion(ctx context.Context, keyspace uint32, key []byte, timestamp uint64) (version, error)
+	latestVersion(ctx context.Context, keyspace string, key []byte, timestamp uint64) (version, error)
 }
 
 type snapshotReader struct {
 	*tarp.Snapshot
 }
 
-func (r snapshotReader) latestVersion(ctx context.Context, keyspace uint32, key []byte, timestamp uint64) (version, error) {
+func (r snapshotReader) latestVersion(ctx context.Context, keyspace string, key []byte, timestamp uint64) (version, error) {
 	return visibleVersion(ctx, r.Snapshot, keyspace, key, timestamp)
 }
 
@@ -86,7 +86,7 @@ func (v *batchOverlayView) GetContext(ctx context.Context, key []byte) ([]byte, 
 	return v.base.GetContext(ctx, key)
 }
 
-func (v *batchOverlayView) latestVersion(ctx context.Context, keyspace uint32, key []byte, timestamp uint64) (version, error) {
+func (v *batchOverlayView) latestVersion(ctx context.Context, keyspace string, key []byte, timestamp uint64) (version, error) {
 	prefix := orderedKey(versionFamily, keyspace, key)
 	var best version
 	for _, candidate := range v.versions[string(prefix)] {

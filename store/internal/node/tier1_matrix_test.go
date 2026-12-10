@@ -40,7 +40,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const tier1Splits = "0000000164,0000000168,000000016c"
+const tier1Splits = "default:64,default:68,default:6c"
 
 var tier1Leaders = [...]uint64{3, 1, 2, 3, 1}
 var tier1Prefixes = [...]string{"a", "d", "h", "l"}
@@ -350,7 +350,7 @@ func tier1Client(f *qualificationCluster, opt tier1Options, observe func(sdk.Eve
 	client, err := sdk.NewClient(cfg)
 	tier1Must(t, err)
 	t.Cleanup(client.Close)
-	space, err := client.Keyspace(1)
+	space, err := client.Keyspace("default")
 	tier1Must(t, err)
 	for _, prefix := range tier1Prefixes {
 		_, err := space.Get(f.ctx, &pb.GetRequest{Key: []byte(prefix + "/warm")})

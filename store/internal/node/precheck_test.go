@@ -14,7 +14,7 @@ import (
 
 func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	ensureTestPKI(t)
-	f := openQualificationCluster(t, "off", true, "000000016d")
+	f := openQualificationCluster(t, "off", true, "default:6d")
 	catLeader := f.leader(catalogGroupID)
 	shard2Leader := f.leader(2)
 	shard3Leader := f.leader(3)
@@ -35,7 +35,7 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	// Warm up leadership ReadIndex so initial Raft noop entry is already applied.
 	if _, err := kv2.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
 		Target:  target2,
-		Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("alpha")},
+		Request: &kv.GetRequest{Keyspace: "default", Key: []byte("alpha")},
 	})); err != nil {
 		t.Fatalf("warmup get: %v", err)
 	}
@@ -58,15 +58,15 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	absentDelReq := &cluster.ApplyRequest{
 		Target: target2,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId:         1,
+			Keyspace:           "default",
 			PrimaryKey:         []byte("beta-absent"),
 			AttemptId:          bytes.Repeat([]byte{0x41}, 16),
 			ClusterIncarnation: target2.ClusterIncarnation,
 			CoordinatorId:      "test-coordinator",
 		},
 		Request: &kv.ApplyRequest{
-			KeyspaceId: 1,
-			Mutations:  []*kv.Mutation{{Key: []byte("beta-absent"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
+			Keyspace:  "default",
+			Mutations: []*kv.Mutation{{Key: []byte("beta-absent"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 		},
 	}
 	delResp, err := kv2.Apply(f.ctx, connect.NewRequest(absentDelReq))
@@ -84,7 +84,7 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	// 3. Coordinator fence safety: if FinishPrimary(ROLLBACK_MODE_COORDINATOR) fenced an AttemptId,
 	// a delayed absent Delete carrying that AttemptId must fall through and return Retry, NOT Applied{}.
 	fencedTxn := &cluster.TxnRef{
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		PrimaryKey:         []byte("fenced-absent"),
 		AttemptId:          bytes.Repeat([]byte{0x42}, 16),
 		ClusterIncarnation: target2.ClusterIncarnation,
@@ -103,8 +103,8 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 		Target:      target2,
 		Transaction: fencedTxn,
 		Request: &kv.ApplyRequest{
-			KeyspaceId: 1,
-			Mutations:  []*kv.Mutation{{Key: []byte("fenced-absent"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
+			Keyspace:  "default",
+			Mutations: []*kv.Mutation{{Key: []byte("fenced-absent"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 		},
 	}))
 	if err != nil || fencedDelResp.Msg.GetRetry() == nil {
@@ -135,7 +135,7 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	if _, err := txn2.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{
 		Target: target2,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId: 1, StartTs: tsAlloc.Msg.FirstTimestamp, PrimaryKey: activeKey,
+			Keyspace: "default", StartTs: tsAlloc.Msg.FirstTimestamp, PrimaryKey: activeKey,
 			ClusterIncarnation: target2.ClusterIncarnation, CoordinatorId: "test-coordinator",
 		},
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{activeKey}},
@@ -146,12 +146,12 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	conflictDel := &cluster.ApplyRequest{
 		Target: target2,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId: 1, PrimaryKey: activeKey, AttemptId: bytes.Repeat([]byte{0x43}, 16),
+			Keyspace: "default", PrimaryKey: activeKey, AttemptId: bytes.Repeat([]byte{0x43}, 16),
 			ClusterIncarnation: target2.ClusterIncarnation, CoordinatorId: "test-coordinator",
 		},
 		Request: &kv.ApplyRequest{
-			KeyspaceId: 1,
-			Mutations:  []*kv.Mutation{{Key: activeKey, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
+			Keyspace:  "default",
+			Mutations: []*kv.Mutation{{Key: activeKey, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 		},
 	}
 	if _, err := kv2.Apply(f.ctx, connect.NewRequest(conflictDel)); connect.CodeOf(err) != connect.CodeAborted {
@@ -166,7 +166,7 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	primaryKey3 := []byte("primary-on-3") // >= "m" so owned by shard 3
 	secondaryKey2 := []byte("charlie-sec")
 	crossTxn := &cluster.TxnRef{
-		KeyspaceId: 1, StartTs: ts2.Msg.FirstTimestamp, PrimaryKey: primaryKey3,
+		Keyspace: "default", StartTs: ts2.Msg.FirstTimestamp, PrimaryKey: primaryKey3,
 		ClusterIncarnation: target2.ClusterIncarnation, CoordinatorId: "test-coordinator",
 	}
 	p3, err := txn3.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{

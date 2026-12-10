@@ -11,7 +11,7 @@ func TestPhaseFloorRequiresEveryCurrentGenerationAfterCatalogRestore(t *testing.
 	f := openTestCatalog(t)
 	split := func(id byte, target *cluster.ShardTarget, boundary byte) *cluster.ShardRoute {
 		t.Helper()
-		address := []byte{0, 0, 0, 1, boundary}
+		address := []byte{'d', 'e', 'f', 'a', 'u', 'l', 't', 0, boundary}
 		if _, err := f.submit(requestSplit(id, target, address)); err != nil {
 			t.Fatal(err)
 		}

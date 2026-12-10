@@ -44,7 +44,7 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 	if err := n.checkRecoveryRef(txn); err != nil {
 		return nil, err
 	}
-	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey, txnOwnerRoute{},
+	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.Keyspace, txn.PrimaryKey, txnOwnerRoute{},
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
 			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: txn})
 			var response *connect.Response[cluster.GetPrimaryStatusResponse]
@@ -138,9 +138,9 @@ func (n *Node) resolveSecondaryBatch(ctx context.Context, txn *cluster.TxnRef, k
 }
 
 func (n *Node) resolveSecondaryBatchVia(ctx context.Context, txn *cluster.TxnRef, keys [][]byte, first txnOwnerRoute) (int, error) {
-	return callTxnOwner(ctx, n, txnResolveLocks, txn.KeyspaceId, keys[0], first,
+	return callTxnOwner(ctx, n, txnResolveLocks, txn.Keyspace, keys[0], first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (int, error) {
-			batch, _ := recoveryRangeKeys(txn.KeyspaceId, route.Range, keys)
+			batch, _ := recoveryRangeKeys(txn.Keyspace, route.Range, keys)
 			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
 			var err error
 			if remote == nil {
@@ -152,7 +152,7 @@ func (n *Node) resolveSecondaryBatchVia(ctx context.Context, txn *cluster.TxnRef
 		})
 }
 
-func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [][]byte) (owned, remaining [][]byte) {
+func recoveryRangeKeys(keyspace string, bounds *cluster.PhysicalKeyRange, keys [][]byte) (owned, remaining [][]byte) {
 	// Manifests are stored in key order. A contiguous prefix permits recovery
 	// to retain only an offset between activations rather than a copy of keys.
 	for i, key := range keys {
@@ -164,7 +164,7 @@ func recoveryRangeKeys(keyspace uint32, bounds *cluster.PhysicalKeyRange, keys [
 }
 
 func (n *Node) checkRecoveryRef(txn *cluster.TxnRef) error {
-	if txn.GetStartTs() == 0 || txn.GetKeyspaceId() == 0 || len(txn.GetPrimaryKey()) == 0 ||
+	if txn.GetStartTs() == 0 || !mvcc.ValidKeyspace(txn.GetKeyspace()) || len(txn.GetPrimaryKey()) == 0 ||
 		len(txn.GetPrimaryKey()) > mvcc.MaxKeyBytes || len(txn.GetCoordinatorId()) == 0 || len(txn.GetCoordinatorId()) > 256 {
 		return rpcError(connect.CodeInvalidArgument, "invalid transaction reference")
 	}
@@ -180,15 +180,18 @@ type txnOwnerRoute struct {
 	fromCatalog bool
 }
 
-func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperation, keyspace uint32, key []byte, first txnOwnerRoute,
+func callTxnOwner[T any](ctx context.Context, n *Node, operation txnRouteOperation, keyspace string, key []byte, first txnOwnerRoute,
 	invoke func(context.Context, *cluster.ShardRoute, *storePeer) (T, error),
 ) (T, error) {
 	var result T
 	var failure error
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
 	defer cancel()
+	if !mvcc.ValidKeyspace(keyspace) || len(key) == 0 {
+		return result, rpcError(connect.CodeInvalidArgument, "invalid transaction key")
+	}
 	physicalKey := mvcc.PhysicalPosition(keyspace, key)
-	if keyspace == 0 || len(key) == 0 || !mvcc.ValidPhysicalPosition(physicalKey) {
+	if !mvcc.ValidPhysicalPosition(physicalKey) {
 		return result, rpcError(connect.CodeInvalidArgument, "invalid transaction key")
 	}
 	if first.route == nil && ctx.Err() == nil {
@@ -381,7 +384,7 @@ func (n *Node) expireRemotePrimary(ctx context.Context, txn *cluster.TxnRef) (*c
 	if err := n.checkRecoveryRef(txn); err != nil {
 		return nil, err
 	}
-	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey, txnOwnerRoute{},
+	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.Keyspace, txn.PrimaryKey, txnOwnerRoute{},
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
 			request := connect.NewRequest(&cluster.FinishPrimaryRequest{
 				Target:      route.Target,

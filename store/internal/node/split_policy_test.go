@@ -35,8 +35,8 @@ func testSplitRoute() *cluster.ShardRoute {
 	r := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("test-incarnation")},
 		Range: &cluster.PhysicalKeyRange{
-			Start: mvcc.PhysicalPosition(1, nil),
-			End:   mvcc.PhysicalPosition(3, nil),
+			Start: mvcc.PhysicalPosition("a", nil),
+			End:   mvcc.PhysicalPosition("c", nil),
 		},
 	}
 	for i := uint64(1); i <= 3; i++ {
@@ -59,8 +59,9 @@ func recordTestSplitWork(s *splitSampler, at *time.Time, record func(int, int), 
 
 func TestChooseSplitUsesOrderedPhysicalWorkAndSkipsUnsafeShapes(t *testing.T) {
 	route := testSplitRoute()
-	left := mvcc.PhysicalPosition(1, []byte{0xff})
-	right := mvcc.PhysicalPosition(2, []byte{0, 0xff})
+	left := mvcc.PhysicalPosition("a", []byte{0xff})
+	right := mvcc.PhysicalPosition("b", []byte{0, 0xff})
+	bareRight := mvcc.PhysicalPosition("b", nil)
 	for _, tc := range []struct {
 		name         string
 		want         splitReason
@@ -146,11 +147,77 @@ func TestChooseSplitUsesOrderedPhysicalWorkAndSkipsUnsafeShapes(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("decision = %s, want %s", splitReasonNames[got], splitReasonNames[tc.want])
 			}
-			if got == splitRecommended && (!bytes.Equal(choice.boundary, right) || choice.storeID != 2 ||
+			if got == splitRecommended && (!bytes.Equal(choice.boundary, bareRight) || choice.storeID != 2 ||
 				len(choice.windows) != splitHistoryWindows || math.Abs(choice.windows[0].Child.Reads-0.6) > 1e-9) {
 				t.Fatalf("unexpected split estimates: %+v", choice)
 			}
 		})
+	}
+}
+
+func TestChooseSplitSelectsBareKeyspaceBoundaryForMultiKeyWorkloads(t *testing.T) {
+	route := testSplitRoute()
+	route.Range = &cluster.PhysicalKeyRange{} // Full physical domain ["", ∞)
+	now := time.Now()
+	s := newSplitSampler(func() time.Time { return now }, splitWindowDuration)
+	epoch := splitSampleEpoch{1, 1, 1, 1}
+	shard := route.Target.ShardId
+
+	recordKeyspaceWorkload := func(ks string) {
+		lowBatch := mvcc.PhysicalPosition(ks, []byte("a"))
+		midBatch := mvcc.PhysicalPosition(ks, []byte("m"))
+		highBatch := mvcc.PhysicalPosition(ks, []byte("z"))
+		lowWrite := mvcc.PhysicalPosition(ks, []byte("b"))
+		highWrite := mvcc.PhysicalPosition(ks, []byte("y"))
+		// Multi-key BatchGets spanning overlapping subranges inside the Keyspace.
+		s.record(shard, epoch, splitFirst, splitWorkItem{
+			kind: splitBatchGet, low: lowBatch, high: highBatch,
+			work: splitWork{Reads: 1, Bytes: 64},
+		})
+		s.record(shard, epoch, splitFirst, splitWorkItem{
+			kind: splitBatchGet, low: midBatch, high: highBatch,
+			work: splitWork{Reads: 1, Bytes: 48},
+		})
+		// Multi-key 1PC write inside the Keyspace.
+		s.record(shard, epoch, splitFirst, splitWorkItem{
+			kind: splitOnePhase, low: lowWrite, high: highWrite,
+			work: splitWork{Writes: 1, Bytes: 64},
+		})
+		// Unbounded full-Keyspace Scan [PhysicalPosition(ks, nil), KeyspaceEnd(ks)):
+		// any split inside ks (> ks+"\x00") would cross this Scan, whereas splitting
+		// at bare ks+"\x00" keeps scanStart == boundary and crosses 0 Scans!
+		s.record(shard, epoch, splitFirst, splitWorkItem{
+			kind:      splitScan,
+			low:       lowBatch,
+			high:      highBatch,
+			scanStart: mvcc.PhysicalPosition(ks, nil),
+			scanEnd:   mvcc.KeyspaceEnd(ks),
+			work:      splitWork{Reads: 1, Bytes: 128, Examined: 8},
+		})
+	}
+
+	recordTestSplitWork(s, &now, func(_, _ int) {
+		for range 4 {
+			recordKeyspaceWorkload("alpha")
+			recordKeyspaceWorkload("beta")
+		}
+	}, splitHistoryWindows)
+
+	policy := testSplitPolicy()
+	evidence := testSplitEvidence(now, route)
+	windows, _ := s.recent(shard, epoch)
+	choice, got := chooseSplit(t.Context(), route, 1, windows, s.duration, policy, evidence)
+	if got != splitRecommended {
+		t.Fatalf("chooseSplit reason = %s, want recommended", splitReasonNames[got])
+	}
+	wantBoundary := mvcc.PhysicalPosition("beta", nil)
+	if !bytes.Equal(choice.boundary, wantBoundary) {
+		t.Fatalf("chooseSplit boundary = %q, want bare Keyspace boundary %q", choice.boundary, wantBoundary)
+	}
+	for i, w := range choice.windows {
+		if w.AddedTwoPhase != 0 || w.AddedParticipants != 0 || w.CrossingScans != 0 {
+			t.Fatalf("window %d incurred cross-shard penalties at bare Keyspace boundary: %+v", i, w)
+		}
 	}
 }
 
@@ -160,7 +227,7 @@ func TestSplitSamplerKeepsFreshCurrentEpochAndBoundedSamples(t *testing.T) {
 	epoch := splitSampleEpoch{1, 1, 1, 1}
 	route := testSplitRoute()
 	shard := route.Target.ShardId
-	key := mvcc.PhysicalPosition(1, []byte("retained"))
+	key := mvcc.PhysicalPosition("a", []byte("retained"))
 	item := splitWorkItem{kind: splitGet, low: key, high: key, work: splitWork{Reads: 1, Bytes: 10}}
 	recordTestSplitWork(s, &now, func(_, _ int) {
 		for range 300 {

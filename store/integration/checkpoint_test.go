@@ -101,7 +101,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	fillStarted := time.Now()
 	for i := 0; i < rows; i += batch {
 		key := keyAt(i)
-		request := f.onePhase(parent, 1, key, valueAt(i), &kv.Check{
+		request := f.onePhase(parent, "default", key, valueAt(i), &kv.Check{
 			Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
 		})
 		for j := i + 1; j < i+batch; j++ {
@@ -139,7 +139,7 @@ func TestLargeCheckpointCompose(t *testing.T) {
 	// This committed receipt is outside the measured interval but within the
 	// child. Verify exact replay after the receiver becomes the acting leader.
 	replayKey := []byte{0xa0, 0xff}
-	replay := f.onePhase(parent, 1, replayKey, []byte("receipt"), nil)
+	replay := f.onePhase(parent, "default", replayKey, []byte("receipt"), nil)
 	parent, replayRevision := applyLargeControl(t, ctx, f, parent, replay)
 	phaseStarted := time.Now()
 	samples, stopSamples := context.WithCancel(ctx)
@@ -269,7 +269,7 @@ func prepareLargeTransaction(t *testing.T, ctx context.Context, f *fixture, rout
 	t.Helper()
 	keys := [][]byte{append([]byte{0xa1}, label+"-primary"...), append([]byte{0xa1}, label+"-secondary"...)}
 	txn := largeTransaction{keys: keys, value: []byte(label), ref: &cluster.TxnRef{
-		KeyspaceId: 1, PrimaryKey: keys[0], CoordinatorId: coordinator,
+		Keyspace: "default", PrimaryKey: keys[0], CoordinatorId: coordinator,
 		ClusterIncarnation: route.Target.ClusterIncarnation, StartTs: f.allocate(),
 	}}
 	writeSet := new(cluster.TxnWriteSet)
@@ -318,7 +318,7 @@ func (txn largeTransaction) verify(t *testing.T, ctx context.Context, f *fixture
 	defer cancel()
 	for _, key := range txn.keys {
 		read, err := f.setup[leaderStore(route)].kv.Get(call, connect.NewRequest(&cluster.GetRequest{
-			Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key},
+			Target: route.Target, Request: &kv.GetRequest{Keyspace: "default", Key: key},
 		}))
 		if err != nil {
 			t.Fatalf("verify transaction record at %x: %v", key, err)
@@ -400,7 +400,7 @@ func awaitLargeServingRoute(t *testing.T, ctx context.Context, f *fixture, publi
 	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	failures := make(map[uint64]error)
-	request := &cluster.GetRequest{Target: published.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	request := &cluster.GetRequest{Target: published.Target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	for deadline.Err() == nil {
 		for _, replica := range published.Replicas {
 			id := replica.Store.StoreId
@@ -432,7 +432,7 @@ func awaitLargeServingRoute(t *testing.T, ctx context.Context, f *fixture, publi
 func scanLargeCheckpoint(t *testing.T, ctx context.Context, f *fixture, phase string, route *cluster.ShardRoute, first []byte, batch uint32, revisions [][]byte, keyAt, valueAt func(int) []byte) {
 	t.Helper()
 	rows := len(revisions)
-	scan := &cluster.ScanRequest{Target: route.Target, KeyspaceId: 1, Limit: batch,
+	scan := &cluster.ScanRequest{Target: route.Target, Keyspace: "default", Limit: batch,
 		PhysicalRange: &cluster.PhysicalKeyRange{Start: first, End: txnPhysical(keyAt(rows))},
 	}
 	var checked int

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -81,7 +82,7 @@ func TestPacedStreamZeroWhenIdleAndBoundedUnderForegroundLoad(t *testing.T) {
 
 func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 	ensureTestPKI(t)
-	f := newQualificationCluster(t, "off", true, "000000016d")
+	f := newQualificationCluster(t, "off", true, "default:6d")
 	trial := &appliedTrialConfig{
 		maintenance: &MaintenanceOptions{
 			Interval:               75 * time.Millisecond,
@@ -107,12 +108,12 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 	// Seed a key on Shard 2 and pin an active Read View at its initial snapshot before continuous overwrites begin.
 	pinnedKey := []byte("am-pinned-view")
 	pinnedVal := bytes.Repeat([]byte("pinned-v0-"), 128)
-	route2 := f.leader(catalogGroupID).node.catalog.Lookup(mvcc.PhysicalPosition(1, pinnedKey))
+	route2 := f.leader(catalogGroupID).node.catalog.Lookup(mvcc.PhysicalPosition("default", pinnedKey))
 	pinnedRev := f.apply(route2.Target.ShardId, f.onePhase(route2.Target, pinnedKey, pinnedVal))
 
 	shard2Owner := f.leader(route2.Target.ShardId)
 	shard2Rep := shard2Owner.node.localReplica(route2.Target.ShardId)
-	pinnedReq := &cluster.GetRequest{Target: shard2Rep.shardState.Target(), Request: &kv.GetRequest{KeyspaceId: 1, Key: pinnedKey}}
+	pinnedReq := &cluster.GetRequest{Target: shard2Rep.shardState.Target(), Request: &kv.GetRequest{Keyspace: "default", Key: pinnedKey}}
 	pinnedView, err := shard2Owner.node.readWithFence(f.ctx, shard2Rep, pinnedReq, "get")
 	if err != nil {
 		t.Fatalf("pin read view: %v", err)
@@ -148,7 +149,7 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 	}
 
 	lookupRoute := func(key []byte) *cluster.ShardRoute {
-		return f.leader(catalogGroupID).node.catalog.Lookup(mvcc.PhysicalPosition(1, key))
+		return f.leader(catalogGroupID).node.catalog.Lookup(mvcc.PhysicalPosition("default", key))
 	}
 	allocateTS := func() uint64 {
 		leader := f.leader(catalogGroupID)
@@ -177,10 +178,10 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 			req := &cluster.ApplyRequest{
 				Target: rt.Target,
 				Transaction: &cluster.TxnRef{
-					KeyspaceId: 1, AttemptId: attempt, PrimaryKey: key,
+					Keyspace: "default", AttemptId: attempt, PrimaryKey: key,
 					ClusterIncarnation: rt.Target.ClusterIncarnation, CoordinatorId: "test-coordinator",
 				},
-				Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{mut}},
+				Request: &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{mut}},
 			}
 			resp, err := cli.Apply(f.ctx, connect.NewRequest(req))
 			if err != nil {
@@ -214,7 +215,7 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 			}
 			startTs := allocateTS()
 			txn := &cluster.TxnRef{
-				KeyspaceId: 1, StartTs: startTs, PrimaryKey: pk,
+				Keyspace: "default", StartTs: startTs, PrimaryKey: pk,
 				ClusterIncarnation: pRoute.Target.ClusterIncarnation, CoordinatorId: "test-coordinator",
 			}
 			pOwner := f.leader(pRoute.Target.ShardId)
@@ -302,9 +303,13 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 		rt := lookupRoute([]byte("ak-00"))
 		scanOwner := f.leader(rt.Target.ShardId)
 		scanCli := clusterv1connect.NewStoreKVServiceClient(f.client(scanOwner, f.writer), scanOwner.origin)
+		scanStart := rt.Range.Start
+		if len(scanStart) == 0 {
+			scanStart = mvcc.PhysicalPosition("default", nil)
+		}
 		_, _ = scanCli.Scan(f.ctx, connect.NewRequest(&cluster.ScanRequest{
-			Target: rt.Target, KeyspaceId: 1, Limit: 16,
-			PhysicalRange: &cluster.PhysicalKeyRange{Start: rt.Range.Start, End: rt.Range.End},
+			Target: rt.Target, Keyspace: "default", Limit: 16,
+			PhysicalRange: &cluster.PhysicalKeyRange{Start: scanStart, End: rt.Range.End},
 		}))
 		_ = highKey
 	}
@@ -348,7 +353,7 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 		Id: qualificationChangeID(incarnation, 0x62),
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
 			Target:           parentRoute.Target,
-			PhysicalSplitKey: mvcc.PhysicalPosition(1, []byte("bk-")),
+			PhysicalSplitKey: mvcc.PhysicalPosition("default", []byte("bk-")),
 		}},
 	})
 	f.wait("all split child voters bootstrapped before MoveReplica", func() bool {
@@ -418,7 +423,7 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 		cli := clusterv1connect.NewStoreKVServiceClient(f.client(owner, f.writer), owner.origin)
 		resp, err := cli.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
 			Target:  rt.Target,
-			Request: &kv.GetRequest{KeyspaceId: 1, Key: key},
+			Request: &kv.GetRequest{Keyspace: "default", Key: key},
 		}))
 		if err != nil {
 			t.Fatalf("final Get(%q): %v", key, err)
@@ -447,7 +452,7 @@ func TestTrafficSplitModesWithPhase5Architecture(t *testing.T) {
 	}
 
 	t.Run("recommend_mode_with_1_1_1_balance_and_reclaim", func(t *testing.T) {
-		f := openQualificationCluster(t, "recommend", true, "0000000180")
+		f := openQualificationCluster(t, "recommend", true, "default:80")
 		var bal leaderBalanceReport
 		f.call(f.stores[1], f.operator, http.MethodPost, leaderBalancePath, leaderBalanceInput{TimeoutMs: 8000}, &bal, http.StatusOK)
 		if !bal.JointLeadersBalanced {
@@ -478,7 +483,7 @@ func TestTrafficSplitModesWithPhase5Architecture(t *testing.T) {
 	})
 
 	t.Run("execute_mode_split_only_and_split_plus_move_with_joint_balancer", func(t *testing.T) {
-		f := openQualificationCluster(t, "execute", true, "0000000180")
+		f := openQualificationCluster(t, "execute", true, "default:80")
 		catLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 		incarnation := catLeader().node.catalog.Route(2).Target.ClusterIncarnation
 
@@ -574,10 +579,23 @@ func TestTrafficSplitModesWithPhase5Architecture(t *testing.T) {
 				if sweeps[sid] == nil {
 					sweeps[sid] = new(terminalSweep)
 				}
-				owner := f.leader(sid)
-				rep := owner.node.localReplica(sid)
-				if err := owner.node.operations.pruneTerminal(f.ctx, rep, rep.shardState.Target(), sweeps[sid], func() string { return "" }); err != nil {
-					t.Fatalf("pruneTerminal shard %d: %v", sid, err)
+				var pruneErr error
+				for attempt := range 20 {
+					owner := f.leader(sid)
+					rep := owner.node.localReplica(sid)
+					pruneErr = owner.node.operations.pruneTerminal(f.ctx, rep, rep.shardState.Target(), sweeps[sid], func() string { return "" })
+					if pruneErr == nil {
+						break
+					}
+					msg := pruneErr.Error()
+					if attempt < 19 && (strings.Contains(msg, "Catalog control leader unavailable") || strings.Contains(msg, "not leader") || strings.Contains(msg, "leadership")) {
+						time.Sleep(25 * time.Millisecond)
+						continue
+					}
+					break
+				}
+				if pruneErr != nil {
+					t.Fatalf("pruneTerminal shard %d: %v", sid, pruneErr)
 				}
 			}
 		}
@@ -586,11 +604,11 @@ func TestTrafficSplitModesWithPhase5Architecture(t *testing.T) {
 		}
 		// Verify all written keys remain readable on their final owners.
 		for _, k := range slices.Concat(lowKeys, highKeys) {
-			rt := catLeader().node.catalog.Lookup(mvcc.PhysicalPosition(1, k))
+			rt := catLeader().node.catalog.Lookup(mvcc.PhysicalPosition("default", k))
 			owner := f.leader(rt.Target.ShardId)
 			cli := clusterv1connect.NewStoreKVServiceClient(f.client(owner, f.writer), owner.origin)
 			got, err := cli.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
-				Target: rt.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: k},
+				Target: rt.Target, Request: &kv.GetRequest{Keyspace: "default", Key: k},
 			}))
 			if err != nil || got.Msg.GetResponse().GetRecord() == nil {
 				t.Fatalf("Get(%x) after split+move+GC: %v, err=%v", k, got, err)

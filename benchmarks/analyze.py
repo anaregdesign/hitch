@@ -1173,7 +1173,7 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
         '--cert', str(pki / 'operator/cert.pem'),
         '--key', str(pki / 'operator/key.pem'),
     ]
-    # Physical keys in Keyspace 1: 0x0000000124 -> 'AAAAASQ=', 0x00000001a4 -> 'AAAAAaQ='.
+    # Physical keys in Keyspace "default": b"default\x00\x24" -> 'ZGVmYXVsdAAk', b"default\x00\xa4" -> 'ZGVmYXVsdACk'.
     catalog_leader = None
     lower_route = None
     upper_route = None
@@ -1197,7 +1197,7 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
 
         lower_proc = subprocess.run(
             [*base_cmd, '-H', 'Content-Type: application/json',
-             '-d', '{"physicalKey":"AAAAASQ="}',
+             '-d', '{"physicalKey":"ZGVmYXVsdAAk"}',
              f'https://localhost:{port}/hitch.cluster.v1.PlacementService/LookupShard'],
             capture_output=True, text=True, check=False,
         )
@@ -1211,7 +1211,7 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
                 lower_route = payload['route']
                 upper_proc = subprocess.run(
                     [*base_cmd, '-H', 'Content-Type: application/json',
-                     '-d', '{"physicalKey":"AAAAAaQ="}',
+                     '-d', '{"physicalKey":"ZGVmYXVsdACk"}',
                      f'https://localhost:{port}/hitch.cluster.v1.PlacementService/LookupShard'],
                     capture_output=True, text=True, check=False,
                 )

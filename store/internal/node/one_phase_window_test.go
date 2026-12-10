@@ -200,7 +200,7 @@ func TestTimestampWindowSingleflightRefillAndPhaseCut(t *testing.T) {
 	prewriteResp, err := txnClient.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{
 		Target: r.shardState.Target(),
 		Transaction: &cluster.TxnRef{
-			KeyspaceId: 1, StartTs: startResp.Msg.FirstTimestamp, PrimaryKey: pk,
+			Keyspace: "default", StartTs: startResp.Msg.FirstTimestamp, PrimaryKey: pk,
 			ClusterIncarnation: r.shardState.Target().ClusterIncarnation, CoordinatorId: "test-coordinator",
 		},
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{pk}},
@@ -265,7 +265,7 @@ func TestOnePhaseBatcherOrderingReceiptsAndIntentIsolation(t *testing.T) {
 	prewrite, err := txnClient.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{
 		Target: target,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId: 1, StartTs: startTs.Msg.FirstTimestamp, PrimaryKey: lockedKey,
+			Keyspace: "default", StartTs: startTs.Msg.FirstTimestamp, PrimaryKey: lockedKey,
 			ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test-coordinator",
 		},
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{lockedKey}},

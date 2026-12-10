@@ -66,8 +66,8 @@ func (f *fakeClusterStore) LookupShard(_ context.Context, _ *connect.Request[clu
 				ClusterIncarnation: f.incarnation,
 			},
 			Range: &cluster.PhysicalKeyRange{
-				Start: []byte{0, 0, 0, 1},
-				End:   []byte{0, 0, 0, 2},
+				Start: []byte("default\x00"),
+				End:   []byte("secondary\x00"),
 			},
 			Replicas: []*cluster.ShardReplica{{
 				ReplicaId: 1,
@@ -277,9 +277,18 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 		kvv1connect.NewKVServiceClient(clientHTTP, gwSrv.URL),
 		kvv1connect.NewKVServiceClient(clientHTTP, gwSrv.URL, connect.WithGRPC()),
 	} {
+		for _, badKS := range []string{"", "-invalid", "bad space", "bad:colon"} {
+			_, badErr := client.Get(t.Context(), connect.NewRequest(&kv.GetRequest{
+				Keyspace: badKS,
+				Key:      []byte("doc-1"),
+			}))
+			if connect.CodeOf(badErr) != connect.CodeInvalidArgument {
+				t.Fatalf("Get(%q) code = %v, want invalid_argument", badKS, connect.CodeOf(badErr))
+			}
+		}
 		getResp, err := client.Get(t.Context(), connect.NewRequest(&kv.GetRequest{
-			KeyspaceId: 1,
-			Key:        []byte("doc-1"),
+			Keyspace: "default",
+			Key:      []byte("doc-1"),
 		}))
 		if err != nil {
 			t.Fatalf("Get err = %v", err)
@@ -288,23 +297,23 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 			t.Fatalf("unexpected Get response: %+v", getResp.Msg)
 		}
 		missResp, err := client.Get(t.Context(), connect.NewRequest(&kv.GetRequest{
-			KeyspaceId: 1,
-			Key:        []byte("miss"),
+			Keyspace: "default",
+			Key:      []byte("miss"),
 		}))
 		if err != nil || missResp.Msg.GetRecord() != nil || string(missResp.Msg.GetReadView()) != "rv-miss" {
 			t.Fatalf("unexpected miss Get response: %+v, err=%v", missResp, err)
 		}
 		batchResp, err := client.BatchGet(t.Context(), connect.NewRequest(&kv.BatchGetRequest{
-			KeyspaceId: 1,
-			Keys:       [][]byte{[]byte("a"), []byte("b")},
+			Keyspace: "default",
+			Keys:     [][]byte{[]byte("a"), []byte("b")},
 		}))
 		if err != nil || len(batchResp.Msg.GetResults()) != 2 ||
 			string(batchResp.Msg.Results[1].GetRecord().GetValue()) != "b:b" {
 			t.Fatalf("unexpected BatchGet response: %+v, err=%v", batchResp, err)
 		}
 		scanResp, err := client.Scan(t.Context(), connect.NewRequest(&kv.ScanRequest{
-			KeyspaceId: 1,
-			Limit:      10,
+			Keyspace: "default",
+			Limit:    10,
 		}))
 		if err != nil || len(scanResp.Msg.GetRecords()) != 2 || string(scanResp.Msg.GetReadView()) != "rv-scan" {
 			t.Fatalf("unexpected Scan response: %+v, err=%v", scanResp, err)
@@ -313,7 +322,7 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 
 	// 2. Small responses are sent uncompressed even when Accept-Encoding: gzip is advertised,
 	//    while gzip-compressed requests remain accepted.
-	rawReqBytes, err := proto.Marshal(&kv.GetRequest{KeyspaceId: 1, Key: []byte("doc-1")})
+	rawReqBytes, err := proto.Marshal(&kv.GetRequest{Keyspace: "default", Key: []byte("doc-1")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +359,7 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 	}
 
 	// 3. Content-Type: application/json cleanly falls back to the standard Connect JSON handler.
-	jsonPayload, err := protojson.Marshal(&kv.GetRequest{KeyspaceId: 1, Key: []byte("doc-1")})
+	jsonPayload, err := protojson.Marshal(&kv.GetRequest{Keyspace: "default", Key: []byte("doc-1")})
 	if err != nil {
 		t.Fatal(err)
 	}

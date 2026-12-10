@@ -53,7 +53,7 @@ func serveCatalog(t *testing.T, fixture *catalogFixture) *httptest.Server {
 	return server
 }
 
-func position(suffix byte) []byte { return []byte{0, 0, 0, 1, suffix} }
+func position(suffix byte) []byte { return []byte{'d', 'e', 'f', 'a', 'u', 'l', 't', 0, suffix} }
 
 func testRoute(id, epoch uint64, incarnation string, start, end []byte) *cluster.ShardRoute {
 	return &cluster.ShardRoute{
@@ -130,7 +130,7 @@ func TestReplicaWorkloadAttemptSeparatesRoutingFromAmbiguousReadRetry(t *testing
 	t.Cleanup(server.Close)
 	route.Replicas[0].Store.Origin = server.URL
 	h := kv.New(newFixtureRouter(t, server), "workload-test")
-	if _, err := h.Get(t.Context(), &pb.GetRequest{KeyspaceId: 1, Key: []byte("work")}); err != nil {
+	if _, err := h.Get(t.Context(), &pb.GetRequest{Keyspace: "default", Key: []byte("work")}); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]string, len(attempts))
@@ -352,4 +352,29 @@ func assertRoute(t *testing.T, lookup func(context.Context, []byte) (*cluster.Sh
 		t.Fatalf("route = %v, want shard %d in %q", route, shard, incarnation)
 	}
 	return route
+}
+
+func TestValidPhysicalPositionEnforcesStringKeyspaceGrammar(t *testing.T) {
+	for _, valid := range [][]byte{
+		[]byte("0\x00"),
+		[]byte("a\x00x"),
+		[]byte("app-2/v1.0_beta\x00\x00\xff"),
+	} {
+		if !validPhysicalPosition(valid) {
+			t.Fatalf("validPhysicalPosition(%x) = false, want true", valid)
+		}
+	}
+	for _, invalid := range [][]byte{
+		nil,
+		{},
+		[]byte("default"),
+		[]byte("default\x01"),
+		[]byte("-bad\x00x"),
+		append(bytes.Repeat([]byte{'a'}, 65), 0),
+		append([]byte("default\x00"), make([]byte, 16*1024+1)...),
+	} {
+		if validPhysicalPosition(invalid) {
+			t.Fatalf("validPhysicalPosition(%x) = true, want false", invalid)
+		}
+	}
 }

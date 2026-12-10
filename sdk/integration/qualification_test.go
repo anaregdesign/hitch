@@ -54,11 +54,11 @@ func TestFaultParity(t *testing.T) {
 	t.Cleanup(peerTransport.CloseIdleConnections)
 	q.peer = &http.Client{Transport: peerTransport}
 	f.resolve = q.resolveFault
-	f.open = func(t *testing.T, id uint32) kvKeyspace {
+	f.open = func(t *testing.T, name string) kvKeyspace {
 		if q.mode == "direct" {
-			return qualificationDirect(t, q.dir, q.wire.seeds(), id)
+			return qualificationDirect(t, q.dir, q.wire.seeds(), name)
 		}
-		return keyspace(t, newGatewayClient(t, f.roots, f.client, f.origins...), id)
+		return keyspace(t, newGatewayClient(t, f.roots, f.client, f.origins...), name)
 	}
 	if mode == "gateway" {
 		q.startGateway(t, 0)
@@ -85,7 +85,9 @@ func TestFaultParity(t *testing.T) {
 	t.Run("coordinator_exit", func(t *testing.T) { q.coordinatorExit(t, ctx) })
 	t.Run("split_and_relocate", func(t *testing.T) { q.topology(t, ctx) })
 	t.Run("adopter_examples", func(t *testing.T) { q.adopterExamples(t, ctx) })
-	t.Run("flashlight_compatibility", func(t *testing.T) { exerciseFlashlight(t, q.open(t, 1), q.open(t, 9011)) })
+	t.Run("flashlight_compatibility", func(t *testing.T) {
+		exerciseFlashlight(t, q.open(t, sdk.DefaultKeyspace), q.open(t, "secondary"))
+	})
 	t.Run("roles_and_backup_fence", func(t *testing.T) { q.rolesAndFence(t, ctx) })
 }
 
@@ -95,7 +97,7 @@ func newFixtureTransport(roots *x509.CertPool, cert tls.Certificate) *http.Trans
 	}
 }
 
-func qualificationDirect(t *testing.T, dir string, seeds []sdk.SeedStore, id uint32) kvKeyspace {
+func qualificationDirect(t *testing.T, dir string, seeds []sdk.SeedStore, name string) kvKeyspace {
 	t.Helper()
 	client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
 		RootCAs: loadRoots(t, dir), Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")),
@@ -104,7 +106,7 @@ func qualificationDirect(t *testing.T, dir string, seeds []sdk.SeedStore, id uin
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	space, err := client.Keyspace(id)
+	space, err := client.Keyspace(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +146,7 @@ func (q *parityFixture) startGateway(t *testing.T, index int) {
 	)
 	startQualificationProcess(t, command, id)
 	q.gateway[index] = command
-	space := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[index]), 1)
+	space := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[index]), sdk.DefaultKeyspace)
 	waitGet(t, t.Context(), space, []byte{0x10})
 }
 
@@ -314,7 +316,7 @@ func (q *parityFixture) resolveFault(ctx context.Context, t *testing.T, write re
 		if err != nil {
 			t.Fatal(err)
 		}
-		space := q.open(t, 1)
+		space := q.open(t, sdk.DefaultKeyspace)
 		if waitReceipt(t, ctx, space, write, revision) != "receipt confirmed" {
 			t.Fatal("terminal commit did not match the stored receipt")
 		}
@@ -356,7 +358,7 @@ func TestFaultParityCoordinatorProcess(t *testing.T) {
 	if err := proto.Unmarshal(raw, request); err != nil {
 		t.Fatal(err)
 	}
-	space := qualificationDirect(t, os.Getenv("HITCH_QUAL_CHILD_PKI"), seeds, 1)
+	space := qualificationDirect(t, os.Getenv("HITCH_QUAL_CHILD_PKI"), seeds, sdk.DefaultKeyspace)
 	response, err := space.Apply(t.Context(), request)
 	t.Fatalf("coordinator exited its Apply before being killed: %v, %v", response, err)
 }
@@ -393,7 +395,7 @@ func (q *parityFixture) coordinatorExit(t *testing.T, ctx context.Context) {
 				startQualificationProcess(t, command, phase.name)
 			} else {
 				command = q.gateway[0]
-				space := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[0]), 1)
+				space := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[0]), sdk.DefaultKeyspace)
 				waitGet(t, ctx, space, write.key)
 				go func() {
 					_, err := space.Apply(ctx, write.request())
@@ -441,9 +443,9 @@ func (q *parityFixture) coordinatorExit(t *testing.T, ctx context.Context) {
 					t.Fatalf("coordinator continued or was replayed after its fault: %+v", event)
 				}
 			}
-			healthy := q.open(t, 1)
+			healthy := q.open(t, sdk.DefaultKeyspace)
 			if q.mode == "gateway" {
-				healthy = keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[1]), 1)
+				healthy = keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[1]), sdk.DefaultKeyspace)
 			}
 			revision, err := hex.DecodeString(decisionRevision(captured.ref, status))
 			if err != nil {

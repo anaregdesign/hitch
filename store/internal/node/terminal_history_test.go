@@ -17,7 +17,7 @@ import (
 )
 
 func TestTerminalHistoryWorkerWaitsForCatalogCertification(t *testing.T) {
-	f := openQualificationCluster(t, "off", true, "00000002")
+	f := openQualificationCluster(t, "off", true, "secondary:")
 	owner := f.leader(2)
 	target := owner.node.localReplica(2).shardState.Target()
 	request := f.onePhase(target, bytes.Repeat([]byte("receipt-"), 16), []byte("durable"))
@@ -75,7 +75,7 @@ func TestTerminalHistoryWorkerWaitsForCatalogCertification(t *testing.T) {
 }
 
 func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
-	f := openQualificationCluster(t, "off", true, "0000000173")
+	f := openQualificationCluster(t, "off", true, "default:73")
 	primary, secondary := f.leader(2), f.leader(3)
 	if primary == secondary {
 		next := primary.ID%3 + 1
@@ -99,7 +99,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 		return result.Msg.FirstTimestamp
 	}
 	pk, sk, value := []byte("primary"), []byte("secondary"), []byte("committed on a different Store")
-	txn := &cluster.TxnRef{KeyspaceId: 1, StartTs: allocate(), PrimaryKey: pk,
+	txn := &cluster.TxnRef{Keyspace: "default", StartTs: allocate(), PrimaryKey: pk,
 		ClusterIncarnation: p.shardState.Target().ClusterIncarnation, CoordinatorId: "test-coordinator"}
 	txnClient := func(peer *qualificationStore) clusterv1connect.TransactionServiceClient {
 		return clusterv1connect.NewTransactionServiceClient(f.client(peer, f.writer), peer.origin)
@@ -125,7 +125,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 	late := f.onePhase(pReq.Target, []byte("qq-late"), []byte("ordered after floor"))
 	delayedRead := allocate()
 	commit := allocate()
-	read := &cluster.GetRequest{Target: sReq.Target, Request: &kv.GetRequest{KeyspaceId: txn.KeyspaceId, Key: sk}}
+	read := &cluster.GetRequest{Target: sReq.Target, Request: &kv.GetRequest{Keyspace: txn.Keyspace, Key: sk}}
 	pin, err := secondary.node.readWithFence(f.ctx, s, read, "get")
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 		t.Fatalf("terminal compaction changed the primary decision: %v, %v", replayed, err)
 	}
 
-	localRead := &cluster.GetRequest{Target: pReq.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: pk}}
+	localRead := &cluster.GetRequest{Target: pReq.Target, Request: &kv.GetRequest{Keyspace: "default", Key: pk}}
 	localPin, err := primary.node.pinCurrentRead(f.ctx, p, pReq.Target, localRead)
 	if err != nil || localPin == nil {
 		t.Fatalf("primary value could not be pinned: %v", err)
@@ -214,7 +214,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 			StoreId: 4, Origin: f.stores[4].origin,
 		}},
 	})
-	boundary := mvcc.PhysicalPosition(1, pk)
+	boundary := mvcc.PhysicalPosition("default", pk)
 	f.topology(&cluster.SubmitTopologyChangeRequest{
 		Id: qualificationChangeID(txn.ClusterIncarnation, 12),
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
@@ -289,7 +289,7 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 	}
 	below := prepare(child.Target, late.Transaction.PrimaryKey)
 	below.Transaction = &cluster.TxnRef{
-		KeyspaceId: 1, StartTs: oldStartTs, PrimaryKey: late.Transaction.PrimaryKey,
+		Keyspace: "default", StartTs: oldStartTs, PrimaryKey: late.Transaction.PrimaryKey,
 		ClusterIncarnation: child.Target.ClusterIncarnation, CoordinatorId: "test-coordinator",
 	}
 	below.Primary = &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{late.Transaction.PrimaryKey}}

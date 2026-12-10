@@ -14,6 +14,7 @@ import (
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 func TestPercolatorCompose(t *testing.T) {
@@ -33,7 +34,7 @@ func TestPercolatorCompose(t *testing.T) {
 	left, local, right := []byte{0x40, 'a'}, []byte{0x41, 'a'}, []byte{0xd0, 'a'}
 	f.lookup(txnPhysical(left), 0)
 	for until := time.Now().Add(5 * time.Second); ; {
-		_, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: left}))
+		_, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: left}))
 		if err == nil {
 			break
 		}
@@ -43,40 +44,40 @@ func TestPercolatorCompose(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	winner := concurrentReservation(t, ctx, public, left, local, right)
-	leftRecord := transactionGet(t, ctx, public, 1, left)
+	leftRecord := transactionGet(t, ctx, public, "default", left)
 	if leftRecord == nil || string(leftRecord.Value) != winner || len(leftRecord.Revision) == 0 {
 		t.Fatalf("primary record does not match the committed reservation: %v", leftRecord)
 	}
 	for _, key := range [][]byte{local, right} {
-		record := transactionGet(t, ctx, public, 1, key)
+		record := transactionGet(t, ctx, public, "default", key)
 		if record == nil || string(record.Value) != winner || !bytes.Equal(record.Revision, leftRecord.Revision) {
 			t.Fatalf("reservation key %x did not match the primary %v: %v", key, leftRecord, record)
 		}
 	}
 	unwritten := []byte{0x44, 'z'}
 	failed, err := withoutConflict(ctx, public, &kv.ApplyRequest{
-		KeyspaceId: 1,
-		Checks:     []*kv.Check{{Key: right, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
-		Mutations:  []*kv.Mutation{{Key: unwritten, Operation: &kv.Mutation_PutValue{PutValue: []byte("must not publish")}}},
+		Keyspace:  "default",
+		Checks:    []*kv.Check{{Key: right, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
+		Mutations: []*kv.Mutation{{Key: unwritten, Operation: &kv.Mutation_PutValue{PutValue: []byte("must not publish")}}},
 	})
 	if err != nil || failed.Msg.GetConditionFailed() == nil || failed.Msg.GetConditionFailed().CheckIndex != 0 ||
-		transactionGet(t, ctx, public, 1, unwritten) != nil {
+		transactionGet(t, ctx, public, "default", unwritten) != nil {
 		t.Fatalf("secondary guard failure = %v, %v", failed, err)
 	}
 	deleted, err := withoutConflict(ctx, public, &kv.ApplyRequest{
-		KeyspaceId: 1,
-		Checks:     []*kv.Check{{Key: left, Condition: &kv.Check_Revision{Revision: leftRecord.Revision}}},
-		Mutations:  []*kv.Mutation{{Key: right, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
+		Keyspace:  "default",
+		Checks:    []*kv.Check{{Key: left, Condition: &kv.Check_Revision{Revision: leftRecord.Revision}}},
+		Mutations: []*kv.Mutation{{Key: right, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 	})
 	if err != nil || deleted.Msg.GetApplied() == nil || len(deleted.Msg.GetApplied().Revision) != 0 ||
-		transactionGet(t, ctx, public, 1, right) != nil {
+		transactionGet(t, ctx, public, "default", right) != nil {
 		t.Fatalf("cross-shard guarded delete = %v, %v", deleted, err)
 	}
 	f.commitAfterSplit(ctx, public, admins)
 	f.awaitAbandonedRollback(ctx, public)
 }
 
-func txnPhysical(key []byte) []byte { return append([]byte{0, 0, 0, 1}, key...) }
+func txnPhysical(key []byte) []byte { return mvcc.PhysicalPosition("default", key) }
 
 func withoutConflict(ctx context.Context, public kvv1connect.KVServiceClient, request *kv.ApplyRequest) (*connect.Response[kv.ApplyResponse], error) {
 	for attempt := 0; ; attempt++ {
@@ -97,7 +98,7 @@ func concurrentReservation(t *testing.T, ctx context.Context, public kvv1connect
 	results := make(chan outcome, 2)
 	for _, contender := range []string{"first", "second"} {
 		go func() {
-			request := &kv.ApplyRequest{KeyspaceId: 1}
+			request := &kv.ApplyRequest{Keyspace: "default"}
 			for _, key := range keys {
 				request.Checks = append(request.Checks, &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}})
 				request.Mutations = append(request.Mutations, &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte(contender)}})
@@ -120,9 +121,9 @@ func concurrentReservation(t *testing.T, ctx context.Context, public kvv1connect
 	return first.value + second.value
 }
 
-func transactionGet(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, id uint32, key []byte) *kv.Record {
+func transactionGet(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, space string, key []byte) *kv.Record {
 	t.Helper()
-	response, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: id, Key: key}))
+	response, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: space, Key: key}))
 	if err != nil {
 		t.Fatalf("read key %x: %v", key, err)
 	}
@@ -144,7 +145,7 @@ func (f *fixture) prepareTransactionFor(id string, primary, secondary []byte, va
 	primaryRoute := f.lookup(txnPhysical(primary), 0)
 	secondaryRoute := f.lookup(txnPhysical(secondary), 0)
 	ref := &cluster.TxnRef{
-		KeyspaceId: 1, PrimaryKey: primary, CoordinatorId: id,
+		Keyspace: "default", PrimaryKey: primary, CoordinatorId: id,
 		ClusterIncarnation: primaryRoute.Target.ClusterIncarnation, StartTs: f.allocate(),
 	}
 	result := prepared{ref: ref, secondary: secondary}
@@ -179,8 +180,8 @@ func (f *fixture) commitAfterSplit(ctx context.Context, public kvv1connect.KVSer
 		f.t.Fatalf("wrong coordinator rollback returned %v", err)
 	}
 	independent, err := public.Apply(ctx, connect.NewRequest(&kv.ApplyRequest{
-		KeyspaceId: 2,
-		Mutations:  []*kv.Mutation{{Key: txn.ref.PrimaryKey, Operation: &kv.Mutation_PutValue{PutValue: []byte("independent")}}},
+		Keyspace:  "secondary",
+		Mutations: []*kv.Mutation{{Key: txn.ref.PrimaryKey, Operation: &kv.Mutation_PutValue{PutValue: []byte("independent")}}},
 	}))
 	if err != nil || independent.Msg.GetApplied() == nil {
 		f.t.Fatalf("same logical key in a different Keyspace: %v, %v", independent, err)
@@ -208,12 +209,12 @@ func (f *fixture) commitAfterSplit(ctx context.Context, public kvv1connect.KVSer
 	if err != nil || committed.Msg.GetStatus().GetCommitted().GetCommitTs() != commitTS {
 		f.t.Fatalf("commit after moved primary = %v, %v", committed, err)
 	}
-	primary := transactionGet(f.t, ctx, public, 1, txn.ref.PrimaryKey)
-	secondary := transactionGet(f.t, ctx, public, 1, txn.secondary)
+	primary := transactionGet(f.t, ctx, public, "default", txn.ref.PrimaryKey)
+	secondary := transactionGet(f.t, ctx, public, "default", txn.secondary)
 	if primary == nil || secondary == nil || !bytes.Equal(primary.Value, secondary.Value) || !bytes.Equal(primary.Revision, secondary.Revision) {
 		f.t.Fatalf("moved primary decision did not reach its secondary: %v, %v", primary, secondary)
 	}
-	if record := transactionGet(f.t, ctx, public, 2, txn.ref.PrimaryKey); record == nil || string(record.Value) != "independent" {
+	if record := transactionGet(f.t, ctx, public, "secondary", txn.ref.PrimaryKey); record == nil || string(record.Value) != "independent" {
 		f.t.Fatalf("resolution leaked across Keyspaces: %v", record)
 	}
 }
@@ -245,7 +246,7 @@ func (f *fixture) awaitAbandonedRollback(ctx context.Context, public kvv1connect
 		}
 		status := response.Msg.Status
 		if status.GetRolledBack() != nil {
-			if transactionGet(f.t, ctx, public, 1, abandoned.secondary) != nil {
+			if transactionGet(f.t, ctx, public, "default", abandoned.secondary) != nil {
 				f.t.Fatal("abandoned secondary published its provisional record")
 			}
 			return

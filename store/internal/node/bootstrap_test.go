@@ -11,6 +11,7 @@ import (
 
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/config"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
@@ -26,7 +27,7 @@ func TestBootstrapDigestBindsCanonicalPlan(t *testing.T) {
 		{"HITCH_CLUSTER_INCARNATION": "112233445566778899aabbccddeeff00"},
 		{"HITCH_STORE_SEEDS": "1=https://a,2=https://b,4=https://c:8443"},
 		{"HITCH_STORE_SEEDS": "1=https://a,2=https://b,3=https://c:8444"},
-		{"HITCH_STORE_SPLITS": "0000000140"},
+		{"HITCH_STORE_SPLITS": "default:40"},
 	} {
 		other := testBootstrapConfig(t, change)
 		if got := backup.BootstrapDigest(other.Incarnation, other.SeedStores, other.InitialSplits, nil); got == expected {
@@ -56,7 +57,7 @@ func TestBootstrapLayoutPrecedesMutableStoreStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	mismatch := cfg
-	mismatch.InitialSplits = [][]byte{{0, 0, 0, 1, 0x40}}
+	mismatch.InitialSplits = [][]byte{mvcc.PhysicalPosition("default", []byte{0x40})}
 	otherStore := cfg
 	otherStore.StoreID = 2
 	joining := cfg
@@ -101,7 +102,7 @@ func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
 }
 
 func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
-	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`} {
+	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`} {
 		cfg := testBootstrapConfig(t, nil)
 		path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
 		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
@@ -122,7 +123,7 @@ func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
 func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
 	first := testBootstrapConfig(t, nil)
 	second := first
-	second.InitialSplits = [][]byte{{0, 0, 0, 1, 0x40}}
+	second.InitialSplits = [][]byte{mvcc.PhysicalPosition("default", []byte{0x40})}
 	type result struct {
 		incarnation []byte
 		err         error
@@ -153,8 +154,8 @@ func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
 func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) {
 	cfg := testBootstrapConfig(t, nil)
 	restored := &restoreLayout{
-		Digest: sha256.Sum256([]byte("verified v0.1 backup")),
-		Splits: [][]byte{{0, 0, 0, 1, 0x51}, {0, 0, 0, 2}},
+		Digest: sha256.Sum256([]byte("verified v0.5 backup")),
+		Splits: [][]byte{mvcc.PhysicalPosition("default", []byte{0x51}), mvcc.PhysicalPosition("secondary", nil)},
 	}
 	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, restored.Splits, restored.Digest[:])
 	if _, err := pinBootstrapLayout(filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{

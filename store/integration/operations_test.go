@@ -42,7 +42,7 @@ func TestPhysicalOrderingCompose(t *testing.T) {
 	keyFor := func(i int) []byte { return binary.BigEndian.AppendUint32([]byte{0x13, 's'}, uint32(i)) }
 	awaitGateway(t, ctx, public, keyFor(0))
 	for start := count - 1; start >= 0; start -= 32 {
-		request := &kv.ApplyRequest{KeyspaceId: 1}
+		request := &kv.ApplyRequest{Keyspace: "default"}
 		for i := start; i > start-32; i-- {
 			key, value := keyFor(i), bytes.Repeat([]byte{byte(i)}, 4096)
 			expected[string(key)] = string(value)
@@ -86,7 +86,7 @@ func TestPhysicalOrderingCompose(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	request := &kv.ScanRequest{KeyspaceId: 1, Range: &kv.KeyRange{Start: []byte{0x13}, End: []byte{0x14}}, Limit: 64}
+	request := &kv.ScanRequest{Keyspace: "default", Range: &kv.KeyRange{Start: []byte{0x13}, End: []byte{0x14}}, Limit: 64}
 	seen := 0
 	for {
 		result, err := public.Scan(ctx, connect.NewRequest(request))
@@ -121,7 +121,7 @@ func TestOperationalSurfaces(t *testing.T) {
 	left, right := []byte{0x43, 'o'}, []byte{0xd3, 'o'}
 	awaitGateway(t, ctx, public, left)
 	for _, keys := range [][][]byte{{left}, {left, right}} {
-		request := &kv.ApplyRequest{KeyspaceId: 1}
+		request := &kv.ApplyRequest{Keyspace: "default"}
 		for _, key := range keys {
 			request.Mutations = append(request.Mutations, &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte("operations")}})
 		}
@@ -163,7 +163,7 @@ func TestOperationalSurfaces(t *testing.T) {
 			t.Fatalf("Store metrics missing %s", series)
 		}
 	}
-	if record := transactionGet(t, ctx, public, 1, right); record == nil || string(record.Value) != "operations" {
+	if record := transactionGet(t, ctx, public, "default", right); record == nil || string(record.Value) != "operations" {
 		t.Fatal("rotations changed previously acknowledged data")
 	}
 	observeStoreRecovery(ctx, t, env, operator, public, left)
@@ -233,7 +233,7 @@ func awaitGateway(t *testing.T, ctx context.Context, public publicGetter, key []
 	t.Helper()
 	for {
 		callCtx, cancel := context.WithTimeout(ctx, time.Second)
-		response, err := public.Get(callCtx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+		response, err := public.Get(callCtx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
 		cancel()
 		if err == nil {
 			return response.Msg

@@ -34,21 +34,21 @@ func TestOnlineTopology(t *testing.T) {
 		}
 	}
 	key := []byte{0xa0}
-	physical := []byte{0, 0, 0, 1, key[0]}
+	physical := txnPhysical(key)
 	parent := f.lookup(physical, 0)
-	original := f.onePhase(parent, 1, key, []byte("split boundary"), nil)
+	original := f.onePhase(parent, "default", key, []byte("split boundary"), nil)
 	written, err := f.storeApply(parent, original)
 	if err != nil || written.GetResponse().GetApplied() == nil {
 		t.Fatalf("write at split key = %v, %v", written, err)
 	}
 	beforeBoundary := []byte{0x90}
-	written, err = f.storeApply(parent, f.onePhase(parent, 1, beforeBoundary, []byte("before split boundary"), nil))
+	written, err = f.storeApply(parent, f.onePhase(parent, "default", beforeBoundary, []byte("before split boundary"), nil))
 	if err != nil || written.GetResponse().GetApplied() == nil {
 		t.Fatalf("write before split key = %v, %v", written, err)
 	}
 	public := topologyGateway(t, env)
 	waitForPublicValue(t, public, key)
-	scan := &kv.ScanRequest{KeyspaceId: 1, Limit: 1, Range: &kv.KeyRange{Start: beforeBoundary, End: []byte{0xa1}}}
+	scan := &kv.ScanRequest{Keyspace: "default", Limit: 1, Range: &kv.KeyRange{Start: beforeBoundary, End: []byte{0xa1}}}
 	page := readTopologyScanPage(t, public, scan)
 	if len(page.GetRecords()) != 1 || !bytes.Equal(page.GetRecords()[0].GetKey(), beforeBoundary) || len(page.GetNextPageToken()) == 0 {
 		t.Fatalf("page before split lost its exclusive continuation: %v", page)
@@ -66,8 +66,8 @@ func TestOnlineTopology(t *testing.T) {
 	}
 	submitChange(t, admins, request)
 	awaitSplitDetail(t, admins, id, "pre-fence capacity deferred")
-	f.checkValue(parent, 1, key, "split boundary")
-	f.checkValue(parent, 1, beforeBoundary, "before split boundary")
+	f.checkValue(parent, "default", key, "split boundary")
+	f.checkValue(parent, "default", beforeBoundary, "before split boundary")
 	f.compose("start", "store-3")
 	submitChange(t, admins, request) // Same ID after an unobserved reply.
 	awaitChange(t, admins, id)
@@ -95,7 +95,7 @@ func TestOnlineTopology(t *testing.T) {
 	f.compose("kill", fmt.Sprintf("store-%d", cutLeader))
 	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", cutLeader)) })
 	child = f.lookup(physical, cutLeader)
-	f.checkValue(child, 1, key, "split boundary")
+	f.checkValue(child, "default", key, "split boundary")
 	if status := f.status(child, original.Transaction); status.GetCommitted() == nil {
 		t.Fatalf("primary decision did not follow split key: %v", status)
 	}
@@ -134,7 +134,7 @@ func TestOnlineTopology(t *testing.T) {
 		t.Fatalf("fourth Store not in final config: %v", final)
 	}
 	final.LeaderReplicaId = destination
-	f.checkValue(final, 1, key, "split boundary")
+	f.checkValue(final, "default", key, "split boundary")
 	waitForPublicValue(t, public, key)
 
 	catalogLeader := uint64(0)
@@ -290,7 +290,7 @@ func waitForPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []
 	defer cancel()
 	var last error
 	for ctx.Err() == nil {
-		reply, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+		reply, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
 		if err == nil && string(reply.Msg.GetRecord().GetValue()) == "split boundary" {
 			return
 		}
@@ -336,7 +336,7 @@ func watchPublicValue(t *testing.T, public kvv1connect.KVServiceClient, key []by
 			case <-ticker.C:
 			}
 			request, stop := context.WithTimeout(ctx, time.Second)
-			reply, err := public.Get(request, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+			reply, err := public.Get(request, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
 			stop()
 			if err == nil && string(reply.Msg.GetRecord().GetValue()) != value {
 				done <- fmt.Errorf("successful Gateway read lost the acknowledged value: %v", reply.Msg)

@@ -14,9 +14,10 @@ import (
 func TestSplitEstimateUsesSeedEncodingWithoutFencing(t *testing.T) {
 	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
 	t.Cleanup(func() { requireNoError(t, parent.Close()) })
-	boundary := PhysicalPosition(1, []byte{'m', 0})
-	applyTestPut(t, parent, 1, 1, []byte{'a'}, bytes.Repeat([]byte{1}, 128), 1)
-	applyTestPut(t, parent, 2, 1, boundary[4:], bytes.Repeat([]byte{2}, 4096), 3)
+	boundaryKey := []byte{'m', 0}
+	boundary := PhysicalPosition("default", boundaryKey)
+	applyTestPut(t, parent, 1, "default", []byte{'a'}, bytes.Repeat([]byte{1}, 128), 1)
+	applyTestPut(t, parent, 2, "default", boundaryKey, bytes.Repeat([]byte{2}, 4096), 3)
 	source := parent.Route()
 	parentBytes, upperBound, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, boundary, MaxSplitSeedBytes)
 	requireNoError(t, err)
@@ -26,8 +27,11 @@ func TestSplitEstimateUsesSeedEncodingWithoutFencing(t *testing.T) {
 	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, boundary, 4096); !errors.Is(err, ErrSplitSeedTooLarge) {
 		t.Fatalf("encoded growth over the seed cap returned %v", err)
 	}
-	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, PhysicalPosition(1, nil), MaxSplitSeedBytes); !errors.Is(err, ErrInvalid) {
+	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, PhysicalPosition("0", nil), MaxSplitSeedBytes); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("accepted the first physical domain position: %v", err)
+	}
+	if _, _, err := parent.EstimateSplitSeedBytes(t.Context(), source.Target, PhysicalPosition("default", nil), MaxSplitSeedBytes); err != nil {
+		t.Fatalf("rejected interior bare Keyspace boundary: %v", err)
 	}
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},

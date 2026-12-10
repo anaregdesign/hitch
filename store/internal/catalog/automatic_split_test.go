@@ -48,7 +48,7 @@ func TestAutomaticPlacementSurvivesPublicationDisableAndCatalogRestore(t *testin
 	}
 	split := AutomaticCommandInput{
 		Action: AdmitAutomaticSplit, Revision: result.Revision, ID: AutomaticSplitID(target, result.Revision),
-		Target: target, Boundary: []byte{0, 0, 0, 1, 'm'}, FromStore: 1, ToStore: 4,
+		Target: target, Boundary: []byte("default\x00m"), FromStore: 1, ToStore: 4,
 	}
 	result, err = f.automatic(split)
 	if err != nil {
@@ -93,7 +93,7 @@ func TestAutomaticPlacementSurvivesPublicationDisableAndCatalogRestore(t *testin
 		t.Fatalf("publication replay changed after disable and last bootstrap: %+v, %v", again, err)
 	}
 	changed := split
-	changed.Boundary = []byte{0, 0, 0, 1, 'n'}
+	changed.Boundary = []byte("default\x00n")
 	if _, err := f.automatic(changed); !errors.Is(err, ErrAlreadyExists) {
 		t.Fatalf("same split identity accepted a different body: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestAutomaticCooldownBindsBothPublishedRanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	split := AutomaticCommandInput{Action: AdmitAutomaticSplit, Revision: config.Revision,
-		ID: AutomaticSplitID(parent, config.Revision), Target: parent, Boundary: []byte{0, 0, 0, 1, 'm'},
+		ID: AutomaticSplitID(parent, config.Revision), Target: parent, Boundary: []byte("default\x00m"),
 	}
 	admitted, err := f.automatic(split)
 	if err != nil {
@@ -173,7 +173,7 @@ func TestAutomaticCooldownBindsBothPublishedRanges(t *testing.T) {
 			key = 'w'
 		}
 		attempt := AutomaticCommandInput{Action: AdmitAutomaticSplit, Now: 149, Revision: fresh.Revision,
-			ID: AutomaticSplitID(entry.Target, fresh.Revision), Target: entry.Target, Boundary: []byte{0, 0, 0, 1, key},
+			ID: AutomaticSplitID(entry.Target, fresh.Revision), Target: entry.Target, Boundary: []byte{'d', 'e', 'f', 'a', 'u', 'l', 't', 0, key},
 		}
 		if _, err := f.automatic(attempt); !errors.Is(err, ErrAutomaticCooldown) {
 			t.Fatalf("published range %d escaped durable cooldown: %v", entry.Target.ShardId, err)

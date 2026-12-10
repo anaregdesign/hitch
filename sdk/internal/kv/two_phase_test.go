@@ -121,7 +121,7 @@ func finishRoutingError(reason cluster.RoutingFailureReason, hint *cluster.Shard
 }
 
 func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
-	const keyspace = 22
+	const keyspace = "ks-22"
 	boundary := physicalPosition(keyspace, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	split := physicalPosition(keyspace, []byte("g"))
@@ -202,7 +202,7 @@ func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 				}
 				return committed(40), nil
 			}
-			input := &pb.ApplyRequest{KeyspaceId: keyspace}
+			input := &pb.ApplyRequest{Keyspace: keyspace}
 			for _, key := range []string{"z", "g", "a", "d"} {
 				input.Mutations = append(input.Mutations, &pb.Mutation{Key: []byte(key), Operation: &pb.Mutation_PutValue{}})
 			}
@@ -220,7 +220,7 @@ func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
 }
 
 func testPrimaryConditionRollback(t *testing.T, cached bool) {
-	const keyspace = 22
+	const keyspace = "ks-22"
 	boundary := physicalPosition(keyspace, []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}}}
@@ -258,7 +258,7 @@ func testPrimaryConditionRollback(t *testing.T, cached bool) {
 	handler := New(probe, "gateway-a")
 	handler.SetCachedPrimaryFinishRoute(cached)
 	reply, err := handler.Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("d"), absent("a")},
+		Keyspace: keyspace, Checks: []*pb.Check{absent("z"), absent("d"), absent("a")},
 	})
 	if err != nil || reply.GetConditionFailed().GetCheckIndex() != 1 || allocations != 1 || prewrites != 1 || rollbacks != 1 {
 		t.Fatalf("Apply = %v, %v after %d allocations, %d prewrites and %d rollbacks", reply, err, allocations, prewrites, rollbacks)
@@ -278,7 +278,7 @@ func TestTwoPhaseApplyRegroupsAmbiguousPrewritesAndFindsMovedPrimary(t *testing.
 }
 
 func testRegroupsAndFindsMovedPrimary(t *testing.T, cached bool) {
-	const keyspace = 22
+	const keyspace = "ks-22"
 	midpoint := physicalPosition(keyspace, []byte("m"))
 	route2 := makeRoute(2, nil, midpoint)
 	route3 := makeRoute(3, midpoint, nil)
@@ -318,7 +318,7 @@ func testRegroupsAndFindsMovedPrimary(t *testing.T, cached bool) {
 		if ref == nil {
 			ref = proto.CloneOf(req.Transaction)
 			manifest := req.Primary.GetParticipantKeys()
-			if req.Target.ShardId != 2 || string(ref.PrimaryKey) != "a" || ref.KeyspaceId != keyspace ||
+			if req.Target.ShardId != 2 || string(ref.PrimaryKey) != "a" || ref.Keyspace != keyspace ||
 				ref.StartTs != 10 || ref.CoordinatorId != "gateway-a" || len(manifest) != 3 ||
 				string(manifest[0]) != "a" || string(manifest[1]) != "p" || string(manifest[2]) != "z" ||
 				len(req.WriteSet.Checks) != 1 || req.WriteSet.Checks[0].RequestIndex != 1 {
@@ -398,7 +398,7 @@ func testRegroupsAndFindsMovedPrimary(t *testing.T, cached bool) {
 		observed[phase+" "+outcome]++
 	})
 	reply, err := handler.Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: keyspace, Checks: []*pb.Check{absent("z"), absent("a")},
+		Keyspace: keyspace, Checks: []*pb.Check{absent("z"), absent("a")},
 		Mutations: []*pb.Mutation{
 			{Key: []byte("z"), Operation: &pb.Mutation_PutValue{}},
 			{Key: []byte("p"), Operation: &pb.Mutation_PutValue{PutValue: []byte("value")}},
@@ -449,7 +449,7 @@ func TestCachedPrimaryFinishRetryBudget(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				route := makeRoute(2, nil, nil)
 				route.Replicas = append(route.Replicas, &cluster.ShardReplica{ReplicaId: 2})
-				ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: []byte("a"), ClusterIncarnation: bytes.Clone(route.Target.ClusterIncarnation)}
+				ref := &cluster.TxnRef{Keyspace: "default", PrimaryKey: []byte("a"), ClusterIncarnation: bytes.Clone(route.Target.ClusterIncarnation)}
 				start := time.Now()
 				var requests []time.Duration
 				lookups, calls := 0, 0
@@ -510,7 +510,7 @@ func TestCachedPrimaryFinishFollowsAnotherCachedVoter(t *testing.T) {
 	}
 	h := New(probe, "gateway-a")
 	h.SetCachedPrimaryFinishRoute(true)
-	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: []byte("a"), StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation}
+	ref := &cluster.TxnRef{Keyspace: "default", PrimaryKey: []byte("a"), StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation}
 	if status := h.finishPrimary(t.Context(), ref, 2); status.GetCommitted().GetCommitTs() != 2 ||
 		!slices.Equal(calls, []uint64{1, 2}) || len(probe.hints) != 1 || probe.hints[0] != hint || probe.leader != 2 {
 		t.Fatalf("finish=%v, voters=%v, hints=%v, leader=%d", status, calls, probe.hints, probe.leader)
@@ -519,7 +519,7 @@ func TestCachedPrimaryFinishFollowsAnotherCachedVoter(t *testing.T) {
 
 func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		split := physicalPosition(1, []byte("m"))
+		split := physicalPosition("default", []byte("m"))
 		r := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
 			makeRoute(2, nil, split), makeRoute(3, split, nil),
 		}}}
@@ -540,7 +540,7 @@ func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 90*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		got, err := h.Apply(ctx, &pb.ApplyRequest{KeyspaceId: 1, Checks: []*pb.Check{absent("a"), absent("z")}})
+		got, err := h.Apply(ctx, &pb.ApplyRequest{Keyspace: "default", Checks: []*pb.Check{absent("a"), absent("z")}})
 		failure := failureOf(err)
 		if got != nil || failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT ||
 			failure.Code != CodeUnavailable || tries != 3 || time.Since(start) != 90*time.Millisecond {
@@ -550,7 +550,7 @@ func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
 }
 
 func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes(t *testing.T) {
-	const keyspace = 22
+	const keyspace = "ks-22"
 	midpoint := physicalPosition(keyspace, []byte("m"))
 	routes := []*cluster.ShardRoute{makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil)}
 	conflictErr := &Failure{
@@ -584,7 +584,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		h.SetParallelSecondaryPrewriteLimit(8)
 		h.SetCachedPrimaryFinishRoute(true)
 		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
-			KeyspaceId: keyspace,
+			Keyspace: keyspace,
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
 				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
@@ -621,8 +621,8 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		h := transactionHandler(router)
 		h.SetParallelSecondaryPrewriteLimit(8)
 		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
-			KeyspaceId: keyspace,
-			Checks:     []*pb.Check{absent("a"), absent("z")},
+			Keyspace: keyspace,
+			Checks:   []*pb.Check{absent("a"), absent("z")},
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
 			},
@@ -646,7 +646,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
 		defer cancel()
 		_, err := h.Apply(ctx, &pb.ApplyRequest{
-			KeyspaceId: keyspace,
+			Keyspace: keyspace,
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
 				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
@@ -682,7 +682,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		h.SetParallelSecondaryPrewriteLimit(8)
 		h.SetCachedPrimaryFinishRoute(true)
 		hotReq := &pb.ApplyRequest{
-			KeyspaceId: keyspace,
+			Keyspace: keyspace,
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
 				{Key: []byte("b-hot"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vh")}},
@@ -698,7 +698,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		// Second Apply sharing "b-hot": StartTs=40 runs primary-first because "b-hot" is hot,
 		// so primary conflict at StartTs=40 dispatches ZERO secondary prewrites before retrying at StartTs=50.
 		secondReq := &pb.ApplyRequest{
-			KeyspaceId: keyspace,
+			Keyspace: keyspace,
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a-other"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va2")}},
 				{Key: []byte("b-hot"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vh2")}},
@@ -734,7 +734,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		h.SetParallelSecondaryPrewriteLimit(8)
 		h.SetCachedPrimaryFinishRoute(true)
 		req := &pb.ApplyRequest{
-			KeyspaceId: keyspace,
+			Keyspace: keyspace,
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
 				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
@@ -753,7 +753,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 	for _, settle := range []bool{true, false} {
 		t.Run(map[bool]string{true: "durable rollback", false: "unknown rollback"}[settle], func(t *testing.T) {
-			midpoint := physicalPosition(1, []byte("m"))
+			midpoint := physicalPosition("default", []byte("m"))
 			router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
 				makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil),
 			}}}
@@ -787,7 +787,7 @@ func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			response, err := transactionHandler(router).Apply(ctx, &pb.ApplyRequest{
-				KeyspaceId: 1, Checks: []*pb.Check{absent("z"), absent("a")},
+				Keyspace: "default", Checks: []*pb.Check{absent("z"), absent("a")},
 			})
 			if rollbacks == 0 || allocations != 1 {
 				t.Fatalf("condition failure ran the wrong phases: allocations %d, rollbacks %d", allocations, rollbacks)
@@ -804,7 +804,7 @@ func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
 }
 
 func TestTwoPhaseRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
-	midpoint := physicalPosition(1, []byte("m"))
+	midpoint := physicalPosition("default", []byte("m"))
 	router := &transactionRouter{testRouter: testRouter{shardRoutes: []*cluster.ShardRoute{
 		makeRoute(2, nil, midpoint), makeRoute(3, midpoint, nil),
 	}}}
@@ -833,7 +833,7 @@ func TestTwoPhaseRecoveryReturnsCommitThatWonRollbackRace(t *testing.T) {
 		return committed(2), nil
 	}
 	result, err := transactionHandler(router).Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: 1, Checks: []*pb.Check{absent("z"), absent("a")},
+		Keyspace: "default", Checks: []*pb.Check{absent("z"), absent("a")},
 	})
 	if err != nil || result.GetApplied() == nil || len(result.GetApplied().Revision) != 0 {
 		t.Fatalf("committed check-only transaction lost its terminal outcome: %v, %v", result, err)
@@ -875,7 +875,7 @@ func (*electionContinuityRouter) ObserveRouteHint(*cluster.ShardRoute)          
 func TestTwoPhaseApplyRidesAcrossCatalogAndShardElection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		midpoint := physicalPosition(1, []byte("m"))
+		midpoint := physicalPosition("default", []byte("m"))
 		multiReplicaRoute := func(id uint64, lo, hi []byte) *cluster.ShardRoute {
 			return &cluster.ShardRoute{
 				Target:          &cluster.ShardTarget{ShardId: id, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("incarnation")},
@@ -941,7 +941,7 @@ func TestTwoPhaseApplyRidesAcrossCatalogAndShardElection(t *testing.T) {
 		coord := New(router, "direct")
 		coord.SetCachedPrimaryFinishRoute(true)
 		resp, err := coord.Apply(ctx, &pb.ApplyRequest{
-			KeyspaceId: 1,
+			Keyspace: "default",
 			Mutations: []*pb.Mutation{
 				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v1")}},
 				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v2")}},

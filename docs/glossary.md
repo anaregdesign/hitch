@@ -10,10 +10,10 @@ Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, 
 | SDK | The Go client that connects directly to Hitch, resolves shard routes, and coordinates `Apply` transactions. An SDK client can cache routes and leader hints in memory. |
 | Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
 | Seed Store | A bootstrap Store whose configured endpoint gives other Stores and SDK clients access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
-| Keyspace | The public logical namespace selected by a nonzero `uint32` ID. A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
-| Logical key | The caller's nonempty key bytes within a Keyspace. |
-| Physical key | The four-byte big-endian Keyspace ID followed by a logical key. Hitch uses this encoding for routing and ownership checks. |
-| Physical position | A boundary or lookup position in physical key order. It can be a physical key or a bare four-byte Keyspace prefix. |
+| Keyspace | The public logical namespace selected by a `1..64`-byte ASCII name (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `"default"`). A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
+| Logical key | The caller's key bytes (`0..16384` bytes) within a Keyspace. |
+| Physical key | The Keyspace ASCII bytes followed by a `0x00` delimiter byte and the logical key (`<keyspace>\x00<logical_key>`). Hitch uses this encoding for routing and ownership checks. |
+| Physical position | A boundary or lookup position in physical key order. It can be a physical key (`<keyspace>\x00<logical_key>`) or a bare Keyspace start (`<keyspace>\x00`), starting at `0\x00` (`0x30 0x00`). |
 | Shard | A contiguous, half-open range in physical key order, served by its own Raft group. A split keeps the parent shard ID for the lower range and assigns a new shard ID to the upper range. |
 | Shard route | The catalog's description of a shard, including its range, target, replicas and an optional leader hint. A Store validates ownership against applied state. |
 | Shard map | The catalog's complete set of active shard routes, ordered by physical range. |

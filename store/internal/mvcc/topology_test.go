@@ -23,9 +23,9 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	parentDir := filepath.Join(t.TempDir(), "parent")
 	parent := openTestMachine(t, parentDir)
 	lower, boundary, pending := []byte{'a'}, []byte{'m', 0}, []byte{'z'}
-	applyTestPut(t, parent, 1, 1, lower, []byte("parent"), 1)
-	applyTestPut(t, parent, 2, 1, boundary, []byte("child"), 3)
-	txn := transaction(parent, 1, pending, 5)
+	applyTestPut(t, parent, 1, "default", lower, []byte("parent"), 1)
+	applyTestPut(t, parent, 2, "default", boundary, []byte("child"), 3)
+	txn := transaction(parent, "default", pending, 5)
 	command, err := PrewriteCommand(&cluster.PrewriteRequest{
 		Target: parent.Target(), Transaction: txn,
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{pending}},
@@ -39,7 +39,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, boundary)},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition("default", boundary)},
 	}
 	fence := &cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
@@ -59,15 +59,15 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	}
 	seed, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
-	applyTestPut(t, parent, 6, 1, lower, []byte("later parent"), 6)
-	parentQuery := getRequest(parent, 1, lower)
+	applyTestPut(t, parent, 6, "default", lower, []byte("later parent"), 6)
+	parentQuery := getRequest(parent, "default", lower)
 	pin := pinTestRead(t, parent, 7, 8, parentQuery)
 	lowerRead, err := pin.Get(t.Context(), parentQuery)
 	requireNoError(t, err)
 	if len(lowerRead.GetResponse().GetReadView()) == 0 {
 		t.Fatal("the moved intent blocked a read view of the lower range")
 	}
-	rejected, err := ApplyCommand(singlePut(parent, 1, boundary, []byte("outside"), 10), 11)
+	rejected, err := ApplyCommand(singlePut(parent, "default", boundary, []byte("outside"), 10), 11)
 	requireNoError(t, err)
 	outcome, err = parent.Apply(8, rejected)
 	requireNoError(t, err)
@@ -104,7 +104,7 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 	if len(work) != 1 || !proto.Equal(work[0].Transaction, txn) || work[0].Status.GetPending() == nil {
 		t.Fatal("the moved primary is unavailable to recovery on the child")
 	}
-	boundaryGet := getRequest(machine, 1, boundary)
+	boundaryGet := getRequest(machine, "default", boundary)
 	pin = pinTestRead(t, machine, 1, 9, boundaryGet)
 	value, err := pin.Get(t.Context(), boundaryGet)
 	requireNoError(t, err)
@@ -127,11 +127,11 @@ func TestSplitFenceSeedSurvivesParentReplayAndSnapshot(t *testing.T) {
 func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
 	upper := []byte{'m', 0}
-	applyTestPut(t, parent, 1, 1, upper, []byte("frozen"), 1)
+	applyTestPut(t, parent, 1, "default", upper, []byte("frozen"), 1)
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, upper)},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition("default", upper)},
 	}
 	fence, err := parent.ProveSplit(t.Context(), &cluster.TopologyStep{
 		Id:     topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT),
@@ -141,7 +141,7 @@ func TestSplitSeedExportAllowsLowerWriteAndClosesOnCancel(t *testing.T) {
 	applyTopologyTest(t, parent, 2, fence.Command)
 	want, err := parent.SplitSeed(t.Context(), child)
 	requireNoError(t, err)
-	lowerWrite, err := ApplyCommand(singlePut(parent, 1, []byte{'a'}, []byte("unrelated"), 3), 4)
+	lowerWrite, err := ApplyCommand(singlePut(parent, "default", []byte{'a'}, []byte("unrelated"), 3), 4)
 	requireNoError(t, err)
 	seed, err := parent.captureSplitSeed(t.Context(), child)
 	requireNoError(t, err)
@@ -224,7 +224,7 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 	parent := openTestMachine(t, filepath.Join(t.TempDir(), "parent"))
 	var batch tarp.WriteBatch
 	addresses := make(map[string][]byte)
-	for _, keyspace := range []uint32{1, 2, math.MaxUint32} {
+	for _, keyspace := range []string{"0", "a", "a-", "a.", "a/", "a0", "app", "app-2", "default", "secondary", "zzz"} {
 		for _, logical := range [][]byte{{0}, {0, 0xff}, {'m'}, {'m', 0}, {'m', 0, 0}, {'m', 0xfe}, {'m', 0xff}, {'m', 0xff, 0}, {0xff}} {
 			address := PhysicalPosition(keyspace, logical)
 			for _, family := range []byte{indexFamily, intentFamily} {
@@ -250,9 +250,11 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 	targetBytes, err := deterministic.Marshal(target)
 	requireNoError(t, err)
 	for name, bounds := range map[string]*cluster.PhysicalKeyRange{
-		"binary endpoints":  {Start: PhysicalPosition(1, []byte{'m', 0}), End: PhysicalPosition(1, []byte{'m', 0xff})},
-		"Keyspace prefixes": {Start: PhysicalPosition(2, nil), End: PhysicalPosition(math.MaxUint32, nil)},
-		"unbounded upper":   {Start: PhysicalPosition(math.MaxUint32, []byte{0})},
+		"binary endpoints":          {Start: PhysicalPosition("default", []byte{'m', 0}), End: PhysicalPosition("default", []byte{'m', 0xff})},
+		"Keyspace prefixes":         {Start: PhysicalPosition("secondary", nil), End: PhysicalPosition("zzz", nil)},
+		"prefix-adjacent Keyspaces": {Start: PhysicalPosition("app", nil), End: PhysicalPosition("app-2", nil)},
+		"single-char prefixes":      {Start: PhysicalPosition("a", nil), End: PhysicalPosition("a/", nil)},
+		"unbounded upper":           {Start: PhysicalPosition("zzz", []byte{0})},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rangeBytes, err := deterministic.Marshal(bounds)
@@ -297,7 +299,7 @@ func TestMembershipTargetUpdateIsDurableAndIdempotent(t *testing.T) {
 	if !proto.Equal(machine.Target(), updated) {
 		t.Fatal("reopen or duplicate configuration update changed the applied membership")
 	}
-	lookup := getRequest(machine, 1, []byte("x"))
+	lookup := getRequest(machine, "default", []byte("x"))
 	lookup.Target = old
 	command, err := ReadFenceCommand(1, lookup)
 	requireNoError(t, err)
@@ -313,10 +315,10 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 	fixture := func(t *testing.T, dir string) (*Machine, *cluster.TopologyStep) {
 		t.Helper()
 		parent := openTestMachine(t, dir)
-		applyTestPut(t, parent, 1, 1, lower, []byte("lower"), 1)
-		applyTestPut(t, parent, 2, 1, upper, bytes.Repeat([]byte{0xff}, 256), 3)
-		applyTestPut(t, parent, 3, 1, upper, []byte("new upper"), 5)
-		applyTestPut(t, parent, 4, 2, upper, []byte("different Keyspace"), 7)
+		applyTestPut(t, parent, 1, "default", lower, []byte("lower"), 1)
+		applyTestPut(t, parent, 2, "default", upper, bytes.Repeat([]byte{0xff}, 256), 3)
+		applyTestPut(t, parent, 3, "default", upper, []byte("new upper"), 5)
+		applyTestPut(t, parent, 4, "secondary", upper, []byte("different Keyspace"), 7)
 		applyPendingSplitIntent(t, parent, 5, 9)
 		return parent, testSplitStep(parent, upper)
 	}
@@ -372,8 +374,8 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 			for i, key := range [][]byte{lower, upper} {
 				index := uint64(8 + 2*i)
 				start := uint64(20 + 3*i)
-				applyTestPut(t, follower, index, 1, key, key, start)
-				get := getRequest(follower, 1, key)
+				applyTestPut(t, follower, index, "default", key, key, start)
+				get := getRequest(follower, "default", key)
 				pin := pinTestRead(t, follower, index+1, start+2, get)
 				reply, err := pin.Get(t.Context(), get)
 				requireNoError(t, err)
@@ -395,7 +397,7 @@ func TestSplitExpiryAndFenceRetainFirstDurableOutcome(t *testing.T) {
 			dir := t.TempDir()
 			parent := openTestMachine(t, dir)
 			key := []byte("m")
-			applyTestPut(t, parent, 1, 1, key, []byte("upper"), 1)
+			applyTestPut(t, parent, 1, "default", key, []byte("upper"), 1)
 			step := testSplitStep(parent, key)
 			fence, err := parent.ProveSplit(t.Context(), step)
 			requireNoError(t, err)
@@ -456,7 +458,7 @@ func testSplitStep(parent *Machine, boundary []byte) *cluster.TopologyStep {
 	source := parent.Route()
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 7, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: source.Target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition(1, boundary), End: source.Range.End},
+		Range:  &cluster.PhysicalKeyRange{Start: PhysicalPosition("default", boundary), End: source.Range.End},
 	}
 	return &cluster.TopologyStep{
 		Id: topologyID(parent, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT), Source: source,
@@ -468,7 +470,7 @@ func applyPendingSplitIntent(t *testing.T, parent *Machine, index, timestamp uin
 	t.Helper()
 	pending := []byte("z")
 	command, err := PrewriteCommand(&cluster.PrewriteRequest{
-		Target: parent.Target(), Transaction: transaction(parent, 1, pending, timestamp),
+		Target: parent.Target(), Transaction: transaction(parent, "default", pending, timestamp),
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{pending}},
 		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(pending, bytes.Repeat([]byte{1}, 512))}},
 	})

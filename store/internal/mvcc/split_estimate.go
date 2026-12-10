@@ -11,7 +11,7 @@ import (
 )
 
 func InteriorSplitBoundary(bounds *cluster.PhysicalKeyRange, key []byte) bool {
-	return bounds != nil && ValidPhysicalPosition(key) && bytes.Compare(key, []byte{0, 0, 0, 1}) > 0 &&
+	return bounds != nil && ValidPhysicalPosition(key) && bytes.Compare(key, MinPhysicalPosition) > 0 &&
 		bytes.Compare(key, bounds.Start) > 0 && Contains(bounds, key)
 }
 

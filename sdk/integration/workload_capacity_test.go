@@ -362,7 +362,7 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 			t.Fatal(err)
 		}
 		t.Cleanup(client.Close)
-		space, err := client.Keyspace(1)
+		space, err := client.Keyspace(sdk.DefaultKeyspace)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -376,7 +376,7 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 		cert := loadCertificate(t, filepath.Join(dir, "client"))
 		for i := range gateways {
 			order := append(append([]string(nil), gateways[i:]...), gateways[:i]...)
-			f.spaces = append(f.spaces, keyspace(t, newGatewayClient(t, roots, cert, order...), 1))
+			f.spaces = append(f.spaces, keyspace(t, newGatewayClient(t, roots, cert, order...), sdk.DefaultKeyspace))
 		}
 	default:
 		t.Fatalf("HITCH_WORKLOAD_PATH must be direct or gateway; got %q", path)
@@ -462,7 +462,7 @@ func (f *workloadFixture) layout(t *testing.T) workloadLayout {
 	defer cancel()
 	layout := workloadLayout{}
 	for position, key := range []byte{0x24, 0xa4} {
-		physical := append(binary.BigEndian.AppendUint32(nil, 1), key)
+		physical := physicalKeyFor(sdk.DefaultKeyspace, []byte{key})
 		for ctx.Err() == nil {
 			for i, client := range f.probes {
 				hop, stop := context.WithTimeout(ctx, 600*time.Millisecond)
@@ -509,9 +509,9 @@ func TestWorkloadLayoutWithoutLeaderHint(t *testing.T) {
 	server := httptest.NewServer(connect.NewUnaryHandler(clusterv1connect.PlacementServiceLookupShardProcedure,
 		func(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
 			switch string(req.Msg.GetPhysicalKey()) {
-			case "\x00\x00\x00\x01\x24":
+			case "default\x00\x24":
 				return connect.NewResponse(&cluster.LookupShardResponse{Route: lower}), nil
-			case "\x00\x00\x00\x01\xa4":
+			case "default\x00\xa4":
 				return connect.NewResponse(&cluster.LookupShardResponse{Route: upper}), nil
 			default:
 				t.Errorf("unexpected lookup key: %x", req.Msg.GetPhysicalKey())

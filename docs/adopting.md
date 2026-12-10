@@ -15,7 +15,7 @@ the Stores. Never give untrusted apps coordinator credentials.
 | Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Single-hop mTLS to data shard leaders, delivering ~1.39x–1.51x higher linearizable read throughput (~0.2–0.3 ms lower median point/batch/scan read latency) than Gateway while Raft-bound 1PC/2PC writes remain within ~1.0x–1.1x; requires network reachability to all Store origins and coordinator certificate lifecycle management. |
 | Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Isolates coordinator credentials inside Gateway pods, aggregates Store HTTP/2 connections, and forwards binary Protobuf `Get`/`BatchGet`/`Scan` responses without inner `Record` re-marshaling; adds one extra TLS/HTTP/2 proxy hop (~28%–34% lower read throughput vs Direct, near-identical durable write throughput). |
 
-A nonzero **Keyspace is an implicit prefix, not an ACL or tenant security
+A **Keyspace** (`1..64` ASCII bytes matching `^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `sdk.DefaultKeyspace` = `"default"`) **is an implicit prefix, not an ACL or tenant security
 boundary**. It separates keys with identical bytes; it does not restrict which
 Keyspace an authenticated coordinator or Gateway client can request. Use a
 trusted application authorization layer or separate clusters for isolation.
@@ -24,7 +24,7 @@ trusted application authorization layer or separate clusters for isolation.
 
 | Operation | What the caller can rely on |
 | --- | --- |
-| `Get`, `BatchGet` | One linearizable read point. `BatchGet` preserves order, duplicates and misses, but all keys must resolve to one shard. A split can invalidate a previously valid batch. Use separate reads only if distinct read points are acceptable. |
+| `Get`, `BatchGet` | One linearizable read point. `BatchGet` preserves order, duplicates and misses, but all keys must resolve to one shard. A split can invalidate a previously valid batch; use `Keyspace.BatchGetKeys` in the Go SDK when distinct per-shard read points across splits or >128 keys are acceptable. |
 | `Scan` | Ascending byte order and one linearizable read point **per page**; there is no global scan snapshot. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
 | Read view | A guard on a shard-local observation, not a cursor or snapshot across shards. If the view changed, rerun the dependent query only if a fresh read point is allowed. Do not ignore a rejected guard when the result depends on the original view. |
 | `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. A split can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |

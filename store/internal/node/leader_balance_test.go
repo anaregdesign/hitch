@@ -107,7 +107,7 @@ func TestLeaderBalanceSolverCases(t *testing.T) {
 
 func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 	ensureTestPKI(t)
-	f := newQualificationCluster(t, "off", true, "000000016d")
+	f := newQualificationCluster(t, "off", true, "default:6d")
 	trial := &appliedTrialConfig{
 		leaderBalance: &LeaderBalanceOptions{
 			Tick:     100 * time.Millisecond,
@@ -217,7 +217,7 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 		Id: splitID,
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
 			Target:           parentRoute.Target,
-			PhysicalSplitKey: mvcc.PhysicalPosition(1, []byte("c")),
+			PhysicalSplitKey: mvcc.PhysicalPosition("default", []byte("c")),
 		}},
 	})); err != nil {
 		t.Fatalf("submit split: %v", err)

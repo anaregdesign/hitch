@@ -18,6 +18,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
 )
 
 const tierGrayFailoverBudget = 4 * time.Second
@@ -40,10 +41,10 @@ func TestTier2GrayFailure(t *testing.T) {
 		if _, err := rand.Read(attemptID); err != nil {
 			t.Fatal(err)
 		}
-		ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, AttemptId: attemptID,
+		ref := &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, AttemptId: attemptID,
 			ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "test-coordinator"}
 		proposal := &cluster.ApplyRequest{Target: route.Target, Transaction: ref,
-			Request: &kv.ApplyRequest{KeyspaceId: 1, Checks: []*kv.Check{guard},
+			Request: &kv.ApplyRequest{Keyspace: sdk.DefaultKeyspace, Checks: []*kv.Check{guard},
 				Mutations: []*kv.Mutation{tierMutation(key, minority), tierMutation(oldReceipt, minority)}}}
 
 		cut := &tierLinkFault{store: old, outOnly: true}
@@ -218,6 +219,6 @@ func (f *tierFixture) allocateRef(ctx context.Context, catalog uint64, route *cl
 	if err != nil || reply.Msg.GetFirstTimestamp() == 0 {
 		f.t.Fatalf("fixture timestamp allocation: %v, %v", reply, err)
 	}
-	return &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, StartTs: reply.Msg.GetFirstTimestamp(),
+	return &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, StartTs: reply.Msg.GetFirstTimestamp(),
 		ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "test-coordinator"}
 }

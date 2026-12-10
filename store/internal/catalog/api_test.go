@@ -9,7 +9,7 @@ import (
 
 func TestTryLookupSkipsBusyCatalogAndClonesAppliedRoute(t *testing.T) {
 	fixture := openTestCatalog(t)
-	key := []byte{0, 0, 0, 1, 'a'}
+	key := []byte("default\x00a")
 	first := fixture.machine.TryLookup(key)
 	if first.GetTarget().GetShardId() != 2 {
 		t.Fatalf("unexpected applied route: %v", first)

@@ -18,8 +18,8 @@ import (
 )
 
 func TestBackupDigestRequiresCompleteOrderedRecords(t *testing.T) {
-	first, second := PhysicalPosition(1, []byte{0}), PhysicalPosition(1, []byte{0, 0xff})
-	bounds := &cluster.PhysicalKeyRange{Start: first, End: PhysicalPosition(2, nil)}
+	first, second := PhysicalPosition("default", []byte{0}), PhysicalPosition("default", []byte{0, 0xff})
+	bounds := &cluster.PhysicalKeyRange{Start: first, End: PhysicalPosition("secondary", nil)}
 	record := func(key []byte) []byte {
 		raw := binary.BigEndian.AppendUint64(appendField([]byte{'i'}, key), 1)
 		return appendField(raw, []byte("value"))
@@ -38,7 +38,7 @@ func TestBackupDigestRequiresCompleteOrderedRecords(t *testing.T) {
 	}{
 		{"duplicate key", append(record(first), record(first)...)},
 		{"out of order", append(record(second), record(first)...)},
-		{"exclusive upper bound", record(PhysicalPosition(2, []byte("outside")))},
+		{"exclusive upper bound", record(PhysicalPosition("secondary", []byte("outside")))},
 		{"oversized field", binary.BigEndian.AppendUint32([]byte{'i'}, math.MaxUint32)},
 		{"trailing family", append(record(first), 0xff)},
 		{"empty terminal decision", append(record(first), 'p', 0, 0, 0, 0)},
@@ -64,9 +64,9 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	sourceDir := filepath.Join(t.TempDir(), "source")
 	source := openTestMachine(t, sourceDir)
 	route := source.Route()
-	applyTestPut(t, source, 1, 7, []byte("same-key"), []byte("seven"), 1)
-	applyTestPut(t, source, 2, 8, []byte("same-key"), []byte("eight"), 3)
-	txn := transaction(source, 7, []byte("absent"), 5)
+	applyTestPut(t, source, 1, "ks7", []byte("same-key"), []byte("seven"), 1)
+	applyTestPut(t, source, 2, "ks8", []byte("same-key"), []byte("eight"), 3)
+	txn := transaction(source, "ks7", []byte("absent"), 5)
 	prepare, err := PrewriteCommand(&cluster.PrewriteRequest{
 		Target: source.Target(), Transaction: txn,
 		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{txn.PrimaryKey}},
@@ -145,7 +145,7 @@ func TestBackupRetainsSettledDecisionsAndFencesTheirIncarnation(t *testing.T) {
 	if err := CheckOutcome(outcome); !errors.Is(err, ErrIncarnation) {
 		t.Fatalf("prior incarnation's primary request was not fenced: %v", err)
 	}
-	request := getRequest(restored, 8, []byte("same-key"))
+	request := getRequest(restored, "ks8", []byte("same-key"))
 	pin := pinTestRead(t, restored, 2, 8, request)
 	record, err := pin.Get(t.Context(), request)
 	requireNoError(t, err)

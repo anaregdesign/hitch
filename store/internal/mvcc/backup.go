@@ -19,7 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const backupMagic = "hitch-logical-shard\x02"
+const backupMagic = "hitch-logical-shard\x03"
 
 type ImageDigest struct {
 	Records      uint64
@@ -154,11 +154,15 @@ func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cl
 		if err != nil {
 			return err
 		}
-		address := record[1:]
-		if len(address) < 5 || !ValidPhysicalPosition(address) || !Contains(bounds, address) {
+		if len(record) < 4 {
 			return errors.New("invalid index address in shard digest")
 		}
-		version, err := visibleVersion(ctx, snapshot, binary.BigEndian.Uint32(address), address[4:], math.MaxUint64)
+		address := record[1:]
+		ks, logicalKey, ok := SplitPhysicalPosition(address)
+		if !ok || len(logicalKey) == 0 || !Contains(bounds, address) {
+			return errors.New("invalid index address in shard digest")
+		}
+		version, err := visibleVersion(ctx, snapshot, ks, logicalKey, math.MaxUint64)
 		if err != nil {
 			return err
 		}
@@ -225,10 +229,11 @@ func (m *Machine) ConfirmDigest(target *cluster.ShardTarget, bounds *cluster.Phy
 }
 
 func decisionBound(address []byte, unbounded byte) []byte {
-	if address == nil {
+	if len(address) == 0 {
 		return []byte{unbounded}
 	}
-	raw := orderedKey(primaryFamily, binary.BigEndian.Uint32(address), address[4:])
+	ks, key, _ := SplitPhysicalPosition(address)
+	raw := orderedKey(primaryFamily, ks, key)
 	return raw[:len(raw)-2]
 }
 
@@ -299,12 +304,12 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 	actual, err := walkBackup(ctx, input, route.Range, floor, nil, func(address []byte, timestamp uint64, value []byte) error {
 		next.mutations++
 		next.lastCommit = max(next.lastCommit, timestamp)
-		keyspace := binary.BigEndian.Uint32(address)
-		if err := batch.put(addressKey(indexFamily, keyspace, address[4:]), []byte{1}); err != nil {
+		ks, logicalKey, _ := SplitPhysicalPosition(address)
+		if err := batch.put(addressKey(indexFamily, ks, logicalKey), []byte{1}); err != nil {
 			return err
 		}
 		versionValue = append(versionValue[:1], value...)
-		return batch.put(keyedTimestamp(versionFamily, keyspace, address[4:], timestamp), versionValue)
+		return batch.put(keyedTimestamp(versionFamily, ks, logicalKey, timestamp), versionValue)
 	}, func(key, value []byte) error {
 		// Preserve the exact terminal record and original transaction
 		// incarnation. Fresh timestamps fence its key from future RPCs.
@@ -372,8 +377,9 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		if family != indexFamily || decided {
 			return result, errors.New("invalid logical backup record family")
 		}
-		key, err = readBackupField(reader, key, 4+MaxKeyBytes)
-		if err != nil || len(key) < 5 || !ValidPhysicalPosition(key) ||
+		key, err = readBackupField(reader, key, MaxPhysicalKeyBytes)
+		_, logicalKey, validPos := SplitPhysicalPosition(key)
+		if err != nil || !validPos || len(logicalKey) == 0 ||
 			!Contains(bounds, key) || bytes.Compare(previous, key) >= 0 {
 			return result, errors.Join(errors.New("logical backup key is invalid, unordered, or outside its range"), err)
 		}
@@ -436,8 +442,8 @@ func validateDecision(key, value []byte, bounds *cluster.PhysicalKeyRange) (uint
 		return 0, err
 	}
 	txn := record.txn
-	if txn.KeyspaceId == 0 || !validAnyTxnIdentity(txn) || !validLogicalKey(txn.PrimaryKey) ||
-		!bytes.Equal(key, primaryKey(txn)) || !Contains(bounds, PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)) {
+	if !ValidKeyspace(txn.Keyspace) || !validAnyTxnIdentity(txn) || !validLogicalKey(txn.PrimaryKey) ||
+		!bytes.Equal(key, primaryKey(txn)) || !Contains(bounds, PhysicalPosition(txn.Keyspace, txn.PrimaryKey)) {
 		return 0, errors.New("invalid primary decision identity in backup image")
 	}
 	if commit := record.status.GetCommitted(); commit != nil {

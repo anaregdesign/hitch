@@ -38,7 +38,7 @@ func TestPrewriteSortedKeyLatchesPreventDeadlock(t *testing.T) {
 			mutations = append(mutations, &kv.Mutation{Key: k, Operation: &kv.Mutation_PutValue{PutValue: []byte("v")}})
 		}
 		sorted := prewriteLatchKeys(&cluster.PrewriteRequest{
-			Transaction: &cluster.TxnRef{KeyspaceId: 1},
+			Transaction: &cluster.TxnRef{Keyspace: "default"},
 			WriteSet:    &cluster.TxnWriteSet{Mutations: mutations},
 		})
 		wg.Go(func() {
@@ -60,8 +60,8 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 	defer cancel()
 
 	incarnation := []byte("test incarnation")
-	primaryBounds := &cluster.PhysicalKeyRange{End: mvcc.PhysicalPosition(1, []byte("m"))}
-	secondaryBounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, []byte("m"))}
+	primaryBounds := &cluster.PhysicalKeyRange{End: mvcc.PhysicalPosition("default", []byte("m"))}
+	secondaryBounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", []byte("m"))}
 	primaryTarget := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
 	secondaryTarget := &cluster.ShardTarget{ShardId: 3, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
 
@@ -120,7 +120,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 	// fails with CodeAborted WITHOUT advancing the Raft applied index.
 	txnCommit := &cluster.TxnRef{
 		ClusterIncarnation: incarnation,
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            8,
 		PrimaryKey:         []byte("b"),
 		CoordinatorId:      "coord-1",
@@ -157,7 +157,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 		Target: primaryTarget,
 		Transaction: &cluster.TxnRef{
 			ClusterIncarnation: incarnation,
-			KeyspaceId:         1,
+			Keyspace:           "default",
 			StartTs:            5,
 			PrimaryKey:         []byte("b"),
 			CoordinatorId:      "coord-stale",
@@ -181,7 +181,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 	}
 	txnAfterCommit := &cluster.TxnRef{
 		ClusterIncarnation: incarnation,
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            12,
 		PrimaryKey:         []byte("c"),
 		CoordinatorId:      "coord-inline",
@@ -201,7 +201,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 	// roll back txnHolder after 8ms, and verify txnWaiter wakes up immediately and succeeds.
 	txnHolder := &cluster.TxnRef{
 		ClusterIncarnation: incarnation,
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            20,
 		PrimaryKey:         []byte("d"),
 		CoordinatorId:      "coord-holder",
@@ -231,7 +231,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 			Target: primaryTarget,
 			Transaction: &cluster.TxnRef{
 				ClusterIncarnation: incarnation,
-				KeyspaceId:         1,
+				Keyspace:           "default",
 				StartTs:            25,
 				PrimaryKey:         []byte("d"),
 				CoordinatorId:      "coord-waiter",
@@ -271,7 +271,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 		Target: primaryTarget,
 		Transaction: &cluster.TxnRef{
 			ClusterIncarnation: incarnation,
-			KeyspaceId:         1,
+			Keyspace:           "default",
 			StartTs:            30,
 			PrimaryKey:         []byte("d"),
 			CoordinatorId:      "coord-contender",
@@ -291,7 +291,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 
 func TestBeginShutdownEvacuatesLeadership(t *testing.T) {
 	ensureTestPKI(t)
-	f := newQualificationCluster(t, "off", true, "000000017a")
+	f := newQualificationCluster(t, "off", true, "default:7a")
 	for _, p := range f.stores[1:4] {
 		f.start(p.ID)
 	}

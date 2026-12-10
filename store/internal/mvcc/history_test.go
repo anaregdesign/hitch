@@ -18,13 +18,13 @@ func TestHistoryPruneRetainsFloorTombstonePinnedViewAndOnePhaseReplay(t *testing
 	dir := filepath.Join(t.TempDir(), "history")
 	m := openTestMachine(t, dir)
 	key := []byte{0, 'k'}
-	query := getRequest(m, 1, key)
-	first, err := ApplyCommand(singlePut(m, 1, key, []byte("first"), 1), 2)
+	query := getRequest(m, "default", key)
+	first, err := ApplyCommand(singlePut(m, "default", key, []byte("first"), 1), 2)
 	requireNoError(t, err)
 	receipt := applyHistoryTest(t, m, first)
 	pinned := pinTestRead(t, m, 2, 3, query)
-	applyTestPut(t, m, 3, 1, key, []byte("second"), 4)
-	del := singlePut(m, 1, key, nil, 6)
+	applyTestPut(t, m, 3, "default", key, []byte("second"), 4)
+	del := singlePut(m, "default", key, nil, 6)
 	del.Request.Mutations[0].Operation = &kv.Mutation_Delete{Delete: &kv.Delete{}}
 	delCommand, err := ApplyCommand(del, 7)
 	requireNoError(t, err)
@@ -44,7 +44,7 @@ func TestHistoryPruneRetainsFloorTombstonePinnedViewAndOnePhaseReplay(t *testing
 	if _, err := m.PinFencedRead(6); !errors.Is(err, ErrReadTooOld) {
 		t.Fatalf("new pin below floor: %v", err)
 	}
-	applyTestPut(t, m, 7, 1, key, []byte("recreated"), 9)
+	applyTestPut(t, m, 7, "default", key, []byte("recreated"), 9)
 	latest, err := m.PinCurrentRead(t.Context(), query)
 	requireNoError(t, err)
 	viewBefore, err := latest.Get(t.Context(), query)
@@ -101,7 +101,7 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 	for round := range rounds {
 		values[0] = byte(round)
 		ts := uint64(2*round + 1)
-		request := singlePut(m, 1, []byte{0}, values, ts)
+		request := singlePut(m, "default", []byte{0}, values, ts)
 		for i := 1; i < keys; i++ {
 			request.Request.Mutations = append(request.Request.Mutations, put([]byte{byte(i)}, values))
 		}
@@ -128,7 +128,7 @@ func TestHistoryPruneRevalidatesAndCompactsFixedKeys(t *testing.T) {
 		t.Helper()
 		var elapsed []time.Duration
 		for i := range keys * 4 {
-			query := getRequest(m, 1, []byte{byte(i % keys)})
+			query := getRequest(m, "default", []byte{byte(i % keys)})
 			start := time.Now()
 			pin, err := m.PinCurrentRead(t.Context(), query)
 			requireNoError(t, err)

@@ -20,22 +20,22 @@ func TestPrecheckApplyShortCircuitsAndGuards(t *testing.T) {
 		return &cluster.ApplyRequest{
 			Target: machine.target,
 			Transaction: &cluster.TxnRef{
-				KeyspaceId:         1,
+				Keyspace:           "default",
 				PrimaryKey:         primary,
 				AttemptId:          bytes.Repeat([]byte{id}, 16),
 				ClusterIncarnation: machine.target.ClusterIncarnation,
 				CoordinatorId:      "test-coordinator",
 			},
 			Request: &kv.ApplyRequest{
-				KeyspaceId: 1,
-				Checks:     checks,
-				Mutations:  mutations,
+				Keyspace:  "default",
+				Checks:    checks,
+				Mutations: mutations,
 			},
 		}
 	}
 
 	// 1. Unconditional Put without Checks is ineligible for pre-check.
-	putOnly := singlePut(machine, 1, []byte("k1"), []byte("v1"), 1)
+	putOnly := singlePut(machine, "default", []byte("k1"), []byte("v1"), 1)
 	if CanPrecheckApply(putOnly) {
 		t.Fatal("unconditional Put should not be eligible for pre-check")
 	}
@@ -60,7 +60,7 @@ func TestPrecheckApplyShortCircuitsAndGuards(t *testing.T) {
 	requireNoError(t, err)
 	_, err = machine.Apply(1, putCmd)
 	requireNoError(t, err)
-	fenceCmd, err := ReadFenceCommand(10, getRequest(machine, 1, []byte("k1")))
+	fenceCmd, err := ReadFenceCommand(10, getRequest(machine, "default", []byte("k1")))
 	requireNoError(t, err)
 	_, err = machine.Apply(2, fenceCmd)
 	requireNoError(t, err)
@@ -162,7 +162,7 @@ func TestPrecheckApplyShortCircuitsAndGuards(t *testing.T) {
 
 	// 9. Secondary vs Primary active 2PC intent guards.
 	secTxn := &cluster.TxnRef{
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            20,
 		PrimaryKey:         []byte("primary-elsewhere"),
 		ClusterIncarnation: machine.target.ClusterIncarnation,
@@ -222,14 +222,14 @@ func TestRedundantTombstoneElisionAcrossOnePhaseBatchAndTwoPhase(t *testing.T) {
 	mixed1PC := &cluster.ApplyRequest{
 		Target: machine.target,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId:         1,
+			Keyspace:           "default",
 			PrimaryKey:         []byte("absent"),
 			AttemptId:          bytes.Repeat([]byte{0x01}, 16),
 			ClusterIncarnation: machine.target.ClusterIncarnation,
 			CoordinatorId:      "test-coordinator",
 		},
 		Request: &kv.ApplyRequest{
-			KeyspaceId: 1,
+			Keyspace: "default",
 			Mutations: []*kv.Mutation{
 				{Key: []byte("absent"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}},
 				{Key: []byte("live"), Operation: &kv.Mutation_PutValue{PutValue: []byte("v1")}},
@@ -250,15 +250,15 @@ func TestRedundantTombstoneElisionAcrossOnePhaseBatchAndTwoPhase(t *testing.T) {
 		req := &cluster.ApplyRequest{
 			Target: machine.target,
 			Transaction: &cluster.TxnRef{
-				KeyspaceId:         1,
+				Keyspace:           "default",
 				PrimaryKey:         []byte("live"),
 				AttemptId:          bytes.Repeat([]byte{attempt}, 16),
 				ClusterIncarnation: machine.target.ClusterIncarnation,
 				CoordinatorId:      "test-coordinator",
 			},
 			Request: &kv.ApplyRequest{
-				KeyspaceId: 1,
-				Mutations:  []*kv.Mutation{{Key: []byte("live"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
+				Keyspace:  "default",
+				Mutations: []*kv.Mutation{{Key: []byte("live"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 			},
 		}
 		raw, err := ApplyCommand(req, commitTs)
@@ -277,7 +277,7 @@ func TestRedundantTombstoneElisionAcrossOnePhaseBatchAndTwoPhase(t *testing.T) {
 	// 3. 2PC mixed Put("p2") + Delete("live" already deleted) + Delete("never-2pc"):
 	// commit + resolve must write only 1 version ("p2") and 0 redundant tombstones.
 	txn := &cluster.TxnRef{
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            10,
 		PrimaryKey:         []byte("p2"),
 		ClusterIncarnation: machine.target.ClusterIncarnation,

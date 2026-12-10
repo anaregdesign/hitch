@@ -4,12 +4,12 @@ Hitch is a general-purpose ordered distributed key-value store written in Go. It
 
 ## Key capabilities
 
-- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within nonzero `uint32` `Keyspace` namespaces (`16 KiB` logical key, `512 KiB` value, `4 MiB` encoded public Protobuf limit; Keyspaces are logical prefixes, not authorization boundaries).
+- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within `1..64`-byte ASCII string `Keyspace` namespaces (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, `16 KiB` logical key, `512 KiB` value, `4 MiB` encoded public Protobuf limit; Keyspaces are logical prefixes, not authorization boundaries).
 - **Strong consistency & conditional writes:**
   - **Linearizable single-shard operations:** Quorum `ReadIndex` barriers for `Get`, `BatchGet`, and per-page `Scan`, plus Shard-Leader batch-ordered `1PC` `Apply` with linearizable `Check-Before-Propose` precondition/absent-delete filtering (`HITCH_STORE_CHECK_BEFORE_PROPOSE=true`).
   - **Cross-shard Percolator `2PC` (`Snapshot Isolation`):** 2-RTT concurrent Primary + Secondary `Prewrite`, windowed `Catalog` timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`), sorted key latches, and inline/batched terminal intent resolution.
-  - **Ergonomic client primitives:** `ReadView` monotonic shard guards, `Scan` continuations surviving online shard splits, optimistic `Keyspace.RetryCAS`, shard-partitioned `Keyspace.ApplyMutations`, and receipt-based `ErrUnknownCommit` reconciliation.
-- **Online operations & durability:** Multi-group `StoreJournal` group-commit, online `SplitShard` and learner-first `MoveReplica`, joint `1 / 1 / 1` `Catalog + Data Shard` Raft leadership balancing (`/operator/topology/balance-leaders`), foreground-paced MVCC version & terminal metadata GC (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), live mTLS credential rotation, and quiesced format-1 cluster backup/restore with live SHA-256 verification (`hitch-cluster-backup`, `hitch-verify-restore`).
+  - **Ergonomic client primitives:** `ReadView` monotonic shard guards, `Scan` continuations surviving online shard splits, optimistic `Keyspace.RetryCAS`, shard-partitioned `Keyspace.BatchGetKeys` and `Keyspace.ApplyMutations`, and receipt-based `ErrUnknownCommit` reconciliation.
+- **Online operations & durability:** Multi-group `StoreJournal` group-commit, online `SplitShard` and learner-first `MoveReplica`, joint `1 / 1 / 1` `Catalog + Data Shard` Raft leadership balancing (`/operator/topology/balance-leaders`), foreground-paced MVCC version & terminal metadata GC (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), live mTLS credential rotation, quiesced format-2 cluster backup/restore with live SHA-256 verification (`hitch-cluster-backup`, `hitch-verify-restore`), and offline `v0.4.0` format-1 to `v0.5.0` format-2 backup migration (`hitch-migrate-backup`).
 
 ## Architecture & repository layout
 
@@ -21,25 +21,25 @@ Public Connect caller (hitch://client/<id>) ──► Gateway ──► Store 1.
 
 | Directory | Module / Artifact | Description |
 | --- | --- | --- |
-| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.5.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
-| [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
+| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.6.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
+| [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, `hitch-migrate-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Optional stateless mTLS `KVService` proxy with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.3.0`) | Direct Go client library (`NewClient`, `Keyspace`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.4.0`) | Direct Go client library (`NewClient`, `Keyspace`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |
 
 ## Quickstart
 
-### 1. Use published `v0.4.0` artifacts
+### 1. Use published `v0.5.0` artifacts
 
-Install the matching Go SDK (`sdk@v0.3.0`, which selects `pb@v0.5.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.4.0`, which selects `pb@v0.6.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.3.0
+go get github.com/anaregdesign/hitch/sdk@v0.4.0
 ```
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.4.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.4.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.5.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.5.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
 ### 2. Verify standalone Go modules from source
 
@@ -64,5 +64,5 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" ps
 sh deploy/compose/hitch-compose.sh "$fixture_env" down --volumes
 ```
 
-Start with [`docs/adopting.md`](docs/adopting.md) for application patterns and consistency guarantees, [`sdk/README.md`](sdk/README.md) for Go client usage, and [`docs/operations.md`](docs/operations.md) for topology, metrics, backup/restore, and `v0.3.0 -> v0.4.0` migration procedures.
+Start with [`docs/adopting.md`](docs/adopting.md) for application patterns and consistency guarantees, [`sdk/README.md`](sdk/README.md) for Go client usage, and [`docs/operations.md`](docs/operations.md) for topology, metrics, backup/restore, and `v0.4.0 -> v0.5.0` migration procedures.
 

@@ -5,7 +5,6 @@ package routing
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -29,7 +28,7 @@ import (
 )
 
 const (
-	maxPositionBytes = 4 + (16 << 10)
+	maxPositionBytes = kv.MaxPhysicalPositionBytes
 	maxMessageBytes  = 8 << 20
 	maxCachedRoutes  = 4096
 	cacheTTL         = 15 * time.Second
@@ -543,7 +542,7 @@ func validLeaderReplica(route *cluster.ShardRoute, replicaID uint64) bool {
 }
 
 func validPhysicalPosition(value []byte) bool {
-	return len(value) >= 4 && len(value) <= maxPositionBytes && binary.BigEndian.Uint32(value) != 0
+	return len(value) <= maxPositionBytes && kv.ValidPhysicalPosition(value)
 }
 
 func validClusterIncarnation(value []byte) bool { return len(value) > 0 && len(value) <= 64 }

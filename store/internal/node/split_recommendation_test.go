@@ -47,7 +47,7 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 			bytes.Equal(record.GetRevision(), revisions[i])
 	}
 	getReq := func(key []byte, attempt string) *connect.Request[cluster.GetRequest] {
-		req := connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}})
+		req := connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{Keyspace: "default", Key: key}})
 		if attempt != "" {
 			req.Header().Set(workloadAttemptHeader, attempt)
 		}
@@ -59,9 +59,9 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 		msg := &cluster.ApplyRequest{
 			Target: route.Target,
 			Transaction: &cluster.TxnRef{
-				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
+				AttemptId: attempt, Keyspace: "default", PrimaryKey: key, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
 			},
-			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
+			Request: &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: values[i]},
 			}}},
 		}
@@ -137,7 +137,7 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 	beforeRoute := data.Route()
 	answer := assess(n)
 	rec := answer.Recommendation
-	if answer.Reason != "recommended" || rec == nil || !bytes.Equal(rec.Boundary, mvcc.PhysicalPosition(1, keys[1])) ||
+	if answer.Reason != "recommended" || rec == nil || !bytes.Equal(rec.Boundary, mvcc.PhysicalPosition("default", keys[1])) ||
 		rec.ParentEncodedBytes == 0 || rec.ChildSeedUpperBytes == 0 || rec.RequiredBytesPerStore != 2*rec.ChildSeedUpperBytes ||
 		rec.Windows[0].Retry.Writes == 0 || rec.PossibleChildLeaderStore != 2 {
 		t.Fatalf("expected a bounded read-only recommendation, got %+v: %+v", answer, rec)
@@ -166,13 +166,13 @@ func TestTrafficSplitRecommendationDoesNotWriteTopology(t *testing.T) {
 		t.Fatalf("split metrics were not bounded: %s", output)
 	}
 
-	scan := &cluster.ScanRequest{Target: route.Target, KeyspaceId: 1, Limit: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)}}
+	scan := &cluster.ScanRequest{Target: route.Target, Keyspace: "default", Limit: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default")}}
 	page, err := n.Scan(auth, connect.NewRequest(scan))
 	if err != nil || !page.Msg.GetHasMore() || len(page.Msg.Records) != 1 || !matchesRecord(page.Msg.Records[0], 0) {
 		t.Fatalf("first Scan page changed: %v, %v", page, err)
 	}
-	scan.PhysicalAfterKey = mvcc.PhysicalPosition(1, page.Msg.Records[0].Key)
+	scan.PhysicalAfterKey = mvcc.PhysicalPosition("default", page.Msg.Records[0].Key)
 	next, err := n.Scan(auth, connect.NewRequest(scan))
 	if err != nil || next.Msg.GetHasMore() || len(next.Msg.Records) != 1 || !matchesRecord(next.Msg.Records[0], 1) {
 		t.Fatalf("resumed Scan page changed: %v, %v", next, err)

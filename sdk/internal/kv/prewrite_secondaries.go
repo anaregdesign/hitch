@@ -232,7 +232,7 @@ func (h *Coordinator) nextPrewriteBatch(
 	keys []transactionKey,
 	hint *cluster.ShardRoute,
 ) prewriteBatch {
-	position := physicalPosition(ref.KeyspaceId, keys[0].logical)
+	position := physicalPosition(ref.Keyspace, keys[0].logical)
 	route := hint
 	var err error
 	if route == nil || !validTransactionRoute(route, position, ref) {
@@ -246,7 +246,7 @@ func (h *Coordinator) nextPrewriteBatch(
 		return prewriteBatch{keys: keys}
 	}
 	count := 1
-	for count < len(keys) && contains(route.Range, physicalPosition(ref.KeyspaceId, keys[count].logical)) {
+	for count < len(keys) && contains(route.Range, physicalPosition(ref.Keyspace, keys[count].logical)) {
 		count++
 	}
 	return prewriteBatch{keys: keys[:count:count], route: route}
@@ -314,7 +314,7 @@ func (h *Coordinator) resolveRolledBackSecondaries(ctx context.Context, ref *clu
 
 func (h *Coordinator) resolveBatchBestEffort(ctx context.Context, ref *cluster.TxnRef, keys [][]byte, hint *cluster.ShardRoute) {
 	for len(keys) != 0 && ctx.Err() == nil {
-		position := physicalPosition(ref.KeyspaceId, keys[0])
+		position := physicalPosition(ref.Keyspace, keys[0])
 		resolved := false
 		var count int
 		for refresh := 0; refresh < 2 && ctx.Err() == nil; refresh++ {
@@ -330,7 +330,7 @@ func (h *Coordinator) resolveBatchBestEffort(ctx context.Context, ref *cluster.T
 				continue
 			}
 			count = 1
-			for count < len(keys) && contains(route.Range, physicalPosition(ref.KeyspaceId, keys[count])) {
+			for count < len(keys) && contains(route.Range, physicalPosition(ref.Keyspace, keys[count])) {
 				count++
 			}
 			req := &cluster.ResolveLocksRequest{

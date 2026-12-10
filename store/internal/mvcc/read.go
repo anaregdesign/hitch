@@ -233,7 +233,7 @@ func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 }
 
 func readIntentOverlap(ctx context.Context, snapshot *tarp.Snapshot, request proto.Message) (bool, error) {
-	point := func(keyspace uint32, key []byte) (bool, error) {
+	point := func(keyspace string, key []byte) (bool, error) {
 		_, err := snapshot.GetContext(ctx, addressKey(intentFamily, keyspace, key))
 		if errors.Is(err, tarp.ErrNotFound) {
 			return false, nil
@@ -243,11 +243,11 @@ func readIntentOverlap(ctx context.Context, snapshot *tarp.Snapshot, request pro
 	switch request := request.(type) {
 	case *cluster.GetRequest:
 		input := request.GetRequest()
-		return point(input.GetKeyspaceId(), input.GetKey())
+		return point(input.GetKeyspace(), input.GetKey())
 	case *cluster.BatchGetRequest:
 		input := request.GetRequest()
 		for _, key := range input.GetKeys() {
-			present, err := point(input.GetKeyspaceId(), key)
+			present, err := point(input.GetKeyspace(), key)
 			if present || err != nil {
 				return present, err
 			}
@@ -358,7 +358,7 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 		if err := validateAnyTxn(request.Target, txn); err != nil {
 			return err
 		}
-		return m.owns(txn.KeyspaceId, txn.PrimaryKey)
+		return m.owns(txn.Keyspace, txn.PrimaryKey)
 	}
 	return nil
 }
@@ -371,7 +371,7 @@ func (m *Machine) checkGet(request *cluster.GetRequest) error {
 	if len(input.GetReadView()) > MaxReadViewBytes {
 		return ErrReadView
 	}
-	return m.owns(input.GetKeyspaceId(), input.GetKey())
+	return m.owns(input.GetKeyspace(), input.GetKey())
 }
 
 func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
@@ -389,7 +389,7 @@ func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
 		return ErrTooLarge
 	}
 	for _, key := range input.Keys {
-		if err := m.owns(input.KeyspaceId, key); err != nil {
+		if err := m.owns(input.Keyspace, key); err != nil {
 			return err
 		}
 	}
@@ -409,11 +409,11 @@ func (pin *ReadPin) Get(ctx context.Context, request *cluster.GetRequest) (*clus
 		return nil, err
 	}
 	input := request.Request
-	view, err := readViewToken(snapshot, request.Target, input.KeyspaceId, pin.timestamp, input.ReadView)
+	view, err := readViewToken(snapshot, request.Target, input.Keyspace, pin.timestamp, input.ReadView)
 	if err != nil {
 		return nil, err
 	}
-	record, err := pin.readRecord(ctx, snapshot, request.Target, input.KeyspaceId, input.Key)
+	record, err := pin.readRecord(ctx, snapshot, request.Target, input.Keyspace, input.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +426,7 @@ func (pin *ReadPin) BatchGet(ctx context.Context, request *cluster.BatchGetReque
 		return nil, err
 	}
 	input := request.Request
-	view, err := readViewToken(snapshot, request.Target, input.KeyspaceId, pin.timestamp, input.ReadView)
+	view, err := readViewToken(snapshot, request.Target, input.Keyspace, pin.timestamp, input.ReadView)
 	if err != nil {
 		return nil, err
 	}
@@ -435,7 +435,7 @@ func (pin *ReadPin) BatchGet(ctx context.Context, request *cluster.BatchGetReque
 	}
 	used := proto.Size(response)
 	for _, key := range input.Keys {
-		record, err := pin.readRecord(ctx, snapshot, request.Target, input.KeyspaceId, key)
+		record, err := pin.readRecord(ctx, snapshot, request.Target, input.Keyspace, key)
 		if err != nil {
 			return nil, err
 		}
@@ -482,7 +482,7 @@ func (pin *ReadPin) ScanWithWork(ctx context.Context, request *cluster.ScanReque
 	if err != nil {
 		return nil, err
 	}
-	view, err := readViewToken(snapshot, request.Target, request.KeyspaceId, pin.timestamp, request.ReadView)
+	view, err := readViewToken(snapshot, request.Target, request.Keyspace, pin.timestamp, request.ReadView)
 	if err != nil {
 		return nil, err
 	}
@@ -497,13 +497,17 @@ func (pin *ReadPin) ScanWithWork(ctx context.Context, request *cluster.ScanReque
 		if err != nil {
 			return nil, err
 		}
-		if len(key) < 6 {
+		if len(key) < 4 {
+			return nil, errCorrupt
+		}
+		ks, logicalKey, ok := SplitPhysicalPosition(key[1:])
+		if !ok || len(logicalKey) == 0 || ks != request.Keyspace {
 			return nil, errCorrupt
 		}
 		if work != nil {
 			work.visit(key[1:])
 		}
-		record, err := pin.readRecord(ctx, snapshot, request.Target, request.KeyspaceId, key[5:])
+		record, err := pin.readRecord(ctx, snapshot, request.Target, request.Keyspace, logicalKey)
 		if err != nil {
 			return nil, err
 		}
@@ -531,7 +535,7 @@ func scanKeyRange(family byte, request *cluster.ScanRequest) (lower, upper []byt
 		lower = append(append([]byte{family}, request.PhysicalAfterKey...), 0)
 	}
 	if bounds.End == nil {
-		upper = prefixEnd(addressKey(family, request.KeyspaceId, nil))
+		upper = append([]byte{family}, KeyspaceEnd(request.Keyspace)...)
 	} else {
 		upper = append([]byte{family}, bounds.End...)
 	}
@@ -553,7 +557,7 @@ func (pin *ReadPin) PrimaryStatus(ctx context.Context, request *cluster.GetPrima
 	return &cluster.GetPrimaryStatusResponse{Status: record.status}, nil
 }
 
-func readViewToken(snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace uint32, timestamp uint64, requested []byte) ([]byte, error) {
+func readViewToken(snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace string, timestamp uint64, requested []byte) ([]byte, error) {
 	raw, err := snapshot.Get(stateKey)
 	if err != nil {
 		return nil, err
@@ -568,10 +572,11 @@ func readViewToken(snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspac
 		}
 		return nil, nil
 	}
-	body := append([]byte{1}, target.ClusterIncarnation...)
+	body := append([]byte{2}, target.ClusterIncarnation...)
 	body = binary.BigEndian.AppendUint64(body, target.ShardId)
 	body = binary.BigEndian.AppendUint64(body, target.RangeEpoch)
-	body = binary.BigEndian.AppendUint32(body, keyspace)
+	body = binary.BigEndian.AppendUint32(body, uint32(len(keyspace)))
+	body = append(body, keyspace...)
 	body = binary.BigEndian.AppendUint64(body, state.mutations)
 	digest := sha256.Sum256(body)
 	if len(requested) != 0 && !bytes.Equal(requested, digest[:]) {
@@ -586,7 +591,7 @@ type version struct {
 	deleted   bool
 }
 
-func visibleVersion(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint32, key []byte, timestamp uint64) (version, error) {
+func visibleVersion(ctx context.Context, snapshot *tarp.Snapshot, keyspace string, key []byte, timestamp uint64) (version, error) {
 	prefix := orderedKey(versionFamily, keyspace, key)
 	inclusive := binary.BigEndian.AppendUint64(bytes.Clone(prefix), timestamp)
 	for entry, err := range snapshot.ScanRange(ctx, prefix, prefixEnd(inclusive), tarp.WithReverse()) {
@@ -604,7 +609,7 @@ func visibleVersion(ctx context.Context, snapshot *tarp.Snapshot, keyspace uint3
 	return version{}, nil
 }
 
-func (pin *ReadPin) readRecord(ctx context.Context, snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace uint32, key []byte) (*kv.Record, error) {
+func (pin *ReadPin) readRecord(ctx context.Context, snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace string, key []byte) (*kv.Record, error) {
 	var intent *intentRecord
 	if !pin.current {
 		var err error
@@ -623,7 +628,7 @@ func (pin *ReadPin) readRecord(ctx context.Context, snapshot *tarp.Snapshot, tar
 	if err != nil || record.timestamp == 0 || record.deleted {
 		return nil, err
 	}
-	return &kv.Record{Key: key, Value: record.value, Revision: Revision(target.ClusterIncarnation, record.timestamp)}, nil
+	return &kv.Record{Key: bytes.Clone(key), Value: record.value, Revision: Revision(target.ClusterIncarnation, record.timestamp)}, nil
 }
 
 func (pin *ReadPin) readIntent(ctx context.Context, intent *intentRecord, key []byte, current version) (version, error) {
@@ -652,7 +657,7 @@ func (pin *ReadPin) readIntent(ctx context.Context, intent *intentRecord, key []
 }
 
 func checkCurrent(ctx context.Context, snapshot mvccReader, txn *cluster.TxnRef, key []byte) (version, error) {
-	latest, err := snapshot.latestVersion(ctx, txn.KeyspaceId, key, math.MaxUint64)
+	latest, err := snapshot.latestVersion(ctx, txn.Keyspace, key, math.MaxUint64)
 	if err != nil {
 		return version{}, err
 	}

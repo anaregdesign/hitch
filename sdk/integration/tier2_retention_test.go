@@ -3,7 +3,6 @@ package integration
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
@@ -271,7 +270,7 @@ func (f *tierFixture) split(ctx context.Context, boundary []byte) (parent, child
 	f.t.Helper()
 	_, parent = f.lookupPlacement(ctx, boundary, false)
 	f.change(ctx, parent, &cluster.SubmitTopologyChangeRequest{Change: &cluster.SubmitTopologyChangeRequest_SplitShard{
-		SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: append(binary.BigEndian.AppendUint32(nil, 1), boundary...)},
+		SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: physicalKeyFor(sdk.DefaultKeyspace, boundary)},
 	}})
 	_, child = f.lookupPlacement(ctx, boundary, false)
 	if child.Target.ShardId == parent.Target.ShardId {

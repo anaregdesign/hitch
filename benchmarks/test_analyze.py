@@ -285,7 +285,7 @@ class CrudSummaryTest(unittest.TestCase):
                         res.stdout = ''
                         return res
                     res.returncode = 0
-                    payload = lower_route if any('AAAAASQ=' in arg for arg in cmd) else upper
+                    payload = lower_route if any('ZGVmYXVsdAAk' in arg for arg in cmd) else upper
                     res.stdout = json.dumps({'route': payload})
                     return res
                 res.returncode = 1
@@ -306,7 +306,7 @@ class CrudSummaryTest(unittest.TestCase):
         with unittest.mock.patch.object(
             analyze.subprocess, 'run',
             side_effect=lambda cmd, **kw: (
-                unittest.mock.Mock(returncode=0, stdout=json.dumps({'route': lower_on_1 if any('AAAAASQ=' in arg for arg in cmd) else dict(upper_route, leaderReplicaId='2')}))
+                unittest.mock.Mock(returncode=0, stdout=json.dumps({'route': lower_on_1 if any('ZGVmYXVsdAAk' in arg for arg in cmd) else dict(upper_route, leaderReplicaId='2')}))
                 if cmd[-1].endswith('/LookupShard') and 'localhost:18441' in cmd[-1]
                 else make_runner({1: 2, 2: 1, 3: 0}, 2)(cmd, **kw)
             ),
@@ -463,7 +463,7 @@ class CrudSummaryTest(unittest.TestCase):
                 if 'localhost:18441' not in url:
                     res.returncode = 1
                     return res
-                payload = route_upper if any('AAAAAaQ=' in arg for arg in cmd) else route_lower
+                payload = route_upper if any('ZGVmYXVsdACk' in arg for arg in cmd) else route_lower
                 res.stdout = json.dumps({'route': payload})
                 return res
             if url.endswith('/operator/topology/balance-leaders'):

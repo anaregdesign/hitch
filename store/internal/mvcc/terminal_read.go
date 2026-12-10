@@ -35,7 +35,7 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 		overlaps = append(overlaps, ReadIntent{intent.txn, [][]byte{bytes.Clone(key)}})
 		return nil
 	}
-	point := func(keyspace uint32, key []byte) error {
+	point := func(keyspace string, key []byte) error {
 		intent, err := loadIntent(ctx, snapshot, keyspace, key)
 		if intent == nil || err != nil {
 			return err
@@ -45,7 +45,7 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 	switch request := request.(type) {
 	case *cluster.GetRequest:
 		input := request.GetRequest()
-		if err := point(input.GetKeyspaceId(), input.GetKey()); err != nil {
+		if err := point(input.GetKeyspace(), input.GetKey()); err != nil {
 			return err
 		}
 	case *cluster.BatchGetRequest:
@@ -56,7 +56,7 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 				continue
 			}
 			seen[string(key)] = struct{}{}
-			if err := point(input.GetKeyspaceId(), key); err != nil {
+			if err := point(input.GetKeyspace(), key); err != nil {
 				return err
 			}
 		}
@@ -69,7 +69,7 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 				continue
 			}
 			seen[string(key)] = struct{}{}
-			if err := point(input.GetKeyspaceId(), key); err != nil {
+			if err := point(input.GetKeyspace(), key); err != nil {
 				return err
 			}
 		}
@@ -79,7 +79,7 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 				continue
 			}
 			seen[string(key)] = struct{}{}
-			if err := point(input.GetKeyspaceId(), key); err != nil {
+			if err := point(input.GetKeyspace(), key); err != nil {
 				return err
 			}
 		}
@@ -89,11 +89,14 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 			if err != nil {
 				return err
 			}
-			if len(entry.Key) < 6 {
+			if len(entry.Key) < 4 {
 				return errCorrupt
 			}
-			key := entry.Key[5:]
-			intent, err := decodeIntent(entry.Value, request.KeyspaceId, key)
+			ks, key, ok := SplitPhysicalPosition(entry.Key[1:])
+			if !ok || len(key) == 0 || ks != request.Keyspace {
+				return errCorrupt
+			}
+			intent, err := decodeIntent(entry.Value, request.Keyspace, key)
 			if err != nil {
 				return err
 			}
@@ -150,7 +153,7 @@ func alreadyResolved(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.
 		if err != nil || decision.commit != commit {
 			return false, err
 		}
-		hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, key)
+		hold, err := loadIntent(ctx, snapshot, txn.Keyspace, key)
 		if err != nil || hold != nil && proto.Equal(hold.txn, txn) {
 			return false, err
 		}

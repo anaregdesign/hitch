@@ -60,16 +60,16 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 	initial := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
 		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("a")}}, HasMore: true}
 	}}}}
-	first, err := initial.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, Limit: 1})
+	first, err := initial.Scan(t.Context(), &pb.ScanRequest{Keyspace: "default", Limit: 1})
 	if err != nil || len(first.NextPageToken) == 0 {
 		t.Fatalf("first page = %v, %v", first, err)
 	}
-	boundary := physicalPosition(1, []byte("m"))
+	boundary := physicalPosition("default", []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	left.Target.RangeEpoch++
 	fresh := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{left, right}, store: scanStore{scan: func(req *cluster.ScanRequest) *cluster.ScanResponse {
 		if req.Target.ShardId == 2 {
-			if !bytes.Equal(req.PhysicalAfterKey, physicalPosition(1, []byte("a"))) {
+			if !bytes.Equal(req.PhysicalAfterKey, physicalPosition("default", []byte("a"))) {
 				t.Errorf("exclusive resume was %x", req.PhysicalAfterKey)
 			}
 			return new(cluster.ScanResponse)
@@ -79,17 +79,17 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 		}
 		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("m")}}}
 	}}}}
-	empty, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: first.NextPageToken})
+	empty, err := fresh.Scan(t.Context(), &pb.ScanRequest{Keyspace: "default", PageToken: first.NextPageToken})
 	if err != nil || len(empty.Records) != 0 || len(empty.NextPageToken) == 0 {
 		t.Fatalf("empty left page = %v, %v", empty, err)
 	}
-	last, err := fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken})
+	last, err := fresh.Scan(t.Context(), &pb.ScanRequest{Keyspace: "default", PageToken: empty.NextPageToken})
 	if err != nil || len(last.Records) != 1 || string(last.Records[0].Key) != "m" || len(last.NextPageToken) != 0 {
 		t.Fatalf("last page = %v, %v", last, err)
 	}
 	for _, wrong := range []*pb.ScanRequest{
-		{KeyspaceId: 2, PageToken: empty.NextPageToken},
-		{KeyspaceId: 1, Range: &pb.KeyRange{Start: []byte("b")}, PageToken: empty.NextPageToken},
+		{Keyspace: "secondary", PageToken: empty.NextPageToken},
+		{Keyspace: "default", Range: &pb.KeyRange{Start: []byte("b")}, PageToken: empty.NextPageToken},
 	} {
 		_, err := fresh.Scan(t.Context(), wrong)
 		if failure := failureOf(err); failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
@@ -97,7 +97,7 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 		}
 	}
 	right.Target.ClusterIncarnation = []byte("restored")
-	_, err = fresh.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: empty.NextPageToken})
+	_, err = fresh.Scan(t.Context(), &pb.ScanRequest{Keyspace: "default", PageToken: empty.NextPageToken})
 	if failure := failureOf(err); failure == nil || failure.Reason != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
 		t.Fatalf("pre-restore cursor returned %v", err)
 	}
@@ -105,26 +105,26 @@ func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 
 func TestScanBudgetsCompleteResponse(t *testing.T) {
 	route := makeRoute(2, nil, nil)
-	start, end := physicalPosition(1, nil), physicalPosition(2, nil)
+	start, end := physicalPosition("default", nil), keyspaceEnd("default")
 	rangeWithin := &cluster.PhysicalKeyRange{Start: start, End: end}
 	data := &cluster.ScanResponse{}
 	for i := range 8 {
 		data.Records = append(data.Records, &pb.Record{Key: []byte{byte(i)}, Value: make([]byte, maxValueBytes)})
 	}
-	page, err := scanPage(1, start, end, scanCursor{position: start}, route, rangeWithin, data)
+	page, err := scanPage("default", start, end, scanCursor{position: start}, route, rangeWithin, data)
 	if err != nil || len(page.Records) != 7 || proto.Size(page) > MaxMessageBytes {
 		t.Fatalf("oversized supplied page was not truncated safely: %v", err)
 	}
-	next, err := parseScanCursor(page.NextPageToken, 1, start, end)
-	if err != nil || !next.exclusive || !bytes.Equal(next.position, physicalPosition(1, page.Records[len(page.Records)-1].Key)) {
+	next, err := parseScanCursor(page.NextPageToken, "default", start, end)
+	if err != nil || !next.exclusive || !bytes.Equal(next.position, physicalPosition("default", page.Records[len(page.Records)-1].Key)) {
 		t.Fatalf("cursor did not preserve the last delivered position: %+v, %v", next, err)
 	}
 }
 
 func TestMultiShardApplyPreservesOriginalCheckIndexes(t *testing.T) {
-	route := makeRoute(2, nil, physicalPosition(1, []byte("m")))
+	route := makeRoute(2, nil, physicalPosition("default", []byte("m")))
 	input := &pb.ApplyRequest{
-		KeyspaceId: 1,
+		Keyspace: "default",
 		Checks: []*pb.Check{
 			{Key: []byte("p"), Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}},
 			{Key: []byte("a"), Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_PRESENT}},
@@ -191,7 +191,7 @@ func TestApplyRefreshesAndGeneratesNewAttemptWhenStoreRejectsStaleIncarnation(t 
 		}}},
 	}}
 	reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
+		Keyspace: "default", Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 	})
 	if err != nil || reply.GetApplied() == nil || dispatches != 2 {
 		t.Fatalf("first Apply after restore = %v, %v, dispatches %d", reply, err, dispatches)
@@ -255,7 +255,7 @@ func TestOnePhaseTimeoutReconcilesExactAttemptIdentity(t *testing.T) {
 			}
 			h := &Coordinator{routes: r, coordinatorID: "gateway"}
 			response, err := h.Apply(t.Context(), &pb.ApplyRequest{
-				KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
+				Keyspace: "default", Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 			})
 			if err != nil || response.GetApplied() == nil {
 				t.Fatalf("Apply returned %v, %v", response, err)
@@ -284,7 +284,7 @@ func TestApplySurfacesEffectFreeBusyFromShardStore(t *testing.T) {
 	}
 	h := &Coordinator{routes: r, coordinatorID: "direct"}
 	_, err := h.Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: 1, Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
+		Keyspace: "default", Mutations: []*pb.Mutation{{Key: []byte("x"), Operation: &pb.Mutation_PutValue{}}},
 	})
 	var failure *Failure
 	if !errors.As(err, &failure) || failure.Code != CodeResourceExhausted || attempts != 1 {
@@ -328,7 +328,7 @@ func (*dynamicSplitRouter) ObserveLeaderHint(*cluster.ShardRoute, uint64) {}
 func (*dynamicSplitRouter) ObserveRouteHint(*cluster.ShardRoute)          {}
 
 func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
-	split := physicalPosition(1, []byte("m"))
+	split := physicalPosition("default", []byte("m"))
 	left := makeRoute(2, nil, split)
 	right := makeRoute(3, split, nil)
 
@@ -349,7 +349,7 @@ func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
 	}
 
 	_, err := h.ApplySingleShard(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: 1,
+		Keyspace: "default",
 		Mutations: []*pb.Mutation{
 			{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("1")}},
 			{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("2")}},
@@ -369,7 +369,7 @@ func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
 			&pb.Mutation{Key: []byte{'a', byte(i)}, Operation: &pb.Mutation_Delete{Delete: new(pb.Delete)}},
 		)
 	}
-	results, err := h.ApplyMutations(t.Context(), 1, bulk)
+	results, err := h.ApplyMutations(t.Context(), "default", bulk)
 	if err != nil {
 		t.Fatalf("ApplyMutations: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
 			return nil, nil
 		},
 	}
-	splitResults, err := splitCoord.ApplyMutations(t.Context(), 1, []*pb.Mutation{
+	splitResults, err := splitCoord.ApplyMutations(t.Context(), "default", []*pb.Mutation{
 		{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("left")}},
 		{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("right")}},
 	})

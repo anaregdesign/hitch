@@ -71,7 +71,7 @@ func reconcileReceipt(ctx context.Context, space kvKeyspace, key, expected []byt
 }
 
 func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
-	space := q.open(t, 1)
+	space := q.open(t, sdk.DefaultKeyspace)
 	id := "reservation-" + q.nonce
 	resource := append([]byte{0x35}, "resources/bay-7"...)
 	receipt := append([]byte{0xf1}, "operations/"+id...)
@@ -81,7 +81,7 @@ func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
 	}
 	applied := q.applyWithLostCommitReply(t, ctx, space, resource, request)
 	record := flashlightRecord(t, ctx, space, resource, []byte(id))
-	result, err := reconcileReceipt(ctx, q.open(t, 1), receipt, resource)
+	result, err := reconcileReceipt(ctx, q.open(t, sdk.DefaultKeyspace), receipt, resource)
 	if err != nil || !bytes.Equal(result.GetRevision(), record.Revision) ||
 		(applied != nil && !bytes.Equal(result.GetRevision(), applied)) {
 		t.Fatalf("receipt did not recover the exact committed reservation: %v, %v", result, err)
@@ -105,7 +105,7 @@ func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
 	if err != nil || first == nil || !bytes.Equal(first.Checks[0].Key, boundary) {
 		t.Fatalf("first candidate after the empty page is not the boundary task: %v, %v", first, err)
 	}
-	rival, err := nextClaim(ctx, q.open(t, 1), bounds, rivalReceipt)
+	rival, err := nextClaim(ctx, q.open(t, sdk.DefaultKeyspace), bounds, rivalReceipt)
 	if err != nil || rival == nil || !bytes.Equal(rival.Checks[0].GetRevision(), first.Checks[0].GetRevision()) {
 		t.Fatalf("rival did not read the same candidate revision: %v, %v", rival, err)
 	}

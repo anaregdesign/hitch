@@ -32,7 +32,7 @@ import (
 )
 
 func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
-	f := openQualificationCluster(t, "execute", false, "00000002")
+	f := openQualificationCluster(t, "execute", false, "secondary:")
 	catalogLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 	originalOwner := catalogLeader().node.catalog.Route(2)
 	incarnation := originalOwner.Target.ClusterIncarnation
@@ -87,8 +87,8 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 		ack := f.apply(originalOwner.Target.ShardId, requests[i])
 		records[i] = &kv.Record{Key: key, Value: requests[i].Request.Mutations[0].GetPutValue(), Revision: ack}
 	}
-	scan := &cluster.ScanRequest{Target: originalOwner.Target, KeyspaceId: 1, Limit: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)}}
+	scan := &cluster.ScanRequest{Target: originalOwner.Target, Keyspace: "default", Limit: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default")}}
 	first := f.scan(scan)
 	if !first.GetHasMore() || len(first.Records) != 1 || !proto.Equal(first.Records[0], records[0]) {
 		t.Fatalf("first page before split: %v", first)
@@ -103,7 +103,7 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 			return f.stores[next].node.localReplica(catalogGroupID).raft.IsLeader()
 		})
 	}
-	boundary := mvcc.PhysicalPosition(1, keys[1])
+	boundary := mvcc.PhysicalPosition("default", keys[1])
 
 	policy := testSplitPolicy()
 	limits := &catalog.AutomaticLimits{
@@ -149,7 +149,7 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	manual := &cluster.SubmitTopologyChangeRequest{
 		Id: &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{6}, 16)},
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
-			Target: other.Target, PhysicalSplitKey: mvcc.PhysicalPosition(2, []byte("manual")),
+			Target: other.Target, PhysicalSplitKey: mvcc.PhysicalPosition("secondary", []byte("manual")),
 		}},
 	}
 	blocker := f.stores[catalogLeader().ID%3+1].node
@@ -222,7 +222,7 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 		return disabled.Decision.State == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED &&
 			disabled.PlacementNote == catalog.PlacementDisabled
 	})
-	parent := catalogLeader().node.catalog.Lookup(mvcc.PhysicalPosition(1, keys[0]))
+	parent := catalogLeader().node.catalog.Lookup(mvcc.PhysicalPosition("default", keys[0]))
 	child := catalogLeader().node.catalog.Lookup(boundary)
 	if parent.Target.ShardId != originalOwner.Target.ShardId || parent.Target.RangeEpoch <= originalOwner.Target.RangeEpoch ||
 		child.Target.ShardId == parent.Target.ShardId || !bytes.Equal(parent.Range.End, boundary) ||
@@ -275,7 +275,7 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	}
 	t.Logf("split=%x move=%x replaced Store %d with Store %d", id, moved.Placement.ID,
 		moved.Placement.SourceStore, moved.Placement.Destination)
-	finalParent := catalogLeader().node.catalog.Lookup(mvcc.PhysicalPosition(1, keys[0]))
+	finalParent := catalogLeader().node.catalog.Lookup(mvcc.PhysicalPosition("default", keys[0]))
 	finalChild := catalogLeader().node.catalog.Lookup(boundary)
 	if !proto.Equal(finalParent, parent) || finalChild.Target.RangeEpoch != child.Target.RangeEpoch ||
 		finalChild.Target.MembershipVersion != child.Target.MembershipVersion+3 {
@@ -313,9 +313,9 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 	})
 	for i, owner := range []*cluster.ShardRoute{finalParent, finalChild} {
 		scan.Target = owner.Target
-		scan.PhysicalAfterKey = mvcc.PhysicalPosition(1, keys[0])
+		scan.PhysicalAfterKey = mvcc.PhysicalPosition("default", keys[0])
 		scan.PhysicalRange = &cluster.PhysicalKeyRange{
-			Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil),
+			Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default"),
 		}
 		if i == 0 {
 			scan.PhysicalRange.End = bytes.Clone(boundary)
@@ -336,7 +336,7 @@ func TestAutomaticSplitControllerPublishesAndReplacesChildVoter(t *testing.T) {
 }
 
 func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
-	f := openQualificationCluster(t, "execute", false, "00000002")
+	f := openQualificationCluster(t, "execute", false, "secondary:")
 	current := func() *qualificationStore { return f.leader(catalogGroupID) }
 	original := current().node.catalog.Route(2)
 	keys := [][]byte{[]byte("alpha"), []byte("zulu")}
@@ -375,7 +375,7 @@ func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
 		return status.Operations[0].Decision.State == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
 	})
 	for i, key := range keys {
-		owner := current().node.catalog.Lookup(mvcc.PhysicalPosition(1, key))
+		owner := current().node.catalog.Lookup(mvcc.PhysicalPosition("default", key))
 		var stores []uint64
 		for _, voter := range owner.Replicas {
 			if voter.Learner {
@@ -385,7 +385,7 @@ func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
 		}
 		slices.Sort(stores)
 		if !slices.Equal(stores, []uint64{1, 2, 3}) ||
-			!mvcc.Contains(owner.Range, mvcc.PhysicalPosition(1, key)) ||
+			!mvcc.Contains(owner.Range, mvcc.PhysicalPosition("default", key)) ||
 			(i == 0) != (owner.Target.ShardId == original.Target.ShardId) {
 			t.Fatalf("split-only voters or ownership changed unexpectedly: %v", owner)
 		}
@@ -393,13 +393,13 @@ func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
 		if got := f.apply(owner.Target.ShardId, rcpts[i]); !bytes.Equal(got, records[i].Revision) {
 			t.Fatalf("split-only replay changed the acknowledged revision: %x", got)
 		}
-		bounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)}
+		bounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default")}
 		if i == 0 {
 			bounds.End = owner.Range.End
 		} else {
 			bounds.Start = owner.Range.Start
 		}
-		page := f.scan(&cluster.ScanRequest{Target: owner.Target, KeyspaceId: 1, Limit: 1, PhysicalRange: bounds})
+		page := f.scan(&cluster.ScanRequest{Target: owner.Target, Keyspace: "default", Limit: 1, PhysicalRange: bounds})
 		if len(page.Records) != 1 || !proto.Equal(page.Records[0], records[i]) || page.HasMore {
 			t.Fatalf("split-only range did not return its exact page: %v", page)
 		}
@@ -408,10 +408,10 @@ func TestAutomaticSplitWithoutEligibleDestination(t *testing.T) {
 }
 
 func TestAutomaticSplitExpiresWithoutFencing(t *testing.T) {
-	f := openQualificationCluster(t, "execute", false, "00000002")
+	f := openQualificationCluster(t, "execute", false, "secondary:")
 	leader := f.leader(catalogGroupID)
 	parent := leader.node.catalog.Route(2)
-	boundary := mvcc.PhysicalPosition(1, []byte("m"))
+	boundary := mvcc.PhysicalPosition("default", []byte("m"))
 	policy, enabled := testSplitPolicy(), true
 	var configured catalog.AutomaticCommandResult
 	f.call(leader, f.operator, http.MethodPost, automaticPolicyPath, automaticPolicyUpdate{
@@ -459,8 +459,8 @@ func TestAutomaticSplitExpiresWithoutFencing(t *testing.T) {
 	key, value := []byte("zulu"), []byte("still owned by parent")
 	revision := f.apply(parent.Target.ShardId, f.onePhase(parent.Target, key, value))
 	page := f.scan(&cluster.ScanRequest{
-		Target: parent.Target, KeyspaceId: 1, Limit: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: boundary, End: mvcc.PhysicalPosition(2, nil)},
+		Target: parent.Target, Keyspace: "default", Limit: 1,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: boundary, End: mvcc.KeyspaceEnd("default")},
 	})
 	want := &kv.Record{Key: key, Value: value, Revision: revision}
 	if page.HasMore || len(page.Records) != 1 || !proto.Equal(page.Records[0], want) {
@@ -769,9 +769,9 @@ func (f *qualificationCluster) onePhase(target *cluster.ShardTarget, key, value 
 	binary.BigEndian.PutUint64(attempt[:8], uint64(time.Now().UnixNano()))
 	binary.BigEndian.PutUint64(attempt[8:], qualificationAttemptCounter.Add(1))
 	return &cluster.ApplyRequest{Target: target,
-		Transaction: &cluster.TxnRef{KeyspaceId: 1, AttemptId: attempt, PrimaryKey: key,
+		Transaction: &cluster.TxnRef{Keyspace: "default", AttemptId: attempt, PrimaryKey: key,
 			ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test-coordinator"},
-		Request: &kv.ApplyRequest{KeyspaceId: 1,
+		Request: &kv.ApplyRequest{Keyspace: "default",
 			Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}}},
 	}
 }
@@ -812,7 +812,7 @@ func (f *qualificationCluster) installSplitWindows(target *cluster.ShardTarget, 
 	recordTestSplitWork(sampler, &now, func(_, _ int) {
 		for range 6 {
 			for _, key := range keys {
-				physical := mvcc.PhysicalPosition(1, key)
+				physical := mvcc.PhysicalPosition("default", key)
 				sampler.record(target.ShardId, epoch, splitFirst, splitWorkItem{
 					kind: splitGet, low: physical, high: physical, work: splitWork{Reads: 1, Bytes: 16},
 				})

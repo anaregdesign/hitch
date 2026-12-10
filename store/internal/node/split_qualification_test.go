@@ -31,7 +31,7 @@ func TestSplitDefersOnRemoteVoterLowSpaceUnderMatchedTraffic(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	f := newQualificationCluster(t, "off", false, "000000017a")
+	f := newQualificationCluster(t, "off", false, "default:7a")
 	f.stores[3].cfg.DataDir = dir
 	for _, peer := range f.stores[1:4] {
 		f.start(peer.ID)
@@ -61,7 +61,7 @@ func TestSplitDefersOnRemoteVoterLowSpaceUnderMatchedTraffic(t *testing.T) {
 		static := f.onePhase(path.route.Target, path.last, []byte("stable"))
 		path.static = &kv.Record{Key: path.last, Value: []byte("stable"), Revision: f.apply(path.route.Target.ShardId, static)}
 		path.bounds = &cluster.PhysicalKeyRange{
-			Start: mvcc.PhysicalPosition(1, path.first), End: mvcc.PhysicalPosition(1, append(bytes.Clone(path.last), 0)),
+			Start: mvcc.PhysicalPosition("default", path.first), End: mvcc.PhysicalPosition("default", append(bytes.Clone(path.last), 0)),
 		}
 	}
 	const slots, period = 5, 2 * time.Second
@@ -88,16 +88,16 @@ func TestSplitDefersOnRemoteVoterLowSpaceUnderMatchedTraffic(t *testing.T) {
 				leader := f.leader(target.ShardId)
 				client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
 				get, err := client.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{Target: target,
-					Request: &kv.GetRequest{KeyspaceId: 1, Key: p.first}}))
+					Request: &kv.GetRequest{Keyspace: "default", Key: p.first}}))
 				if err != nil || !proto.Equal(get.Msg.GetResponse().GetRecord(), want) {
 					t.Fatalf("%s/%s slot %d lost an ACK or point value: %v, %v", phase, p.name, slot, get, err)
 				}
-				scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1, Limit: 1, PhysicalRange: p.bounds}
+				scan := &cluster.ScanRequest{Target: target, Keyspace: "default", Limit: 1, PhysicalRange: p.bounds}
 				page := f.scan(scan)
 				if !page.HasMore || len(page.Records) != 1 || !proto.Equal(page.Records[0], want) {
 					t.Fatalf("%s/%s slot %d first page: %v", phase, p.name, slot, page)
 				}
-				scan.PhysicalAfterKey = mvcc.PhysicalPosition(1, p.first)
+				scan.PhysicalAfterKey = mvcc.PhysicalPosition("default", p.first)
 				page = f.scan(scan)
 				if page.HasMore || len(page.Records) != 1 || !proto.Equal(page.Records[0], p.static) {
 					t.Fatalf("%s/%s slot %d second page: %v", phase, p.name, slot, page)
@@ -119,7 +119,7 @@ func TestSplitDefersOnRemoteVoterLowSpaceUnderMatchedTraffic(t *testing.T) {
 		}
 	}
 	run("before", nil)
-	pos := mvcc.PhysicalPosition(1, paths[0].first)
+	pos := mvcc.PhysicalPosition("default", paths[0].first)
 	id := qualificationChangeID(parent.Target.ClusterIncarnation, 18)
 	start := time.Now()
 	leader := catalogLeader()

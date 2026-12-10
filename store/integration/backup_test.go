@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -18,88 +19,47 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 func TestClusterBackupCompose(t *testing.T) {
-	testClusterBackupCompose(t, "")
-}
-
-func TestPublishedClusterMigrationCompose(t *testing.T) {
-	wrapper := os.Getenv("HITCH_MIGRATION_COMPOSE")
-	if wrapper == "" {
-		t.Skip("run the published migration qualification harness")
-	}
-	testClusterBackupCompose(t, wrapper)
-}
-
-type composeRunner func(context.Context, string, []string, ...string) (string, error)
-
-func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
-	published := migrationWrapper != ""
 	sourceEnv := os.Getenv("HITCH_COMPOSE_BACKUP_SOURCE_ENV")
 	restoreEnv := os.Getenv("HITCH_COMPOSE_BACKUP_RESTORE_ENV")
 	if sourceEnv == "" || restoreEnv == "" {
-		if published {
-			t.Fatal("published migration requires two fresh Compose fixtures")
-		}
 		t.Skip("set HITCH_COMPOSE_BACKUP_SOURCE_ENV and HITCH_COMPOSE_BACKUP_RESTORE_ENV to fresh fixtures with built images")
 	}
 	if sourceEnv == restoreEnv {
 		t.Fatal("backup and restore require distinct fixtures")
 	}
-	compose := composeCommand
-	sourceCert := "coordinator"
-	sourceIdentity := identity.Identity{Role: identity.CoordinatorRole, ID: coordinator}
-	var helperImage, smokeBinary string
-	if published {
-		helperImage = os.Getenv("HITCH_MIGRATION_HELPER_IMAGE")
-		smokeBinary = os.Getenv("HITCH_MIGRATION_SMOKE_BINARY")
-		if helperImage == "" || !filepath.IsAbs(smokeBinary) || !filepath.IsAbs(migrationWrapper) {
-			t.Fatal("published migration requires a pinned helper image and absolute probe and wrapper paths")
-		}
-		compose = func(ctx context.Context, env string, options []string, args ...string) (string, error) {
-			return runComposeCommand(ctx, migrationWrapper, env, options, args...)
-		}
-		sourceTag := os.Getenv("HITCH_MIGRATION_SOURCE_TAG")
-		switch sourceTag {
-		case "v0.2.0":
-			sourceCert = "gateway"
-			sourceIdentity = identity.Identity{Role: identity.GatewayRole, ID: "test-gateway"}
-		case "v0.3.0":
-			// The v0.3.0 Stores use the coordinator credential, not the Gateway leaf.
-		default:
-			t.Fatalf("unsupported published migration source %q", sourceTag)
-		}
-		t.Logf("published migration source %s uses %s identity %s for Store RPCs", sourceTag, sourceIdentity.Role, sourceIdentity.ID)
-	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	output, err := compose(ctx, sourceEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
+	output, err := composeCommand(ctx, sourceEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
 	if err != nil {
 		t.Fatalf("start backup source: %v\n%s", err, output)
 	}
+	sourceIdentity := identity.Identity{Role: identity.CoordinatorRole, ID: coordinator}
 	f := &fixture{t: t, env: sourceEnv, setup: make(map[uint64]endpoint)}
 	var admins []endpoint
 	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, sourceCert, sourceIdentity)
+		f.setup[id] = f.client(id, "coordinator", sourceIdentity)
 		admins = append(admins, f.client(id, "operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}))
 	}
 	public := topologyGateway(t, sourceEnv)
 	key, upper := restoreBinaryKey(), []byte{0xc2, 'b'}
 	awaitGateway(t, ctx, public, key)
-	backupPut(t, ctx, public, 1, key, "", nil)
-	backupPut(t, ctx, public, 1, upper, "source upper shard", nil)
-	backupPut(t, ctx, public, 2, key, "source namespace 2", nil)
-	backupPut(t, ctx, public, 17, key, "", nil)
-	if published {
-		writeMigrationTransaction(t, ctx, f, public)
-	}
+	backupPut(t, ctx, public, "default", key, "", nil)
+	backupPut(t, ctx, public, "default", upper, "source upper shard", nil)
+	backupPut(t, ctx, public, "secondary", key, "source namespace 2", nil)
+	backupPut(t, ctx, public, "empty-check", key, "", nil)
+	backupPut(t, ctx, public, "app", key, "prefix app", nil)
+	backupPut(t, ctx, public, "app-2", key, "prefix app-2", nil)
+	backupPut(t, ctx, public, "app/v2", key, "prefix app/v2", nil)
 	lastAck := time.Now()
-	get, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
+	get, err := public.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
 	if err != nil || len(get.Msg.GetReadView()) == 0 || len(get.Msg.GetRecord().GetRevision()) == 0 {
 		t.Fatalf("original read view and revision = %v, %v", get, err)
 	}
-	scan, err := public.Scan(ctx, connect.NewRequest(&kv.ScanRequest{KeyspaceId: 1, Limit: 1}))
+	scan, err := public.Scan(ctx, connect.NewRequest(&kv.ScanRequest{Keyspace: "default", Limit: 1}))
 	if err != nil || len(scan.Msg.GetNextPageToken()) == 0 {
 		t.Fatalf("original scan cursor = %v, %v", scan, err)
 	}
@@ -111,29 +71,18 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 	submitChange(t, admins, &cluster.SubmitTopologyChangeRequest{Id: id,
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: split}},
 	})
-	var stopRead func()
-	if published {
-		if output, err := compose(ctx, sourceEnv, nil, "stop", "gateway-1"); err != nil {
-			t.Fatalf("withdraw source Gateway ingress: %v\n%s", err, output)
-		}
-		assertFixturePortsClosed(t, 18451)
-		t.Log("source public Gateway closed before starting the backup fence")
-	} else {
-		stopRead = watchPublicValue(t, public, upper, "source upper shard")
-	}
+	stopRead := watchPublicValue(t, public, upper, "source upper shard")
 	cutOptions := []string{"HITCH_COMPOSE_BACKUP_CUT_ID=integration-cut"}
 	cut := func(args ...string) string {
 		t.Helper()
-		output, err := compose(ctx, sourceEnv, cutOptions, append([]string{"-f", "../../deploy/compose/backup.yaml"}, args...)...)
+		output, err := composeCommand(ctx, sourceEnv, cutOptions, append([]string{"-f", "../../deploy/compose/backup.yaml"}, args...)...)
 		if err != nil {
 			t.Fatalf("backup Compose %v: %v\n%s", args, err, output)
 		}
 		return output
 	}
 	cut("up", "-d", "--no-build", "store-1", "store-2", "store-3")
-	if stopRead != nil {
-		stopRead()
-	}
+	stopRead()
 	awaitChange(t, admins, id)
 	for id := uint64(1); id <= 3; id++ {
 		f.setup[id] = f.client(id, "store-1", identity.Store(1))
@@ -150,33 +99,28 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	if !published {
-		fencedCtx, finish := context.WithTimeout(ctx, 2*time.Second)
-		_, err = public.Get(fencedCtx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key}))
-		finish()
-		if err == nil {
-			t.Fatal("fenced Stores still accepted a Gateway read")
-		}
-	}
-	direct := f.client(leaderStore(primary), sourceCert, sourceIdentity)
 	fencedCtx, finish := context.WithTimeout(ctx, 2*time.Second)
+	_, err = public.Get(fencedCtx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
+	finish()
+	if err == nil {
+		t.Fatal("fenced Stores still accepted a Gateway read")
+	}
+	direct := f.client(leaderStore(primary), "coordinator", sourceIdentity)
+	fencedCtx, finish = context.WithTimeout(ctx, 2*time.Second)
 	_, err = direct.kv.Get(fencedCtx, connect.NewRequest(&cluster.GetRequest{
 		Target:  primary.Target,
-		Request: &kv.GetRequest{KeyspaceId: 1, Key: abandoned.ref.PrimaryKey},
+		Request: &kv.GetRequest{Keyspace: "default", Key: abandoned.ref.PrimaryKey},
 	}))
 	finish()
 	if connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "quiescing") {
 		t.Fatalf("source coordinator during backup cut returned %v", err)
 	}
-	if published {
-		t.Log("source split terminated, abandoned primary rolled back, and the source coordinator was fenced")
-		awaitMigrationDrain(t, ctx, sourceEnv)
-	}
+	awaitMigrationDrain(t, ctx, sourceEnv)
 	cut("stop", "gateway-1", "store-1", "store-2", "store-3")
 	cutoffAge := time.Since(lastAck)
 	limited := append([]string{}, cutOptions...)
 	limited = append(limited, "HITCH_COMPOSE_BACKUP_SOURCES=/sources/1")
-	output, err = compose(ctx, sourceEnv, limited, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
+	output, err = composeCommand(ctx, sourceEnv, limited, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	if err == nil || !strings.Contains(output, "at least two stopped Store directories are required") {
 		t.Fatalf("capture with one Store = %v\n%s", err, output)
 	}
@@ -185,7 +129,7 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 	if !strings.Contains(completed, "logical_sha256=") {
 		t.Fatal("backup did not report its logical digest")
 	}
-	output, err = compose(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
+	output, err = composeCommand(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	if err == nil || !strings.Contains(output, "create fresh backup destination") {
 		t.Fatalf("recapture attempted to replace the completed backup: %v\n%s", err, output)
 	}
@@ -195,8 +139,34 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 		t.Fatal("source fixture has no Compose project name")
 	}
 	cutVolume := project + "_backup-data"
+	verifyRejectedBackup(t, ctx, composeCommand, restoreEnv, cutVolume, "")
+	runRestoreAndVerify(t, ctx, composeCommand, restoreEnv, cutVolume, "", 3,
+		primary.Target.ClusterIncarnation, get.Msg.ReadView, scan.Msg.NextPageToken, get.Msg.Record.Revision, cutoffAge, nil)
+}
+
+func TestPublishedClusterMigrationCompose(t *testing.T) {
+	wrapper := os.Getenv("HITCH_MIGRATION_COMPOSE")
+	if wrapper == "" {
+		t.Skip("run the published migration qualification harness")
+	}
+	testPublishedClusterMigrationCompose(t, wrapper)
+}
+
+type composeRunner func(context.Context, string, []string, ...string) (string, error)
+
+func runRestoreAndVerify(
+	t *testing.T,
+	ctx context.Context,
+	compose composeRunner,
+	restoreEnv, cutVolume, helperImage string,
+	expectedRanges int,
+	originalIncarnation, oldReadView, oldPageToken, oldRevisionBytes []byte,
+	cutoffAge time.Duration,
+	afterFirstVerify func(firstVerifyOutput, network string),
+) kvv1connect.KVServiceClient {
+	t.Helper()
+	key, upper := restoreBinaryKey(), []byte{0xc2, 'b'}
 	restoreOpts := []string{"HITCH_COMPOSE_RESTORE_VOLUME=" + cutVolume}
-	verifyRejectedBackup(t, ctx, compose, restoreEnv, cutVolume, helperImage)
 	probeBinary := buildRestoreProbe(t, ctx)
 	started := time.Now()
 	restore := func(args ...string) (string, error) {
@@ -220,11 +190,12 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 	}
 	first := mustRestore("run", "--rm", "restore-verify")
 	t.Logf("before ingress: %s", first)
-	if !strings.Contains(first, "ranges=3") {
-		t.Fatalf("expected verifier to check all three restored ranges: %s", first)
+	wantRanges := fmt.Sprintf("ranges=%d", expectedRanges)
+	if !strings.Contains(first, wantRanges) {
+		t.Fatalf("expected verifier to check %s: %s", wantRanges, first)
 	}
-	if published {
-		verifyPublishedCut(t, ctx, helperImage, cutVolume, completed, first)
+	if afterFirstVerify != nil {
+		afterFirstVerify(first, network)
 	}
 	if out, err := restore("run", "--rm", "-e", "HITCH_CLUSTER_INCARNATION=fedcba9876543210fedcba9876543210", "restore-verify"); err == nil ||
 		!strings.Contains(out, "incarnation does not match") {
@@ -246,42 +217,59 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 	mustRestore("down")
 	// Reattach the retained, initialized Store volumes to the client network
 	// only after live verification and the isolated write have both passed.
-	output, err = compose(ctx, restoreEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
+	output, err := compose(ctx, restoreEnv, nil, "up", "-d", "--no-build", "store-1", "store-2", "store-3", "gateway-1")
 	if err != nil {
 		t.Fatalf("open verified restore for clients: %v\n%s", err, output)
 	}
 	restored := topologyGateway(t, restoreEnv)
 	awaitGateway(t, ctx, restored, key)
 	readReady := time.Since(started)
-	for id, value := range map[uint32]string{1: "isolated conditional probe", 2: "source namespace 2", 17: ""} {
-		result, err := restored.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: id, Key: key}))
+	for space, value := range map[string]string{
+		"default":     "isolated conditional probe",
+		"secondary":   "source namespace 2",
+		"empty-check": "",
+		"app":         "prefix app",
+		"app-2":       "prefix app-2",
+		"app/v2":      "prefix app/v2",
+	} {
+		result, err := restored.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: space, Key: key}))
 		if err != nil || result.Msg.GetRecord() == nil || string(result.Msg.Record.Value) != value {
-			t.Fatalf("restored binary key in Keyspace %d = %v, %v", id, result, err)
+			t.Fatalf("restored binary key in Keyspace %q = %v, %v", space, result, err)
 		}
 	}
-	if _, err := restored.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key, ReadView: get.Msg.ReadView})); err == nil {
+	if upperRec := transactionGet(t, ctx, restored, "default", upper); upperRec == nil || string(upperRec.Value) != "source upper shard" {
+		t.Fatalf("restored upper key = %v", upperRec)
+	}
+	for _, space := range []string{"app", "app-2", "app/v2"} {
+		scanRes, err := restored.Scan(ctx, connect.NewRequest(&kv.ScanRequest{Keyspace: space, Limit: 8}))
+		if err != nil || len(scanRes.Msg.GetRecords()) != 1 ||
+			!bytes.Equal(scanRes.Msg.Records[0].Key, key) || string(scanRes.Msg.Records[0].Value) != "prefix "+space {
+			t.Fatalf("restored prefix-adjacent scan in %q = %v, %v", space, scanRes, err)
+		}
+	}
+	if _, err := restored.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key, ReadView: oldReadView})); err == nil {
 		t.Fatal("restore accepted a read view from the original incarnation")
 	}
-	if _, err := restored.Scan(ctx, connect.NewRequest(&kv.ScanRequest{KeyspaceId: 1, Limit: 1, PageToken: scan.Msg.NextPageToken})); err == nil {
+	if _, err := restored.Scan(ctx, connect.NewRequest(&kv.ScanRequest{Keyspace: "default", Limit: 1, PageToken: oldPageToken})); err == nil {
 		t.Fatal("restore accepted a scan cursor from the original incarnation")
 	}
-	oldRevision := &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: get.Msg.Record.Revision}}
-	if result := backupPut(t, ctx, restored, 1, key, "invalid", oldRevision); result.GetConditionFailed() == nil {
+	oldRevision := &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: oldRevisionBytes}}
+	if result := backupPut(t, ctx, restored, "default", key, "invalid", oldRevision); result.GetConditionFailed() == nil {
 		t.Fatal("restore accepted a revision from the original incarnation")
 	}
-	current := transactionGet(t, ctx, restored, 1, key)
+	current := transactionGet(t, ctx, restored, "default", key)
 	guard := &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: current.GetRevision()}}
-	if result := backupPut(t, ctx, restored, 1, key, "written after restore", guard); result.GetApplied() == nil {
+	if result := backupPut(t, ctx, restored, "default", key, "written after restore", guard); result.GetApplied() == nil {
 		t.Fatal("conditional write after restore did not apply")
 	}
 	restoredFixture := &fixture{t: t, env: restoreEnv, setup: make(map[uint64]endpoint)}
 	for id := uint64(1); id <= 3; id++ {
 		restoredFixture.setup[id] = restoredFixture.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
-	restoredFixture.checkValue(restoredFixture.lookup(txnPhysical(key), 0), 1, key, "written after restore")
+	restoredFixture.checkValue(restoredFixture.lookup(txnPhysical(key), 0), "default", key, "written after restore")
 	peer := restoredFixture.client(1, "store-2", identity.Store(2))
 	if _, err := peer.raft.SendMessages(ctx, connect.NewRequest(&cluster.SendMessagesRequest{
-		SourceStoreId: 2, TargetStoreId: 1, ClusterIncarnation: primary.Target.ClusterIncarnation,
+		SourceStoreId: 2, TargetStoreId: 1, ClusterIncarnation: originalIncarnation,
 	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("restored quorum accepted traffic from original incarnation: %v", err)
 	}
@@ -293,9 +281,7 @@ func testClusterBackupCompose(t *testing.T, migrationWrapper string) {
 	if record := awaitGateway(t, ctx, restored, key).GetRecord(); string(record.GetValue()) != "written after restore" {
 		t.Fatalf("restored cluster lost its latest write across restart: %v", record)
 	}
-	if published {
-		verifyMigrationReadback(t, ctx, compose, restoreEnv, network, helperImage, smokeBinary)
-	}
+	return restored
 }
 
 func assertPublicPortsClosed(t *testing.T) {
@@ -365,17 +351,16 @@ func TestRestoreIsolatedProbe(t *testing.T) {
 		f.setup[id] = f.clientAt(id, fmt.Sprintf("https://store-%d:8443", id), "coordinator",
 			identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
-	key, namespace := restoreBinaryKey(), uint32(1)
+	key, namespace := restoreBinaryKey(), "default"
 	if mode == "extra" || mode == "undo-extra" {
-		namespace = 271
+		namespace = "probe-extra"
 	}
-	physical := txnPhysical(key)
-	physical[2], physical[3] = byte(namespace>>8), byte(namespace)
+	physical := mvcc.PhysicalPosition(namespace, key)
 	route := f.lookup(physical, 0)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	current, err := f.setup[leaderStore(route)].kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
-		Target: route.Target, Request: &kv.GetRequest{KeyspaceId: namespace, Key: key},
+		Target: route.Target, Request: &kv.GetRequest{Keyspace: namespace, Key: key},
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -448,33 +433,41 @@ func verifyRejectedBackup(t *testing.T, ctx context.Context, compose composeRunn
 			"--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges")
 	}
 	varied := []struct{ detail, edit string }{
-		{"unsupported or incomplete cluster backup manifest", `sed -i 's/"Format": 1/"Format": 49/' /invalid/cut/manifest.json`},
+		{"unsupported or incomplete cluster backup manifest", `sed -i 's/"Format": 2/"Format": 49/' /invalid/cut/manifest.json`},
 		{"unexpected size or file type", `printf x >> /invalid/cut/catalog.bin`},
 	}
 	for index, variant := range varied {
 		invalid := fmt.Sprintf("%s-rejected-%d", original, index)
+		defer func(vol string) {
+			_ = exec.CommandContext(context.Background(), "docker", "volume", "rm", "-f", vol).Run()
+		}(invalid)
 		command := exec.CommandContext(ctx, "docker", append(dockerArgs,
 			"--volume", original+":/original:ro", "--volume", invalid+":/invalid", helperImage, "sh", "-ec",
 			"test ! -e /invalid/cut; cp -a /original/cut /invalid/cut; "+variant.edit)...)
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("prepare a damaged copy: %v\n%s", err, output)
 		}
-		opts := []string{"HITCH_COMPOSE_RESTORE_VOLUME=" + invalid}
-		overlay := []string{"-f", "../../deploy/compose/restore.yaml"}
-		if output, err := compose(ctx, restoreEnv, opts, append(overlay, "up", "-d", "--no-build", "store-1")...); err != nil {
-			t.Fatalf("start Store against damaged cut: %v\n%s", err, output)
-		}
-		if _, err := compose(ctx, restoreEnv, opts, append(overlay, "wait", "store-1")...); err == nil {
-			t.Fatal("Store exited successfully with a damaged cut")
-		}
-		logs, err := compose(ctx, restoreEnv, opts, append(overlay, "logs", "store-1")...)
-		if err != nil || !strings.Contains(logs, variant.detail) {
-			t.Fatalf("expected restore failure %q, got %v\n%s", variant.detail, err, logs)
-		}
-		if output, err := compose(ctx, restoreEnv, opts, append(overlay, "down")...); err != nil {
-			t.Fatalf("remove rejected restore container: %v\n%s", err, output)
-		}
+		assertRestoreRejectsVolume(t, ctx, compose, restoreEnv, invalid, variant.detail)
 		t.Logf("rejected damaged backup copy: %s", variant.detail)
+	}
+}
+
+func assertRestoreRejectsVolume(t *testing.T, ctx context.Context, compose composeRunner, restoreEnv, volume, detail string) {
+	t.Helper()
+	opts := []string{"HITCH_COMPOSE_RESTORE_VOLUME=" + volume}
+	overlay := []string{"-f", "../../deploy/compose/restore.yaml"}
+	if output, err := compose(ctx, restoreEnv, opts, append(overlay, "up", "-d", "--no-build", "store-1")...); err != nil {
+		t.Fatalf("start Store against rejected cut: %v\n%s", err, output)
+	}
+	if _, err := compose(ctx, restoreEnv, opts, append(overlay, "wait", "store-1")...); err == nil {
+		t.Fatal("Store exited successfully with a rejected cut")
+	}
+	logs, err := compose(ctx, restoreEnv, opts, append(overlay, "logs", "store-1")...)
+	if err != nil || !strings.Contains(logs, detail) {
+		t.Fatalf("expected restore failure %q, got %v\n%s", detail, err, logs)
+	}
+	if output, err := compose(ctx, restoreEnv, opts, append(overlay, "down")...); err != nil {
+		t.Fatalf("remove rejected restore container: %v\n%s", err, output)
 	}
 }
 
@@ -490,15 +483,15 @@ func runComposeCommand(ctx context.Context, script, env string, options []string
 	return string(output), err
 }
 
-func backupPut(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, namespace uint32, key []byte, value string, check *kv.Check) *kv.ApplyResponse {
+func backupPut(t *testing.T, ctx context.Context, public kvv1connect.KVServiceClient, namespace string, key []byte, value string, check *kv.Check) *kv.ApplyResponse {
 	t.Helper()
-	request := &kv.ApplyRequest{KeyspaceId: namespace, Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte(value)}}}}
+	request := &kv.ApplyRequest{Keyspace: namespace, Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte(value)}}}}
 	if check != nil {
 		request.Checks = []*kv.Check{check}
 	}
 	result, err := public.Apply(ctx, connect.NewRequest(request))
 	if err != nil || (check == nil && result.Msg.GetApplied() == nil) {
-		t.Fatalf("put backup fixture key %d:%x = %v, %v", namespace, key, result, err)
+		t.Fatalf("put backup fixture key %q:%x = %v, %v", namespace, key, result, err)
 	}
 	return result.Msg
 }

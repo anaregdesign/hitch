@@ -65,11 +65,11 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gat
 
 Configure a generated Connect client with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway uses its own outbound coordinator credential and waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
 
-To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version (for example `v0.3.0` for Hitch `v0.4.0`) and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.5.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
+To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version (for example `v0.4.0` for Hitch `v0.5.0`) and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.6.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
 
 Run the [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
 to qualify a published release, or run `bash deploy/compose/qualify-tier2.sh ./tier2-evidence`
-to execute the five local [Tier 2 safety and resilience gates](../../docs/release-qualification.md#tier-2-distributed-kvs-safety-and-v040-release).
+to execute the five local [Tier 2 safety and resilience gates](../../docs/release-qualification.md#tier-2-distributed-kvs-safety-and-v050-release).
 See [`deploy/README.md`](../README.md) for an overview of all deployment fixtures.
 The smoke entrypoint works with both GNU and
 BSD `mktemp` and removes only its disposable Compose project and volumes.

@@ -141,9 +141,9 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 		command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
 			Target: target,
 			Transaction: &cluster.TxnRef{
-				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
+				AttemptId: attempt, Keyspace: "default", PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
 			},
-			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
+			Request: &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte{byte(start)}},
 			}}},
 		}, start+1)
@@ -162,7 +162,7 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	}
 	// Deliver an allocation reserved before the floor reached this shard.
 	clock.next.Store(4)
-	query := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	query := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	pin, err := instance.readWithFence(ctx, replica, query, "get")
 	if err != nil {
 		t.Fatalf("fresh allocation did not replace the delayed one: %v", err)

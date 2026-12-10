@@ -15,17 +15,17 @@ import (
 func TestCurrentReadSeparatesUnrelatedIntentsAndReadViewEligibility(t *testing.T) {
 	machine := openTestMachine(t, t.TempDir())
 	key := []byte("record")
-	applyTestPut(t, machine, 1, 1, key, []byte("current"), 1)
-	request := getRequest(machine, 1, key)
+	applyTestPut(t, machine, 1, "default", key, []byte("current"), 1)
+	request := getRequest(machine, "default", key)
 	quiet, err := machine.PinCurrentRead(t.Context(), request)
 	requireNoError(t, err)
 	defer quiet.Close()
 	previous, err := quiet.Get(t.Context(), request)
 	requireNoError(t, err)
-	prepareTest(t, machine, 2, transaction(machine, 2, []byte("remote"), 3), nil, &cluster.TxnWriteSet{
+	prepareTest(t, machine, 2, transaction(machine, "secondary", []byte("remote"), 3), nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put(key, []byte("other Keyspace"))},
 	})
-	prepareTest(t, machine, 3, transaction(machine, 1, []byte("remote"), 5), nil, &cluster.TxnWriteSet{
+	prepareTest(t, machine, 3, transaction(machine, "default", []byte("remote"), 5), nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("separate"), []byte("pending"))},
 	})
 
@@ -40,7 +40,7 @@ func TestCurrentReadSeparatesUnrelatedIntentsAndReadViewEligibility(t *testing.T
 	}
 
 	batch := &cluster.BatchGetRequest{Target: machine.Target(), Request: &kv.BatchGetRequest{
-		KeyspaceId: 1, Keys: [][]byte{key, []byte("missing"), key},
+		Keyspace: "default", Keys: [][]byte{key, []byte("missing"), key},
 	}}
 	multi, err := machine.PinCurrentRead(t.Context(), batch)
 	requireNoError(t, err)
@@ -75,15 +75,15 @@ func TestCurrentReadSeparatesUnrelatedIntentsAndReadViewEligibility(t *testing.T
 
 func TestCurrentScanTestsExactLockIntervalOfItsSnapshot(t *testing.T) {
 	machine := openTestMachine(t, t.TempDir())
-	const keyspace = math.MaxUint32
+	const keyspace = "zzz"
 	applyTestPut(t, machine, 1, keyspace, []byte("b"), []byte("visible"), 1)
 	prepareTest(t, machine, 2, transaction(machine, keyspace, []byte("remote"), 3), nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("a"), []byte("after-key lock")), put([]byte("c"), []byte("end lock"))},
 	})
-	prepareTest(t, machine, 3, transaction(machine, 1, []byte("remote"), 5), nil, &cluster.TxnWriteSet{
+	prepareTest(t, machine, 3, transaction(machine, "default", []byte("remote"), 5), nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("b"), []byte("other Keyspace"))},
 	})
-	query := &cluster.ScanRequest{Target: machine.Target(), KeyspaceId: keyspace,
+	query := &cluster.ScanRequest{Target: machine.Target(), Keyspace: keyspace,
 		PhysicalRange:    &cluster.PhysicalKeyRange{Start: PhysicalPosition(keyspace, []byte("a")), End: PhysicalPosition(keyspace, []byte("c"))},
 		PhysicalAfterKey: PhysicalPosition(keyspace, []byte("a")),
 	}
@@ -96,7 +96,7 @@ func TestCurrentScanTestsExactLockIntervalOfItsSnapshot(t *testing.T) {
 	includingLower := proto.CloneOf(query)
 	includingLower.PhysicalAfterKey = nil
 	includingUpper := proto.CloneOf(query)
-	includingUpper.PhysicalRange.End = nil
+	includingUpper.PhysicalRange.End = KeyspaceEnd(keyspace)
 	for _, request := range []*cluster.ScanRequest{includingLower, includingUpper} {
 		if scope, err := machine.PinCurrentRead(t.Context(), request); scope != nil || !errors.Is(err, ErrReadIntentOverlap) {
 			t.Fatalf("scan ignored an intent on a now-included boundary: %v, %v", scope, err)
@@ -125,11 +125,11 @@ func TestCurrentScanTestsExactLockIntervalOfItsSnapshot(t *testing.T) {
 func TestCurrentReadFencesOverlappingDeleteBeforeResolving(t *testing.T) {
 	machine := openTestMachine(t, t.TempDir())
 	key := []byte("record")
-	applyTestPut(t, machine, 1, 1, key, []byte("before"), 1)
-	prepareTest(t, machine, 2, transaction(machine, 1, []byte("remote"), 3), nil, &cluster.TxnWriteSet{
+	applyTestPut(t, machine, 1, "default", key, []byte("before"), 1)
+	prepareTest(t, machine, 2, transaction(machine, "default", []byte("remote"), 3), nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{{Key: key, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}}},
 	})
-	query := getRequest(machine, 1, key)
+	query := getRequest(machine, "default", key)
 	if pin, err := machine.PinCurrentRead(t.Context(), query); pin != nil || !errors.Is(err, ErrReadIntentOverlap) {
 		t.Fatalf("current read ignored an unresolved delete: %v, %v", pin, err)
 	}

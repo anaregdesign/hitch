@@ -50,7 +50,7 @@ func TestComposeBaseline(t *testing.T) {
 	dir := filepath.Dir(env)
 	roots := loadRoots(t, dir)
 	client := newGatewayClient(t, roots, loadCertificate(t, filepath.Join(dir, "client")), "https://localhost:18451", "https://localhost:18452")
-	space := keyspace(t, client, 1)
+	space := keyspace(t, client, "default")
 	ctx := t.Context()
 	ready, cancel := context.WithTimeout(ctx, 20*time.Second)
 	waitGet(t, ready, space, baselineKey(0, 0))

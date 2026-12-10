@@ -128,8 +128,8 @@ def balance_cluster_leaders(ctx: ssl.SSLContext, ports: list[int], timeout_s: fl
 def split_lower_shard(pki_dir: pathlib.Path, ports: list[int]) -> dict[str, Any]:
     coord_ctx = make_role_ssl(pki_dir, "coordinator")
     op_ctx = make_role_ssl(pki_dir, "operator")
-    split_key_b64 = base64.b64encode(b"\x00\x00\x00\x01\x40").decode("ascii")
-    lookup_key_b64 = base64.b64encode(b"\x00\x00\x00\x01\x10").decode("ascii")
+    split_key_b64 = base64.b64encode(b"default\x00\x40").decode("ascii")
+    lookup_key_b64 = base64.b64encode(b"default\x00\x10").decode("ascii")
 
     route: dict[str, Any] | None = None
     for port in ports:

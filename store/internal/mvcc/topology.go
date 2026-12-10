@@ -212,7 +212,7 @@ func verifySplit(id *cluster.TopologyStepId, source, child *cluster.ShardRoute) 
 	parentRange, childRange := source.GetRange(), child.GetRange()
 	parentStart := parentRange.GetStart()
 	if parentStart == nil {
-		parentStart = PhysicalPosition(1, nil)
+		parentStart = MinPhysicalPosition
 	}
 	if validateTarget(parentTarget) != nil || validateTarget(childTarget) != nil ||
 		validateRange(parentRange) != nil || validateRange(childRange) != nil ||
@@ -369,16 +369,21 @@ func splitSeedBound(family, unbounded byte, address []byte) []byte {
 	}
 	// Omit the delimiter and timestamp so the bound precedes every version
 	// of the address, including when the address is a bare Keyspace prefix.
-	encoded := orderedKey(family, binary.BigEndian.Uint32(address), address[4:])
+	ks, key, _ := SplitPhysicalPosition(address)
+	encoded := orderedKey(family, ks, key)
 	return encoded[:len(encoded)-2]
 }
 
 func splitOrderedRecordKey(record []byte) ([]byte, []byte, error) {
-	if len(record) < 8 {
+	if len(record) < 6 {
 		return nil, nil, errCorrupt
 	}
-	address := bytes.Clone(record[1:5])
-	encoded := record[5:]
+	sep := bytes.IndexByte(record[1:], 0)
+	if sep < MinKeyspaceBytes || sep > MaxKeyspaceBytes || !ValidKeyspaceBytes(record[1:1+sep]) {
+		return nil, nil, errCorrupt
+	}
+	address := bytes.Clone(record[1 : 1+sep+1])
+	encoded := record[1+sep+1:]
 	for len(encoded) != 0 {
 		current := encoded[0]
 		encoded = encoded[1:]
@@ -388,7 +393,7 @@ func splitOrderedRecordKey(record []byte) ([]byte, []byte, error) {
 			}
 			switch encoded[0] {
 			case 0:
-				if ValidPhysicalPosition(address) && len(address) > 4 {
+				if ValidPhysicalPosition(address) && len(address) > sep+1 {
 					return address, encoded[1:], nil
 				}
 				return nil, nil, errCorrupt
@@ -404,12 +409,12 @@ func splitOrderedRecordKey(record []byte) ([]byte, []byte, error) {
 }
 
 func physicalRecordKey(record []byte) ([]byte, error) {
-	if len(record) < 6 {
+	if len(record) < 4 {
 		return nil, errCorrupt
 	}
 	switch record[0] {
 	case indexFamily, intentFamily:
-		if ValidPhysicalPosition(record[1:]) {
+		if _, key, ok := SplitPhysicalPosition(record[1:]); ok && len(key) > 0 {
 			return record[1:], nil
 		}
 	case versionFamily, decidedFamily, workFamily, resolvedFamily:

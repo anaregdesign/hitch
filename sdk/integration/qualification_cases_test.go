@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/binary"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +65,7 @@ func (q *parityFixture) directResponseLoss(t *testing.T, ctx context.Context, wr
 		}
 	}
 	cut := q.wire.arm(t, write.key, procedure, before, false)
-	space := q.open(t, 1)
+	space := q.open(t, sdk.DefaultKeyspace)
 	response, err := space.Apply(ctx, write.request())
 	injected := waitWireCut(t, ctx, cut)
 	if err != nil || len(response.GetApplied().GetRevision()) == 0 || injected.Forwarded == before {
@@ -99,7 +98,7 @@ func (q *parityFixture) directResponseLoss(t *testing.T, ctx context.Context, wr
 func (q *parityFixture) publicResponseLoss(t *testing.T, ctx context.Context, write receiptWrite, before bool) {
 	t.Helper()
 	faulty, proxy := q.publicResponseDrop(t, before)
-	healthy := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[1]), 1)
+	healthy := keyspace(t, newGatewayClient(t, q.roots, q.client, q.origins[1]), sdk.DefaultKeyspace)
 	_, err := faulty.Apply(ctx, write.request())
 	if !errors.Is(err, sdk.ErrUnknownCommit) || proxy.calls.Load() != 1 || (proxy.forwards.Load() == 0) != before {
 		t.Fatalf("Apply replayed or uncertainty lost: %v; received %d forwarded %d", err, proxy.calls.Load(), proxy.forwards.Load())
@@ -126,7 +125,7 @@ func (q *parityFixture) publicResponseDrop(t *testing.T, before bool) (kvKeyspac
 		ClientCAs: q.roots, Certificates: []tls.Certificate{loadCertificate(t, filepath.Join(q.dir, "gateway-1"))}}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	return keyspace(t, newGatewayClient(t, q.roots, q.client, server.URL, q.origins[1]), 1), proxy
+	return keyspace(t, newGatewayClient(t, q.roots, q.client, server.URL, q.origins[1]), sdk.DefaultKeyspace), proxy
 }
 
 func (q *parityFixture) topology(t *testing.T, ctx context.Context) {
@@ -167,7 +166,7 @@ func (q *parityFixture) topology(t *testing.T, ctx context.Context) {
 	next(warm, left, true)
 	started := time.Now()
 	f.change(ctx, parent, &cluster.SubmitTopologyChangeRequest{Change: &cluster.SubmitTopologyChangeRequest_SplitShard{
-		SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: append(binary.BigEndian.AppendUint32(nil, 1), boundary...)},
+		SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: physicalKeyFor(sdk.DefaultKeyspace, boundary)},
 	}})
 	child := f.shardRoute(ctx, boundary)
 	if child.Target.ShardId == parent.Target.ShardId {
@@ -262,7 +261,7 @@ func (q *parityFixture) rejectStaleRead(t *testing.T, ctx context.Context, route
 		transport := newFixtureTransport(q.roots, cert)
 		defer transport.CloseIdleConnections()
 		old := clusterv1connect.NewStoreKVServiceClient(&http.Client{Transport: transport}, backendOrigin(replica.Store.StoreId))
-		_, err := old.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}))
+		_, err := old.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{Keyspace: sdk.DefaultKeyspace, Key: key}}))
 		if routingDetail(err) == nil {
 			t.Fatalf("expected stale target to be rejected with a route failure, got %v", err)
 		}
@@ -280,7 +279,7 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 	warm := f.keyspace()
 	waitGet(t, ctx, warm, key)
 	_, route := f.placement(ctx, key)
-	request := &cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	request := &cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{Keyspace: sdk.DefaultKeyspace, Key: key}}
 	var store uint64
 	for _, replica := range route.Replicas {
 		if replica.ReplicaId == route.LeaderReplicaId {
@@ -304,7 +303,7 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 	httpClient := &http.Client{Transport: transport}
 	if q.mode == "gateway" {
 		caller := rawClient(t, q.roots, coordinator, q.origins[1])
-		if _, err := caller.Get(ctx, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		if _, err := caller.Get(ctx, connect.NewRequest(&kv.GetRequest{Keyspace: sdk.DefaultKeyspace, Key: key})); connect.CodeOf(err) != connect.CodePermissionDenied {
 			t.Fatalf("Gateway allowed a coordinator onto the public API: %v", err)
 		}
 	}
@@ -313,7 +312,7 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 		t.Fatalf("coordinator gained topology administration: %v", err)
 	}
 	status := clusterv1connect.NewTransactionServiceClient(httpClient, backendOrigin(store))
-	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: key, StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "gateway-2"}
+	ref := &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "gateway-2"}
 	if _, err := status.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: ref})); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("coordinator could query another identity's transaction: %v", err)
 	}

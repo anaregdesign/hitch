@@ -30,6 +30,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk"
 )
 
 type tierProcess struct {
@@ -245,7 +246,7 @@ func newTierFixture(ctx context.Context, t *testing.T, logs string, trace, fourt
 		f.start(t, ctx, p)
 		waitGet(t, ctx, f.keyspace(f.origins[index]), []byte{0x10})
 	}
-	f.direct = qualificationDirect(t, f.pki, f.wire.seeds(), 1)
+	f.direct = qualificationDirect(t, f.pki, f.wire.seeds(), sdk.DefaultKeyspace)
 	f.gateway = f.keyspace()
 	waitGet(t, ctx, f.direct, []byte{0x10})
 	if fourth {
@@ -408,7 +409,7 @@ func tierPoll(ctx context.Context, check func() (bool, error)) error {
 
 func (f *tierFixture) rawGet(ctx context.Context, store uint64, route *cluster.ShardRoute, key []byte) (*kv.GetResponse, error) {
 	client := clusterv1connect.NewStoreKVServiceClient(f.coord, f.storeOrigin(store))
-	reply, err := client.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}))
+	reply, err := client.Get(ctx, connect.NewRequest(&cluster.GetRequest{Target: route.Target, Request: &kv.GetRequest{Keyspace: sdk.DefaultKeyspace, Key: key}}))
 	if err != nil {
 		return nil, err
 	}

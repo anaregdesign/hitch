@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +21,7 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -51,39 +52,40 @@ func TestFixedRangeStore(t *testing.T) {
 		f.setup[id] = f.client(id, "coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: coordinator})
 	}
 
-	a := f.lookup([]byte{0, 0, 0, 1, 'a'}, 0)
-	b := f.lookup([]byte{0, 0, 0, 1, 0x80}, 0)
+	a := f.lookup(mvcc.PhysicalPosition("default", []byte("a")), 0)
+	b := f.lookup(mvcc.PhysicalPosition("default", []byte{0x80}), 0)
 	if a.Target.ShardId == b.Target.ShardId {
 		t.Fatal("fixed range boundary did not select separate Raft shards")
 	}
 	f.checkCoordinatorAdmission(a)
 	f.checkMaximumApply(b)
 	key := bytes.Repeat([]byte{0xff}, 16*1024)
-	written := f.onePhase(b, 1, key, []byte("first"), nil)
+	maxKeyspace := strings.Repeat("z", 64)
+	written := f.onePhase(b, "default", key, []byte("first"), nil)
 	applied, err := f.storeApply(b, written)
 	if err != nil || len(applied.GetResponse().GetApplied().GetRevision()) == 0 {
 		t.Fatalf("first Apply = %v, %v", applied, err)
 	}
-	other := f.onePhase(b, math.MaxUint32, key, []byte("second"), nil)
+	other := f.onePhase(b, maxKeyspace, key, []byte("second"), nil)
 	if answer, err := f.storeApply(b, other); err != nil || answer.GetResponse().GetApplied() == nil {
 		t.Fatalf("second namespace Apply = %v, %v", answer, err)
 	}
-	f.checkValue(b, 1, key, "first")
-	f.checkValue(b, math.MaxUint32, key, "second")
+	f.checkValue(b, "default", key, "first")
+	f.checkValue(b, maxKeyspace, key, "second")
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	nilScan, err := f.setup[leaderStore(b)].kv.Scan(ctx, connect.NewRequest(&cluster.ScanRequest{
-		Target: b.Target, KeyspaceId: math.MaxUint32, PhysicalRange: &cluster.PhysicalKeyRange{Start: []byte{255, 255, 255, 255}},
+		Target: b.Target, Keyspace: maxKeyspace, PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(maxKeyspace, nil)},
 	}))
 	cancel()
 	if err != nil || len(nilScan.Msg.Records) != 1 || !bytes.Equal(nilScan.Msg.Records[0].Key, key) {
 		t.Fatalf("max Keyspace scan = %v, %v", nilScan, err)
 	}
-	failed := f.onePhase(b, 1, key, nil, &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}})
+	failed := f.onePhase(b, "default", key, nil, &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}})
 	if answer, err := f.storeApply(b, failed); err != nil || answer.GetResponse().GetConditionFailed() == nil {
 		t.Fatalf("guarded Apply on an existing key = %v, %v", answer, err)
 	}
-	late := f.onePhase(b, 1, key, []byte("late"), nil)
+	late := f.onePhase(b, "default", key, []byte("late"), nil)
 	// A primary status lookup establishes the durable read fence under test.
 	if f.status(b, late.Transaction).GetUnknown() == nil {
 		t.Fatal("the delayed transaction was already visible before dispatch")
@@ -95,8 +97,8 @@ func TestFixedRangeStore(t *testing.T) {
 	victim := leaderStore(b)
 	f.compose("kill", fmt.Sprintf("store-%d", victim))
 	t.Cleanup(func() { f.compose("start", fmt.Sprintf("store-%d", victim)) })
-	next := f.lookup([]byte{0, 0, 0, 1, 0x80}, victim)
-	f.checkValue(next, 1, key, "first")
+	next := f.lookup(mvcc.PhysicalPosition("default", []byte{0x80}), victim)
+	f.checkValue(next, "default", key, "first")
 	committedStatus := f.status(next, written.Transaction)
 	revision := applied.GetResponse().GetApplied().GetRevision()
 	if !bytes.Equal(committedStatus.GetOnePhaseResult().GetApplied().GetRevision(), revision) {
@@ -114,9 +116,9 @@ func TestFixedRangeStore(t *testing.T) {
 	if nextTS := f.allocate(); nextTS <= high {
 		t.Fatalf("timestamp after rolling restart = %d, before = %d", nextTS, high)
 	}
-	b = f.lookup([]byte{0, 0, 0, 1, 0x80}, 0)
-	f.checkValue(b, 1, key, "first")
-	f.checkValue(b, math.MaxUint32, key, "second")
+	b = f.lookup(mvcc.PhysicalPosition("default", []byte{0x80}), 0)
+	f.checkValue(b, "default", key, "first")
+	f.checkValue(b, maxKeyspace, key, "second")
 	f.checkRaftIdentity(b)
 }
 
@@ -134,7 +136,7 @@ func (f *fixture) checkCoordinatorAdmission(route *cluster.ShardRoute) {
 		client := f.client(leaderStore(route), credential.folder, credential.peer)
 		_, err := client.kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
 			Target:  route.Target,
-			Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("a")},
+			Request: &kv.GetRequest{Keyspace: "default", Key: []byte("a")},
 		}))
 		if connect.CodeOf(err) != connect.CodePermissionDenied {
 			f.t.Fatalf("%s role on a Store read returned %v", credential.peer.Role, err)
@@ -223,14 +225,14 @@ func newAttemptID(t *testing.T) []byte {
 	return id[:]
 }
 
-func (f *fixture) onePhase(route *cluster.ShardRoute, namespace uint32, key, value []byte, check *kv.Check) *cluster.ApplyRequest {
-	request := &kv.ApplyRequest{KeyspaceId: namespace}
+func (f *fixture) onePhase(route *cluster.ShardRoute, namespace string, key, value []byte, check *kv.Check) *cluster.ApplyRequest {
+	request := &kv.ApplyRequest{Keyspace: namespace}
 	if check != nil {
 		request.Checks = []*kv.Check{check}
 	}
 	request.Mutations = []*kv.Mutation{{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}}
 	txn := &cluster.TxnRef{
-		KeyspaceId: namespace, AttemptId: newAttemptID(f.t), PrimaryKey: key,
+		Keyspace: namespace, AttemptId: newAttemptID(f.t), PrimaryKey: key,
 		ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: coordinator,
 	}
 	return &cluster.ApplyRequest{Target: route.Target, Transaction: txn, Request: request}
@@ -249,8 +251,8 @@ func (f *fixture) storeApply(route *cluster.ShardRoute, request *cluster.ApplyRe
 func (f *fixture) checkMaximumApply(route *cluster.ShardRoute) {
 	f.t.Helper()
 	const maxRequestBytes = 4 << 20
-	const keyspace = 2
-	logical := &kv.ApplyRequest{KeyspaceId: keyspace}
+	const keyspace = "secondary"
+	logical := &kv.ApplyRequest{Keyspace: keyspace}
 	for i := range 128 {
 		key := make([]byte, 16<<10)
 		binary.BigEndian.PutUint16(key[len(key)-2:], uint16(i))
@@ -268,7 +270,7 @@ func (f *fixture) checkMaximumApply(route *cluster.ShardRoute) {
 	request := &cluster.ApplyRequest{
 		Target: route.Target, Request: logical,
 		Transaction: &cluster.TxnRef{
-			KeyspaceId: keyspace, PrimaryKey: logical.Mutations[0].Key, CoordinatorId: coordinator,
+			Keyspace: keyspace, PrimaryKey: logical.Mutations[0].Key, CoordinatorId: coordinator,
 			AttemptId: newAttemptID(f.t), ClusterIncarnation: route.Target.ClusterIncarnation,
 		},
 	}
@@ -278,18 +280,18 @@ func (f *fixture) checkMaximumApply(route *cluster.ShardRoute) {
 	}
 }
 
-func (f *fixture) checkValue(route *cluster.ShardRoute, namespace uint32, key []byte, expected string) {
+func (f *fixture) checkValue(route *cluster.ShardRoute, namespace string, key []byte, expected string) {
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(f.t.Context(), 5*time.Second)
 	defer cancel()
 	answer, err := f.setup[leaderStore(route)].kv.Get(ctx, connect.NewRequest(&cluster.GetRequest{
-		Target: route.Target, Request: &kv.GetRequest{KeyspaceId: namespace, Key: key},
+		Target: route.Target, Request: &kv.GetRequest{Keyspace: namespace, Key: key},
 	}))
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	if actual := string(answer.Msg.Response.GetRecord().GetValue()); actual != expected {
-		f.t.Fatalf("namespace %d returned %q, want %q", namespace, actual, expected)
+		f.t.Fatalf("namespace %q returned %q, want %q", namespace, actual, expected)
 	}
 }
 

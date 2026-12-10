@@ -211,7 +211,7 @@ func TestComposeWorkloads(t *testing.T) {
 		layout = fixture.layout(t)
 	}
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
-		"keyspace": 1, "suite": suite, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
+		"keyspace": sdk.DefaultKeyspace, "suite": suite, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
 		"data_mode": dataMode, "profile_sequence": sequence,
 		"tenants": workloadTenants, "documents_per_tenant": workloadTenantDocs,
 		"document_value_bytes": workloadDocumentLen, "projection_value_bytes": workloadSummaryLen, "index_pages": workloadPages,
@@ -316,7 +316,7 @@ func workloadQuiet(ctx context.Context, duration time.Duration) bool {
 }
 
 func workloadPrefix(tenant int, kind byte) []byte {
-	// Default Compose split is [Keyspace 1, 0x80]. A tenant is shard-local.
+	// Default Compose split is ["default", 0x80]. A tenant is shard-local.
 	partition := byte(0x24) | byte(tenant%2)<<7
 	return append(binary.BigEndian.AppendUint16([]byte{partition, 'w', 'b'}, uint16(tenant)), kind)
 }
