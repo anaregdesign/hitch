@@ -287,6 +287,9 @@ func (n *Node) checkSplitVoter(ctx context.Context, leaderStore uint64, check sp
 }
 
 func (n *Node) checkSplitSpace(required uint64) error {
+	if n.forceLowSplitSpace.Load() {
+		return fmt.Errorf("Store data filesystem: %w", checkpoint.ErrSpace)
+	}
 	if err := checkpoint.CheckSpace(n.cfg.DataDir, required); err != nil {
 		return fmt.Errorf("Store data filesystem: %w", err)
 	}

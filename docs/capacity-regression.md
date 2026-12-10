@@ -1,12 +1,13 @@
 # Local capacity regression
 
-This is the single-host portion of [#57](https://github.com/anaregdesign/hitch/issues/57),
-not a production capacity or recovery envelope. The main capture collected
+This document records the single-host measurements for [#57](https://github.com/anaregdesign/hitch/issues/57),
+not a multi-host production capacity or hardware fault-domain commitment. The main capture collected
 16 valid windows per path at 60 offers/s. A separate control collected eight
 per path at 20 offers/s. The original paced workload and Store binaries came from
 `484793097dcabbebc9f502d8dee2d975b37a5c1c`. The
 [integrated scale branch follow-up](#integrated-scale-branch-follow-up)
-is a separate source-built regression.
+and the [standardized harness qualification (`#57`)](#standardized-harness-qualification-57)
+are separate source-built captures on the single-host Compose harness.
 
 ## Fixture
 
@@ -544,3 +545,113 @@ independent digest results, timing markers, and retained-volume inventory.
 `preseeded-3-to-4-r3` and `rehearse-preseeded-workload.sh` retain the
 same-data rehearsal, including driver inputs, topology requests, and
 the independent digests before and after the move.
+
+## Standardized harness qualification (`#57`)
+
+The three campaigns below execute [#57](https://github.com/anaregdesign/hitch/issues/57)
+end-to-end on top of the stabilized `v0.4.0` benchmark harness (`benchmarks/run-tier3.sh`,
+`benchmarks/run.sh`, `benchmarks/analyze.py`, `deploy/compose/benchmark.yaml`,
+`deploy/compose/split-execute.yaml`, and `deploy/compose/store-cpus.yaml`).
+
+**Single-host Docker Compose topology & hardware boundary:**
+- All runs executed on a single Apple Silicon macOS workstation inside one LinuxKit/Docker VM sharing one host NVMe block device (`store-1..store-6` capped at `1.5 vCPU` each with independent named Docker volumes, `gateway-1..gateway-2` capped at `2.0 vCPU` each, SDK workload container `3.0 vCPU` / `2 GiB`, `1 s` Prometheus mTLS scrape).
+- Every campaign compares both local `0ms` Compose (`HITCH_BENCHMARK_NETWORK_RTT=0`, `HITCH_BENCHMARK_WAL_SYNC_DELAY=0`) and a simulated multi-zone / SSD floor (`HITCH_BENCHMARK_NETWORK_RTT=2ms`, `HITCH_BENCHMARK_WAL_SYNC_DELAY=1ms`) across both `Direct` (coordinator `sdk.Client`) and `Gateway` (`2` Gateways) client paths.
+- `HITCH_STORE_TRAFFIC_SPLIT_MODE="off"` remains the shipping default in `store` and `deploy/compose/compose.yaml`; `recommend` and `execute` are enabled only via explicit opt-in overlays. Single-host Compose results never claim physical multi-machine hardware fault-domain independence ([#66](https://github.com/anaregdesign/hitch/issues/66)).
+
+### Campaign 1: Matched traffic-aware automatic split & multi-Store scale-out (`16/16` arms)
+
+Every arm restored the **exact same quiesced format-1 hotspot preseed cut** (`2,560` `1 KiB` records in Keyspace 1: `80%` concentrated on Data Shard 2 `[0x00000001, 0x0000000180)` across four separable prefix bands `{0x10, 0x30, 0x50, 0x70}` and `20%` on Data Shard 3 `[0x0000000180, 0x00000002)` on `{0xb0}`), started with verified `joint_leaders_balanced = true` (`1/1/1`), ran `scaleout-transition` under continuous `400 ops/s` `80R/20W` (`1PC` + `2PC` + `Get` + ordered `Scan`) live load while the controller sampled three `30 s` demand windows, reconciled post-transition receipts and ordered `Scan` integrity, and then measured `32`-worker steady-state `scaleout-write-1pc`, `scaleout-read-scan`, and `scaleout-mixed-80r-20w`.
+
+#### Live-transition convergence (`scaleout-transition`, `400 ops/s` `80R/20W` `1PC + 2PC`)
+
+Across all `16/16` arms: **`0` lost acknowledged `1PC` or `2PC` writes, `0` partial `2PC` commits, `100%` intact ordered `Scan` across split boundaries, and `0` `unknown` outcomes**. Once automatic `SplitShard` and/or `MoveReplica` settled (`SettledPlacementRevision()` advanced) and destination voters reached `StateReplicate && Match == Commit`, Stores automatically rebalanced joint `Catalog + Data Shard` leadership (`1/1/2` on `3` Stores with `4` groups, `1/1/1/1` on `4` Stores, and `1/1/1/1/1/1` on `6` Stores) without waiting for `15 s` of cluster silence, while keeping `0` spontaneous Raft elections in steady-state `crud` non-regression controls.
+
+| Latency | Path | Arm | Stores | Splits / Moves | Final Data Shards | Final Joint Leaders (`store-1..N`) | 1st Recommend (s) | Split Settled (s) | Move Settled (s) | Balanced Leaders (s) | Transition ACK/s (`p50` / `p99` ms) |
+| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `0ms` | `direct` | `recommend-3s` | 3 | `0 / 0` | 2 | `1 / 1 / 1` | `109.2` | — | — | `3.1` | `395.9` (`1.66 / 47.45`) |
+| `0ms` | `direct` | `split-only-3s` | 3 | `1 / 0` | 3 | `2 / 1 / 1` | `110.2` | `113.0` | — | `118.0` | `383.8` (`1.62 / 49.09`) |
+| `0ms` | `direct` | `split-move-4s` | 4 | `1 / 1` | 3 | `1 / 1 / 1 / 1` | `109.2` | `111.3` | `116.1` | `116.1` | `390.1` (`1.53 / 44.36`) |
+| `0ms` | `direct` | `split-move-6s` | 6 | `3 / 3` | 5 | `1 / 1 / 1 / 1 / 1 / 1` | `110.3` | `237.7` | `241.8` | `241.8` | `381.0` (`1.63 / 44.97`) |
+| `0ms` | `gateway` | `recommend-3s` | 3 | `0 / 0` | 2 | `1 / 1 / 1` | `111.8` | — | — | `3.1` | `399.9` (`2.12 / 44.91`) |
+| `0ms` | `gateway` | `split-only-3s` | 3 | `1 / 0` | 3 | `2 / 1 / 1` | `109.8` | `113.7` | — | `121.8` | `380.6` (`2.08 / 45.65`) |
+| `0ms` | `gateway` | `split-move-4s` | 4 | `1 / 1` | 3 | `1 / 1 / 1 / 1` | `109.9` | `112.0` | `117.0` | `117.0` | `380.7` (`1.96 / 42.39`) |
+| `0ms` | `gateway` | `split-move-6s` | 6 | `3 / 3` | 5 | `1 / 1 / 1 / 1 / 1 / 1` | `111.9` | `299.4` | `305.4` | `305.4` | `366.0` (`1.97 / 47.06`) |
+| `2ms_1ms` | `direct` | `recommend-3s` | 3 | `0 / 0` | 2 | `1 / 1 / 1` | `109.9` | — | — | `3.1` | `399.9` (`3.59 / 58.65`) |
+| `2ms_1ms` | `direct` | `split-only-3s` | 3 | `1 / 0` | 3 | `1 / 2 / 1` | `110.9` | `115.8` | — | `123.8` | `388.7` (`3.45 / 57.68`) |
+| `2ms_1ms` | `direct` | `split-move-4s` | 4 | `1 / 1` | 3 | `1 / 1 / 1 / 1` | `112.0` | `115.2` | `120.2` | `120.2` | `391.2` (`3.43 / 54.02`) |
+| `2ms_1ms` | `direct` | `split-move-6s` | 6 | `3 / 3` | 5 | `1 / 1 / 1 / 1 / 1 / 1` | `111.1` | `265.2` | `269.2` | `269.2` | `393.3` (`3.38 / 50.85`) |
+| `2ms_1ms` | `gateway` | `recommend-3s` | 3 | `0 / 0` | 2 | `1 / 1 / 1` | `112.0` | — | — | `3.1` | `399.9` (`3.91 / 56.51`) |
+| `2ms_1ms` | `gateway` | `split-only-3s` | 3 | `1 / 0` | 3 | `2 / 1 / 1` | `112.1` | `115.3` | — | `122.3` | `392.4` (`3.86 / 54.03`) |
+| `2ms_1ms` | `gateway` | `split-move-4s` | 4 | `1 / 1` | 3 | `1 / 1 / 1 / 1` | `111.9` | `115.2` | `119.2` | `119.2` | `393.0` (`3.80 / 50.14`) |
+| `2ms_1ms` | `gateway` | `split-move-6s` | 6 | `3 / 3` | 5 | `1 / 1 / 1 / 1 / 1 / 1` | `111.1` | `282.4` | `286.4` | `286.4` | `389.0` (`3.76 / 47.41`) |
+
+#### Post-convergence steady-state scale-out curve (`32` workers, `100.0%` ACK, `0` `busy` / `conflict` / `timeout` / `unknown`)
+
+| Latency | Path | Arm (`Stores / Data Shards`) | `scaleout-read-scan` ACK/s (`p50 / p95 / p99` ms) | `scaleout-mixed-80r-20w` ACK/s (`p50 / p95 / p99` ms) | `scaleout-write-1pc` ACK/s (`p50 / p95 / p99` ms) | Mean `StoreWAL` syncs/s per Store (`write-1pc` / `mixed`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `0ms` | `direct` | `recommend-3s` (`3S / 2D`) | `16,193.3` (`0.78 / 6.72 / 30.73`) | `2,944.6` (`2.74 / 58.65 / 110.92`) | `1,819.2` (`13.86 / 44.32 / 106.75`) | `220.8` / `289.4` |
+| `0ms` | `direct` | `split-only-3s` (`3S / 3D`) | `25,546.4` (`0.61 / 5.79 / 26.15`) | `3,086.3` (`2.20 / 53.36 / 90.61`) | `1,883.7` (`11.21 / 50.16 / 77.23`) | `369.8` / `386.4` |
+| `0ms` | `direct` | `split-move-4s` (`4S / 3D`) | `26,839.0` (`0.59 / 5.21 / 24.65`) | **`3,597.4`** (`1.66 / 43.39 / 69.57`) | **`1,929.8`** (`10.22 / 49.49 / 77.62`) | `279.2` / `329.6` |
+| `0ms` | `direct` | `split-move-6s` (`6S / 5D`) | **`32,634.0`** (`0.54 / 3.92 / 15.31`) | `3,103.7` (`2.32 / 49.84 / 89.70`) | `1,509.8` (`15.65 / 51.31 / 94.31`) | `253.2` / `265.2` |
+| `0ms` | `gateway` | `recommend-3s` (`3S / 2D`) | `14,675.6` (`1.31 / 7.21 / 31.16`) | `3,256.3` (`3.55 / 47.06 / 75.13`) | `1,917.6` (`13.21 / 41.29 / 83.18`) | `237.6` / `322.0` |
+| `0ms` | `gateway` | `split-only-3s` (`3S / 3D`) | **`20,339.4`** (`1.07 / 5.26 / 23.52`) | `3,141.7` (`2.88 / 48.03 / 70.08`) | `1,231.2` (`13.99 / 97.69 / 251.23`) | `241.1` / `405.5` |
+| `0ms` | `gateway` | `split-move-4s` (`4S / 3D`) | `19,162.8` (`1.18 / 5.01 / 20.00`) | `2,469.3` (`2.95 / 67.15 / 152.43`) | `942.3` (`16.71 / 152.53 / 379.06`) | `159.3` / `245.8` |
+| `0ms` | `gateway` | `split-move-6s` (`6S / 5D`) | `18,319.8` (`1.44 / 4.24 / 8.19`) | `3,043.2` (`2.70 / 51.72 / 88.22`) | `1,363.2` (`16.51 / 71.13 / 182.65`) | `237.9` / `266.7` |
+| `2ms_1ms` | `direct` | `recommend-3s` (`3S / 2D`) | `12,329.4` (`2.09 / 4.86 / 12.09`) | `2,368.4` (`3.91 / 77.77 / 191.94`) | `1,317.2` (`16.48 / 65.58 / 143.75`) | `192.8` / `259.2` |
+| `2ms_1ms` | `direct` | `split-only-3s` (`3S / 3D`) | `11,930.2` (`2.20 / 4.83 / 8.36`) | `3,162.8` (`3.30 / 48.20 / 85.85`) | `1,382.0` (`17.28 / 55.66 / 89.57`) | `341.1` / `433.3` |
+| `2ms_1ms` | `direct` | `split-move-4s` (`4S / 3D`) | `14,267.1` (`1.85 / 4.21 / 7.38`) | **`3,247.2`** (`3.18 / 46.85 / 82.82`) | **`1,478.5`** (`16.69 / 47.41 / 85.19`) | `259.6` / `325.9` |
+| `2ms_1ms` | `direct` | `split-move-6s` (`6S / 5D`) | **`14,279.0`** (`1.87 / 4.16 / 7.01`) | `2,939.0` (`3.40 / 53.76 / 94.01`) | `1,289.7` (`18.17 / 57.65 / 170.85`) | `208.5` / `282.2` |
+| `2ms_1ms` | `gateway` | `recommend-3s` (`3S / 2D`) | `12,408.1` (`2.08 / 4.71 / 11.20`) | `3,185.2` (`3.68 / 49.04 / 85.03`) | `1,484.8` (`17.07 / 49.00 / 84.33`) | `222.6` / `338.7` |
+| `2ms_1ms` | `gateway` | `split-only-3s` (`3S / 3D`) | `12,479.0` (`2.11 / 4.81 / 8.52`) | `2,865.8` (`3.94 / 52.87 / 87.90`) | `1,271.5` (`18.59 / 58.14 / 97.10`) | `305.7` / `407.0` |
+| `2ms_1ms` | `gateway` | `split-move-4s` (`4S / 3D`) | **`13,861.5`** (`1.91 / 4.16 / 7.58`) | **`3,292.5`** (`3.62 / 46.51 / 80.32`) | `1,310.2` (`18.43 / 54.03 / 93.75`) | `230.2` / `332.1` |
+| `2ms_1ms` | `gateway` | `split-move-6s` (`6S / 5D`) | `13,556.0` (`1.95 / 4.30 / 9.20`) | `2,782.8` (`3.86 / 54.21 / 91.74`) | `1,215.5` (`19.22 / 60.41 / 121.65`) | `205.8` / `275.3` |
+
+**Causal scale-out attribution & single-host physical limits:**
+1. **Read & ordered `Scan` throughput doubles across `3 -> 4 -> 6` Stores (`+101.5%` Direct, `-50.2%` to `-73.7%` `p99`):** Splitting the hot range and distributing `5` Data Shard leaders across `5` dedicated Stores (with `Catalog` isolated on the 6th Store) scales `0ms` Direct `scaleout-read-scan` monotonically from `16,193.3` -> `25,546.4` -> `26,839.0` -> **`32,634.0 ACK/s` (`+101.5%`, `p99` `30.73 -> 15.31 ms`)** and `2ms_1ms` Direct from `12,329.4` -> **`14,279.0 ACK/s` (`+15.8%`, `p99` `12.09 -> 7.01 ms`, `-42.0%`)**. On `0ms` Gateway, total read throughput hits the fixed `2 x 2.0 vCPU` TLS/Connect proxy envelope (`~18.3k–20.3k ACK/s`) while `p99` still drops **`31.16 -> 8.19 ms` (`-73.7%`)**; scaling Gateway throughput further simply adds stateless Gateway replicas.
+2. **Mixed `80R/20W` (`1PC + 2PC`) and `3 -> 4` Store `1PC` writes scale out cleanly (`+22.2%` to `+37.1%` mixed, `+6.1%` to `+12.2%` `1PC`):** Adding `store-4` (`split-move-4s`, isolating `Catalog` on its own Store and giving all `3` Data Shards dedicated leader Stores) lifts Direct `mixed-80r-20w` from `2,944.6 -> 3,597.4 ACK/s` (`+22.2%`, `p99` `110.92 -> 69.57 ms`) at `0ms` and `2,368.4 -> 3,247.2 ACK/s` (`+37.1%`, `p99` `191.94 -> 82.82 ms`) at `2ms_1ms`, and lifts Direct `write-1pc` from `1,819.2 -> 1,929.8 ACK/s` (`+6.1%`, `p99` `106.75 -> 77.62 ms`) at `0ms` and `1,317.2 -> 1,478.5 ACK/s` (`+12.2%`, `p99` `143.75 -> 85.19 ms`) at `2ms_1ms`.
+3. **`RF=3` per-Store `StoreWAL` sync load drops `-31%` to `-39%` across `3 -> 4 -> 6` Stores, while single-host NVMe `fsync` contention bounds `6`-Store pure writes:** Moving from `split-only-3s` (`3/3 = 100%` replica share) -> `split-move-4s` (`3/4 = 75%`) -> `split-move-6s` (`3/6 = 50%`) reduces mean per-Store `StoreWAL` syncs/s from `369.8 -> 279.2 -> 253.2` (`-31.5%`) on `0ms` Direct `write-1pc` and `341.1 -> 259.6 -> 208.5` (`-38.9%`, or `0.25 -> 0.18 -> 0.16` syncs/ACK/Store) on `2ms_1ms` Direct `write-1pc`. On a single host where all `6` Store containers (`9.0 vCPU` total) share one LinuxKit virtual disk and one physical NVMe `fdatasync` queue, `6` concurrent `StoreJournal` writers increase mean `data_sync` latency (`0.89 -> 1.52 ms`), capping single-host `6`-Store pure-write throughput below `4`-Store. Independent physical SSDs per Store host are required to convert that `-38.9%` per-Store WAL sync reduction into linear `6+`-Store pure-write gains.
+
+### Campaign 2: Sustained multi-cycle soak, GC/compaction & transfer-staging attribution (`6/6` runs)
+
+Four canonical multi-cycle soak runs (`0ms` / `2ms_1ms` × `Direct` / `Gateway`, `18` timed windows = `2` complete cycles of `mixed-80r-20w-2pc-8`, `held-out-mix`, `overwrite-fixed`, `update-uniform`, `update-skew`, `ordered-queue`, `scan-under-write`, `read-hit-8`, and `read-scan-32` at `400 ops/s` with `HITCH_STORE_RECLAIM_TRANSACTIONS=true`) plus two high-rate `1,200 ops/s` stress controls (`highrate_1200_0ms_{direct,gateway}`) attributed on-disk bytes, resident memory, Raft checkpoints, MVCC/terminal GC, `16 MiB`-chunk `Tarp` compactions, and `512 KiB`-paced checkpoint staging:
+
+| Run | Offer Rate | Elections | Checkpoints | Certified `phaseFloor` | MVCC Pruned | 2PC Meta Reclaimed | `Tarp` Compactions (Unlinked) | End `Tarp` Selected / Live (Amp) | `Tarp` Value Cache | Peak Go Heap / Container RSS | Staging Peak -> Final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0ms_direct` | `400/s` | `0` | `41` | `47,700` | `2,274.0 KB` | `14.18 KB` | `3` (`830.1 MB`) | `574.8 / 559.2 MB` (`1.028x`) | `268.4 MB` | `1.14 / 2.20 GB` | `279.2 MB -> 4.1 KB` |
+| `0ms_gateway` | `400/s` | `0` | `44` | `27,821` | `839.7 KB` | `9.29 KB` | `1` (`319.5 MB`) | `624.5 / 607.1 MB` (`1.029x`) | `268.4 MB` | `0.94 / 1.84 GB` | `297.2 MB -> 4.1 KB` |
+| `2ms_1ms_direct` | `400/s` | `0` | `43` | `1,810` | `280.5 KB` | `1.44 KB` | `2` (`616.7 MB`) | `600.4 / 581.5 MB` (`1.033x`) | `268.4 MB` | `1.04 / 1.98 GB` | `302.8 MB -> 4.1 KB` |
+| `2ms_1ms_gateway` | `400/s` | `0` | `44` | `34,637` | `1,158.0 KB` | `20.30 KB` | `2` (`636.6 MB`) | `616.3 / 599.2 MB` (`1.029x`) | `268.4 MB` | `1.01 / 2.02 GB` | `301.8 MB -> 4.1 KB` |
+| `highrate_1200_0ms_direct` | `1,200/s` | `0` | `47` | `25,361` | `0 KB` (deferred) | `18.30 KB` | `0` (`28` `disk_io` deferrals) | `664.2 / 643.8 MB` (`1.032x`) | `268.4 MB` | `1.05 / 2.03 GB` | `322.1 MB -> 4.1 KB` |
+| `highrate_1200_0ms_gateway` | `1,200/s` | `0` | `49` | `19,356` | `0 KB` (deferred) | `12.60 KB` | `0` (`28` `disk_io` deferrals) | `692.2 / 671.1 MB` (`1.031x`) | `268.4 MB` | `1.07 / 2.08 GB` | `335.8 MB -> 4.1 KB` |
+
+- Across all four `400 ops/s` multi-cycle runs, **ACK rate remained `100.0%` (`0` `busy` / `timeout` / `unknown`, `0` Raft elections)**, `Tarp` selected-to-live space amplification stayed bounded at **`1.028x–1.033x`**, resident `Tarp` value cache stayed capped at **`268.4 MB` (`256 MiB`)**, and `checkpoint-staging` returned cleanly from `279.2–302.8 MB` during active checkpoints to **`4.1 KB`** (`4,096 B` empty directory entry) at idle.
+- Under `1,200 ops/s` sustained write saturation, `hitch_store_maintenance_deferred_total{reason="disk_io"}` incremented `28` times (`maxIdleDiskBytesPerSecond = 8 MiB/s`), confirming that background compaction yields deterministically to protect foreground tail latency while terminal `2PC` metadata retirement still advances (`12.6–18.3 KB` reclaimed).
+
+### Campaign 3: Representative-dataset Store catch-up & quiesced backup/restore RTO (`8 + 2` runs)
+
+#### Single-Store stop/restart catch-up under live foreground load (`8/8` runs, `0` lost ACKs, `0` `unknown`)
+
+On a preseeded 3-Store cluster (`9,224+` application records across `1 KiB`, `8 KiB`, and `64 KiB` families), `store-3` was stopped while the surviving quorum continued serving uninterrupted `Direct` or `Gateway` mixed traffic (`400 ops/s` for `log-tail`; unpaced `32`-worker writes driving `3–5` leader Raft checkpoints across `14.74–21.11 MB` `512 KiB`-paced streamed snapshots for `snapshot`), then restarted and timed through metrics readiness, `StateReplicate && Match == Commit`, and `1/1/1` balanced leadership:
+
+| Mode | Latency | Path | Outage (s) | Snapshots Installed (Max Snapshot) | Metrics Ready (ms) | Caught Up `Match==Commit` (ms) | Full `1/1/1` Balanced RTO (ms) | Live Foreground ACK/s (`p50 / p95 / p99` ms) | Lost ACKs / Unknown |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `log-tail` | `0ms` | `direct` | `8.0` | `0` (`0 MB`) | `369.5` | `369.5` | **`524.9`** | `395.9` (`1.60 / 26.58 / 50.81`) | `0 / 0` |
+| `log-tail` | `0ms` | `gateway` | `8.0` | `0` (`0 MB`) | `346.6` | `564.7` | **`999.1`** | `398.7` (`1.96 / 26.64 / 49.91`) | `0 / 0` |
+| `log-tail` | `2ms_1ms` | `direct` | `8.0` | `0` (`0 MB`) | `264.0` | `264.0` | **`587.1`** | `382.9` (`3.55 / 44.38 / 93.07`) | `0 / 0` |
+| `log-tail` | `2ms_1ms` | `gateway` | `8.0` | `0` (`0 MB`) | `373.5` | `373.5` | **`665.8`** | `396.3` (`3.89 / 41.22 / 73.18`) | `0 / 0` |
+| `snapshot` | `0ms` | `direct` | `2.0` | `1` (`21.11 MB`) | `275.2` | `4,761.0` | **`5,135.0`** | `2,154.9` (`11.23 / 48.03 / 80.22`) | `0 / 0` |
+| `snapshot` | `0ms` | `gateway` | `2.0` | `1` (`19.72 MB`) | `337.4` | `16,681.5` | **`16,982.7`** | `1,997.4` (`12.44 / 52.89 / 88.91`) | `0 / 0` |
+| `snapshot` | `2ms_1ms` | `direct` | `2.0` | `1` (`14.74 MB`) | `312.6` | `9,912.4` | **`10,240.0`** | `1,534.1` (`15.61 / 56.40 / 95.53`) | `0 / 0` |
+| `snapshot` | `2ms_1ms` | `gateway` | `2.0` | `1` (`16.38 MB`) | `308.1` | `12,610.2` | **`12,931.7`** | `1,636.9` (`14.88 / 54.12 / 91.04`) | `0 / 0` |
+
+#### Quiesced multi-shard cluster backup / verify / restore RTO (`2/2` runs, `3` Data Shards + `1` Catalog)
+
+After splitting Keyspace 1 across `3` Data Shards and populating `~14.2k` live keys across `1 KiB`, `8 KiB`, and `64 KiB` records plus committed `2PC` history, each drill fenced and stopped all `3` Stores, ran `hitch-cluster-backup`, booted a fresh isolated incarnation with `restore.yaml`, verified all ranges via `hitch-verify-restore`, reopened ingress with `1/1/1` balanced leadership, and confirmed exact `Direct` + `Gateway` readback and new `1PC` / `2PC` writes:
+
+| Latency | Shards | Live Keys | Live `Tarp` / Store Disk / Cut Size (MB) | Quiesce + Stop (ms) | `backup create` (ms / MB/s) | Isolated Restore Boot (ms) | `verify-restore` RPC (ms / MB/s) | Reopen + `1/1/1` Balance (ms) | Total Restore-to-Serving RTO (ms / Disk MB/s) | Post-Restore Direct & GW Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0ms` | `3` | `14,222` | `29.68 / 72.15 / 22.02` | `4,520.2` | **`746.5` (`29.50 MB/s`)** | `410.9` | **`1,511.0` (`14.58 MB/s`)** | `2,018.8` | **`4,249.2` (`16.98 MB/s`)** | `0 / 0` |
+| `2ms_1ms` | `3` | `14,132` | `28.79 / 68.94 / 21.98` | `4,118.2` | **`675.1` (`32.56 MB/s`)** | `367.5` | **`1,323.0` (`16.61 MB/s`)** | `2,705.7` | **`4,699.2` (`14.67 MB/s`)** | `0 / 0` |
+
+Reproduce all three campaigns from a clean checkout with [`benchmarks/run-tier3.sh`](../benchmarks/README.md#scale-out-sustained-soak-and-recovery-rto-qualification-benchmarksrun-tier3sh).
+

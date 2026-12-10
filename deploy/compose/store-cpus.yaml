@@ -1,0 +1,27 @@
+x-store-cpu-limit: &store-cpu-limit
+  cpus: ${HITCH_BENCHMARK_STORE_CPUS:-1.5}
+
+services:
+  store-1:
+    <<: *store-cpu-limit
+
+  store-2:
+    <<: *store-cpu-limit
+
+  store-3:
+    <<: *store-cpu-limit
+
+  store-4:
+    <<: *store-cpu-limit
+
+  store-5:
+    <<: *store-cpu-limit
+
+  store-6:
+    <<: *store-cpu-limit
+
+  gateway-1:
+    cpus: ${HITCH_BENCHMARK_GATEWAY_CPUS:-2.0}
+
+  gateway-2:
+    cpus: ${HITCH_BENCHMARK_GATEWAY_CPUS:-2.0}

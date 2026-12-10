@@ -112,10 +112,17 @@ transition. Run each representative mix for at least one hour, observe real
 host loss and verified restore with RTO, and compare `recommend`, `split-only`
 and `split-plus-move` at matched cuts, placements and offered load. Report
 residual state and the measured production envelope. Do not claim that
-envelope or production `execute` support from single-host evidence. Reuse the
-approved four-domain fixture for [#57](https://github.com/anaregdesign/hitch/issues/57)
-and [#66](https://github.com/anaregdesign/hitch/issues/66), with separate
-verdicts.
+envelope or production `execute` support from single-host evidence. On the
+standardized single-host Compose harness (`benchmarks/run-tier3.sh`),
+[#57](https://github.com/anaregdesign/hitch/issues/57) qualified the 16-arm
+matched `recommend` / `split-only` (`3` Stores) / `split-plus-move` (`3 -> 4`
+and `3 -> 4 -> 6` Stores) scale-out matrix, multi-cycle MVCC/terminal GC and
+`16 MiB` `Tarp` compaction soak, and live-load `log-tail` / `snapshot` catch-up
+plus quiesced multi-shard backup/verify/restore RTO ([`docs/capacity-regression.md`](capacity-regression.md#standardized-harness-qualification-57)),
+while keeping `HITCH_STORE_TRAFFIC_SPLIT_MODE="off"` as the shipping default.
+Reuse an approved four-domain multi-host fixture for physical hardware
+qualification under [#66](https://github.com/anaregdesign/hitch/issues/66),
+with separate verdicts.
 
 ## Published-artifact gate
 

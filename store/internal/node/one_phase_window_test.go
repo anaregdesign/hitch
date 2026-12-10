@@ -68,6 +68,8 @@ func ensureTestPKI(t *testing.T) {
 		{dir: "store-2", role: "store", id: "2"},
 		{dir: "store-3", role: "store", id: "3"},
 		{dir: "store-4", role: "store", id: "4"},
+		{dir: "store-5", role: "store", id: "5"},
+		{dir: "store-6", role: "store", id: "6"},
 		{dir: "coordinator", role: "coordinator", id: "test-coordinator"},
 		{dir: "operator", role: "operator", id: "test-operator"},
 		{dir: "split-controller-1", role: "split-controller", id: "1"},

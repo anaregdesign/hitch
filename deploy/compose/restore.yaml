@@ -18,6 +18,10 @@ services:
       - restored-cut:/var/lib/hitch-backup:ro
   store-4:
     ports: !reset []
+  store-5:
+    ports: !reset []
+  store-6:
+    ports: !reset []
   gateway-1:
     ports: !reset []
   gateway-2:
