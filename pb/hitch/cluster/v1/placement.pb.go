@@ -158,8 +158,9 @@ func (TopologyStepKind) EnumDescriptor() ([]byte, []int) {
 
 type LookupShardRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Required physical position, including the four-byte Keyspace prefix.
-	// The bare prefix selects the start of a Keyspace, including for a scan.
+	// Required physical position: valid Keyspace bytes followed by a 0x00
+	// separator and up to 16 KiB of logical key bytes. An empty logical key
+	// selects the start of a Keyspace, including for a scan.
 	PhysicalKey   []byte `protobuf:"bytes,1,opt,name=physical_key,json=physicalKey,proto3" json:"physical_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -423,8 +424,9 @@ func (x *TopologyChangeId) GetRequestId() []byte {
 type SplitShard struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Target *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	// Physical boundary strictly inside the current range. A bare Keyspace
-	// prefix is legal. The child owns the boundary and the upper range.
+	// Physical boundary strictly inside the current range and strictly above
+	// the minimum physical position ("0\x00"). An empty logical key after the
+	// 0x00 separator is legal. The child owns the boundary and the upper range.
 	PhysicalSplitKey []byte `protobuf:"bytes,2,opt,name=physical_split_key,json=physicalSplitKey,proto3" json:"physical_split_key,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

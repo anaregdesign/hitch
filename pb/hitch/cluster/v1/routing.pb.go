@@ -263,13 +263,14 @@ func (x *ShardTarget) GetClusterIncarnation() []byte {
 }
 
 // Half-open range in unsigned byte order across the cluster. A physical
-// position is a four-byte, big-endian, nonzero Keyspace ID followed by up to
-// 16 KiB of logical key bytes. The bare prefix is a legal boundary.
+// position is a valid Keyspace name (1 to 64 ASCII bytes) followed by a 0x00
+// separator and up to 16 KiB of logical key bytes. An empty logical key is a
+// legal boundary.
 type PhysicalKeyRange struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Omission starts at the beginning of the physical key domain (prefix 1).
+	// Omission starts at the beginning of the physical key domain ("0\x00").
 	Start []byte `protobuf:"bytes,1,opt,name=start,proto3,oneof" json:"start,omitempty"`
-	// Omission extends through the last Keyspace (0xffffffff).
+	// Omission extends through the end of the physical key domain.
 	End           []byte `protobuf:"bytes,2,opt,name=end,proto3,oneof" json:"end,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

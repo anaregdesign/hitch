@@ -246,9 +246,9 @@ func (x *Record) GetRevision() []byte {
 }
 
 type GetRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
-	Key        []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	Key      []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	// Optional read view requiring the observed state of this Keyspace and shard.
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -285,11 +285,11 @@ func (*GetRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *GetRequest) GetKeyspaceId() uint32 {
+func (x *GetRequest) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *GetRequest) GetKey() []byte {
@@ -362,8 +362,8 @@ func (x *GetResponse) GetReadView() []byte {
 }
 
 type BatchGetRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Supply 1 to 128 keys belonging to one shard.
 	Keys [][]byte `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
 	// Optional read view requiring the observed state of this Keyspace and shard.
@@ -402,11 +402,11 @@ func (*BatchGetRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{4}
 }
 
-func (x *BatchGetRequest) GetKeyspaceId() uint32 {
+func (x *BatchGetRequest) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *BatchGetRequest) GetKeys() [][]byte {
@@ -524,9 +524,9 @@ func (x *BatchGetResult) GetRecord() *Record {
 }
 
 type ScanRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
-	Range      *KeyRange              `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	Range    *KeyRange              `protobuf:"bytes,2,opt,name=range,proto3" json:"range,omitempty"`
 	// The maximum number of records in this page, up to 128.
 	Limit uint32 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
 	// The previous response's scan continuation. Reuse the Keyspace and range.
@@ -568,11 +568,11 @@ func (*ScanRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{7}
 }
 
-func (x *ScanRequest) GetKeyspaceId() uint32 {
+func (x *ScanRequest) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *ScanRequest) GetRange() *KeyRange {
@@ -669,8 +669,8 @@ func (x *ScanResponse) GetReadView() []byte {
 }
 
 type ApplyRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	KeyspaceId uint32                 `protobuf:"varint,1,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Supply at most 128 checks and mutations combined. Hitch resolves each
 	// key in this Keyspace and commits atomically across participating shards.
 	Checks        []*Check    `protobuf:"bytes,2,rep,name=checks,proto3" json:"checks,omitempty"`
@@ -709,11 +709,11 @@ func (*ApplyRequest) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{9}
 }
 
-func (x *ApplyRequest) GetKeyspaceId() uint32 {
+func (x *ApplyRequest) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *ApplyRequest) GetChecks() []*Check {
@@ -1177,29 +1177,26 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\x06Record\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\fR\x05value\x12\x1a\n" +
-	"\brevision\x18\x03 \x01(\fR\brevision\"\\\n" +
+	"\brevision\x18\x03 \x01(\fR\brevision\"W\n" +
 	"\n" +
-	"GetRequest\x12\x1f\n" +
-	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
-	"keyspaceId\x12\x10\n" +
+	"GetRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\fR\x03key\x12\x1b\n" +
 	"\tread_view\x18\x03 \x01(\fR\breadView\"W\n" +
 	"\vGetResponse\x12+\n" +
 	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\x12\x1b\n" +
-	"\tread_view\x18\x02 \x01(\fR\breadView\"c\n" +
-	"\x0fBatchGetRequest\x12\x1f\n" +
-	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
-	"keyspaceId\x12\x12\n" +
+	"\tread_view\x18\x02 \x01(\fR\breadView\"^\n" +
+	"\x0fBatchGetRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x12\n" +
 	"\x04keys\x18\x02 \x03(\fR\x04keys\x12\x1b\n" +
 	"\tread_view\x18\x03 \x01(\fR\breadView\"f\n" +
 	"\x10BatchGetResponse\x125\n" +
 	"\aresults\x18\x01 \x03(\v2\x1b.hitch.kv.v1.BatchGetResultR\aresults\x12\x1b\n" +
 	"\tread_view\x18\x02 \x01(\fR\breadView\"=\n" +
 	"\x0eBatchGetResult\x12+\n" +
-	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\"\xad\x01\n" +
-	"\vScanRequest\x12\x1f\n" +
-	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
-	"keyspaceId\x12+\n" +
+	"\x06record\x18\x01 \x01(\v2\x13.hitch.kv.v1.RecordR\x06record\"\xa8\x01\n" +
+	"\vScanRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12+\n" +
 	"\x05range\x18\x02 \x01(\v2\x15.hitch.kv.v1.KeyRangeR\x05range\x12\x14\n" +
 	"\x05limit\x18\x03 \x01(\rR\x05limit\x12\x1d\n" +
 	"\n" +
@@ -1208,10 +1205,9 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"\x90\x01\n" +
-	"\fApplyRequest\x12\x1f\n" +
-	"\vkeyspace_id\x18\x01 \x01(\rR\n" +
-	"keyspaceId\x12*\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"\x8b\x01\n" +
+	"\fApplyRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12*\n" +
 	"\x06checks\x18\x02 \x03(\v2\x12.hitch.kv.v1.CheckR\x06checks\x123\n" +
 	"\tmutations\x18\x03 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\"|\n" +
 	"\x05Check\x12\x10\n" +

@@ -2,7 +2,7 @@
 
 `github.com/anaregdesign/hitch/pb` defines Hitch's wire-level Protocol Buffers schemas and generated Go + [Connect](https://connectrpc.com/) bindings. Both the public client surface and internal cluster protocols are versioned in this standalone Go module so `sdk`, `gateway`, and `store` share exact, checksummed message definitions without circular dependencies.
 
-Current published module version for Hitch `v0.4.0`: **`v0.5.0`**.
+Current published module version for Hitch `v0.5.0`: **`v0.6.0`**.
 
 ## Schema packages
 
@@ -42,6 +42,6 @@ buf generate
 
 ## Versioning and pre-`1.0` tagging rules
 
-- Submodule tags use the `pb/v0.MINOR.PATCH` prefix (for example `pb/v0.5.0`) on `main`.
+- Submodule tags use the `pb/v0.MINOR.PATCH` prefix (for example `pb/v0.6.0`) on `main`.
 - While Hitch is pre-`1.0`, wire definitions and persisted formats can evolve across `v0` minor releases. Never move or delete an already published `pb/v0.x.y` tag; once pushed, `proxy.golang.org` and `sum.golang.org` record its immutable checksums.
 - Cut and verify a new `pb/v0.x.y` tag on `main` **before** updating `store/go.mod`, `gateway/go.mod`, and `sdk/go.mod` to require it, so every module builds cleanly with `GOWORK=off` and no `replace` directives for `pb`.

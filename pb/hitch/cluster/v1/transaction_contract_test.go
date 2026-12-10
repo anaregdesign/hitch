@@ -57,13 +57,13 @@ func TestRollbackModeRoundTrip(t *testing.T) {
 func TestSecondaryResolutionKeyspaceRoundTrip(t *testing.T) {
 	request := &clusterv1.ResolveLocksRequest{
 		Transaction: &clusterv1.TxnRef{
-			KeyspaceId:         0xffffffff,
+			Keyspace:           "prod/orders.v1",
 			StartTs:            42,
 			PrimaryKey:         []byte{0, 0xff},
 			ClusterIncarnation: []byte("current"),
 			CoordinatorId:      "gateway-a",
 		},
-		Keys: [][]byte{{0, 0, 0, 1, 'a'}},
+		Keys: [][]byte{[]byte("a")},
 	}
 	var decoded clusterv1.ResolveLocksRequest
 	roundTripTransactionMessage(t, request, &decoded)
@@ -82,11 +82,11 @@ func TestOnePhaseAttemptAndTimestampBlockRoundTrip(t *testing.T) {
 			ClusterIncarnation: []byte("incarnation-1"),
 		},
 		Request: &kvv1.ApplyRequest{
-			KeyspaceId: 7,
-			Mutations:  []*kvv1.Mutation{{Key: []byte("k"), Operation: &kvv1.Mutation_PutValue{PutValue: []byte("v")}}},
+			Keyspace:  "default",
+			Mutations: []*kvv1.Mutation{{Key: []byte("k"), Operation: &kvv1.Mutation_PutValue{PutValue: []byte("v")}}},
 		},
 		Transaction: &clusterv1.TxnRef{
-			KeyspaceId:         7,
+			Keyspace:           "default",
 			PrimaryKey:         []byte("k"),
 			ClusterIncarnation: []byte("incarnation-1"),
 			CoordinatorId:      "gateway-a",

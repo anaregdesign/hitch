@@ -215,11 +215,11 @@ func (x *BatchGetResponse) GetResponse() *v1.BatchGetResponse {
 }
 
 type ScanRequest struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	Target     *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	KeyspaceId uint32                 `protobuf:"varint,2,opt,name=keyspace_id,json=keyspaceId,proto3" json:"keyspace_id,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Target   *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Keyspace string                 `protobuf:"bytes,2,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Intersect the public range in physical key order with the applied shard bounds.
-	// A prefix-only endpoint can denote a Keyspace boundary.
+	// KeyspaceEnd (keyspace || 0x01) denotes the exclusive upper bound of a Keyspace.
 	PhysicalRange *PhysicalKeyRange `protobuf:"bytes,3,opt,name=physical_range,json=physicalRange,proto3" json:"physical_range,omitempty"`
 	Limit         uint32            `protobuf:"varint,4,opt,name=limit,proto3" json:"limit,omitempty"`
 	// Resume strictly after this physical key.
@@ -267,11 +267,11 @@ func (x *ScanRequest) GetTarget() *ShardTarget {
 	return nil
 }
 
-func (x *ScanRequest) GetKeyspaceId() uint32 {
+func (x *ScanRequest) GetKeyspace() string {
 	if x != nil {
-		return x.KeyspaceId
+		return x.Keyspace
 	}
-	return 0
+	return ""
 }
 
 func (x *ScanRequest) GetPhysicalRange() *PhysicalKeyRange {
@@ -573,11 +573,10 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
 	"\arequest\x18\x02 \x01(\v2\x1c.hitch.kv.v1.BatchGetRequestR\arequest\"M\n" +
 	"\x10BatchGetResponse\x129\n" +
-	"\bresponse\x18\x01 \x01(\v2\x1d.hitch.kv.v1.BatchGetResponseR\bresponse\"\xad\x02\n" +
+	"\bresponse\x18\x01 \x01(\v2\x1d.hitch.kv.v1.BatchGetResponseR\bresponse\"\xa8\x02\n" +
 	"\vScanRequest\x125\n" +
-	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12\x1f\n" +
-	"\vkeyspace_id\x18\x02 \x01(\rR\n" +
-	"keyspaceId\x12I\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12\x1a\n" +
+	"\bkeyspace\x18\x02 \x01(\tR\bkeyspace\x12I\n" +
 	"\x0ephysical_range\x18\x03 \x01(\v2\".hitch.cluster.v1.PhysicalKeyRangeR\rphysicalRange\x12\x14\n" +
 	"\x05limit\x18\x04 \x01(\rR\x05limit\x121\n" +
 	"\x12physical_after_key\x18\x05 \x01(\fH\x00R\x10physicalAfterKey\x88\x01\x01\x12\x1b\n" +

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -20,27 +19,27 @@ import (
 )
 
 func TestPublicKVWireShape(t *testing.T) {
-	const keyspace = math.MaxUint32
+	const keyspace = "prod/orders.v1_alpha-0"
 	apply := &kv.ApplyRequest{
-		KeyspaceId: keyspace,
-		Checks:     []*kv.Check{{Key: []byte("guard"), Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
-		Mutations:  []*kv.Mutation{{Key: []byte("other"), Operation: &kv.Mutation_PutValue{PutValue: []byte{}}}},
+		Keyspace:  keyspace,
+		Checks:    []*kv.Check{{Key: []byte("guard"), Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
+		Mutations: []*kv.Mutation{{Key: []byte("other"), Operation: &kv.Mutation_PutValue{PutValue: []byte{}}}},
 	}
 	fields := apply.ProtoReflect().Descriptor().Fields()
 	if fields.Len() != 3 || fields.ByName("checks") == nil || fields.ByName("mutations") == nil {
-		t.Fatal("public Apply must accept exactly keyspace_id, checks and mutations")
+		t.Fatal("public Apply must accept exactly keyspace, checks and mutations")
 	}
 	for _, request := range []proto.Message{
-		&kv.GetRequest{KeyspaceId: keyspace, Key: []byte("k")},
-		&kv.BatchGetRequest{KeyspaceId: keyspace, Keys: [][]byte{[]byte("k")}},
-		&kv.ScanRequest{KeyspaceId: keyspace},
+		&kv.GetRequest{Keyspace: keyspace, Key: []byte("k")},
+		&kv.BatchGetRequest{Keyspace: keyspace, Keys: [][]byte{[]byte("k")}},
+		&kv.ScanRequest{Keyspace: keyspace},
 		apply,
 	} {
 		message := request.ProtoReflect().Descriptor()
 		t.Run(string(message.Name()), func(t *testing.T) {
 			field := message.Fields().ByNumber(1)
-			if field == nil || field.Name() != "keyspace_id" || field.Kind() != protoreflect.Uint32Kind || field.Cardinality() != protoreflect.Optional {
-				t.Fatalf("%s field 1 must be a singular uint32 keyspace_id", message.Name())
+			if field == nil || field.Name() != "keyspace" || field.Kind() != protoreflect.StringKind || field.Cardinality() != protoreflect.Optional {
+				t.Fatalf("%s field 1 must be a singular string keyspace", message.Name())
 			}
 			checkWireRoundTrip(t, request)
 		})
@@ -75,7 +74,7 @@ func TestTopologyOperationIDOverConnect(t *testing.T) {
 	split := &cluster.SubmitTopologyChangeRequest{Id: id, Change: &cluster.SubmitTopologyChangeRequest_SplitShard{
 		SplitShard: &cluster.SplitShard{
 			Target:           &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: id.ClusterIncarnation},
-			PhysicalSplitKey: []byte{0, 0, 0, 1, 'm'},
+			PhysicalSplitKey: []byte("default\x00m"),
 		},
 	}}
 	mux := http.NewServeMux()

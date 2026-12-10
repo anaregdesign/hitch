@@ -19,8 +19,9 @@ service PlacementService {
 }
 
 message LookupShardRequest {
-  // Required physical position, including the four-byte Keyspace prefix.
-  // The bare prefix selects the start of a Keyspace, including for a scan.
+  // Required physical position: valid Keyspace bytes followed by a 0x00
+  // separator and up to 16 KiB of logical key bytes. An empty logical key
+  // selects the start of a Keyspace, including for a scan.
   bytes physical_key = 1;
 }
 
@@ -63,8 +64,9 @@ message TopologyChangeId {
 
 message SplitShard {
   ShardTarget target = 1;
-  // Physical boundary strictly inside the current range. A bare Keyspace
-  // prefix is legal. The child owns the boundary and the upper range.
+  // Physical boundary strictly inside the current range and strictly above
+  // the minimum physical position ("0\x00"). An empty logical key after the
+  // 0x00 separator is legal. The child owns the boundary and the upper range.
   bytes physical_split_key = 2;
 }
 
