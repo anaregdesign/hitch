@@ -33,12 +33,13 @@ The Stores' PVCs use the cluster's default StorageClass. Set
 `HITCH_KUBE_STORE_SIZE` to replace the default `1Gi` fixture request and
 `HITCH_KUBE_CLUSTER_DOMAIN` if DNS uses a suffix other than `cluster.local`.
 
-The PVC request is not a storage budget. The v0.3.0 Store's 1 GiB encoded
-snapshot/seed limit is separate. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
+The PVC request is not a storage budget. The Store's 2 GiB encoded shard
+snapshot/seed limit (1 GiB on v0.3.0) is separate. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
 to size each claim for live and retained records, journal/checkpoint files,
 staging and overlapping Tarp generations. Check actual usable space on each
 mounted filesystem and its backing storage before topology or recovery work;
-changing a render input does not expand an already bound claim.
+changing a render input does not expand an already bound claim. See
+[`deploy/README.md`](../README.md) for an overview of the Compose and Kubernetes fixtures.
 
 Prepare the TLS Secrets below. Each Store Secret contains `cert.pem`, `key.pem`
 and `ca.pem` and its certificate supports client and server authentication.
