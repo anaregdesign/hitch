@@ -35,8 +35,8 @@ Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
 the form `hitch://store/1`, with its own Store ID.
 
 Size each Store's data filesystem using the [versioned capacity preflight](operations.md#store-capacity-preflight).
-The published v0.3.0 Store's 1 GiB encoded checkpoint and split-seed cap is
-not a data-directory size or a capacity setting.
+The Store's 2 GiB encoded shard checkpoint and split-seed cap (1 GiB on v0.3.0)
+is not a data-directory size or a capacity setting.
 
 Keep the seed IDs, origins, incarnation input, split boundaries, and local Store
 ID consistent with the original bootstrap when restarting a seed Store. Seed

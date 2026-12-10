@@ -30,7 +30,7 @@ Check [Store headroom](#store-capacity-preflight) on every assigned voter.
 On the published v0.3.0 Store an intervening apply can invalidate the 1 GiB
 seed proof under load. If that repeats, try during a quieter window.
 
-On the streamed Store, all assigned parent voters must be reachable and
+On the v0.4.0 streamed Store, all assigned parent voters must be reachable and
 current before a split can fence. The leader checks their minimum filesystem
 reserve before opening a proposal window of at most 10 seconds. An applied
 Raft marker drains earlier work. New parent proposals, including writes and
@@ -188,8 +188,10 @@ acknowledgments.
 
 ### Automatic split execution and placement
 
-This is **unqualified source-candidate behavior**, not a feature of the
-published v0.3.0 artifacts. Use matching Store builds throughout the cluster;
+Automatic split execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`) is **not
+Tier 3 qualified** in `v0.4.0` (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as
+the default and requires explicit operator opt-in; v0.3.0 did not include this
+controller). Use matching Store builds throughout the cluster;
 do not mix Raft peers or downgrade after a new command or record has been
 written. Use the documented [quiesced cut and restore](#quiesced-backup-and-restore)
 from the published format. Automatic policy, requests and cooldowns survive
@@ -380,9 +382,11 @@ Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
 
-Store startup keeps per-replica journals by default; they report
-`group="catalog"` or `group="data"`. The opt-in Tier 1 shared journal reports
-`group="store",database="journal"`. Compare the summed `data_sync` count
+New v0.4.0 Stores enable the shared per-Store Raft journal (`raft-wal`,
+`HITCH_STORE_SHARED_STORE_JOURNAL` auto-`true`) by default, reporting
+`group="store",database="journal"`; reopened legacy per-replica journals (or
+explicit `HITCH_STORE_SHARED_STORE_JOURNAL=false`) report `group="catalog"` or
+`group="data"`. Compare the summed `data_sync` count
 with `path="append",outcome="committed"` across the same Stores and work
 population. Report rotations separately and do not treat Ready samples or
 state-machine syncs as journal syncs. Use matched post-reply scrapes to
@@ -490,13 +494,14 @@ must understand compact terminal rows.
 
 Do not roll between Store formats. The published v0.3.0 Store uses format 1
 for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
-1 GiB snapshot and seed cap. The streamed Store with split admission uses
-peer, bootstrap and assignment format 4; the streamed shard journal remains
-v2. MVCC state v2 carries the read floor; v3 also carries the transaction
-admission floor once installed, including on logical restore. Use matching
-candidate builds for compact terminal rows, automatic Catalog operations,
-and their shard dispositions. Neither the published Store nor earlier
-experimental formats can join the new peer protocol or open the other
+1 GiB snapshot and seed cap. The v0.4.0 streamed Store with split admission uses
+peer, bootstrap and assignment format 4, `StoreJournal` (`raft-wal`) on new
+Stores, and a 2 GiB shard snapshot and seed cap; the streamed shard journal
+remains v2. MVCC state v2 carries the read floor; v3 also carries the
+transaction admission floor once installed, including on logical restore. Use
+matching v0.4.0 builds for compact terminal rows, automatic Catalog operations,
+and their shard dispositions. Neither the v0.3.0 Store nor earlier
+experimental formats can join the v0.4.0 peer protocol or open the other
 format's directories. The quiesced backup cut uses a separate format (v1):
 use the matching source tools and settle pending topology and transactions
 before capture. Restore into fresh volumes and a new
@@ -551,12 +556,12 @@ high-water metric. Collect those measurements outside the scraper and record
 cut age and time to verified service explicitly; the recovery histogram is
 not end-to-end restore time.
 
-The unreleased streamed Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
+The v0.4.0 Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
 use a **2 GiB** shard snapshot/seed cap and require free space for twice the
 encoded payload plus a 256 MiB filesystem reserve. Logical backups and restores
 have [separate working budgets](#backup-and-restore-resource-limits). The
-checks are not reservations or PVC-sizing rules; do not apply the candidate's
-limits to the published build. The [local trials](capacity-regression.md#integrated-scale-branch-follow-up)
+checks are not reservations or PVC-sizing rules; do not apply v0.4.0's
+limits to v0.3.0 builds. The [local trials](capacity-regression.md#integrated-scale-branch-follow-up)
 do not establish [#57](https://github.com/anaregdesign/hitch/issues/57)
 production margins or an RPO/RTO: sustained, near-limit mixed workloads on
 independently hosted Linux and size-matched fault and restore drills still
@@ -728,6 +733,44 @@ journals or `INITIALIZED`. A capture missing the last range's quorum left no
 new manifest and preserved the previous completed manifest unchanged.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
+
+### Move from v0.3.0 to v0.4.0
+
+Hitch `v0.4.0` advances peer, bootstrap and assignment formats to format 4,
+enables shared `StoreJournal` (`raft-wal`) on new Stores, enables foreground-paced
+terminal metadata retirement (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`, MVCC
+state v3), and updates the wire protocol to `pb@v0.5.0` (`sdk@v0.3.0`) for
+windowed `TSO` and `attempt_id`-keyed `1PC`. **Neither a mixed-version rolling
+upgrade nor reusing `v0.3.0` Store data directories in place is supported.**
+
+Migrate a `v0.3.0` cluster using a quiesced format-1 backup cut:
+
+1. Withdraw `sdk@v0.2.0` Direct SDK and `v0.3.0` Gateway ingress, restart all
+   `v0.3.0` Stores on their existing directories with a shared
+   `HITCH_STORE_BACKUP_CUT_ID`, wait for active topology changes, unresolved
+   2PC intents and replication lag to drain to zero, then stop all `v0.3.0`
+   Stores cleanly.
+2. Run the `v0.3.0` Store's `/usr/local/bin/hitch-cluster-backup` against
+   copies of the stopped `v0.3.0` directories (leaving the original stopped
+   directories untouched) to produce a verified format-1 `manifest.json` and
+   shard cut.
+3. On an isolated network blocking ordinary coordinator and client traffic,
+   provision fresh `v0.4.0` Store directories and a new 32-hex-digit
+   `HITCH_CLUSTER_INCARNATION`, mount the read-only format-1 cut via
+   `HITCH_STORE_RESTORE_BACKUP_DIR`, and start the matching `v0.4.0` seed
+   Stores (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` by default).
+4. Run `v0.4.0` `/usr/local/bin/hitch-verify-restore` to confirm the derived
+   incarnation, ordered physical shard map, and live quorum SHA-256 digests,
+   execute an isolated coordinator read and revision-guarded write, and restart
+   all `v0.4.0` Stores without `HITCH_STORE_RESTORE_BACKUP_DIR` mounted.
+5. Reopen ingress with `v0.4.0` Gateways and `sdk@v0.3.0` (`pb@v0.5.0`)
+   clients, discarding all `v0.3.0` revisions, `ReadView` tokens, and `Scan`
+   continuations. Keep the `v0.3.0` directories and format-1 cut through
+   verification; never revert to `v0.3.0` once `v0.4.0` has accepted writes.
+
+The [published-artifact gate](release-qualification.md#published-artifact-gate)
+exercises this exact `v0.3.0 -> v0.4.0` isolated migration with digest-pinned
+GHCR images via `TestPublishedClusterMigrationCompose` (`"migration": {"tag": "v0.3.0"}`).
 
 ### Move from v0.2.0 to the direct SDK architecture
 

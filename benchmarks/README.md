@@ -335,3 +335,4 @@ measurements and follow-up Issues. Follow-up reports cover
 [Raft peer dispatch](../docs/performance-cycle-4.md),
 [reads scoped to transaction locks](../docs/performance-cycle-5.md), and
 [grouped primary-shard prewrite and single-record latency](../docs/performance-cycle-6.md).
+See [`docs/README.md`](../docs/README.md) and [`docs/release-qualification.md`](../docs/release-qualification.md#hitch-v040-qualification) for the `v0.4.0` CRUD, mixed, open-loop, and simulated-latency baselines.

@@ -122,14 +122,15 @@ verdicts.
 Before announcing qualification for a published service release, run
 [Qualify published artifacts](../.github/workflows/qualify-published-artifacts.yml)
 on the reviewed harness revision with its `release` input set to the service
-tag (not the SDK version). For example, once the workflow is on `main`:
+tag (not the SDK version). For example, once the workflow and release record
+are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.3.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.4.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.3.0`. It runs only when dispatched or called; it cannot
+with `release: v0.4.0` (or `release: v0.3.0`). It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
@@ -196,6 +197,62 @@ for the exact pins and results, including the three live migration digests.
 This is evidence for that revision and release pair, not a rerun of later
 harness changes. The earlier [verification-only run](https://github.com/anaregdesign/hitch/actions/runs/47066511461)
 at `81cf4d1ea8143a5d5b2cb99c3cc337981be32b20` remains separate evidence.
+
+## Hitch v0.4.0 qualification
+
+### Release surface and shipping defaults
+
+- Service release **`v0.4.0`** (`ghcr.io/anaregdesign/hitch-store:v0.4.0` and `ghcr.io/anaregdesign/hitch-gateway:v0.4.0`, `linux/amd64` + `linux/arm64`) pairs with Go SDK **`github.com/anaregdesign/hitch/sdk@v0.3.0`** and Protobuf contract **`github.com/anaregdesign/hitch/pb@v0.5.0`** (`cecf4f04c7681910e2c18e652d707ca3c7ab82d7`), built on `Tarp v0.18.0` and `go.etcd.io/raft/v3 v3.7.0`.
+- Qualified `v0.4.0` runtime defaults ([`docs/configuration.md`](configuration.md)):
+  - `HITCH_STORE_SHARED_STORE_JOURNAL`: auto-`true` on new Stores (multi-group `raft-wal` group-commit; preserves legacy layout on existing directories).
+  - `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`: durable contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation, paired with Shard-Leader batch-ordered `1PC` timestamping.
+  - `HITCH_STORE_CHECK_BEFORE_PROPOSE=true`: linearizable quorum `ReadIndex` pre-proposal check for `1PC` `Apply` preconditions and absent unconditional deletes (`0` TSO/Raft/WAL writes on violated checks or absent deletes).
+  - `HITCH_STORE_RECLAIM_TRANSACTIONS=true`: foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning (`4` pages/tick with `5 ms` pacing under active foreground load) and `512 KiB` paced snapshot/seed streaming.
+  - `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true` and `HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`: inline read-triggered secondary resolution and batched recovery RPCs.
+  - `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=8` and `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=true`: 2-RTT concurrent Primary + Secondary `2PC` prewrites, cached primary finish routing, and zero-re-marshal binary-Protobuf `Gateway` `GetRaw`/`BatchGetRaw`/`ScanRaw` forwarding.
+  - Joint `1 / 1 / 1` `Catalog + Data Shard` min-cost max-flow leadership balancer (`GET/POST /operator/topology/balance-leaders`).
+  - **`HITCH_STORE_TRAFFIC_SPLIT_MODE="off"`** (default `off`): traffic sampling (`recommend`) and candidate automatic splitting/relocation (`execute`) remain disabled by default, require explicit operator opt-in, and are not Tier 3 qualified in `v0.4.0`.
+
+### Tier 2 safety and resilience gates (`5/5` plain and `-race`)
+
+On `main` (`a8de3eb3c27487659429d444ba9420cfdf0560c5`, [#78](https://github.com/anaregdesign/hitch/issues/78) / [#85](https://github.com/anaregdesign/hitch/pull/85)), `deploy/compose/qualify-tier2.sh` passed all five Tier 2 gates in both normal (`410.61s`) and `-race` (`422.12s`) modes with **zero lost acknowledged writes and zero partial `2PC` commits**:
+
+1. **`History`:** Concurrent single-key `Linearizability` and cross-shard `2PC` `Snapshot Isolation` across leader kill/isolation, online `SplitShard`, and `MoveReplica`, with exact receipt reconciliation for induced `unknown` outcomes and valid ordered `Scan` continuations.
+2. **`GrayFailure`:** Client-reachable minority former leader isolation, delayed follower replication, and `200–500 ms` `StoreJournal` data-sync stalls verified bounded step-down/failover, bounded RPC errors, and zero split-brain.
+3. **`Overload`:** `2–4×` hot-key `1PC`, cross-shard `2PC`, and `Scan` saturation verified bounded `busy` backpressure, continued `2PC` progress without livelock, and throughput/`p95` recovery when offered load returned to baseline.
+4. **`Retention`:** Multi-cycle MVCC version and terminal metadata reclamation (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`) over overwrites, deletes, `2PC`, expired intents, and post-split frozen seed state verified bounded retained bytes, safe retirement below certified `phaseFloor`, and immunity to stalled/abandoned `ReadView` tokens.
+5. **`RollingRestart`:** Sequential graceful rolling restart of all three `Store`s (with `BeginShutdown` leader evacuation) and two `Gateway`s under continuous `Direct` and `Gateway` reads, `1PC`, and `2PC` verified continuous availability and complete post-convergence readback.
+
+### Single-host Docker Compose CRUD and extended operational baselines (`174/174` windows)
+
+Measured on `main` (`a8de3eb3c27487659429d444ba9420cfdf0560c5`) in an isolated **single-host Docker Compose topology** (3 `Store`s + 2 `Gateway`s + Prometheus, `joint_leaders_balanced = true` `1 / 1 / 1` `Catalog + Data Shard` leader placement, `0` spurious Raft elections across all `174` windows). These single-host Compose measurements quantify causal architectural gains across Phases 0–5 ([#79](https://github.com/anaregdesign/hitch/pull/79)–[#85](https://github.com/anaregdesign/hitch/pull/85)); they do **not** establish independent multi-host physical HA or a production SLO envelope ([#57](https://github.com/anaregdesign/hitch/issues/57), [#66](https://github.com/anaregdesign/hitch/issues/66), [#51](https://github.com/anaregdesign/hitch/issues/51)).
+
+#### Core 30-profile CRUD suite (`120/120` valid windows, `0` `busy` / `timeout` / `unknown`)
+
+| Profile | Path (`gateway` / `direct`) | Phase 0 ACK ops/s (`p50` ms) | `v0.4.0` (Phase 5) ACK ops/s (`p50` ms) | Speedup | WAL syncs/op (`P0 → P5`) | Catalog TSO commits/op (`P0 → P5`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `create-1` | `gateway` / `direct` | `56.6` (`16.83`) / `54.6` (`17.38`) | `119.9` (`8.40`) / `149.3` (`6.94`) | `2.12x` / `2.73x` | `24.02 → 5.86 / 5.69` | `1.000 → 0.0000` |
+| `create-32` | `gateway` / `direct` | `94.2` (`352.62`) / `80.8` (`331.86`) | `1,071.2` (`29.41`) / `1,000.7` (`30.23`) | `11.37x` / `12.38x` | `21.59 → 0.61` / `21.93 → 0.58` | `1.000 → 0.0001` |
+| `update-32` | `gateway` / `direct` | `96.7` (`324.80`) / `84.2` (`371.85`) | `1,063.3` (`29.41`) / `1,084.9` (`28.08`) | `11.00x` / `12.88x` | `21.66 → 0.59` / `21.54 → 0.57` | `1.000 → 0.0001` |
+| `delete-32` | `gateway` / `direct` | `82.2` (`365.62`) / `81.7` (`389.60`) | `1,176.9` (`25.82`) / `1,234.2` (`24.76`) | `14.32x` / `15.11x` | `21.79 → 0.81` / `21.70 → 0.71` | `1.004 → 0.0002` |
+| `update-hot-8` | `gateway` / `direct` | `73.4` (`102.54`) / `82.7` (`90.53`) | `311.3` (`25.04`) / `311.7` (`25.47`) | `4.24x` / `3.77x` | `24.02 → 2.28 / 2.25` | `1.000 → 0.0003` |
+| `create-if-absent-hot-8` (completed) | `gateway` / `direct` | `79.4` / `74.3` | `805.6` / `831.5` | `10.15x` / `11.19x` | `24.03 → 1.07 / 1.05` | `1.000 → 0.0001` |
+| `delete-absent-8` | `gateway` / `direct` | `68.0` (`97.65`) / `75.9` (`99.80`) | `9,201.7` (`0.84`) / `13,457.2` (`0.58`) | `135.3x` / `177.3x` | `24.02 → 0.00` | `1.000 → 0.0000` |
+| `create-2pc-8` | `gateway` / `direct` | `27.8` (`292.11`) / `31.7` (`251.39`) | `143.7` (`54.55`) / `143.4` (`54.72`) | `5.17x` / `4.52x` | `77.03 → 4.99` / `75.30 → 5.11` | `2.000 → 0.0000` |
+| `update-2pc-8` | `gateway` / `direct` | `26.3` (`292.94`) / `27.2` (`283.31`) | `133.0` (`57.79`) / `137.8` (`56.13`) | `5.06x` / `5.07x` | `74.66 → 5.57` / `73.84 → 5.35` | `1.978 → 0.0007` |
+| `delete-2pc-8` | `gateway` / `direct` | `27.2` (`296.50`) / `27.8` (`286.63`) | `136.2` (`57.21`) / `131.2` (`59.61`) | `5.01x` / `4.72x` | `75.82 → 4.91` / `63.00 → 4.79` | `2.000 → 0.0008` |
+| `read-hit-32` | `gateway` / `direct` | `15,930.5` (`1.88`) / `25,243.0` (`1.16`) | `21,644.8` (`1.36`) / `32,088.8` (`0.91`) | `1.36x` / `1.27x` | `0.00 → 0.00` | `0.000 → 0.0000` |
+| `read-scan-32` | `gateway` / `direct` | `3,010.1` (`2.52`) / `5,222.0` (`1.42`) | `6,940.7` (`1.09`) / `9,774.4` (`0.77`) | `2.31x` / `1.87x` | `0.00 → 0.00` | `0.000 → 0.0000` |
+
+#### Extended operational suites (`54/54` valid windows, `0` `timeout` / `0` `unknown`)
+
+- **`crud-mixed` (`20` windows, `100.00%` `ACK`):** `mixed-80r-20w-1pc-8` achieved `1,357.7` Gateway / `1,643.7` Direct ops/s (`p50` `1.37 / 1.11 ms`); `mixed-80r-20w-2pc-8` achieved `641.0` Gateway / `695.2` Direct ops/s (`p50` `5.06 / 4.24 ms`); `mixed-read-2pc-hot-8` achieved `193.7` Gateway / `221.9` Direct ops/s (`100.00%` `ACK`).
+- **`crud-openloop` (`24` windows):** Clean `SkipBusy`/`SkipLate` admission pacing above the knee (`2x+` overload sustained `1,094.2 / 1,066.8` ops/s on `1PC`, `450.0 / 466.0` ops/s on `2PC`, and `1,271.4 / 1,415.0` ops/s on `mixed-2pc` with `0` livelock, `0` `timeout`, and `0` `unknown`), followed by immediate post-overload recovery (`100.00%` `ACK` on `1PC` and `2PC`, `99.84% / 99.96%` on `mixed-2pc`).
+- **Simulated multi-zone RTT + disk WAL latency (`10` windows, `HITCH_BENCHMARK_NETWORK_RTT=2ms` + `HITCH_BENCHMARK_WAL_SYNC_DELAY=1ms`, `100.00%` `ACK`):** `mixed-80r-20w-1pc-8` achieved `984.0` Gateway / `1,005.6` Direct ops/s (`p50` `4.68 / 4.45 ms`); `mixed-80r-20w-2pc-8` achieved `474.8` Gateway / `491.8` Direct ops/s (`p50` `6.90 / 6.54 ms`).
+
+### `v0.3.0 -> v0.4.0` migration procedure
+
+Upgrading from published `v0.3.0` (`5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec`) to `v0.4.0` requires a [quiesced format-1 cluster backup and isolated restore](operations.md#move-from-v030-to-v040) into fresh `v0.4.0` Store directories under a new `HITCH_CLUSTER_INCARNATION`. Mixed-version rolling upgrades and reusing `v0.3.0` data directories in place are not supported. On hosted Linux `amd64`, `.github/workflows/qualify-published-artifacts.yml` (`release=v0.4.0`, `.github/qualification/releases/v0.4.0.json` with `"migration": {"tag": "v0.3.0"}`) verifies digest-pinned Compose write/restart/readback, both Kind `v1.37.0` profiles (`store-only` and `gateway`), and isolated stopped-volume `v0.3.0 -> v0.4.0` migration (`TestPublishedClusterMigrationCompose`) before publishing the GitHub Release ([#65](https://github.com/anaregdesign/hitch/issues/65)).
 
 ## Hitch v0.1.0 qualification
 
