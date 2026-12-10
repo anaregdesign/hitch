@@ -9,7 +9,8 @@ Connect with an operator certificate to any of the three seed Store endpoints.
 These Stores host the catalog Raft group. Try another configured endpoint on
 `Unavailable`. Discover a current route with
 `PlacementService.LookupShard`. Pass a physical position consisting of the
-four-byte big-endian Keyspace ID and the logical key bytes.
+Keyspace ASCII bytes, a `0x00` delimiter byte, and any logical key bytes
+(`<keyspace>\x00<logical_key>` or bare `<keyspace>\x00`).
 
 Use `TopologyAdminService.SubmitTopologyChange` with a 16-byte random request ID
 and the current cluster incarnation. Save both fields before submission. Use
@@ -190,7 +191,7 @@ child-leader Store. Actual child leadership is not promised. Metrics
 `hitch_store_traffic_split_observations_total`,
 `hitch_store_traffic_split_capacity_drops_total`, and
 `hitch_store_traffic_split_assessments_total` have only fixed labels, never
-physical keys or Keyspace IDs. Treat `missing_samples`, `unattributed_work`,
+physical keys or Keyspace names. Treat `missing_samples`, `unattributed_work`,
 `missing_evidence`, or failed probes as not assessable. Recommendation mode
 does not reserve, submit, or fence anything and does not change Scan or write
 acknowledgments.
@@ -198,7 +199,7 @@ acknowledgments.
 ### Automatic split execution and placement
 
 Automatic split execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`) is **not
-Tier 3 qualified** in `v0.4.0` (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as
+Tier 3 qualified** in `v0.5.0` (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as
 the default and requires explicit operator opt-in; v0.3.0 did not include this
 controller). Use matching Store builds throughout the cluster;
 do not mix Raft peers or downgrade after a new command or record has been
@@ -513,21 +514,24 @@ must understand compact terminal rows.
 
 Do not roll between Store formats. The published v0.3.0 Store uses format 1
 for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
-1 GiB snapshot and seed cap. The v0.4.0 streamed Store with split admission uses
-peer, bootstrap and assignment format 4, `StoreJournal` (`raft-wal`) on new
-Stores, and a 2 GiB shard snapshot and seed cap; the streamed shard journal
-remains v2. MVCC state v2 carries the read floor; v3 also carries the
-transaction admission floor once installed, including on logical restore. Use
-matching v0.4.0 builds for compact terminal rows, automatic Catalog operations,
-and their shard dispositions. Neither the v0.3.0 Store nor earlier
-experimental formats can join the v0.4.0 peer protocol or open the other
-format's directories. The quiesced backup cut uses a separate format (v1):
-use the matching source tools and settle pending topology and transactions
-before capture. Restore into fresh volumes and a new
-incarnation on isolated networking, then verify every range and a guarded
-write before opening ingress. Keep the source cut and binaries; never
-downgrade volumes in place or resume the old incarnation after the
-destination has accepted writes.
+1 GiB snapshot and seed cap. The v0.4.0 streamed Store uses peer, bootstrap and
+assignment format 4, `StoreJournal` (`raft-wal`) on new Stores, and a 2 GiB
+shard snapshot and seed cap; the streamed shard journal remains v2. The v0.5.0
+string-Keyspace Store advances peer, bootstrap and assignment formats to
+format 5 and cluster backup cuts to format 2 (`hitch-logical-shard\x03`). MVCC
+state v2 carries the read floor; v3 also carries the transaction admission
+floor once installed, including on logical restore. Use matching v0.5.0 builds
+for string-Keyspace routing, compact terminal rows, automatic Catalog
+operations, and their shard dispositions. Earlier Store releases cannot join
+the v0.5.0 peer protocol or open a v0.5.0 directory (nor can v0.5.0 open a
+v0.4.0 directory or restore an untranslated format-1 cut). The quiesced backup
+cut uses format 2 on v0.5.0 (format 1 on v0.4.0 and earlier): use the matching
+source tools and settle pending topology and transactions before capture, and
+translate a v0.4.0 format-1 cut offline with `hitch-migrate-backup` before
+restoring on v0.5.0. Restore into fresh volumes and a new incarnation on
+isolated networking, then verify every range and a guarded write before opening
+ingress. Keep the source cut and binaries; never downgrade volumes in place or
+resume the old incarnation after the destination has accepted writes.
 
 ## Store capacity preflight
 
@@ -678,17 +682,18 @@ configured input and seed origins when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
 identifies the timestamp and per-group positions covered by the backup. Its
-cluster SHA-256 hashes the ordered visible records, encoding each physical key
-and value with a four-byte big-endian length. The physical key starts with the
-four-byte big-endian Keyspace ID. Separate image digests cover retained terminal
-transaction decisions, which keep their source transaction identities. After a
-successful source capture, remove the cut variable when resuming the source
-cluster. For a restored cluster, the restore variable can be removed after the
-initialization of all new Stores is complete.
+cluster SHA-256 hashes the ordered visible records, encoding each Keyspace
+name, logical key, and value as length-delimited byte fields in physical key
+order (`<keyspace>\x00<logical_key>`). Separate image digests cover retained
+terminal transaction decisions, which keep their source transaction identities.
+After a successful source capture, remove the cut variable when resuming the
+source cluster. For a restored cluster, the restore variable can be removed
+after the initialization of all new Stores is complete.
 
 ### Backup and restore resource limits
 
-The public cut remains format 1. Capture hashes replicas serially and writes
+The public cut uses format 2 (`hitch-logical-shard\x03` on `v0.5.0`; `v0.4.0`
+and earlier used format 1). Capture hashes replicas serially and writes
 only the matching shard image, one at a time. Verification reads the entire cut
 in range order without retaining the images. Each Store then rechecks each
 image while importing directly into a fresh application generation. It uses
@@ -752,6 +757,63 @@ journals or `INITIALIZED`. A capture missing the last range's quorum left no
 new manifest and preserved the previous completed manifest unchanged.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
+
+### Move from v0.4.0 to v0.5.0
+
+Hitch `v0.5.0` replaces numeric `uint32` `keyspace_id` fields with `1..64`-byte
+ASCII string `Keyspace` names (`pb@v0.6.0`, `sdk@v0.4.0`), advances Store
+compatibility from format 4 to format 5, and advances cluster backup cuts from
+format 1 (`hitch-logical-shard\x02`) to format 2 (`hitch-logical-shard\x03`).
+**Neither a mixed-version rolling upgrade, reusing `v0.4.0` Store data
+directories in place, nor restoring an untranslated format-1 cut onto `v0.5.0`
+is supported.**
+
+Migrate a `v0.4.0` cluster offline using `hitch-migrate-backup`:
+
+1. Withdraw `sdk@v0.3.0` Direct SDK and `v0.4.0` Gateway ingress, restart all
+   `v0.4.0` Stores on their existing directories with a shared
+   `HITCH_STORE_BACKUP_CUT_ID`, wait for active topology changes, unresolved
+   2PC intents and replication lag to drain to zero, then stop all `v0.4.0`
+   Stores cleanly.
+2. Run the `v0.4.0` Store's `/usr/local/bin/hitch-cluster-backup` against
+   copies of the stopped `v0.4.0` directories (leaving the original stopped
+   directories untouched) to produce a verified format-1 `manifest.json` and
+   shard cut.
+3. Run the `v0.5.0` Store image's `/usr/local/bin/hitch-migrate-backup` with no
+   command-line arguments and environment variables configured per
+   [`docs/configuration.md`](configuration.md#numeric-keyspace-backup-migrator):
+   `HITCH_MIGRATE_SOURCE_DIR` (read-only format-1 cut), `HITCH_MIGRATE_DEST_DIR`
+   (empty destination directory), `HITCH_MIGRATE_KEYSPACE_MAP` (comma-separated
+   `<id>=<name>` entries covering every needed `uint32` Keyspace ID in visible
+   records, settled primary decisions, and source shard boundaries, or
+   `HITCH_MIGRATE_UNMAPPED_KEYSPACES=decimal` for canonical decimal ASCII
+   names), and optional `HITCH_MIGRATE_SPLITS` (`<keyspace>:<even-hex-logical-key>`
+   target boundaries; when unset, translated source boundaries above `0\x00`
+   are sorted and deduplicated in bytewise physical order). The migrator
+   verifies all format-1 digests first, stages translated records and rewritten
+   primary decisions in bounded `16 MiB`/`16 MiB` `Tarp` storage, repartitions
+   and verifies format-2 shard images and digests before publishing
+   `manifest.json`, and leaves the format-1 source cut untouched.
+4. On an isolated network blocking ordinary coordinator and client traffic,
+   provision fresh `v0.5.0` Store directories and a new 32-hex-digit
+   `HITCH_CLUSTER_INCARNATION`, mount the read-only format-2 cut via
+   `HITCH_STORE_RESTORE_BACKUP_DIR` (omitting `HITCH_STORE_SPLITS` and
+   `HITCH_STORE_BACKUP_CUT_ID`), and start the matching `v0.5.0` seed Stores
+   (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` by default).
+5. Run `v0.5.0` `/usr/local/bin/hitch-verify-restore` against the format-2 cut
+   to confirm the derived incarnation, ordered physical shard map, and live
+   quorum SHA-256 digests, execute an isolated coordinator read and
+   revision-guarded write, and restart all `v0.5.0` Stores without
+   `HITCH_STORE_RESTORE_BACKUP_DIR` mounted.
+6. Reopen ingress with `v0.5.0` Gateways and `sdk@v0.4.0` (`pb@v0.6.0`)
+   clients using string `Keyspace` names, discarding all `v0.4.0` revisions,
+   `ReadView` tokens, and `Scan` continuations. Keep the `v0.4.0` directories
+   and both cuts through verification; never revert to `v0.4.0` once `v0.5.0`
+   has accepted writes.
+
+The [published-artifact gate](release-qualification.md#published-artifact-gate)
+exercises this exact `v0.4.0 -> v0.5.0` isolated migration with digest-pinned
+GHCR images via `TestPublishedClusterMigrationCompose` (`"migration": {"tag": "v0.4.0"}`).
 
 ### Move from v0.3.0 to v0.4.0
 

@@ -492,7 +492,7 @@ func summarizeScaleoutSlices(samples []workloadCall, started time.Time, duration
 
 func (f *workloadFixture) scaleoutLayout(t *testing.T) workloadLayout {
 	t.Helper()
-	keyspacePrefix := []byte{0x00, 0x00, 0x00, 0x01}
+	keyspacePrefix := []byte("default\x00")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 
@@ -718,11 +718,11 @@ func TestScaleoutLayoutWalksMultipleShards(t *testing.T) {
 		}
 	}
 	routes := []*cluster.ShardRoute{
-		mkRoute(2, 2, [3]uint64{1, 2, 3}, nil, []byte{0x00, 0x00, 0x00, 0x01, 0x30}),
-		mkRoute(5, 5, [3]uint64{1, 3, 5}, []byte{0x00, 0x00, 0x00, 0x01, 0x30}, []byte{0x00, 0x00, 0x00, 0x01, 0x50}),
-		mkRoute(4, 4, [3]uint64{2, 3, 4}, []byte{0x00, 0x00, 0x00, 0x01, 0x50}, []byte{0x00, 0x00, 0x00, 0x01, 0x70}),
-		mkRoute(6, 6, [3]uint64{2, 4, 6}, []byte{0x00, 0x00, 0x00, 0x01, 0x70}, []byte{0x00, 0x00, 0x00, 0x01, 0x80}),
-		mkRoute(3, 3, [3]uint64{1, 2, 3}, []byte{0x00, 0x00, 0x00, 0x01, 0x80}, nil),
+		mkRoute(2, 2, [3]uint64{1, 2, 3}, nil, physicalKeyFor("default", []byte{0x30})),
+		mkRoute(5, 5, [3]uint64{1, 3, 5}, physicalKeyFor("default", []byte{0x30}), physicalKeyFor("default", []byte{0x50})),
+		mkRoute(4, 4, [3]uint64{2, 3, 4}, physicalKeyFor("default", []byte{0x50}), physicalKeyFor("default", []byte{0x70})),
+		mkRoute(6, 6, [3]uint64{2, 4, 6}, physicalKeyFor("default", []byte{0x70}), physicalKeyFor("default", []byte{0x80})),
+		mkRoute(3, 3, [3]uint64{1, 2, 3}, physicalKeyFor("default", []byte{0x80}), nil),
 	}
 	server := httptest.NewServer(connect.NewUnaryHandler(clusterv1connect.PlacementServiceLookupShardProcedure,
 		func(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {

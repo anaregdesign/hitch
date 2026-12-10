@@ -38,7 +38,7 @@ func TestTxnRouteHintFindsExactTerminalPrimaryWithoutCatalogQuorum(t *testing.T)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	instance, local, target := openRecoveryTestPrimary(t, ctx)
-	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
+	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, Keyspace: "default", StartTs: 1,
 		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
 	prepareRecoveryTestPrimary(t, ctx, local.raft, target, txn, [][]byte{txn.PrimaryKey})
 	commitRecoveryTestPrimary(t, ctx, local.raft, target, txn)
@@ -114,7 +114,7 @@ func TestTxnRouteFailedHintRefreshesAndRegroupsSecondaryResolution(t *testing.T)
 			}
 			current := proto.CloneOf(old)
 			current.Target.RangeEpoch++
-			current.Range.End = mvcc.PhysicalPosition(1, []byte("c"))
+			current.Range.End = mvcc.PhysicalPosition("default", []byte("c"))
 			fake := &txnRouteTestPeer{current: current, calls: make(chan string, 8), timeout: test.timeout}
 			mux := http.NewServeMux()
 			mux.Handle(clusterv1connect.NewPlacementServiceHandler(fake))
@@ -129,7 +129,7 @@ func TestTxnRouteFailedHintRefreshesAndRegroupsSecondaryResolution(t *testing.T)
 				storePeers: map[uint64]*storePeer{endpoint.StoreId: remote}, seedStores: []*storePeer{remote},
 			}
 			installTxnRouteTestHint(t, instance, old)
-			txn := &cluster.TxnRef{KeyspaceId: 1, StartTs: 1, ClusterIncarnation: incarnation,
+			txn := &cluster.TxnRef{Keyspace: "default", StartTs: 1, ClusterIncarnation: incarnation,
 				PrimaryKey: []byte("a"), CoordinatorId: "gateway"}
 			got, err := instance.resolveSecondaryBatch(ctx, txn, [][]byte{[]byte("b"), []byte("c")})
 			if err != nil || got != 1 {

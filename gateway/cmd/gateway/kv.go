@@ -88,37 +88,37 @@ func isBinaryProtoPost(r *http.Request) bool {
 }
 
 func (s kvService) Get(ctx context.Context, req *connect.Request[kv.GetRequest]) (*connect.Response[kv.GetResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).Get)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).Get)
 }
 
 func (s kvService) GetRaw(ctx context.Context, req *connect.Request[kv.GetRequest]) (*connect.Response[sdk.RawResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).GetRaw)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).GetRaw)
 }
 
 func (s kvService) BatchGet(ctx context.Context, req *connect.Request[kv.BatchGetRequest]) (*connect.Response[kv.BatchGetResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).BatchGet)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).BatchGet)
 }
 
 func (s kvService) BatchGetRaw(ctx context.Context, req *connect.Request[kv.BatchGetRequest]) (*connect.Response[sdk.RawResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).BatchGetRaw)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).BatchGetRaw)
 }
 
 func (s kvService) Scan(ctx context.Context, req *connect.Request[kv.ScanRequest]) (*connect.Response[kv.ScanResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).Scan)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).Scan)
 }
 
 func (s kvService) ScanRaw(ctx context.Context, req *connect.Request[kv.ScanRequest]) (*connect.Response[sdk.RawResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).ScanRaw)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).ScanRaw)
 }
 
 func (s kvService) Apply(ctx context.Context, req *connect.Request[kv.ApplyRequest]) (*connect.Response[kv.ApplyResponse], error) {
-	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspaceId(), req.Msg, (*sdk.Keyspace).Apply)
+	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).Apply)
 }
 
-func forward[Req, Resp any](ctx context.Context, client *sdk.Client, id uint32, req *Req,
+func forward[Req, Resp any](ctx context.Context, client *sdk.Client, name string, req *Req,
 	call func(*sdk.Keyspace, context.Context, *Req) (*Resp, error),
 ) (*connect.Response[Resp], error) {
-	space, err := client.Keyspace(id)
+	space, err := client.Keyspace(name)
 	if err != nil {
 		return nil, wireError(err)
 	}

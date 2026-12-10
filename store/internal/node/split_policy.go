@@ -300,6 +300,11 @@ func chooseSplit(ctx context.Context, route *cluster.ShardRoute, leaderStore uin
 			if mvcc.InteriorSplitBoundary(route.Range, item.low) {
 				keys = append(keys, item.low)
 			}
+			if ks, _, ok := mvcc.SplitPhysicalPosition(item.low); ok {
+				if bare := mvcc.PhysicalPosition(ks, nil); mvcc.InteriorSplitBoundary(route.Range, bare) {
+					keys = append(keys, bare)
+				}
+			}
 		}
 	}
 	slices.SortFunc(keys, bytes.Compare)

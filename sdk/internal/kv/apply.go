@@ -25,14 +25,14 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			h.observeApply(mode, time.Since(start), response, err)
 		}()
 	}
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	keys, err := applyKeys(input)
 	if err != nil {
 		return nil, err
 	}
-	primaryPhysicalKey := physicalPosition(input.KeyspaceId, keys[0])
+	primaryPhysicalKey := physicalPosition(input.Keyspace, keys[0])
 	var initialBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)
@@ -54,7 +54,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			}
 			continue
 		}
-		if !contains(route.Range, physicalPosition(input.KeyspaceId, keys[len(keys)-1])) {
+		if !contains(route.Range, physicalPosition(input.Keyspace, keys[len(keys)-1])) {
 			mode = "2pc"
 			if h.applyTwoPhase == nil {
 				return nil, status(CodeUnavailable, "distributed transaction coordination is unavailable")
@@ -72,7 +72,7 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			return nil, status(CodeInternal, "unable to generate one-phase attempt identity")
 		}
 		ref := &cluster.TxnRef{
-			KeyspaceId: input.KeyspaceId, PrimaryKey: keys[0],
+			Keyspace: input.Keyspace, PrimaryKey: keys[0],
 			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 			AttemptId: attemptID[:],
 		}
@@ -99,8 +99,8 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest, retry bool) (*pb.ApplyResponse, bool, error) {
 	ref := request.Transaction
 	checks := len(request.Request.GetChecks())
-	primaryPhysicalKey := physicalPosition(ref.KeyspaceId, keys[0])
-	lastPhysicalKey := physicalPosition(ref.KeyspaceId, keys[len(keys)-1])
+	primaryPhysicalKey := physicalPosition(ref.Keyspace, keys[0])
+	lastPhysicalKey := physicalPosition(ref.Keyspace, keys[len(keys)-1])
 	var initialBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)

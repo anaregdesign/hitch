@@ -88,7 +88,7 @@ next:
 			failures[i] = err
 			continue
 		}
-		position := mvcc.PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)
+		position := mvcc.PhysicalPosition(txn.Keyspace, txn.PrimaryKey)
 		for j := range groups {
 			group := &groups[j]
 			if mvcc.Contains(group.first.route.Range, position) {
@@ -149,10 +149,10 @@ next:
 
 func (n *Node) queryTerminalPrimaryGroup(ctx context.Context, first txnOwnerRoute, txns []*cluster.TxnRef) ([]*terminalpb.TerminalPrimaryResult, error) {
 	leader := txns[0]
-	return callTxnOwner(ctx, n, txnPrimaryStatus, leader.KeyspaceId, leader.PrimaryKey, first,
+	return callTxnOwner(ctx, n, txnPrimaryStatus, leader.Keyspace, leader.PrimaryKey, first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) ([]*terminalpb.TerminalPrimaryResult, error) {
 			for _, txn := range txns {
-				if !mvcc.Contains(route.Range, mvcc.PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)) {
+				if !mvcc.Contains(route.Range, mvcc.PhysicalPosition(txn.Keyspace, txn.PrimaryKey)) {
 					return nil, rpcError(connect.CodeAborted, "primary owners no longer share a shard")
 				}
 			}

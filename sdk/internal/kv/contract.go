@@ -3,8 +3,6 @@ package kv
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"math"
 	"sort"
 	"time"
 
@@ -14,14 +12,20 @@ import (
 )
 
 const (
-	MaxMessageBytes  = 4 << 20
-	maxKeyBytes      = 16 << 10
-	maxValueBytes    = 512 << 10
-	maxOperations    = 128
-	maxReadViewBytes = 512
-	maxAttempts      = 4
-	replicaDeadline  = time.Second
+	MaxMessageBytes          = 4 << 20
+	MinKeyspaceBytes         = 1
+	MaxKeyspaceBytes         = 64
+	maxKeyBytes              = 16 << 10
+	MaxPhysicalPositionBytes = MaxKeyspaceBytes + 1 + maxKeyBytes
+	maxValueBytes            = 512 << 10
+	maxOperations            = 128
+	maxReadViewBytes         = 512
+	maxAttempts              = 4
+	replicaDeadline          = time.Second
 )
+
+// MinPhysicalPosition is the smallest valid encoded PhysicalPosition ("0\x00").
+var MinPhysicalPosition = []byte{'0', 0}
 
 type routes interface {
 	Lookup(context.Context, []byte) (*cluster.ShardRoute, error)
@@ -84,9 +88,58 @@ func New(router routes, coordinatorID string) *Coordinator {
 	return coordinator
 }
 
-func validateRequest(id uint32, message proto.Message) error {
-	if id == 0 {
-		return status(CodeInvalidArgument, "a nonzero Keyspace ID is required")
+// ValidKeyspace reports whether name satisfies Hitch's canonical Keyspace grammar
+// ^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$.
+func ValidKeyspace(name string) bool {
+	if len(name) < MinKeyspaceBytes || len(name) > MaxKeyspaceBytes {
+		return false
+	}
+	if !isKeyspaceAlnum(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !isKeyspaceAlnum(c) && c != '.' && c != '_' && c != '/' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isKeyspaceAlnum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// SplitPhysicalPosition splits an encoded PhysicalPosition (<keyspace> || 0x00 || <logical_key>)
+// into its validated Keyspace name and logical key slice.
+func SplitPhysicalPosition(pos []byte) (string, []byte, bool) {
+	if len(pos) < MinKeyspaceBytes+1 || len(pos) > MaxPhysicalPositionBytes {
+		return "", nil, false
+	}
+	sep := bytes.IndexByte(pos, 0)
+	if sep < MinKeyspaceBytes || sep > MaxKeyspaceBytes {
+		return "", nil, false
+	}
+	logical := pos[sep+1:]
+	if len(logical) > maxKeyBytes {
+		return "", nil, false
+	}
+	ks := string(pos[:sep])
+	if !ValidKeyspace(ks) {
+		return "", nil, false
+	}
+	return ks, logical, true
+}
+
+// ValidPhysicalPosition reports whether pos is a canonical PhysicalPosition.
+func ValidPhysicalPosition(pos []byte) bool {
+	_, _, ok := SplitPhysicalPosition(pos)
+	return ok
+}
+
+func validateRequest(keyspace string, message proto.Message) error {
+	if !ValidKeyspace(keyspace) {
+		return status(CodeInvalidArgument, "a valid Keyspace name is required")
 	}
 	if proto.Size(message) > MaxMessageBytes {
 		return status(CodeResourceExhausted, "encoded request is larger than 4 MiB")
@@ -103,12 +156,23 @@ func validateReadView(view []byte) error {
 	return nil
 }
 
-// physicalPosition encodes a logical key or a bare Keyspace prefix.
-func physicalPosition(id uint32, key []byte) []byte {
-	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(key)), id), key...)
+// physicalPosition encodes a logical key or a bare Keyspace prefix (<keyspace> || 0x00 || <key>).
+func physicalPosition(keyspace string, key []byte) []byte {
+	out := make([]byte, len(keyspace)+1+len(key))
+	copy(out, keyspace)
+	out[len(keyspace)] = 0
+	copy(out[len(keyspace)+1:], key)
+	return out
 }
 
-func physicalRangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err error) {
+func keyspaceEnd(keyspace string) []byte {
+	out := make([]byte, len(keyspace)+1)
+	copy(out, keyspace)
+	out[len(keyspace)] = 1
+	return out
+}
+
+func physicalRangeBounds(keyspace string, bounds *pb.KeyRange) (start, end []byte, err error) {
 	var lower, upper []byte
 	if bounds != nil {
 		lower, upper = bounds.Start, bounds.End
@@ -117,11 +181,11 @@ func physicalRangeBounds(id uint32, bounds *pb.KeyRange) (start, end []byte, err
 		(lower != nil && upper != nil && bytes.Compare(lower, upper) >= 0) {
 		return nil, nil, status(CodeInvalidArgument, "invalid half-open range")
 	}
-	start = physicalPosition(id, lower)
+	start = physicalPosition(keyspace, lower)
 	if upper != nil {
-		end = physicalPosition(id, upper)
-	} else if id != math.MaxUint32 {
-		end = physicalPosition(id+1, nil)
+		end = physicalPosition(keyspace, upper)
+	} else {
+		end = keyspaceEnd(keyspace)
 	}
 	return start, end, nil
 }

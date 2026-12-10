@@ -31,9 +31,18 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !maps.Equal(cfg.SeedStores, wantOrigins) {
 		t.Fatalf("seeds = %v, want %v", cfg.SeedStores, wantOrigins)
 	}
-	if len(cfg.InitialSplits) != 1 || !bytes.Equal(cfg.InitialSplits[0], []byte{0, 0, 0, 1, 128}) {
+	if len(cfg.InitialSplits) != 1 || !bytes.Equal(cfg.InitialSplits[0], []byte{'d', 'e', 'f', 'a', 'u', 'l', 't', 0, 0x80}) {
 		t.Fatalf("unexpected default split: %x", cfg.InitialSplits)
 	}
+	env["HITCH_STORE_SPLITS"] = "a:,default:80,secondary:"
+	if splitCfg, splitErr := Parse(nil, lookup(env)); splitErr != nil ||
+		len(splitCfg.InitialSplits) != 3 ||
+		!bytes.Equal(splitCfg.InitialSplits[0], []byte{'a', 0}) ||
+		!bytes.Equal(splitCfg.InitialSplits[1], []byte{'d', 'e', 'f', 'a', 'u', 'l', 't', 0, 0x80}) ||
+		!bytes.Equal(splitCfg.InitialSplits[2], []byte{'s', 'e', 'c', 'o', 'n', 'd', 'a', 'r', 'y', 0}) {
+		t.Fatalf("unexpected custom HITCH_STORE_SPLITS: %+v, %v", splitCfg, splitErr)
+	}
+	delete(env, "HITCH_STORE_SPLITS")
 	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
@@ -96,11 +105,41 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 				"HITCH_STORE_ID":            "1",
 				"HITCH_STORE_BOOTSTRAP":     "true",
 				"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
-				"HITCH_STORE_SPLITS":        "00000001",
+				"HITCH_STORE_SPLITS":        "0:",
 			},
 			match: "increase strictly",
 		},
-		{name: "explicit bootstrap settings on join", env: map[string]string{"HITCH_STORE_SPLITS": "00000002"}, match: "HITCH_STORE_BOOTSTRAP=true"},
+		{
+			name: "legacy hex split without colon",
+			env: map[string]string{
+				"HITCH_STORE_ID":            "1",
+				"HITCH_STORE_BOOTSTRAP":     "true",
+				"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
+				"HITCH_STORE_SPLITS":        "0000000180",
+			},
+			match: "<keyspace>:<even-hex-logical-key>",
+		},
+		{
+			name: "invalid keyspace in split",
+			env: map[string]string{
+				"HITCH_STORE_ID":            "1",
+				"HITCH_STORE_BOOTSTRAP":     "true",
+				"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
+				"HITCH_STORE_SPLITS":        "-bad:80",
+			},
+			match: "valid Keyspace",
+		},
+		{
+			name: "non-ascending splits",
+			env: map[string]string{
+				"HITCH_STORE_ID":            "1",
+				"HITCH_STORE_BOOTSTRAP":     "true",
+				"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
+				"HITCH_STORE_SPLITS":        "zeta:80,alpha:80",
+			},
+			match: "increase strictly",
+		},
+		{name: "explicit bootstrap settings on join", env: map[string]string{"HITCH_STORE_SPLITS": "default:80"}, match: "HITCH_STORE_BOOTSTRAP=true"},
 		{name: "negative catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "-1"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
 		{name: "noncanonical catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "08192"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
 		{name: "oversized catalog timestamp window", env: map[string]string{"HITCH_STORE_CATALOG_TIMESTAMP_WINDOW": "65537"}, match: "HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"},
@@ -151,5 +190,56 @@ func lookup(env map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		value, ok := env[key]
 		return value, ok
+	}
+}
+
+func TestParseMigrateBackup(t *testing.T) {
+	base := map[string]string{
+		"HITCH_MIGRATE_SOURCE_DIR": "/var/lib/hitch-old/cut",
+		"HITCH_MIGRATE_DEST_DIR":   "/var/lib/hitch-new/cut",
+		"HITCH_MIGRATE_KEYSPACE_MAP": "1=default,2=secondary",
+	}
+	cfg, err := ParseMigrateBackup(nil, lookup(base))
+	if err != nil {
+		t.Fatalf("ParseMigrateBackup failed: %v", err)
+	}
+	if cfg.Options.DecimalFallback || cfg.Options.SplitsExplicit || len(cfg.Options.Mappings) != 2 {
+		t.Fatalf("unexpected MigrateBackupConfig: %+v", cfg)
+	}
+
+	decEnv := map[string]string{
+		"HITCH_MIGRATE_SOURCE_DIR":         "/src",
+		"HITCH_MIGRATE_DEST_DIR":           "/dst",
+		"HITCH_MIGRATE_UNMAPPED_KEYSPACES": "decimal",
+		"HITCH_MIGRATE_SPLITS":             "default:80,orders:",
+	}
+	decCfg, err := ParseMigrateBackup(nil, lookup(decEnv))
+	if err != nil {
+		t.Fatalf("ParseMigrateBackup decimal+splits failed: %v", err)
+	}
+	if !decCfg.Options.DecimalFallback || !decCfg.Options.SplitsExplicit || len(decCfg.Options.Splits) != 2 {
+		t.Fatalf("unexpected decimal MigrateBackupConfig: %+v", decCfg)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		want string
+	}{
+		{name: "rejects cli flags", args: []string{"--source=/src"}, env: base, want: "rejects command-line arguments"},
+		{name: "missing source", env: map[string]string{"HITCH_MIGRATE_DEST_DIR": "/dst"}, want: "HITCH_MIGRATE_SOURCE_DIR"},
+		{name: "missing dest", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src"}, want: "HITCH_MIGRATE_DEST_DIR"},
+		{name: "invalid unmapped policy", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src", "HITCH_MIGRATE_DEST_DIR": "/dst", "HITCH_MIGRATE_UNMAPPED_KEYSPACES": "skip"}, want: "HITCH_MIGRATE_UNMAPPED_KEYSPACES"},
+		{name: "empty splits string", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src", "HITCH_MIGRATE_DEST_DIR": "/dst", "HITCH_MIGRATE_SPLITS": ""}, want: "HITCH_MIGRATE_SPLITS"},
+		{name: "min boundary split", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src", "HITCH_MIGRATE_DEST_DIR": "/dst", "HITCH_MIGRATE_SPLITS": "0:"}, want: "HITCH_MIGRATE_SPLITS"},
+		{name: "duplicate mapping source", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src", "HITCH_MIGRATE_DEST_DIR": "/dst", "HITCH_MIGRATE_KEYSPACE_MAP": "1=a,1=b"}, want: "HITCH_MIGRATE_KEYSPACE_MAP"},
+		{name: "duplicate mapping target", env: map[string]string{"HITCH_MIGRATE_SOURCE_DIR": "/src", "HITCH_MIGRATE_DEST_DIR": "/dst", "HITCH_MIGRATE_KEYSPACE_MAP": "1=a,2=a"}, want: "HITCH_MIGRATE_KEYSPACE_MAP"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ParseMigrateBackup(tc.args, lookup(tc.env)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

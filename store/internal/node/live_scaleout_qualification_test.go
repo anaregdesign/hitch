@@ -22,7 +22,7 @@ import (
 func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 	ensureTestPKI(t)
 
-	f := newQualificationClusterWithStores(t, "execute", true, "00000001c0", 6)
+	f := newQualificationClusterWithStores(t, "execute", true, "default:c0", 6)
 	for id := uint64(1); id <= 6; id++ {
 		f.stores[id].node = nil
 	}
@@ -66,7 +66,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 		acked   = make(map[string]*keyExpectation)
 	)
 	routeAndApply := func(ctx context.Context, key, val []byte) error {
-		phys := mvcc.PhysicalPosition(1, key)
+		phys := mvcc.PhysicalPosition("default", key)
 		routes := catalogLeader().node.catalog.Routes()
 		var chosen *cluster.ShardRoute
 		for _, r := range routes {
@@ -350,22 +350,22 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 	installHotSubshardWindows := func() []uint64 {
 		var targetIDs []uint64
 		for _, r := range catalogLeader().node.catalog.Routes() {
-			has18 := bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x18, 0)), r.Range.GetStart()) >= 0 &&
-				(len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x38, 0)), r.Range.GetEnd()) < 0)
-			has58 := bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x58, 0)), r.Range.GetStart()) >= 0 &&
-				(len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x78, 0)), r.Range.GetEnd()) < 0)
+			has18 := bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x18, 0)), r.Range.GetStart()) >= 0 &&
+				(len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x38, 0)), r.Range.GetEnd()) < 0)
+			has58 := bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x58, 0)), r.Range.GetStart()) >= 0 &&
+				(len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x78, 0)), r.Range.GetEnd()) < 0)
 			// Only install windows on shards that still span two hot prefixes!
-			if has18 && bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x18, 0)), r.Range.GetEnd()) < 0 {
-				endAfter38 := len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x38, 99)), r.Range.GetEnd()) < 0
-				startBefore18 := len(r.Range.GetStart()) == 0 || bytes.Compare(r.Range.GetStart(), mvcc.PhysicalPosition(1, makeKey(0x18, 0))) <= 0
+			if has18 && bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x18, 0)), r.Range.GetEnd()) < 0 {
+				endAfter38 := len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x38, 99)), r.Range.GetEnd()) < 0
+				startBefore18 := len(r.Range.GetStart()) == 0 || bytes.Compare(r.Range.GetStart(), mvcc.PhysicalPosition("default", makeKey(0x18, 0))) <= 0
 				if startBefore18 && endAfter38 {
 					f.installSplitWindows(r.Target, [][]byte{makeKey(0x18, 0), makeKey(0x38, 0)})
 					targetIDs = append(targetIDs, r.Target.ShardId)
 				}
 			}
 			if has58 {
-				endAfter78 := len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition(1, makeKey(0x78, 99)), r.Range.GetEnd()) < 0
-				startBefore58 := len(r.Range.GetStart()) == 0 || bytes.Compare(r.Range.GetStart(), mvcc.PhysicalPosition(1, makeKey(0x58, 0))) <= 0
+				endAfter78 := len(r.Range.GetEnd()) == 0 || bytes.Compare(mvcc.PhysicalPosition("default", makeKey(0x78, 99)), r.Range.GetEnd()) < 0
+				startBefore58 := len(r.Range.GetStart()) == 0 || bytes.Compare(r.Range.GetStart(), mvcc.PhysicalPosition("default", makeKey(0x58, 0))) <= 0
 				if startBefore58 && endAfter78 {
 					f.installSplitWindows(r.Target, [][]byte{makeKey(0x58, 0), makeKey(0x78, 0)})
 					targetIDs = append(targetIDs, r.Target.ShardId)
@@ -469,8 +469,8 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 	}
 	var scannedTotal int
 	var prevKey []byte
-	ks1Start := mvcc.PhysicalPosition(1, nil)
-	ks1End := mvcc.PhysicalPosition(2, nil)
+	ks1Start := mvcc.PhysicalPosition("default", nil)
+	ks1End := mvcc.KeyspaceEnd("default")
 	for _, r := range routes {
 		start := r.Range.GetStart()
 		if len(start) == 0 || bytes.Compare(start, ks1Start) < 0 {
@@ -487,7 +487,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 		for {
 			scanResp := f.scan(&cluster.ScanRequest{
 				Target:           r.Target,
-				KeyspaceId:       1,
+				Keyspace:         "default",
 				Limit:            100,
 				PhysicalRange:    &cluster.PhysicalKeyRange{Start: start, End: end},
 				PhysicalAfterKey: after,
@@ -514,7 +514,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 					}
 					scannedTotal++
 				}
-				after = mvcc.PhysicalPosition(1, rec.Key)
+				after = mvcc.PhysicalPosition("default", rec.Key)
 			}
 			if !scanResp.GetHasMore() {
 				break
@@ -529,7 +529,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 func TestAutomaticSplitPreflightDeferralsAndBoundedCatalogHistory(t *testing.T) {
 	ensureTestPKI(t)
 
-	f := openQualificationCluster(t, "execute", true, "00000002")
+	f := openQualificationCluster(t, "execute", true, "secondary:")
 	catalogLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 	route2 := catalogLeader().node.catalog.Route(2)
 	incarnation := route2.Target.ClusterIncarnation

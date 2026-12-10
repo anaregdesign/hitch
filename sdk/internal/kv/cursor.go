@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	cursorVersion              = 1
+	cursorVersion              = 2
 	cursorBefore               = 0
 	cursorAfter                = 1
 	maxClusterIncarnationBytes = 64
@@ -31,41 +31,55 @@ func scanRangeDigest(start, end []byte) [sha256.Size]byte {
 	return [sha256.Size]byte(hasher.Sum(nil))
 }
 
-func encodeScanCursor(cursor scanCursor, id uint32, start, end []byte) []byte {
+func encodeScanCursor(cursor scanCursor, keyspace string, start, end []byte) []byte {
 	mode := byte(cursorBefore)
 	if cursor.exclusive {
 		mode = cursorAfter
 	}
-	data := []byte{cursorVersion, mode, byte(len(cursor.incarnation))}
-	data = binary.BigEndian.AppendUint32(data, id)
 	digest := scanRangeDigest(start, end)
+	data := make([]byte, 0, 4+len(keyspace)+sha256.Size+len(cursor.incarnation)+len(cursor.position))
+	data = append(data, cursorVersion, mode, byte(len(cursor.incarnation)), byte(len(keyspace)))
+	data = append(data, keyspace...)
 	data = append(data, digest[:]...)
 	data = append(data, cursor.incarnation...)
 	return append(data, cursor.position...)
 }
 
-func parseScanCursor(data []byte, id uint32, start, end []byte) (scanCursor, error) {
+func parseScanCursor(data []byte, keyspace string, start, end []byte) (scanCursor, error) {
 	if len(data) == 0 {
 		return scanCursor{position: start}, nil
 	}
-	const header = 7 + sha256.Size
-	if len(data) < header+5 || data[0] != cursorVersion || data[1] > cursorAfter ||
-		binary.BigEndian.Uint32(data[3:7]) != id {
+	if len(data) < 4+MinKeyspaceBytes+sha256.Size+1+MinKeyspaceBytes+1 || data[0] != cursorVersion || data[1] > cursorAfter {
 		return scanCursor{}, invalidScanCursor()
 	}
-	length := int(data[2])
-	if length == 0 || length > maxClusterIncarnationBytes || len(data) < header+length+4 || len(data) > header+length+4+maxKeyBytes {
+	incLen := int(data[2])
+	ksLen := int(data[3])
+	if incLen == 0 || incLen > maxClusterIncarnationBytes || ksLen < MinKeyspaceBytes || ksLen > MaxKeyspaceBytes {
+		return scanCursor{}, invalidScanCursor()
+	}
+	digestStart := 4 + ksLen
+	incStart := digestStart + sha256.Size
+	posStart := incStart + incLen
+	if len(data) < posStart+ksLen+1 || len(data) > posStart+ksLen+1+maxKeyBytes {
+		return scanCursor{}, invalidScanCursor()
+	}
+	if !ValidKeyspace(keyspace) || string(data[4:digestStart]) != keyspace {
 		return scanCursor{}, invalidScanCursor()
 	}
 	digest := scanRangeDigest(start, end)
-	position := data[header+length:]
+	if !bytes.Equal(digest[:], data[digestStart:incStart]) {
+		return scanCursor{}, invalidScanCursor()
+	}
+	position := data[posStart:]
 	exclusive := data[1] == cursorAfter
-	if !bytes.Equal(digest[:], data[7:header]) || binary.BigEndian.Uint32(position) != id ||
-		(exclusive && len(position) == 4) || bytes.Compare(position, start) < 0 ||
+	posKeyspace, logicalKey, ok := SplitPhysicalPosition(position)
+	if !ok || posKeyspace != keyspace ||
+		(exclusive && len(logicalKey) == 0) ||
+		bytes.Compare(position, start) < 0 ||
 		(end != nil && bytes.Compare(position, end) >= 0) {
 		return scanCursor{}, invalidScanCursor()
 	}
-	return scanCursor{position: position, exclusive: exclusive, incarnation: data[header : header+length]}, nil
+	return scanCursor{position: bytes.Clone(position), exclusive: exclusive, incarnation: bytes.Clone(data[incStart:posStart])}, nil
 }
 
 func invalidScanCursor() error {

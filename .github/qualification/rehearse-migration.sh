@@ -57,7 +57,10 @@ cleanup() {
             "$HITCH_COMPOSE_BACKUP_SOURCE_ENV" -f ../../deploy/compose/backup.yaml \
             --profile '*' down --volumes --remove-orphans || failed=1
         if volumes=$(docker volume ls -q); then
-            for volume in "${source_project}_cut-copy-"{1,2,3} "${source_project}_backup-data-rejected-"{0,1}; do
+            for volume in "${source_project}_cut-copy-"{1,2,3} \
+                          "${source_project}_backup-data-rejected-"{0,1} \
+                          "${source_project}_migrated-backup-data" \
+                          "${source_project}_migrated-backup-data-rejected-"{0,1}; do
                 if grep -Fxq "$volume" <<<"$volumes"; then
                     docker volume rm "$volume" || failed=1
                 fi
@@ -116,5 +119,5 @@ sh "$HITCH_MIGRATION_COMPOSE" "$HITCH_COMPOSE_BACKUP_SOURCE_ENV" hash-stopped-so
 diff -u "$HITCH_MIGRATION_EVIDENCE/source-before.sha256" "$HITCH_MIGRATION_EVIDENCE/source-after.sha256"
 printf 'Verified distinct incarnations and unchanged stopped source files.\n'
 printf 'Source and destination images (service reference and config ID):\n'
-cat "$HITCH_MIGRATION_EVIDENCE/source-images.txt" "$HITCH_MIGRATION_EVIDENCE/isolated-images.txt" \
-    "$HITCH_MIGRATION_EVIDENCE/destination-images.txt"
+cat "$HITCH_MIGRATION_EVIDENCE/source-images.txt" "$HITCH_MIGRATION_EVIDENCE/migrator-image.txt" \
+    "$HITCH_MIGRATION_EVIDENCE/isolated-images.txt" "$HITCH_MIGRATION_EVIDENCE/destination-images.txt"

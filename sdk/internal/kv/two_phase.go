@@ -54,7 +54,7 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 	if err != nil {
 		return nil, false, err
 	}
-	contended, releaseKeys := h.recentConflicts.beginKeys(input.KeyspaceId, keys, time.Now())
+	contended, releaseKeys := h.recentConflicts.beginKeys(input.Keyspace, keys, time.Now())
 	defer releaseKeys()
 	if contended {
 		primaryFirst = true
@@ -71,11 +71,11 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		}
 	}
 	electionWait := initialBudget >= time.Second
-	ref, primaryRoute, err := h.beginTwoPhase(prewriteCtx, input.KeyspaceId, keys[0])
+	ref, primaryRoute, err := h.beginTwoPhase(prewriteCtx, input.Keyspace, keys[0])
 	if err != nil {
 		return nil, false, err
 	}
-	if !primaryFirst && h.recentConflicts.isContended(input.KeyspaceId, keys, time.Now()) {
+	if !primaryFirst && h.recentConflicts.isContended(input.Keyspace, keys, time.Now()) {
 		primaryFirst = true
 	}
 	remainingKeys := transactionKeys(input, keys)
@@ -83,7 +83,7 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 	wave, err := h.prewriteWaveMode(prewriteCtx, ref, remainingKeys, manifest, primaryRoute, retry, primaryFirst)
 	if err != nil || wave.condition != nil {
 		if err != nil && retryableTwoPhaseConflict(err) {
-			h.recentConflicts.mark(input.KeyspaceId, keys, time.Now())
+			h.recentConflicts.mark(input.Keyspace, keys, time.Now())
 		}
 		if wave.primaryFastRejected {
 			return nil, false, err
@@ -151,10 +151,10 @@ func (h *Coordinator) recordPhase(phase string, start time.Time, outcome string,
 	}
 }
 
-func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, primaryKey []byte) (_ *cluster.TxnRef, _ *cluster.ShardRoute, err error) {
+func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspace string, primaryKey []byte) (_ *cluster.TxnRef, _ *cluster.ShardRoute, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("begin", start, "", err) }()
-	primaryPhysicalKey := physicalPosition(keyspaceID, primaryKey)
+	primaryPhysicalKey := physicalPosition(keyspace, primaryKey)
 	var initialBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)
@@ -182,7 +182,7 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspaceID uint32, prim
 					route = fallbackLeaderlessRoute(route)
 				}
 				return &cluster.TxnRef{
-					KeyspaceId: keyspaceID, PrimaryKey: primaryKey, StartTs: start,
+					Keyspace: keyspace, PrimaryKey: primaryKey, StartTs: start,
 					ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 				}, route, nil
 			}
@@ -215,7 +215,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 		}
 		h.recordPhase(phase, start, outcome, err)
 	}()
-	physicalKey := physicalPosition(ref.KeyspaceId, remainingKeys[0].logical)
+	physicalKey := physicalPosition(ref.Keyspace, remainingKeys[0].logical)
 	lookup := h.routes.Lookup
 	if initial != nil {
 		lookup = func(context.Context, []byte) (*cluster.ShardRoute, error) { return initial, nil }
@@ -242,7 +242,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 			lastValidRoute = route
 		}
 		if err == nil && validTransactionRoute(route, physicalKey, ref) {
-			count, set := writeSetForRoute(remainingKeys, route.Range, ref.KeyspaceId)
+			count, set := writeSetForRoute(remainingKeys, route.Range, ref.Keyspace)
 			request := &cluster.PrewriteRequest{
 				Target: route.Target, Transaction: ref, WriteSet: set, Primary: manifest,
 			}
@@ -303,7 +303,7 @@ func validTransactionRoute(route *cluster.ShardRoute, physicalKey []byte, ref *c
 		bytes.Equal(route.GetTarget().GetClusterIncarnation(), ref.ClusterIncarnation)
 }
 
-func writeSetForRoute(remainingKeys []transactionKey, bounds *cluster.PhysicalKeyRange, keyspace uint32) (int, *cluster.TxnWriteSet) {
+func writeSetForRoute(remainingKeys []transactionKey, bounds *cluster.PhysicalKeyRange, keyspace string) (int, *cluster.TxnWriteSet) {
 	set := new(cluster.TxnWriteSet)
 	for i, operation := range remainingKeys {
 		if !contains(bounds, physicalPosition(keyspace, operation.logical)) {
@@ -473,7 +473,7 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, useCached bool, invoke func(
 	context.Context, Replica, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
-	physicalKey := physicalPosition(ref.KeyspaceId, ref.PrimaryKey)
+	physicalKey := physicalPosition(ref.Keyspace, ref.PrimaryKey)
 	var initialBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)

@@ -48,9 +48,9 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
 		Target: target,
 		Transaction: &cluster.TxnRef{
-			AttemptId: bytes.Repeat([]byte{1}, 16), KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
+			AttemptId: bytes.Repeat([]byte{1}, 16), Keyspace: "default", PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
 		},
-		Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{put}},
+		Request: &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{put}},
 	}, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -67,14 +67,14 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	}
 	propose(command)
 	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
-	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	applied := group.Applied()
 	latest, err := instance.Get(auth, connect.NewRequest(get))
 	if err != nil || string(latest.Msg.GetResponse().GetRecord().GetValue()) != "value" {
 		t.Fatalf("Get without catalog did not read the committed record: %v, %v", latest, err)
 	}
 	batch := &cluster.BatchGetRequest{Target: target, Request: &kv.BatchGetRequest{
-		KeyspaceId: 1, Keys: [][]byte{key, []byte("missing"), key}, ReadView: latest.Msg.GetResponse().GetReadView(),
+		Keyspace: "default", Keys: [][]byte{key, []byte("missing"), key}, ReadView: latest.Msg.GetResponse().GetReadView(),
 	}}
 	answer, err := instance.BatchGet(auth, connect.NewRequest(batch))
 	if err != nil {
@@ -85,8 +85,8 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		string(records[2].GetRecord().GetValue()) != "value" || group.Applied() != applied {
 		t.Fatalf("point reads changed the durable index or returned incorrect records: %v", answer.Msg)
 	}
-	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)},
+	scan := &cluster.ScanRequest{Target: target, Keyspace: "default",
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default")},
 		ReadView:      latest.Msg.GetResponse().GetReadView(),
 	}
 	page, err := instance.Scan(auth, connect.NewRequest(scan))
@@ -96,7 +96,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	}
 	intent, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
 		Target: target, Transaction: &cluster.TxnRef{
-			StartTs: 3, KeyspaceId: 1, PrimaryKey: []byte("other shard"), ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
+			StartTs: 3, Keyspace: "default", PrimaryKey: []byte("other shard"), ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
 		},
 		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put}},
 	})
@@ -104,7 +104,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	propose(intent)
-	disjoint := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("unrelated")}}
+	disjoint := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: []byte("unrelated")}}
 	if answer, err := instance.Get(auth, connect.NewRequest(disjoint)); err != nil ||
 		answer.Msg.GetResponse().GetRecord() != nil || len(answer.Msg.GetResponse().GetReadView()) != 0 {
 		t.Fatalf("Get outside an intent-bearing scope could not read without the catalog: %v, %v", answer, err)
@@ -222,21 +222,21 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	}}
 	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
 	key := []byte("absent")
-	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	if _, err := instance.Get(auth, connect.NewRequest(get)); err != nil {
 		t.Fatalf("healthy majority read: %v", err)
 	}
 	isolated.Store(true)
 	minority, stopRead := context.WithTimeout(auth, 80*time.Millisecond)
 	defer stopRead()
-	batch := &cluster.BatchGetRequest{Target: target, Request: &kv.BatchGetRequest{KeyspaceId: 1, Keys: [][]byte{key}}}
+	batch := &cluster.BatchGetRequest{Target: target, Request: &kv.BatchGetRequest{Keyspace: "default", Keys: [][]byte{key}}}
 	if answer, err := instance.BatchGet(minority, connect.NewRequest(batch)); answer != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
 		t.Fatalf("quorumless leader served a fresh BatchGet: %v, %v", answer, err)
 	}
 	scanCtx, stopScan := context.WithTimeout(auth, 80*time.Millisecond)
 	defer stopScan()
-	scan := &cluster.ScanRequest{Target: target, KeyspaceId: 1,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, nil), End: mvcc.PhysicalPosition(2, nil)},
+	scan := &cluster.ScanRequest{Target: target, Keyspace: "default",
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", nil), End: mvcc.KeyspaceEnd("default")},
 	}
 	if answer, err := instance.Scan(scanCtx, connect.NewRequest(scan)); answer != nil || connect.CodeOf(err) != connect.CodeDeadlineExceeded {
 		t.Fatalf("quorumless leader served a fresh Scan: %v, %v", answer, err)

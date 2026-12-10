@@ -3,7 +3,6 @@ package mvcc
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/tarp"
@@ -41,7 +40,7 @@ func intentBound(address []byte, unbounded byte) []byte {
 // shard's owned range and groups up to limit distinct secondary transactions.
 func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit int) ([]SecondaryIntentItem, []byte, error) {
 	if limit < 1 || limit > maxRecovery ||
-		(after != nil && (len(after) < 6 || len(after) > 5+MaxKeyBytes || after[0] != intentFamily)) {
+		(after != nil && (len(after) < 4 || len(after) > 1+MaxPhysicalKeyBytes || after[0] != intentFamily)) {
 		return nil, nil, ErrInvalid
 	}
 	m.mu.Lock()
@@ -68,7 +67,7 @@ func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit i
 		return nil, nil, nil
 	}
 	type txnGroupKey struct {
-		keyspace uint32
+		keyspace string
 		startTs  uint64
 		primary  string
 	}
@@ -80,11 +79,13 @@ func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit i
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(rawKey) < 6 || rawKey[0] != intentFamily || !ValidPhysicalPosition(rawKey[1:]) {
+		if len(rawKey) < 4 || rawKey[0] != intentFamily {
 			return nil, nil, errCorrupt
 		}
-		keyspace := binary.BigEndian.Uint32(rawKey[1:5])
-		logicalKey := rawKey[5:]
+		keyspace, logicalKey, ok := SplitPhysicalPosition(rawKey[1:])
+		if !ok || len(logicalKey) == 0 {
+			return nil, nil, errCorrupt
+		}
 		rawVal, err := snapshot.GetContext(ctx, rawKey)
 		if err != nil {
 			return nil, nil, err
@@ -102,7 +103,7 @@ func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit i
 			continue
 		}
 		groupKey := txnGroupKey{
-			keyspace: intent.txn.KeyspaceId,
+			keyspace: intent.txn.Keyspace,
 			startTs:  intent.txn.StartTs,
 			primary:  string(intent.txn.PrimaryKey),
 		}
@@ -131,18 +132,19 @@ func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit i
 }
 
 func workKey(txn *cluster.TxnRef) []byte {
-	return keyedTimestamp(workFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+	return keyedTimestamp(workFamily, txn.Keyspace, txn.PrimaryKey, txn.StartTs)
 }
 
 func resolutionKey(txn *cluster.TxnRef) []byte {
-	return keyedTimestamp(resolvedFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+	return keyedTimestamp(resolvedFamily, txn.Keyspace, txn.PrimaryKey, txn.StartTs)
 }
 
 func workBound(address []byte, unbounded byte) []byte {
 	if address == nil {
 		return []byte{unbounded}
 	}
-	raw := orderedKey(workFamily, binary.BigEndian.Uint32(address), address[4:])
+	ks, key, _ := SplitPhysicalPosition(address)
+	raw := orderedKey(workFamily, ks, key)
 	return raw[:len(raw)-2]
 }
 
@@ -150,7 +152,7 @@ func workBound(address []byte, unbounded byte) []byte {
 // currently applied range. A nonempty cursor continues strictly after the last
 // visited record. Callers resume from the beginning after the last page.
 func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]RecoveryItem, []byte, error) {
-	if limit < 1 || limit > maxRecovery || (after != nil && (len(after) > 2*MaxKeyBytes+15 || len(after) < 16 || after[0] != workFamily)) {
+	if limit < 1 || limit > maxRecovery || (after != nil && (len(after) > maxTimestampedKeyBytes || len(after) < minTimestampedKeyBytes || after[0] != workFamily)) {
 		return nil, nil, ErrInvalid
 	}
 	m.mu.Lock()
@@ -222,7 +224,7 @@ func (m *Machine) recoverySnapshot(target *cluster.ShardTarget, txn *cluster.Txn
 	if err := checkTarget(target, m.target); err != nil {
 		return nil, err
 	}
-	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
 		return nil, err
 	}
 	return m.db.Snapshot()
@@ -306,7 +308,7 @@ func (m *Machine) completeRecoveryWithView(batch txnWrites, next *state, snapsho
 	if err := checkTarget(request.Target, m.target); err != nil {
 		return err
 	}
-	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
 		return err
 	}
 	return completeRecovery(batch, snapshot, txn, next.phaseFloor)

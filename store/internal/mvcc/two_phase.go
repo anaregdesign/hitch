@@ -139,7 +139,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 		return PrewritePrecheck{}, nil
 	}
 	for _, key := range keys {
-		if m.owns(txn.KeyspaceId, []byte(key)) != nil {
+		if m.owns(txn.Keyspace, []byte(key)) != nil {
 			m.mu.Unlock()
 			return PrewritePrecheck{}, nil
 		}
@@ -168,7 +168,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 	}
 
 	type txnGroupKey struct {
-		keyspace uint32
+		keyspace string
 		startTs  uint64
 		primary  string
 	}
@@ -182,7 +182,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 		if err != nil {
 			return PrewritePrecheck{}, err
 		}
-		hold, err := loadIntent(ctx, reader, txn.KeyspaceId, keyBytes)
+		hold, err := loadIntent(ctx, reader, txn.Keyspace, keyBytes)
 		if err != nil {
 			return PrewritePrecheck{}, err
 		}
@@ -193,7 +193,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 				}
 				continue
 			}
-			latest, err := reader.latestVersion(ctx, txn.KeyspaceId, keyBytes, math.MaxUint64)
+			latest, err := reader.latestVersion(ctx, txn.Keyspace, keyBytes, math.MaxUint64)
 			if err != nil {
 				return PrewritePrecheck{}, err
 			}
@@ -201,7 +201,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 				return PrewritePrecheck{}, ErrTxnConflict
 			}
 			gk := txnGroupKey{
-				keyspace: hold.txn.KeyspaceId,
+				keyspace: hold.txn.Keyspace,
 				startTs:  hold.txn.StartTs,
 				primary:  string(hold.txn.PrimaryKey),
 			}
@@ -248,7 +248,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 	ops := prewriteOperations(request)
 	keys := slices.Sorted(maps.Keys(ops))
 	for _, key := range keys {
-		if err := m.owns(txn.KeyspaceId, []byte(key)); err != nil {
+		if err := m.owns(txn.Keyspace, []byte(key)); err != nil {
 			return nil, err
 		}
 	}
@@ -281,7 +281,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 		if err != nil {
 			return nil, err
 		}
-		hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, []byte(key))
+		hold, err := loadIntent(ctx, snapshot, txn.Keyspace, []byte(key))
 		if err != nil {
 			return nil, err
 		}
@@ -372,7 +372,7 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 		return nil, err
 	}
 	txn := req.Transaction
-	if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
 		return nil, err
 	}
 	record, err := loadPrimary(context.Background(), snapshot, txn)
@@ -445,7 +445,7 @@ func (m *Machine) checkResolution(request *cluster.ResolveLocksRequest) error {
 
 func (m *Machine) checkResolutionKeys(request *cluster.ResolveLocksRequest) error {
 	for _, key := range request.Keys {
-		if err := m.owns(request.Transaction.KeyspaceId, key); err != nil {
+		if err := m.owns(request.Transaction.Keyspace, key); err != nil {
 			return err
 		}
 	}
@@ -527,7 +527,7 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 		}
 		return nil
 	}
-	hold, err := loadIntent(ctx, snapshot, txn.KeyspaceId, key)
+	hold, err := loadIntent(ctx, snapshot, txn.Keyspace, key)
 	if err != nil {
 		return err
 	}
@@ -546,7 +546,7 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 			if err != nil {
 				return err
 			}
-			applyVersion(batch, next, txn.KeyspaceId, hold.mutation, current, timestamp)
+			applyVersion(batch, next, txn.Keyspace, hold.mutation, current, timestamp)
 		}
 	}
 	if exact {
@@ -554,7 +554,7 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 			return errCorrupt
 		}
 		next.intents--
-		batch.Delete(addressKey(intentFamily, txn.KeyspaceId, key))
+		batch.Delete(addressKey(intentFamily, txn.Keyspace, key))
 	}
 	var minimum uint64
 	var hash [32]byte

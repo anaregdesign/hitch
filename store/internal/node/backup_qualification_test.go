@@ -59,7 +59,7 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 	}
 	leader = f.leader(2)
 	api := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
-	read := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	read := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	isFenced := func(err error) bool {
 		return connect.CodeOf(err) == connect.CodeUnavailable && strings.Contains(err.Error(), "quiescing")
 	}
@@ -73,7 +73,7 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 	if _, err := f.admin(catalogLeader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(&cluster.SubmitTopologyChangeRequest{
 		Id: qualificationChangeID(target.ClusterIncarnation, 15),
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
-			Target: target, PhysicalSplitKey: mvcc.PhysicalPosition(1, key),
+			Target: target, PhysicalSplitKey: mvcc.PhysicalPosition("default", key),
 		}},
 	})); !isFenced(err) {
 		t.Fatalf("quiesced Catalog did not block a new operator change: %v", err)

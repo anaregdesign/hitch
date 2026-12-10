@@ -1,9 +1,9 @@
 # Hitch Go SDK
 
-The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch cluster over Connect and uses the tagged Protobuf Go module ([`github.com/anaregdesign/hitch/pb`](../pb/README.md)). For Hitch `v0.4.0`, install `sdk@v0.3.0` (which requires `pb@v0.5.0`):
+The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch cluster over Connect and uses the tagged Protobuf Go module ([`github.com/anaregdesign/hitch/pb`](../pb/README.md)). For Hitch `v0.5.0`, install `sdk@v0.4.0` (which requires `pb@v0.6.0`):
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.3.0
+go get github.com/anaregdesign/hitch/sdk@v0.4.0
 ```
 
 Configure the three catalog voter Store IDs and HTTPS origins, a certificate with a `hitch://coordinator/<id>` URI SAN, and the cluster CA roots. The SDK discovers shard replicas through the catalog. Make the advertised Store origins reachable from the SDK process. Each connection verifies the Store hostname and its exact `hitch://store/<id>` identity.
@@ -22,7 +22,7 @@ if err != nil {
 }
 defer client.Close()
 
-space, err := client.Keyspace(42)
+space, err := client.Keyspace("orders") // or sdk.DefaultKeyspace ("default")
 if err != nil {
     return err
 }
@@ -37,7 +37,7 @@ if record.Record != nil {
 
 Import `github.com/anaregdesign/hitch/sdk` as `sdk` and `github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
 
-The Keyspace handle supplies the ID without changing the request. A request can also carry the same ID explicitly. Reuse the original logical range and each returned scan continuation when scanning. An empty page can continue into a different shard. Use a returned read view to require the same observed state in a follow-up read within the same Keyspace and shard. See the [Hitch glossary](../docs/glossary.md#reads).
+`sdk.ValidKeyspace(name)` checks whether `name` is a valid `1..64`-byte ASCII Keyspace identifier (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`), and `space.Name()` returns the handle's Keyspace name (`""` on a `nil` receiver). The Keyspace handle supplies `Keyspace` without mutating the caller's request struct; a request can also carry the same `Keyspace` explicitly (mismatched names are rejected). Reuse the original logical range and each returned scan continuation when scanning. An empty page can continue into a different shard. Use a returned read view to require the same observed state in a follow-up read within the same Keyspace and shard. See the [Hitch glossary](../docs/glossary.md#reads).
 
 Share one client across concurrent calls. The SDK caches routes, tries eligible replicas, and refreshes routes after placement changes. The earlier of the caller's deadline and `OperationTimeout` bounds the full operation. The default operation timeout is ten seconds. Call `Ping(ctx)` to check catalog connectivity and `UpdateCredentials` to replace the certificate and roots while keeping the same coordinator identity.
 
@@ -72,8 +72,9 @@ After an unknown outcome, read the receipt using the same Keyspace. A matching r
 
 ## Single-shard and bulk batch helpers
 
-When an application wants multi-key `1PC` writes without triggering cross-shard `2PC`:
+When an application wants multi-key reads across shard splits or `1PC` writes without triggering cross-shard `2PC`:
 
+- `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*kv.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
 - `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.

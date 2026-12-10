@@ -24,7 +24,7 @@ func TestFlashlightCompose(t *testing.T) {
 	dir := filepath.Dir(env)
 	client := newGatewayClient(t, loadRoots(t, dir), loadCertificate(t, filepath.Join(dir, "client")),
 		"https://localhost:18451", "https://localhost:18452")
-	exerciseFlashlight(t, keyspace(t, client, 1), keyspace(t, client, 9011))
+	exerciseFlashlight(t, keyspace(t, client, sdk.DefaultKeyspace), keyspace(t, client, "secondary"))
 }
 
 func TestFlashlightDirect(t *testing.T) {
@@ -47,15 +47,67 @@ func TestFlashlightDirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	first, err := client.Keyspace(1)
+	first, err := client.Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := client.Keyspace(9011)
+	if first.Name() != sdk.DefaultKeyspace {
+		t.Fatalf("first.Name() = %q, want %q", first.Name(), sdk.DefaultKeyspace)
+	}
+	second, err := client.Keyspace("secondary")
 	if err != nil {
 		t.Fatal(err)
 	}
 	exerciseFlashlight(t, first, second)
+	exerciseDirectMultiShardBatchGetKeys(t, first)
+}
+
+func exerciseDirectMultiShardBatchGetKeys(t *testing.T, space *sdk.Keyspace) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	tag := hex.EncodeToString(nonce[:])
+	mutations := make([]*kv.Mutation, 0, 140)
+	keys := make([][]byte, 0, 145)
+	for i := range 140 {
+		lane := byte(0x10)
+		if i%2 == 1 {
+			lane = 0xe0
+		}
+		k := append([]byte{lane}, (tag + "/" + hex.EncodeToString([]byte{byte(i)}))...)
+		mutations = append(mutations, &kv.Mutation{
+			Key:       k,
+			Operation: &kv.Mutation_PutValue{PutValue: []byte{byte(i)}},
+		})
+		keys = append(keys, k)
+	}
+	missing := append([]byte{0x90}, (tag + "/missing")...)
+	keys = append(keys, keys[0], missing, keys[1])
+	if _, err := space.ApplyMutations(ctx, mutations); err != nil {
+		t.Fatalf("ApplyMutations: %v", err)
+	}
+	results, err := space.BatchGetKeys(ctx, keys)
+	if err != nil || len(results) != len(keys) {
+		t.Fatalf("BatchGetKeys: len=%d, err=%v", len(results), err)
+	}
+	for i := range 140 {
+		if got := results[i].GetRecord().GetValue(); len(got) != 1 || got[0] != byte(i) {
+			t.Fatalf("results[%d] = %x, want %02x", i, got, byte(i))
+		}
+	}
+	if got := results[140].GetRecord().GetValue(); len(got) != 1 || got[0] != 0 {
+		t.Fatalf("duplicate lower key = %x", got)
+	}
+	if results[141].GetRecord() != nil {
+		t.Fatalf("missing key returned %v", results[141])
+	}
+	if got := results[142].GetRecord().GetValue(); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("duplicate upper key = %x", got)
+	}
 }
 
 func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {

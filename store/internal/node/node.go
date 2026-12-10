@@ -320,7 +320,7 @@ func (n *Node) discoverIncarnation(ctx context.Context) ([]byte, error) {
 	for _, peer := range n.seedStores {
 		query, cancel := context.WithTimeout(ctx, 2*time.Second)
 		resp, err := peer.placement.LookupShard(query, connect.NewRequest(&cluster.LookupShardRequest{
-			PhysicalKey: []byte{0, 0, 0, 1},
+			PhysicalKey: bytes.Clone(mvcc.MinPhysicalPosition),
 		}))
 		cancel()
 		if err == nil && len(resp.Msg.GetRoute().GetTarget().GetClusterIncarnation()) == 16 {

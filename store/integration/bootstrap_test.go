@@ -26,7 +26,7 @@ func TestBootstrapLayoutMismatch(t *testing.T) {
 	if err := os.WriteFile(override, []byte(`services:
   store-3:
     environment:
-      HITCH_STORE_SPLITS: "0000000140"
+      HITCH_STORE_SPLITS: "default:40"
 `), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestBootstrapLayoutMismatch(t *testing.T) {
 	if !bytes.Equal(agreed.GetRange().GetEnd(), txnPhysical([]byte{0x80})) {
 		t.Fatalf("matching voters published an unexpected route: %v", agreed)
 	}
-	if result := backupPut(t, ctx, public, 1, key, "agreed parent range", &kv.Check{
+	if result := backupPut(t, ctx, public, "default", key, "agreed parent range", &kv.Check{
 		Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
 	}); result.GetApplied() == nil {
 		t.Fatalf("matching quorum did not acknowledge the conditional write: %v", result)
@@ -66,7 +66,7 @@ func TestBootstrapLayoutMismatch(t *testing.T) {
 
 	f.compose("stop", "store-2")
 	minority, end := context.WithTimeout(ctx, 4*time.Second)
-	if response, err := public.Get(minority, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: key})); err == nil {
+	if response, err := public.Get(minority, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key})); err == nil {
 		t.Fatalf("divergent Store provided a quorum vote and served %v", response.Msg)
 	}
 	end()

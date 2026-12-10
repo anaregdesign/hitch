@@ -125,7 +125,7 @@ func TestRetryCASHotKeyConvergence(t *testing.T) {
 	store.route.Store(route)
 
 	client := pki.client(t, nil, seed)
-	ks, err := client.Keyspace(7)
+	ks, err := client.Keyspace("ks-7")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestRetryCASExhaustionCallbackErrorAndEarlyStop(t *testing.T) {
 	store.route.Store(route)
 
 	client := pki.client(t, nil, seed)
-	ks, err := client.Keyspace(9)
+	ks, err := client.Keyspace("ks-9")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -107,15 +107,24 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// Keyspace binds a nonzero Keyspace ID for future requests.
-func (c *Client) Keyspace(id uint32) (*Keyspace, error) {
+// DefaultKeyspace is the conventional default Keyspace name.
+const DefaultKeyspace = "default"
+
+// ValidKeyspace reports whether name satisfies Hitch's canonical Keyspace
+// identifier grammar ^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$.
+func ValidKeyspace(name string) bool {
+	return kv.ValidKeyspace(name)
+}
+
+// Keyspace binds a validated Keyspace name for future requests.
+func (c *Client) Keyspace(name string) (*Keyspace, error) {
 	if c == nil || c.router == nil {
 		return nil, invalidRequest("a configured Hitch client is required")
 	}
-	if id == 0 {
-		return nil, invalidRequest("Keyspace ID must be nonzero")
+	if !kv.ValidKeyspace(name) {
+		return nil, invalidRequest("Keyspace name must match ^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$")
 	}
-	return &Keyspace{client: c, id: id}, nil
+	return &Keyspace{client: c, name: name}, nil
 }
 
 // Ping verifies connectivity to the Catalog with a fresh route lookup.
@@ -125,7 +134,7 @@ func (c *Client) Ping(ctx context.Context) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
 	defer cancel()
-	_, err := c.router.Refresh(ctx, []byte{0, 0, 0, 1})
+	_, err := c.router.Refresh(ctx, kv.MinPhysicalPosition)
 	return err
 }
 

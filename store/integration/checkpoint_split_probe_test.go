@@ -52,7 +52,7 @@ func startLargeSplitProbes(t *testing.T, ctx context.Context, f *fixture, upper,
 	ready, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	awaitGateway(t, ready, client, lower)
-	seed := backupPut(t, ready, client, 1, lower, splitProbeValue, &kv.Check{
+	seed := backupPut(t, ready, client, "default", lower, splitProbeValue, &kv.Check{
 		Key: lower, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
 	})
 	if len(seed.GetApplied().GetRevision()) == 0 {
@@ -113,7 +113,7 @@ func (s *splitProbeSeries) run(ctx context.Context, client kvv1connect.KVService
 	defer cancel()
 	switch s.operation {
 	case "get":
-		response, err := client.Get(call, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: s.key}))
+		response, err := client.Get(call, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: s.key}))
 		if err != nil {
 			attempt.outcome = connect.CodeOf(err).String()
 		} else if record := response.Msg.GetRecord(); !bytes.Equal(record.GetKey(), s.key) ||
@@ -121,7 +121,7 @@ func (s *splitProbeSeries) run(ctx context.Context, client kvv1connect.KVService
 			attempt.outcome = "record_mismatch"
 		}
 	case "scan":
-		response, err := client.Scan(call, connect.NewRequest(&kv.ScanRequest{KeyspaceId: 1, Limit: 1,
+		response, err := client.Scan(call, connect.NewRequest(&kv.ScanRequest{Keyspace: "default", Limit: 1,
 			Range: &kv.KeyRange{Start: s.key, End: append(bytes.Clone(s.key), 0)},
 		}))
 		if err != nil {
@@ -132,7 +132,7 @@ func (s *splitProbeSeries) run(ctx context.Context, client kvv1connect.KVService
 		}
 	case "apply":
 		attempt.key = binary.BigEndian.AppendUint32(bytes.Clone(s.key), seq)
-		response, err := client.Apply(call, connect.NewRequest(&kv.ApplyRequest{KeyspaceId: 1,
+		response, err := client.Apply(call, connect.NewRequest(&kv.ApplyRequest{Keyspace: "default",
 			Checks:    []*kv.Check{{Key: attempt.key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
 			Mutations: []*kv.Mutation{{Key: attempt.key, Operation: &kv.Mutation_PutValue{PutValue: s.value}}},
 		}))
@@ -194,7 +194,7 @@ func (p *largeSplitProbes) finish(t *testing.T, ctx context.Context, submitted, 
 				continue
 			}
 			call, cancel := context.WithTimeout(ctx, 3*time.Second)
-			reply, err := p.client.Get(call, connect.NewRequest(&kv.GetRequest{KeyspaceId: 1, Key: attempt.key}))
+			reply, err := p.client.Get(call, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: attempt.key}))
 			cancel()
 			if err != nil {
 				t.Fatalf("read split probe receipt %x: %v", attempt.key, err)

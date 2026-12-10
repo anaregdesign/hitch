@@ -31,7 +31,14 @@ type gatewayClient struct {
 
 type gatewayKeyspace struct {
 	client *gatewayClient
-	id     uint32
+	name   string
+}
+
+func physicalKeyFor(keyspace string, key []byte) []byte {
+	out := make([]byte, 0, len(keyspace)+1+len(key))
+	out = append(out, keyspace...)
+	out = append(out, 0)
+	return append(out, key...)
 }
 
 func newGatewayClient(t *testing.T, roots *x509.CertPool, certificate tls.Certificate, origins ...string) *gatewayClient {
@@ -67,19 +74,19 @@ func (t gatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func (s *gatewayKeyspace) Get(ctx context.Context, request *kv.GetRequest) (*kv.GetResponse, error) {
 	input := proto.CloneOf(request)
-	input.KeyspaceId = s.id
+	input.Keyspace = s.name
 	return gatewayRead(ctx, s.client, input, kvv1connect.KVServiceClient.Get)
 }
 
 func (s *gatewayKeyspace) BatchGet(ctx context.Context, request *kv.BatchGetRequest) (*kv.BatchGetResponse, error) {
 	input := proto.CloneOf(request)
-	input.KeyspaceId = s.id
+	input.Keyspace = s.name
 	return gatewayRead(ctx, s.client, input, kvv1connect.KVServiceClient.BatchGet)
 }
 
 func (s *gatewayKeyspace) Scan(ctx context.Context, request *kv.ScanRequest) (*kv.ScanResponse, error) {
 	input := proto.CloneOf(request)
-	input.KeyspaceId = s.id
+	input.Keyspace = s.name
 	return gatewayRead(ctx, s.client, input, kvv1connect.KVServiceClient.Scan)
 }
 
@@ -88,7 +95,7 @@ func (s *gatewayKeyspace) Apply(ctx context.Context, request *kv.ApplyRequest) (
 		return nil, err
 	}
 	input := proto.CloneOf(request)
-	input.KeyspaceId = s.id
+	input.Keyspace = s.name
 	attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	response, err := s.client.endpoints[s.client.preferred.Load()].Apply(attempt, connect.NewRequest(input))

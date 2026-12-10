@@ -160,7 +160,7 @@ func (f *tierFixture) primaryStatus(ctx context.Context, ref *cluster.TxnRef) (*
 }
 
 func (f *tierFixture) txnRoute(ctx context.Context, ref *cluster.TxnRef) (*cluster.ShardRoute, error) {
-	pos := append(binary.BigEndian.AppendUint32(nil, ref.KeyspaceId), ref.PrimaryKey...)
+	pos := physicalKeyFor(ref.Keyspace, ref.PrimaryKey)
 	var last error
 	for id := uint64(1); id <= 3 && ctx.Err() == nil; id++ {
 		client := clusterv1connect.NewPlacementServiceClient(f.coord, f.storeOrigin(id))
@@ -319,7 +319,7 @@ func TestTier2RollingRestart(t *testing.T) {
 		f.checkPairRoutes(ctx)
 		readKey := []byte{0x10, 'r'}
 		put(t, ctx, f.direct, readKey, readKey)
-		client := keyspace(t, newGatewayClient(t, f.roots, f.client, f.origins[1], f.origins[0]), 1)
+		client := keyspace(t, newGatewayClient(t, f.roots, f.client, f.origins[1], f.origins[0]), sdk.DefaultKeyspace)
 
 		epoch := time.Now()
 		var workers sync.WaitGroup

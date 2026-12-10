@@ -75,7 +75,7 @@ func (n *Node) lookupTerminalPrimary(ctx context.Context, txn *cluster.TxnRef, g
 		return nil, err
 	}
 	if n.catalog != nil {
-		physical := mvcc.PhysicalPosition(txn.KeyspaceId, txn.PrimaryKey)
+		physical := mvcc.PhysicalPosition(txn.Keyspace, txn.PrimaryKey)
 		if target := n.catalog.TryLookup(physical).GetTarget(); target != nil {
 			if local := n.localReplica(target.ShardId); local != nil && local.shardState != nil {
 				if status, err := local.shardState.TerminalPrimary(ctx, target, txn); err == nil && status != nil {
@@ -84,7 +84,7 @@ func (n *Node) lookupTerminalPrimary(ctx context.Context, txn *cluster.TxnRef, g
 			}
 		}
 	}
-	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.KeyspaceId, txn.PrimaryKey, txnOwnerRoute{},
+	return callTxnOwner(ctx, n, txnPrimaryStatus, txn.Keyspace, txn.PrimaryKey, txnOwnerRoute{},
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*cluster.PrimaryStatus, error) {
 			request := connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: txn})
 			var result *connect.Response[cluster.GetPrimaryStatusResponse]

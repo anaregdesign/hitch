@@ -10,7 +10,7 @@ import (
 )
 
 func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.ScanResponse, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if input.Limit > maxOperations {
@@ -19,11 +19,11 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	start, end, err := physicalRangeBounds(input.KeyspaceId, input.Range)
+	start, end, err := physicalRangeBounds(input.Keyspace, input.Range)
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := parseScanCursor(input.PageToken, input.KeyspaceId, start, end)
+	cursor, err := parseScanCursor(input.PageToken, input.Keyspace, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +49,7 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 				End:   upperBound(end, route.Range.End),
 			}
 			request := &cluster.ScanRequest{
-				Target: route.Target, KeyspaceId: input.KeyspaceId, PhysicalRange: bounds, Limit: input.Limit, ReadView: input.ReadView,
+				Target: route.Target, Keyspace: input.Keyspace, PhysicalRange: bounds, Limit: input.Limit, ReadView: input.ReadView,
 			}
 			if cursor.exclusive {
 				request.PhysicalAfterKey = cursor.position
@@ -58,18 +58,18 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 			if err != nil {
 				return nil, err
 			}
-			return scanPage(input.KeyspaceId, start, end, cursor, route, bounds, reply)
+			return scanPage(input.Keyspace, start, end, cursor, route, bounds, reply)
 		})
 }
 
-func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.ShardRoute, bounds *cluster.PhysicalKeyRange, result *cluster.ScanResponse) (*pb.ScanResponse, error) {
+func scanPage(keyspace string, start, end []byte, cursor scanCursor, route *cluster.ShardRoute, bounds *cluster.PhysicalKeyRange, result *cluster.ScanResponse) (*pb.ScanResponse, error) {
 	if (result.HasMore && len(result.Records) == 0) || len(result.Records) > maxOperations ||
 		len(route.Target.ClusterIncarnation) == 0 || len(route.Target.ClusterIncarnation) > maxClusterIncarnationBytes {
 		return nil, status(CodeInternal, "Store returned a Scan page without a valid continuation")
 	}
 	physicalKeys := make([][]byte, 0, len(result.Records))
 	for _, record := range result.Records {
-		physicalKey := physicalPosition(id, record.GetKey())
+		physicalKey := physicalPosition(keyspace, record.GetKey())
 		if !validKey(record.GetKey()) || !contains(bounds, physicalKey) ||
 			(cursor.exclusive && bytes.Compare(physicalKey, cursor.position) <= 0) ||
 			(len(physicalKeys) != 0 && bytes.Compare(physicalKeys[len(physicalKeys)-1], physicalKey) >= 0) {
@@ -92,7 +92,7 @@ func scanPage(id uint32, start, end []byte, cursor scanCursor, route *cluster.Sh
 			next.position = route.Range.End
 		}
 		if next.position != nil {
-			page.NextPageToken = encodeScanCursor(next, id, start, end)
+			page.NextPageToken = encodeScanCursor(next, keyspace, start, end)
 		}
 		if proto.Size(page) <= MaxMessageBytes {
 			return page, nil

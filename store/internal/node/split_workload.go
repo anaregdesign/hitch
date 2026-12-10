@@ -258,7 +258,7 @@ func (o splitObservation) record(item splitWorkItem) {
 	}
 }
 
-func (o splitObservation) get(keyspace uint32, key []byte, valueBytes int) {
+func (o splitObservation) get(keyspace string, key []byte, valueBytes int) {
 	if o.sampler == nil {
 		return
 	}
@@ -278,7 +278,7 @@ func (s *splitKeySpan) add(key []byte) {
 	}
 }
 
-func (o splitObservation) keys(kind splitWorkKind, keyspace uint32, span splitKeySpan, reads, writes, workBytes int) {
+func (o splitObservation) keys(kind splitWorkKind, keyspace string, span splitKeySpan, reads, writes, workBytes int) {
 	o.record(splitWorkItem{
 		kind: kind, low: mvcc.PhysicalPosition(keyspace, span.low), high: mvcc.PhysicalPosition(keyspace, span.high),
 		work: splitWork{Reads: uint64(reads), Writes: uint64(writes), Bytes: uint64(workBytes)},

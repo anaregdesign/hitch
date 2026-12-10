@@ -145,7 +145,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		command, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{
 			Target: target,
 			Transaction: &cluster.TxnRef{
-				KeyspaceId: 1, PrimaryKey: []byte("primary"), StartTs: 1,
+				Keyspace: "default", PrimaryKey: []byte("primary"), StartTs: 1,
 				ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "gateway",
 			},
 			WriteSet: &cluster.TxnWriteSet{Checks: []*cluster.IndexedCheck{
@@ -163,25 +163,29 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 			t.Fatal(err)
 		}
 		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
-		scan := func(keyspace uint32, view []byte) error {
+		scan := func(keyspace string, view []byte) error {
+			var start []byte
+			if keyspace != "" {
+				start = mvcc.PhysicalPosition(keyspace, nil)
+			}
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
-				Target: target, KeyspaceId: keyspace, ReadView: view,
-				PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(keyspace, nil), End: mvcc.PhysicalPosition(2, nil)},
+				Target: target, Keyspace: keyspace, ReadView: view,
+				PhysicalRange: &cluster.PhysicalKeyRange{Start: start, End: mvcc.KeyspaceEnd("default")},
 			}))
 			return err
 		}
-		if err := scan(1, nil); err != nil {
+		if err := scan("default", nil); err != nil {
 			t.Fatalf("scan with an overlapping check-only intent: %v", err)
 		}
-		if err := scan(0, []byte{1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		if err := scan("", []byte{1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("malformed guarded scan: %v", err)
 		}
-		if err := scan(1, []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
+		if err := scan("default", []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
 			t.Fatalf("guarded scan on a shard with unresolved intents: %v", err)
 		}
 		catalog := instance.replicas[catalogGroupID]
 		delete(instance.replicas, catalogGroupID)
-		err = scan(1, nil)
+		err = scan("default", nil)
 		instance.replicas[catalogGroupID] = catalog
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("scan without a catalog: %v", err)

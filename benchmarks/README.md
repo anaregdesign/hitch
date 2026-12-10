@@ -114,7 +114,7 @@ origins in ID order) and `HITCH_WORKLOAD_GATEWAY_ORIGINS` for such a fixture.
 
 For an independently provisioned experiment, do not use `run.sh`: it creates
 the local Compose cluster. Run only on a dedicated test cluster; the Go
-driver seeds and writes Keyspace 1. Set `HITCH_COMPOSE_WORKLOAD_ENV` to a
+driver seeds and writes Keyspace `"default"`. Set `HITCH_COMPOSE_WORKLOAD_ENV` to a
 fixture marker path beside `ca.pem` and the `operator`, `coordinator`
 (Direct) or `client` (Gateway) credential directories. Supply the actual
 reachable origins and keep the three Catalog voters in Store ID order.
@@ -159,7 +159,7 @@ from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restor
 
 1. On a clean dedicated source, run the Go command above with
    `HITCH_WORKLOAD_DATA_MODE=seed-only` and the superset of profiles to be
-   measured. It seeds Keyspace 1 and exits before timed windows; keep its
+   measured. It seeds Keyspace `"default"` and exits before timed windows; keep its
    config log and omit the collector for this invocation. Any additional
    size-fixture data must not replace the seeded workload keys.
 2. Settle the source, take the cut, and restore each arm in fresh directories
@@ -167,7 +167,7 @@ from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restor
    the cut succeeds. For the four-Store arm, split and move a voter using
    the [operator runbook](../docs/operations.md#online-shard-placement).
    Look up the actual source first. With the default layout, physical
-   boundary `00000001a4` keeps the driver's `0xa4` key band together in the
+   boundary `64656661756c7400a4` (`default\x00\xa4`) keeps the driver's `0xa4` key band together in the
    new child. Keep both workload bands intact. Verify the moved membership
    and that the ordered workload keys and values still match the cut.
    Compare exact revisions before and after the topology change within
@@ -207,7 +207,7 @@ profiles.
 
 To measure foundational Create, Read, Update, and Delete throughput, latency
 (`p50`, `p95`, `p99`, `mean` ms), outcome rates, and internal Store stages
-across both shards in Keyspace 1, run either `benchmarks/run.sh` with
+across both shards in Keyspace `"default"`, run either `benchmarks/run.sh` with
 `HITCH_WORKLOAD_SUITE=crud` or the convenience wrapper `benchmarks/run-crud.sh`:
 
 ```sh

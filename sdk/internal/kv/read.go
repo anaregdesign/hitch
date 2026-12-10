@@ -11,7 +11,7 @@ import (
 )
 
 func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetResponse, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if !validKey(input.Key) {
@@ -20,7 +20,7 @@ func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetRes
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	return readReplica(ctx, h.routes, physicalPosition(input.KeyspaceId, input.Key),
+	return readReplica(ctx, h.routes, physicalPosition(input.Keyspace, input.Key),
 		func(ctx context.Context, route *cluster.ShardRoute, store Replica) (*pb.GetResponse, error) {
 			reply, err := store.Get(ctx, &cluster.GetRequest{Target: route.Target, Request: input})
 			if err != nil {
@@ -31,7 +31,7 @@ func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetRes
 }
 
 func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if len(input.Keys) > maxOperations {
@@ -45,7 +45,7 @@ func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (
 		if !validKey(key) {
 			return nil, status(CodeInvalidArgument, "invalid logical key")
 		}
-		physicalKeys[i] = physicalPosition(input.KeyspaceId, key)
+		physicalKeys[i] = physicalPosition(input.Keyspace, key)
 	}
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err

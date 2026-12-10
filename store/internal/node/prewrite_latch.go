@@ -28,7 +28,7 @@ type keyLatchTable struct {
 
 func prewriteLatchKeys(req *cluster.PrewriteRequest) []string {
 	set := req.GetWriteSet()
-	keyspace := req.GetTransaction().GetKeyspaceId()
+	keyspace := req.GetTransaction().GetKeyspace()
 	keys := make([]string, 0, len(set.GetChecks())+len(set.GetMutations()))
 	for _, check := range set.GetChecks() {
 		if k := check.GetCheck().GetKey(); len(k) != 0 {

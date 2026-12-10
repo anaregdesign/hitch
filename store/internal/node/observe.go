@@ -7,6 +7,7 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 func (n *Node) refreshObservedRoutes(ctx context.Context) {
@@ -17,7 +18,7 @@ func (n *Node) refreshObservedRoutes(ctx context.Context) {
 		current := local.Route()
 		position := current.Range.Start
 		if position == nil {
-			position = []byte{0, 0, 0, 1}
+			position = bytes.Clone(mvcc.MinPhysicalPosition)
 		}
 		observed := n.catalogRoute(ctx, position)
 		if observed == nil || observed.Target.ShardId != current.Target.ShardId {

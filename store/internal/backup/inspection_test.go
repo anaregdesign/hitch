@@ -13,7 +13,7 @@ import (
 )
 
 func TestVerifyLiveRequiresEveryRangeAndRechecksLayout(t *testing.T) {
-	boundary := []byte{0, 0, 0, 1, 0x80}
+	boundary := mvcc.PhysicalPosition("default", []byte{0x80})
 	manifest := Manifest{Incarnation: []byte("old-incarnation!"), Shards: []Shard{
 		{Route: &cluster.ShardRoute{Target: &cluster.ShardTarget{ShardId: 7}, Range: &cluster.PhysicalKeyRange{End: boundary}},
 			ImageDigest: mvcc.ImageDigest{Records: 1, LogicalHash: sha256.Sum256([]byte("left"))}},

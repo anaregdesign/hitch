@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"maps"
 	"math"
@@ -10,11 +9,12 @@ import (
 	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	maxPhysicalKey = 4 + 16*1024
+	maxPhysicalKey = 64 + 1 + 16*1024
 	fenceParent    = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT
 	bootstrapChild = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD
 	addLearner     = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER
@@ -113,7 +113,7 @@ func validEndpoint(endpoint *cluster.StoreEndpoint) bool {
 }
 
 func validPhysicalKey(key []byte) bool {
-	return len(key) >= 4 && len(key) <= maxPhysicalKey && binary.BigEndian.Uint32(key) != 0
+	return len(key) <= maxPhysicalKey && mvcc.ValidPhysicalPosition(key)
 }
 
 func (t *topology) changeKey(id *cluster.TopologyChangeId) ([16]byte, error) {
@@ -214,7 +214,7 @@ func (t *topology) splitStep(id *cluster.TopologyChangeId, request *cluster.Spli
 		return nil, err
 	}
 	key := request.PhysicalSplitKey
-	if !validPhysicalKey(key) || bytes.Equal(key, []byte{0, 0, 0, 1}) ||
+	if !validPhysicalKey(key) || bytes.Equal(key, mvcc.MinPhysicalPosition) ||
 		bytes.Compare(key, route.Range.Start) <= 0 ||
 		(len(route.Range.End) != 0 && bytes.Compare(key, route.Range.End) >= 0) {
 		return nil, ErrInvalid

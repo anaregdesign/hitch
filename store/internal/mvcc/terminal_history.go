@@ -298,11 +298,11 @@ scan:
 }
 
 func terminalKeyInRange(key []byte, bounds *cluster.PhysicalKeyRange) (uint64, bool, error) {
-	if len(key) < 16 ||
+	if len(key) < minTimestampedKeyBytes ||
 		(key[0] != primaryFamily && key[0] != decidedFamily && key[0] != resolvedFamily) {
 		return 0, false, ErrInvalid
 	}
-	limit := 2*MaxKeyBytes + 15
+	limit := maxTimestampedKeyBytes
 	if key[0] == primaryFamily {
 		limit = maxPrimaryKeyBytes
 	}

@@ -78,8 +78,7 @@ def parse_docker_size(raw: str) -> int:
 
 
 def walk_cluster_shards(ctx: ssl.SSLContext, ports: list[int]) -> list[dict[str, Any]]:
-    keyspace_prefix = b"\x00\x00\x00\x01"
-    cursor = keyspace_prefix
+    cursor = b"0\x00"
     shards: list[dict[str, Any]] = []
     for _ in range(64):
         cursor_b64 = base64.b64encode(cursor).decode("ascii")
@@ -118,7 +117,7 @@ def walk_cluster_shards(ctx: ssl.SSLContext, ports: list[int]) -> list[dict[str,
                 ],
             }
         )
-        if not end_bytes or not end_bytes.startswith(keyspace_prefix) or end_bytes <= cursor:
+        if not end_bytes or end_bytes <= cursor:
             break
         cursor = end_bytes
     return shards

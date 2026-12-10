@@ -12,7 +12,7 @@ import (
 const MaxTerminalBatch = 8
 
 type logicalAddress struct {
-	keyspace uint32
+	keyspace string
 	key      string
 }
 
@@ -32,7 +32,7 @@ func batchCount(n int) error {
 }
 
 func distinctTxn(seen map[txnAddress]bool, txn *cluster.TxnRef) bool {
-	id := txnAddress{logicalAddress{txn.GetKeyspaceId(), string(txn.GetPrimaryKey())}, txn.GetStartTs()}
+	id := txnAddress{logicalAddress{txn.GetKeyspace(), string(txn.GetPrimaryKey())}, txn.GetStartTs()}
 	if seen[id] {
 		return false
 	}
@@ -78,7 +78,7 @@ func validateResolutionBatch(target *cluster.ShardTarget, n, keyLimit int, item 
 		}
 		if disjoint {
 			for _, key := range s.Keys {
-				id := logicalAddress{txn.KeyspaceId, string(key)}
+				id := logicalAddress{txn.Keyspace, string(key)}
 				if keys[id] {
 					return ErrTxnConflict
 				}
@@ -122,7 +122,7 @@ func (m *Machine) checkPrimaryOwners(target *cluster.ShardTarget, txns []*cluste
 		return err
 	}
 	for _, txn := range txns {
-		if err := m.owns(txn.KeyspaceId, txn.PrimaryKey); err != nil {
+		if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
 			return err
 		}
 	}

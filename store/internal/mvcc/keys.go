@@ -12,13 +12,20 @@ import (
 )
 
 const (
-	MaxKeyBytes      = 16 << 10
-	MaxValueBytes    = 512 << 10
-	MaxPublicBytes   = 4 << 20
-	MaxOperations    = 128
-	MaxReadViewBytes = 128
-	AttemptIDBytes   = 16
+	MinKeyspaceBytes       = 1
+	MaxKeyspaceBytes       = 64
+	MaxKeyBytes            = 16 << 10
+	MaxPhysicalKeyBytes    = MaxKeyspaceBytes + 1 + MaxKeyBytes
+	MaxValueBytes          = 512 << 10
+	MaxPublicBytes         = 4 << 20
+	MaxOperations          = 128
+	MaxReadViewBytes       = 128
+	AttemptIDBytes         = 16
+	minTimestampedKeyBytes = 1 + MinKeyspaceBytes + 1 + 1 + 2 + 8
+	maxTimestampedKeyBytes = 1 + MaxKeyspaceBytes + 1 + 2*MaxKeyBytes + 2 + 8
 )
+
+var MinPhysicalPosition = []byte{'0', 0}
 
 const (
 	versionFamily = byte('v')
@@ -28,15 +35,70 @@ const (
 	decidedFamily = byte('d')
 )
 
-func validLogicalKey(key []byte) bool { return len(key) > 0 && len(key) <= MaxKeyBytes }
-
-func ValidPhysicalPosition(position []byte) bool {
-	return len(position) >= 4 && len(position) <= 4+MaxKeyBytes && binary.BigEndian.Uint32(position) != 0
+func isKeyspaceLeadByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
 }
 
-// PhysicalPosition encodes a physical position. An empty key yields the Keyspace prefix.
-func PhysicalPosition(keyspace uint32, key []byte) []byte {
-	return append(binary.BigEndian.AppendUint32(make([]byte, 0, 4+len(key)), keyspace), key...)
+func isKeyspaceByte(b byte) bool {
+	return isKeyspaceLeadByte(b) || b == '.' || b == '_' || b == '-' || b == '/'
+}
+
+func ValidKeyspace(name string) bool {
+	if len(name) < MinKeyspaceBytes || len(name) > MaxKeyspaceBytes || !isKeyspaceLeadByte(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isKeyspaceByte(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func ValidKeyspaceBytes(name []byte) bool {
+	if len(name) < MinKeyspaceBytes || len(name) > MaxKeyspaceBytes || !isKeyspaceLeadByte(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isKeyspaceByte(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func validLogicalKey(key []byte) bool { return len(key) > 0 && len(key) <= MaxKeyBytes }
+
+func SplitPhysicalPosition(position []byte) (keyspace string, key []byte, ok bool) {
+	sep := bytes.IndexByte(position, 0)
+	if sep < MinKeyspaceBytes || sep > MaxKeyspaceBytes || !ValidKeyspaceBytes(position[:sep]) {
+		return "", nil, false
+	}
+	key = position[sep+1:]
+	if len(key) > MaxKeyBytes {
+		return "", nil, false
+	}
+	return string(position[:sep]), key, true
+}
+
+func ValidPhysicalPosition(position []byte) bool {
+	_, _, ok := SplitPhysicalPosition(position)
+	return ok
+}
+
+// PhysicalPosition encodes a physical position. An empty key yields the bare Keyspace boundary.
+func PhysicalPosition(keyspace string, key []byte) []byte {
+	out := make([]byte, 0, len(keyspace)+1+len(key))
+	out = append(out, keyspace...)
+	out = append(out, 0)
+	return append(out, key...)
+}
+
+// KeyspaceEnd returns the exclusive upper bound for all physical keys in keyspace.
+func KeyspaceEnd(keyspace string) []byte {
+	out := make([]byte, 0, len(keyspace)+1)
+	out = append(out, keyspace...)
+	return append(out, 1)
 }
 
 func prefixEnd(prefix []byte) []byte {
@@ -50,8 +112,11 @@ func prefixEnd(prefix []byte) []byte {
 	return nil
 }
 
-func orderedKey(family byte, keyspace uint32, key []byte) []byte {
-	result := binary.BigEndian.AppendUint32(append(make([]byte, 0, 7+len(key)+8), family), keyspace)
+func orderedKey(family byte, keyspace string, key []byte) []byte {
+	result := make([]byte, 0, 1+len(keyspace)+1+len(key)+2+8)
+	result = append(result, family)
+	result = append(result, keyspace...)
+	result = append(result, 0)
 	for _, b := range key {
 		if b == 0 {
 			result = append(result, 0, 0xff)
@@ -62,12 +127,16 @@ func orderedKey(family byte, keyspace uint32, key []byte) []byte {
 	return append(result, 0, 0)
 }
 
-func keyedTimestamp(family byte, keyspace uint32, key []byte, timestamp uint64) []byte {
+func keyedTimestamp(family byte, keyspace string, key []byte, timestamp uint64) []byte {
 	return binary.BigEndian.AppendUint64(orderedKey(family, keyspace, key), timestamp)
 }
 
-func addressKey(family byte, keyspace uint32, key []byte) []byte {
-	return append([]byte{family}, PhysicalPosition(keyspace, key)...)
+func addressKey(family byte, keyspace string, key []byte) []byte {
+	out := make([]byte, 0, 1+len(keyspace)+1+len(key))
+	out = append(out, family)
+	out = append(out, keyspace...)
+	out = append(out, 0)
+	return append(out, key...)
 }
 
 func Revision(incarnation []byte, commit uint64) []byte {
@@ -110,8 +179,8 @@ func checkTarget(target, actual *cluster.ShardTarget) error {
 	return nil
 }
 
-func (m *Machine) owns(keyspace uint32, key []byte) error {
-	if keyspace == 0 || !validLogicalKey(key) {
+func (m *Machine) owns(keyspace string, key []byte) error {
+	if !ValidKeyspace(keyspace) || !validLogicalKey(key) {
 		return ErrInvalid
 	}
 	if !Contains(m.bounds, PhysicalPosition(keyspace, key)) {
@@ -122,28 +191,35 @@ func (m *Machine) owns(keyspace uint32, key []byte) error {
 
 func (m *Machine) scanRange(request *cluster.ScanRequest) error {
 	bounds := request.GetPhysicalRange()
-	if err := validateRange(bounds); err != nil {
-		return err
-	}
-	keyspace := request.GetKeyspaceId()
+	keyspace := request.GetKeyspace()
 	if len(request.GetReadView()) > MaxReadViewBytes {
 		return ErrReadView
 	}
-	if keyspace == 0 || bounds.Start == nil || binary.BigEndian.Uint32(bounds.Start) != keyspace ||
+	if bounds == nil || !ValidKeyspace(keyspace) || bounds.Start == nil || bounds.End == nil ||
 		request.GetLimit() > MaxOperations {
 		return ErrInvalid
 	}
-	if keyspace < math.MaxUint32 {
-		if bounds.End == nil || bytes.Compare(bounds.End, PhysicalPosition(keyspace+1, nil)) > 0 {
+	startKS, _, ok := SplitPhysicalPosition(bounds.Start)
+	if !ok || startKS != keyspace {
+		return ErrInvalid
+	}
+	if !bytes.Equal(bounds.End, KeyspaceEnd(keyspace)) {
+		endKS, _, ok := SplitPhysicalPosition(bounds.End)
+		if !ok || endKS != keyspace {
 			return ErrInvalid
 		}
 	}
-	if request.PhysicalAfterKey != nil && (!ValidPhysicalPosition(request.PhysicalAfterKey) ||
-		len(request.PhysicalAfterKey) < 5 || !Contains(bounds, request.PhysicalAfterKey)) {
+	if bytes.Compare(bounds.Start, bounds.End) >= 0 {
 		return ErrInvalid
 	}
+	if request.PhysicalAfterKey != nil {
+		afterKS, afterKey, ok := SplitPhysicalPosition(request.PhysicalAfterKey)
+		if !ok || afterKS != keyspace || len(afterKey) == 0 || !Contains(bounds, request.PhysicalAfterKey) {
+			return ErrInvalid
+		}
+	}
 	if !Contains(m.bounds, bounds.Start) ||
-		(m.bounds.End != nil && (bounds.End == nil || bytes.Compare(bounds.End, m.bounds.End) > 0)) {
+		(m.bounds.End != nil && bytes.Compare(bounds.End, m.bounds.End) > 0) {
 		return ErrWrongShard
 	}
 	return nil
@@ -165,7 +241,7 @@ func validateTxnCommon(target *cluster.ShardTarget, transaction *cluster.TxnRef)
 	if err := validateTarget(target); err != nil {
 		return err
 	}
-	if transaction.GetKeyspaceId() == 0 || !validLogicalKey(transaction.GetPrimaryKey()) ||
+	if !ValidKeyspace(transaction.GetKeyspace()) || !validLogicalKey(transaction.GetPrimaryKey()) ||
 		len(transaction.GetCoordinatorId()) == 0 || len(transaction.GetCoordinatorId()) > 256 {
 		return ErrInvalid
 	}
@@ -238,7 +314,7 @@ func validateApply(request *cluster.ApplyRequest) error {
 	if err := validateOnePhaseTxn(request.GetTarget(), transaction); err != nil {
 		return err
 	}
-	if apply.GetKeyspaceId() != transaction.KeyspaceId || request.GetMinAfterTs() == math.MaxUint64 {
+	if apply.GetKeyspace() != transaction.Keyspace || request.GetMinAfterTs() == math.MaxUint64 {
 		return ErrInvalid
 	}
 	operationCount := len(apply.Checks) + len(apply.Mutations)
@@ -285,7 +361,7 @@ func (m *Machine) ValidateApply(request *cluster.ApplyRequest) error {
 	if err := checkTarget(request.Target, m.target); err != nil {
 		return err
 	}
-	keyspace := request.Transaction.KeyspaceId
+	keyspace := request.Transaction.Keyspace
 	for _, check := range request.Request.Checks {
 		if err := m.owns(keyspace, check.Key); err != nil {
 			return err

@@ -15,9 +15,9 @@ import (
 
 func TestReadSeesCommittedSecondaryBeforeMaterialization(t *testing.T) {
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "store"))
-	applyTestPut(t, machine, 1, 1, []byte("delete"), []byte("previous"), 1)
-	applyTestPut(t, machine, 2, 1, []byte("guard"), []byte("unchanged"), 3)
-	txn := transaction(machine, 1, []byte("remote-primary"), 5)
+	applyTestPut(t, machine, 1, "default", []byte("delete"), []byte("previous"), 1)
+	applyTestPut(t, machine, 2, "default", []byte("guard"), []byte("unchanged"), 3)
+	txn := transaction(machine, "default", []byte("remote-primary"), 5)
 	writeSet := &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{
 			{Key: []byte("delete"), Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}},
@@ -31,7 +31,7 @@ func TestReadSeesCommittedSecondaryBeforeMaterialization(t *testing.T) {
 	}
 	prepareTest(t, machine, 3, txn, nil, writeSet)
 	batch := &cluster.BatchGetRequest{Target: machine.Target(), Request: &kv.BatchGetRequest{
-		KeyspaceId: 1, Keys: [][]byte{[]byte("delete"), []byte("insert"), []byte("guard"), []byte("insert")},
+		Keyspace: "default", Keys: [][]byte{[]byte("delete"), []byte("insert"), []byte("guard"), []byte("insert")},
 	}}
 	pin := pinTestRead(t, machine, 4, 6, batch)
 	if _, err := pin.BatchGet(t.Context(), batch); !errors.Is(err, ErrPending) {
@@ -63,8 +63,8 @@ func TestReadSeesCommittedSecondaryBeforeMaterialization(t *testing.T) {
 		len(after.Response.ReadView) != 0 || calls != 1 {
 		t.Fatalf("wrong read while secondary still held an intent: %v, resolver calls: %d", after, calls)
 	}
-	query := &cluster.ScanRequest{Target: machine.Target(), KeyspaceId: 1, PhysicalRange: &cluster.PhysicalKeyRange{
-		Start: PhysicalPosition(1, nil), End: PhysicalPosition(2, nil),
+	query := &cluster.ScanRequest{Target: machine.Target(), Keyspace: "default", PhysicalRange: &cluster.PhysicalKeyRange{
+		Start: PhysicalPosition("default", nil), End: KeyspaceEnd("default"),
 	}}
 	pin = pinTestRead(t, machine, 6, 9, query)
 	scanned, err := pin.Scan(committed, query)
@@ -84,8 +84,8 @@ func TestReadSeesCommittedSecondaryBeforeMaterialization(t *testing.T) {
 
 func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "source"))
-	first := transaction(machine, 1, []byte("a"), 1)
-	second := transaction(machine, 1, []byte("b"), 2)
+	first := transaction(machine, "default", []byte("a"), 1)
+	second := transaction(machine, "default", []byte("b"), 2)
 	prepareTest(t, machine, 1, first, [][]byte{[]byte("a"), []byte("x"), []byte("z")}, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("a"), []byte("one"))},
 	})
@@ -175,7 +175,7 @@ func TestFirstOrderedPrimaryDecisionWinsCommitExpiryRace(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			machine := openTestMachine(t, filepath.Join(t.TempDir(), "source"))
 			key := []byte("primary")
-			txn := transaction(machine, 1, key, 1)
+			txn := transaction(machine, "default", key, 1)
 			prepareTest(t, machine, 1, txn, [][]byte{key}, &cluster.TxnWriteSet{
 				Mutations: []*kv.Mutation{put(key, []byte("provisional"))},
 			})
@@ -238,13 +238,13 @@ func TestUnpreparedPrimaryExpiryFencesLatePrewriteAndScansOrphanSecondaries(t *t
 	secondary, err := Open(
 		filepath.Join(t.TempDir(), "secondary"),
 		primary.Target(),
-		&cluster.PhysicalKeyRange{Start: PhysicalPosition(1, []byte("m"))},
+		&cluster.PhysicalKeyRange{Start: PhysicalPosition("default", []byte("m"))},
 		telemetry.TarpDatabase{},
 	)
 	requireNoError(t, err)
 	t.Cleanup(func() { _ = secondary.Close() })
 
-	txn := transaction(primary, 1, []byte("a"), 10)
+	txn := transaction(primary, "default", []byte("a"), 10)
 	prepareTest(t, secondary, 1, txn, nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{
 			put([]byte("n"), []byte("v1")),
@@ -297,7 +297,7 @@ func TestUnpreparedPrimaryExpiryFencesLatePrewriteAndScansOrphanSecondaries(t *t
 	if secondary.AppliedIntents() != 0 {
 		t.Fatalf("expected orphan secondary intents cleared, got %d", secondary.AppliedIntents())
 	}
-	readReq := getRequest(secondary, 1, []byte("n"))
+	readReq := getRequest(secondary, "default", []byte("n"))
 	pin, err := secondary.PinCurrentRead(ctx, readReq)
 	requireNoError(t, err)
 	defer pin.Close()
@@ -313,8 +313,8 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 	primary := openTestMachine(t, filepath.Join(t.TempDir(), "primary"))
 	secondary := openTestMachine(t, filepath.Join(t.TempDir(), "secondary"))
 
-	applyTestPut(t, secondary, 1, 1, []byte("s"), []byte("before"), 2)
-	readReq := getRequest(secondary, 1, []byte("s"))
+	applyTestPut(t, secondary, 1, "default", []byte("s"), []byte("before"), 2)
+	readReq := getRequest(secondary, "default", []byte("s"))
 	pin0, err := secondary.PinCurrentRead(ctx, readReq)
 	requireNoError(t, err)
 	baselineRead, err := pin0.Get(ctx, readReq)
@@ -325,7 +325,7 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 		t.Fatal("missing baseline read view")
 	}
 
-	txn := transaction(primary, 1, []byte("p"), 5)
+	txn := transaction(primary, "default", []byte("p"), 5)
 	// Secondary prewrite lands before primary prewrite.
 	prepareTest(t, secondary, 2, txn, nil, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put([]byte("s"), []byte("wave"))},
@@ -368,7 +368,7 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 	// Earlier ReadView must reject newer commit (no skewed/fractured snapshot), while fresh read sees it.
 	guardedReq := &cluster.GetRequest{
 		Target:  secondary.Target(),
-		Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("s"), ReadView: baselineView},
+		Request: &kv.GetRequest{Keyspace: "default", Key: []byte("s"), ReadView: baselineView},
 	}
 	pin2, err := secondary.PinCurrentRead(ctx, guardedReq)
 	requireNoError(t, err)

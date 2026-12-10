@@ -276,7 +276,7 @@ type secondaryResolutionBatch struct {
 	route txnOwnerRoute
 }
 
-func (n *Node) planSecondaryResolution(ctx context.Context, keyspace uint32, keys [][]byte) secondaryResolutionBatch {
+func (n *Node) planSecondaryResolution(ctx context.Context, keyspace string, keys [][]byte) secondaryResolutionBatch {
 	physical := mvcc.PhysicalPosition(keyspace, keys[0])
 	route, peer := n.txnRouteHint(physical)
 	first := txnOwnerRoute{route: route, peer: peer}
@@ -319,7 +319,7 @@ func (n *Node) resolveRecoveryBatch(ctx context.Context, tasks []recoveryTask, i
 		}
 		txn := tasks[i].txn
 		for keys := item.Keys[tasks[i].progress.resolved:]; len(keys) != 0; {
-			planned := n.planSecondaryResolution(ctx, txn.KeyspaceId, keys)
+			planned := n.planSecondaryResolution(ctx, txn.Keyspace, keys)
 			part := &recoverySecondaryPart{item: &terminalpb.SecondaryKeys{Transaction: txn, Keys: planned.keys}}
 			parts[i] = append(parts[i], part)
 			j := slices.IndexFunc(destinations, func(destination recoveryDestination) bool {
@@ -418,10 +418,10 @@ func (n *Node) resolveRecoveryRPC(ctx context.Context, first txnOwnerRoute, item
 	defer func() {
 		n.traceTerminalRead(start, batchResolveOperation, "batch_resolve_turn", "", first.route.Target.ShardId, txn, len(items), err)
 	}()
-	_, err = callTxnOwner(ctx, n, txnResolveLocks, txn.KeyspaceId, items[0].Keys[0], first,
+	_, err = callTxnOwner(ctx, n, txnResolveLocks, txn.Keyspace, items[0].Keys[0], first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (struct{}, error) {
 			for _, item := range items {
-				if owned, remaining := recoveryRangeKeys(item.Transaction.KeyspaceId, route.Range, item.Keys); len(owned) == 0 || len(remaining) != 0 {
+				if owned, remaining := recoveryRangeKeys(item.Transaction.Keyspace, route.Range, item.Keys); len(owned) == 0 || len(remaining) != 0 {
 					return struct{}{}, rpcError(connect.CodeAborted, "secondary batch crossed a refreshed range boundary")
 				}
 			}

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -21,7 +20,7 @@ import (
 func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "machine")
 	machine := openTestMachine(t, dir)
-	request := singlePut(machine, 1, []byte{0, 'a'}, nil, 1)
+	request := singlePut(machine, "default", []byte{0, 'a'}, nil, 1)
 	command, err := ApplyCommand(request, 2)
 	requireNoError(t, err)
 	result, err := machine.Apply(3, command)
@@ -32,7 +31,7 @@ func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	if !bytes.Equal(response.GetResponse().GetApplied().GetRevision(), wantRevision) {
 		t.Fatal("put did not return the committed revision")
 	}
-	query := getRequest(machine, 1, []byte{0, 'a'})
+	query := getRequest(machine, "default", []byte{0, 'a'})
 	pin := pinTestRead(t, machine, 4, 5, query)
 	get, err := pin.Get(t.Context(), query)
 	requireNoError(t, err)
@@ -40,7 +39,7 @@ func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	if record := get.GetResponse().GetRecord(); record == nil || len(record.Value) != 0 {
 		t.Fatal("selected empty put did not create a record")
 	}
-	delayed := singlePut(machine, 1, []byte("late"), []byte("too old"), 3)
+	delayed := singlePut(machine, "default", []byte("late"), []byte("too old"), 3)
 	delayedCommand, err := ApplyCommand(delayed, 4)
 	requireNoError(t, err)
 	rejected, err := machine.Apply(5, delayedCommand)
@@ -48,7 +47,7 @@ func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	if _, err := DecodeApply(rejected); !errors.Is(err, ErrStaleOnePhaseCommitTs) {
 		t.Fatalf("delayed attempt bypassed the durable read fence: err=%v", err)
 	}
-	fenced := singlePut(machine, 1, []byte("fenced"), []byte("aborted"), 4)
+	fenced := singlePut(machine, "default", []byte("fenced"), []byte("aborted"), 4)
 	finishFence, err := FinishPrimaryCommand(&cluster.FinishPrimaryRequest{
 		Target: machine.target, Transaction: fenced.Transaction,
 		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
@@ -98,12 +97,12 @@ func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "machine"))
 	for i, key := range [][]byte{{'a'}, {'a', 0}, {'a', 0xff}} {
-		applyTestPut(t, machine, uint64(i+1), uint32(math.MaxUint32), key, []byte{byte(i)}, uint64(i*2+1))
+		applyTestPut(t, machine, uint64(i+1), "zzz", key, []byte{byte(i)}, uint64(i*2+1))
 	}
-	applyTestPut(t, machine, 4, 1, []byte{'a', 0}, []byte("other namespace"), 7)
+	applyTestPut(t, machine, 4, "default", []byte{'a', 0}, []byte("other namespace"), 7)
 	query := &cluster.ScanRequest{
-		Target: machine.target, KeyspaceId: math.MaxUint32,
-		PhysicalRange: &cluster.PhysicalKeyRange{Start: PhysicalPosition(math.MaxUint32, nil)},
+		Target: machine.target, Keyspace: "zzz",
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: PhysicalPosition("zzz", nil), End: KeyspaceEnd("zzz")},
 		Limit:         1,
 	}
 	pin := pinTestRead(t, machine, 5, 10, query)
@@ -113,7 +112,7 @@ func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 		t.Fatalf("unexpected first page: %v", page)
 	}
 	resume := proto.CloneOf(query)
-	resume.PhysicalAfterKey = PhysicalPosition(math.MaxUint32, page.Records[0].Key)
+	resume.PhysicalAfterKey = PhysicalPosition("zzz", page.Records[0].Key)
 	resume.ReadView = page.ReadView
 	resume.Limit = 2
 	pin = pinTestRead(t, machine, 6, 11, resume)
@@ -123,7 +122,7 @@ func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 		!bytes.Equal(next.Records[1].Key, []byte{'a', 0xff}) || next.HasMore {
 		t.Fatalf("page skipped or repeated a binary key: %v", next)
 	}
-	applyTestPut(t, machine, 7, 1, []byte{'a', 0}, []byte("changed"), 12)
+	applyTestPut(t, machine, 7, "default", []byte{'a', 0}, []byte("changed"), 12)
 	pin = pinTestRead(t, machine, 8, 14, resume)
 	if _, err := pin.Scan(t.Context(), resume); !errors.Is(err, ErrReadView) {
 		t.Fatalf("guarded scan after intervening commit: %v", err)
@@ -133,10 +132,10 @@ func TestOrderedKeyspaceScanAndGuardedView(t *testing.T) {
 func TestReadViewExcludesMutationNewerThanReadTimestamp(t *testing.T) {
 	machine := openTestMachine(t, filepath.Join(t.TempDir(), "machine"))
 	key := []byte("key")
-	applyTestPut(t, machine, 1, 1, key, []byte("previous"), 1)
+	applyTestPut(t, machine, 1, "default", key, []byte("previous"), 1)
 	// The later transaction is applied before the earlier read's fence.
-	applyTestPut(t, machine, 2, 1, key, []byte("current"), 4)
-	query := getRequest(machine, 1, key)
+	applyTestPut(t, machine, 2, "default", key, []byte("current"), 4)
+	query := getRequest(machine, "default", key)
 	pin := pinTestRead(t, machine, 3, 3, query)
 	earlier, err := pin.Get(t.Context(), query)
 	requireNoError(t, err)
@@ -154,7 +153,7 @@ func TestReadViewExcludesMutationNewerThanReadTimestamp(t *testing.T) {
 func TestConsensusNoOpAdvancesIndexWithoutChangingReadView(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "machine")
 	machine := openTestMachine(t, dir)
-	query := getRequest(machine, 1, []byte("missing"))
+	query := getRequest(machine, "default", []byte("missing"))
 	firstPin := pinTestRead(t, machine, 1, 1, query)
 	first, err := firstPin.Get(t.Context(), query)
 	requireNoError(t, err)
@@ -193,11 +192,11 @@ func testPrimaryAndIntentRestoreBeforeResolution(t *testing.T, minimum uint64) {
 	if minimum != 0 {
 		value := bytes.Repeat([]byte{0xa7}, MaxValueBytes)
 		for i := uint64(0); i <= minimum/uint64(len(value)); i++ {
-			applyTestPut(t, machine, i+1, 2, binary.BigEndian.AppendUint64(nil, i), value, 2*i+1)
+			applyTestPut(t, machine, i+1, "secondary", binary.BigEndian.AppendUint64(nil, i), value, 2*i+1)
 		}
 		base = machine.Applied()
 	}
-	txn := transaction(machine, 1, []byte("p"), 2*base+1)
+	txn := transaction(machine, "default", []byte("p"), 2*base+1)
 	commitTS := txn.StartTs + 2
 	floor := commitTS + 1
 	prepare := &cluster.PrewriteRequest{
@@ -247,7 +246,7 @@ func testPrimaryAndIntentRestoreBeforeResolution(t *testing.T, minimum uint64) {
 	if _, err := restored.PinFencedRead(floor - 1); !errors.Is(err, ErrReadTooOld) {
 		t.Fatalf("snapshot did not retain the read floor: %v", err)
 	}
-	query := getRequest(restored, 1, []byte("s"))
+	query := getRequest(restored, "default", []byte("s"))
 	pin := pinTestRead(t, restored, index+1, floor, query)
 	var blocked *PendingIntentError
 	if _, err := pin.Get(t.Context(), query); !errors.As(err, &blocked) || !proto.Equal(blocked.Transaction, txn) {
@@ -313,17 +312,17 @@ func testAttemptID(seed uint64) []byte {
 	return id
 }
 
-func onePhaseTransaction(machine *Machine, keyspace uint32, key []byte, attemptSeed uint64) *cluster.TxnRef {
+func onePhaseTransaction(machine *Machine, keyspace string, key []byte, attemptSeed uint64) *cluster.TxnRef {
 	return &cluster.TxnRef{
-		KeyspaceId: keyspace, PrimaryKey: key, AttemptId: testAttemptID(attemptSeed),
+		Keyspace: keyspace, PrimaryKey: key, AttemptId: testAttemptID(attemptSeed),
 		ClusterIncarnation: machine.target.ClusterIncarnation, CoordinatorId: "gateway-a",
 	}
 }
 
-func singlePut(machine *Machine, keyspace uint32, key, value []byte, attemptSeed uint64) *cluster.ApplyRequest {
+func singlePut(machine *Machine, keyspace string, key, value []byte, attemptSeed uint64) *cluster.ApplyRequest {
 	return &cluster.ApplyRequest{
 		Target: machine.target, Transaction: onePhaseTransaction(machine, keyspace, key, attemptSeed),
-		Request: &kv.ApplyRequest{KeyspaceId: keyspace, Mutations: []*kv.Mutation{put(key, value)}},
+		Request: &kv.ApplyRequest{Keyspace: keyspace, Mutations: []*kv.Mutation{put(key, value)}},
 	}
 }
 
@@ -331,18 +330,18 @@ func put(key, value []byte) *kv.Mutation {
 	return &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}
 }
 
-func transaction(machine *Machine, keyspace uint32, key []byte, start uint64) *cluster.TxnRef {
+func transaction(machine *Machine, keyspace string, key []byte, start uint64) *cluster.TxnRef {
 	return &cluster.TxnRef{
-		KeyspaceId: keyspace, StartTs: start, PrimaryKey: key,
+		Keyspace: keyspace, StartTs: start, PrimaryKey: key,
 		ClusterIncarnation: machine.target.ClusterIncarnation, CoordinatorId: "gateway-a",
 	}
 }
 
-func getRequest(machine *Machine, keyspace uint32, key []byte) *cluster.GetRequest {
-	return &cluster.GetRequest{Target: machine.target, Request: &kv.GetRequest{KeyspaceId: keyspace, Key: key}}
+func getRequest(machine *Machine, keyspace string, key []byte) *cluster.GetRequest {
+	return &cluster.GetRequest{Target: machine.target, Request: &kv.GetRequest{Keyspace: keyspace, Key: key}}
 }
 
-func applyTestPut(t *testing.T, machine *Machine, index uint64, keyspace uint32, key, value []byte, start uint64) {
+func applyTestPut(t *testing.T, machine *Machine, index uint64, keyspace string, key, value []byte, start uint64) {
 	t.Helper()
 	command, err := ApplyCommand(singlePut(machine, keyspace, key, value, start), start+1)
 	requireNoError(t, err)
@@ -389,16 +388,16 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		}].Count
 	}
 
-	putInitial, err := ApplyCommand(singlePut(machine, 1, []byte("k1"), []byte("v1"), 1), 2)
+	putInitial, err := ApplyCommand(singlePut(machine, "default", []byte("k1"), []byte("v1"), 1), 2)
 	requireNoError(t, err)
-	casUpdate := singlePut(machine, 1, []byte("k1"), []byte("v2"), 3)
+	casUpdate := singlePut(machine, "default", []byte("k1"), []byte("v2"), 3)
 	casUpdate.Request.Checks = []*kv.Check{{
 		Key: []byte("k1"), Condition: &kv.Check_Revision{Revision: Revision(target.ClusterIncarnation, 2)},
 	}}
 	casCmd, err := ApplyCommand(casUpdate, 4)
 	requireNoError(t, err)
 
-	twoPhase := transaction(machine, 1, []byte("k2"), 5)
+	twoPhase := transaction(machine, "default", []byte("k2"), 5)
 	prewriteCmd, err := PrewriteCommand(&cluster.PrewriteRequest{
 		Target: target, Transaction: twoPhase,
 		Primary: &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("k2"), []byte("k3")}},
@@ -416,17 +415,17 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		Target: target, Transaction: twoPhase, Keys: [][]byte{[]byte("k3")},
 	}, committedStatus(6))
 	requireNoError(t, err)
-	pendingTwoPhase := transaction(machine, 1, []byte("k4"), 7)
+	pendingTwoPhase := transaction(machine, "default", []byte("k4"), 7)
 	pendingPrewriteCmd, err := PrewriteCommand(&cluster.PrewriteRequest{
 		Target: target, Transaction: pendingTwoPhase,
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("k4")}},
 		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put([]byte("k4"), []byte("locked"))}},
 	})
 	requireNoError(t, err)
-	staleConflict := singlePut(machine, 1, []byte("k4"), []byte("intent-conflict"), 8)
+	staleConflict := singlePut(machine, "default", []byte("k4"), []byte("intent-conflict"), 8)
 	staleCmd, err := ApplyCommand(staleConflict, 9)
 	requireNoError(t, err)
-	staleFence := singlePut(machine, 1, []byte("k1"), []byte("stale-ts"), 9)
+	staleFence := singlePut(machine, "default", []byte("k1"), []byte("stale-ts"), 9)
 	staleFenceCmd, err := ApplyCommand(staleFence, 3)
 	requireNoError(t, err)
 
@@ -485,14 +484,14 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 	if applied := reopened.Applied(); applied != 8 {
 		t.Fatalf("reopened applied = %d, want 8", applied)
 	}
-	pin := pinTestRead(t, reopened, 9, 10, getRequest(reopened, 1, []byte("k1")))
-	gotK1, err := pin.Get(t.Context(), getRequest(reopened, 1, []byte("k1")))
+	pin := pinTestRead(t, reopened, 9, 10, getRequest(reopened, "default", []byte("k1")))
+	gotK1, err := pin.Get(t.Context(), getRequest(reopened, "default", []byte("k1")))
 	requireNoError(t, err)
 	if string(gotK1.GetResponse().GetRecord().GetValue()) != "v2" {
 		t.Fatalf("k1 after reopen = %q, want v2", gotK1.GetResponse().GetRecord().GetValue())
 	}
-	pin2 := pinTestRead(t, reopened, 10, 11, getRequest(reopened, 1, []byte("k3")))
-	gotK3, err := pin2.Get(t.Context(), getRequest(reopened, 1, []byte("k3")))
+	pin2 := pinTestRead(t, reopened, 10, 11, getRequest(reopened, "default", []byte("k3")))
+	gotK3, err := pin2.Get(t.Context(), getRequest(reopened, "default", []byte("k3")))
 	requireNoError(t, err)
 	if string(gotK3.GetResponse().GetRecord().GetValue()) != "s3" {
 		t.Fatalf("k3 after reopen = %q, want s3", gotK3.GetResponse().GetRecord().GetValue())

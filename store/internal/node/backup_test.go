@@ -245,19 +245,20 @@ func sampleRestore(dir string, done <-chan struct{}, result chan<- restoreSample
 func writeFormatOneCut(t *testing.T, dir string, records, valueBytes int) uint64 {
 	t.Helper()
 	manifest := backup.Manifest{
-		Format: 1, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
-		Timestamp: 2, Incarnation: []byte("format-1-source!"),
+		Format: 2, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
+		Timestamp: 2, Incarnation: []byte("format-2-source!"),
 	}
 	artifact := func(name string, size uint64, digest [32]byte) backup.Artifact {
 		return backup.Artifact{File: name, Index: 42, Term: 7, Voters: []uint64{1, 2, 3}, Bytes: size, SHA256: digest}
 	}
-	catalog := []byte("format-1 catalog artifact")
+	catalog := []byte("format-2 catalog artifact")
 	manifest.Catalog = artifact("catalog.bin", uint64(len(catalog)), sha256.Sum256(catalog))
 	mustWriteRestoreFile(t, filepath.Join(dir, "catalog.bin"), catalog)
 	logical := sha256.New()
 	value := make([]byte, valueBytes)
 	var total = manifest.Catalog.Bytes
 	for i := uint32(1); i <= 3; i++ {
+		ks := fmt.Sprintf("ks%d", i)
 		name := fmt.Sprintf("shard-%d.bin", i+1)
 		file, err := os.Create(filepath.Join(dir, name))
 		if err != nil {
@@ -266,11 +267,11 @@ func writeFormatOneCut(t *testing.T, dir string, records, valueBytes int) uint64
 		imageDigest, perShard := sha256.New(), sha256.New()
 		buffer := bufio.NewWriterSize(io.MultiWriter(file, imageDigest), 64<<10)
 		logicalRecords := io.MultiWriter(logical, perShard)
-		const magic = "hitch-logical-shard\x02"
+		const magic = "hitch-logical-shard\x03"
 		_, _ = buffer.WriteString(magic)
 		size := uint64(len(magic))
 		for j := range records {
-			address := binary.BigEndian.AppendUint32([]byte{0, 0, 0, byte(i), 0, 0xff}, uint32(j))
+			address := binary.BigEndian.AppendUint32(mvcc.PhysicalPosition(ks, []byte{0, 0xff}), uint32(j))
 			keyField := binary.BigEndian.AppendUint32(nil, uint32(len(address)))
 			keyField = append(keyField, address...)
 			valueField := binary.BigEndian.AppendUint32(nil, uint32(len(value)))
@@ -289,10 +290,10 @@ func writeFormatOneCut(t *testing.T, dir string, records, valueBytes int) uint64
 		}
 		bounds := new(cluster.PhysicalKeyRange)
 		if i > 1 {
-			bounds.Start = binary.BigEndian.AppendUint32(nil, i)
+			bounds.Start = mvcc.PhysicalPosition(ks, nil)
 		}
 		if i < 3 {
-			bounds.End = binary.BigEndian.AppendUint32(nil, i+1)
+			bounds.End = mvcc.PhysicalPosition(fmt.Sprintf("ks%d", i+1), nil)
 		}
 		manifest.Shards = append(manifest.Shards, backup.Shard{
 			Route: &cluster.ShardRoute{
@@ -332,7 +333,7 @@ func changeFixtureTimestamp(t *testing.T, path string) (original, modified []byt
 	t.Helper()
 	original = mustReadBootstrapFile(t, path)
 	modified = bytes.Clone(original)
-	const timestampOffset = len("hitch-logical-shard\x02") + 1 + 4 + 10
+	const timestampOffset = len("hitch-logical-shard\x03") + 1 + 4 + 10
 	binary.BigEndian.PutUint64(modified[timestampOffset:], 2)
 	return original, modified
 }

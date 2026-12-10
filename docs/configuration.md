@@ -13,7 +13,7 @@ reject command-line arguments. The Go configuration applies the defaults below.
 | `HITCH_STORE_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. |
 | `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` on each of the three seed Stores hosting voting replicas of the catalog Raft group. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
 | `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte incarnation input encoded as 32 hexadecimal digits. Use the same input across initial voters. Placement advertises the effective incarnation derived from this input and the shared layout. |
-| `HITCH_STORE_SPLITS` | `0000000180` at bootstrap | Comma-separated hexadecimal physical key boundaries in increasing order. A boundary begins with the four-byte Keyspace ID. |
+| `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` physical split boundaries in strictly ascending physical key order above `0\x00` (`0x30 0x00`), up to `32` positions (`<= 16,449` physical bytes each). An empty hex suffix (`<keyspace>:`) splits at the bare Keyspace start `<keyspace>\x00`. |
 | `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | `recommend` collects samples and enables [read-only assessment](operations.md#traffic-based-split-recommendations). `execute` additionally allows [candidate automatic split execution and split-bound voter placement](operations.md#automatic-split-execution-and-placement) with replicated operator opt-in. Neither mode provides calibrated defaults or production qualification. |
 | `HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE`, `HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE` | Unset | Optional pair, only in `execute` mode. Enables reconciliation ticks using a separate client-auth leaf with URI `hitch://split-controller/<Store ID>`. Its CA bundle is `HITCH_TLS_CA_FILE`. The role cannot perform manual topology or KV calls. |
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables [terminal metadata retirement](operations.md#mvcc-history-reclamation) alongside MVCC history pruning. Set to `false` across all Catalog and shard voters to pause terminal retirement; disabling maintenance does not reopen a sealed transaction start. |
@@ -25,7 +25,7 @@ reject command-line arguments. The Go configuration applies the defaults below.
 | `HITCH_BENCHMARK_NETWORK_RTT` | `0s` (unset) | Optional benchmark-only Store-to-Store RPC and Raft transport round-trip latency floor (`0s..1s`, e.g. `2ms`). Unset or `0s` attaches the native mTLS transport with zero runtime overhead. |
 | `HITCH_BENCHMARK_WAL_SYNC_DELAY` | `0s` (unset) | Optional benchmark-only `StoreJournal` and `Tarp` commit sync duration floor (`0s..1s`, e.g. `1ms`). Unset or `0s` calls `tarp.DB.Apply` directly with zero runtime overhead. |
 | `HITCH_STORE_BACKUP_CUT_ID` | Unset | Shared source backup cut identifier. Use 1 to 128 ASCII letters, digits, dots, dashes or underscores. Rejects Store coordinator KV, transaction and timestamp RPCs from Direct SDKs and ordinary Gateways, and `SubmitTopologyChange`, while allowing Raft and recovery to drain. See [quiesced backup and restore](operations.md#quiesced-backup-and-restore). |
-| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout, but needs external network isolation before verification. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
+| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed format-2 cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout, but needs external network isolation before verification. Omit `HITCH_STORE_SPLITS` and `HITCH_STORE_BACKUP_CUT_ID`. |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
 | `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
@@ -60,6 +60,22 @@ following environment variables and no arguments.
 | `HITCH_BACKUP_SOURCE_DIRS` | Required | Comma-separated paths to the stopped Stores' persistent directories. |
 | `HITCH_BACKUP_DEST_DIR` | Required | New directory to create under an existing writable parent. |
 | `HITCH_BACKUP_CUT_ID` | Required | The identifier used to fence and stop the source Stores. |
+
+## Numeric Keyspace backup migrator
+
+The Store image includes `/usr/local/bin/hitch-migrate-backup`. Run it with the
+following environment variables and no arguments to translate a stopped `v0.4.0`
+format-1 backup cut (`uint32` `keyspace_id`) into a verified `v0.5.0` format-2
+backup cut (`string` `Keyspace`, `hitch-logical-shard\x03`) without modifying
+the source cut.
+
+| Variable | Required or default | Format and purpose |
+| --- | --- | --- |
+| `HITCH_MIGRATE_SOURCE_DIR` | Required | Read-only path to a completed `v0.4.0` format-1 backup cut directory (`manifest.json`, `catalog.bin`, and shard images). Verified before any output is emitted. |
+| `HITCH_MIGRATE_DEST_DIR` | Required | New or empty target directory under an existing writable parent where format-2 shard images are written and verified before `manifest.json` is published. |
+| `HITCH_MIGRATE_KEYSPACE_MAP` | Unset | Comma-separated `<id>=<name>` entries mapping nonzero decimal `uint32` source IDs (`1..4294967295`) to valid target Keyspace names (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`). Duplicate source IDs and target name collisions (including collisions with `decimal` fallback names) are rejected. |
+| `HITCH_MIGRATE_UNMAPPED_KEYSPACES` | `reject` | `reject` or `decimal`. Every source `uint32` ID appearing in visible records, settled primary decisions, or source shard boundaries must resolve via `HITCH_MIGRATE_KEYSPACE_MAP` or, when set to `decimal`, map to its canonical decimal ASCII name (`"1"`, `"2"`, `"17"`). |
+| `HITCH_MIGRATE_SPLITS` | Unset (derived from translated source boundaries) | Optional comma-separated `<keyspace>:<even-hex-logical-key>` target split positions using the `HITCH_STORE_SPLITS` syntax and ordering rules (up to `32` strictly ascending physical positions above `0\x00`). When unset, `hitch-migrate-backup` sorts and deduplicates translated source shard boundaries strictly above `0\x00` (rejecting if more than `32` remain). |
 
 ## Live restore verifier
 

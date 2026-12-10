@@ -237,7 +237,7 @@ type RawReplica interface {
 }
 
 func (h *Coordinator) GetRaw(ctx context.Context, input *pb.GetRequest) (*RawBuffer, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if !validKey(input.Key) {
@@ -246,7 +246,7 @@ func (h *Coordinator) GetRaw(ctx context.Context, input *pb.GetRequest) (*RawBuf
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	return readReplica(ctx, h.routes, physicalPosition(input.KeyspaceId, input.Key),
+	return readReplica(ctx, h.routes, physicalPosition(input.Keyspace, input.Key),
 		func(ctx context.Context, route *cluster.ShardRoute, store Replica) (*RawBuffer, error) {
 			raw, err := invokeStoreGetRaw(ctx, store, &cluster.GetRequest{Target: route.Target, Request: input})
 			if err != nil {
@@ -257,7 +257,7 @@ func (h *Coordinator) GetRaw(ctx context.Context, input *pb.GetRequest) (*RawBuf
 }
 
 func (h *Coordinator) BatchGetRaw(ctx context.Context, input *pb.BatchGetRequest) (*RawBuffer, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if len(input.Keys) > maxOperations {
@@ -271,7 +271,7 @@ func (h *Coordinator) BatchGetRaw(ctx context.Context, input *pb.BatchGetRequest
 		if !validKey(key) {
 			return nil, status(CodeInvalidArgument, "invalid logical key")
 		}
-		physicalKeys[i] = physicalPosition(input.KeyspaceId, key)
+		physicalKeys[i] = physicalPosition(input.Keyspace, key)
 	}
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
@@ -292,7 +292,7 @@ func (h *Coordinator) BatchGetRaw(ctx context.Context, input *pb.BatchGetRequest
 }
 
 func (h *Coordinator) ScanRaw(ctx context.Context, input *pb.ScanRequest) (*RawBuffer, error) {
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	if input.Limit > maxOperations {
@@ -301,11 +301,11 @@ func (h *Coordinator) ScanRaw(ctx context.Context, input *pb.ScanRequest) (*RawB
 	if err := validateReadView(input.ReadView); err != nil {
 		return nil, err
 	}
-	start, end, err := physicalRangeBounds(input.KeyspaceId, input.Range)
+	start, end, err := physicalRangeBounds(input.Keyspace, input.Range)
 	if err != nil {
 		return nil, err
 	}
-	cursor, err := parseScanCursor(input.PageToken, input.KeyspaceId, start, end)
+	cursor, err := parseScanCursor(input.PageToken, input.Keyspace, start, end)
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +331,7 @@ func (h *Coordinator) ScanRaw(ctx context.Context, input *pb.ScanRequest) (*RawB
 				End:   upperBound(end, route.Range.End),
 			}
 			request := &cluster.ScanRequest{
-				Target: route.Target, KeyspaceId: input.KeyspaceId, PhysicalRange: bounds, Limit: input.Limit, ReadView: input.ReadView,
+				Target: route.Target, Keyspace: input.Keyspace, PhysicalRange: bounds, Limit: input.Limit, ReadView: input.ReadView,
 			}
 			if cursor.exclusive {
 				request.PhysicalAfterKey = cursor.position
@@ -340,7 +340,7 @@ func (h *Coordinator) ScanRaw(ctx context.Context, input *pb.ScanRequest) (*RawB
 			if err != nil {
 				return nil, err
 			}
-			return scanPageRaw(input.KeyspaceId, start, end, cursor, route, bounds, raw)
+			return scanPageRaw(input.Keyspace, start, end, cursor, route, bounds, raw)
 		})
 }
 
@@ -605,7 +605,7 @@ type rawRecordSpan struct {
 }
 
 func scanPageRaw(
-	id uint32,
+	keyspace string,
 	start, end []byte,
 	cursor scanCursor,
 	route *cluster.ShardRoute,
@@ -687,21 +687,20 @@ func scanPageRaw(
 		return nil, status(CodeInternal, "Store returned a Scan page without a valid continuation")
 	}
 
-	var posScratch [256]byte
+	var posScratch [MaxKeyspaceBytes + 1 + 256]byte
+	prefixLen := copy(posScratch[:], keyspace)
+	posScratch[prefixLen] = 0
+	prefixLen++
 	for i, rec := range records {
 		if !validKey(rec.key) {
 			return nil, status(CodeInternal, "Store returned an out-of-range or unordered key")
 		}
 		var keyPos []byte
-		if need := 4 + len(rec.key); need <= len(posScratch) {
-			posScratch[0] = byte(id >> 24)
-			posScratch[1] = byte(id >> 16)
-			posScratch[2] = byte(id >> 8)
-			posScratch[3] = byte(id)
-			copy(posScratch[4:need], rec.key)
+		if need := prefixLen + len(rec.key); need <= len(posScratch) {
+			copy(posScratch[prefixLen:need], rec.key)
 			keyPos = posScratch[:need]
 		} else {
-			keyPos = physicalPosition(id, rec.key)
+			keyPos = physicalPosition(keyspace, rec.key)
 		}
 		if !contains(bounds, keyPos) ||
 			(cursor.exclusive && bytes.Compare(keyPos, cursor.position) <= 0) ||
@@ -728,13 +727,13 @@ func scanPageRaw(
 			if keepCount == 0 {
 				return nil, status(CodeResourceExhausted, "Scan record and cursor exceed the response budget")
 			}
-			next.position = physicalPosition(id, records[keepCount-1].key)
+			next.position = physicalPosition(keyspace, records[keepCount-1].key)
 			next.exclusive = true
 		case route.Range.End != nil && (end == nil || bytes.Compare(route.Range.End, end) < 0):
 			next.position = route.Range.End
 		}
 		if next.position != nil {
-			token = encodeScanCursor(next, id, start, end)
+			token = encodeScanCursor(next, keyspace, start, end)
 		}
 		tokenWireLen := 0
 		if len(token) > 0 {

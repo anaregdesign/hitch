@@ -139,7 +139,7 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	get := func(token []byte) (*pb.GetResponse, error) {
 		client := clusterv1connect.NewStoreKVServiceClient(f.client(secondary, f.writer), secondary.origin)
 		reply, err := client.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{Target: sReplica.shardState.Target(),
-			Request: &pb.GetRequest{KeyspaceId: 1, Key: sk, ReadView: token}}))
+			Request: &pb.GetRequest{Keyspace: "default", Key: sk, ReadView: token}}))
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +153,7 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	clock := tier1Placement(f, f.stores[3])
 	begin, err := clock.AllocateTimestamp(f.ctx, connect.NewRequest(new(cluster.AllocateTimestampRequest)))
 	tier1Must(t, err)
-	ref := &cluster.TxnRef{KeyspaceId: 1, PrimaryKey: pk, StartTs: begin.Msg.FirstTimestamp,
+	ref := &cluster.TxnRef{Keyspace: "default", PrimaryKey: pk, StartTs: begin.Msg.FirstTimestamp,
 		ClusterIncarnation: pTarget.ClusterIncarnation, CoordinatorId: "test-coordinator"}
 	value := []byte("published")
 	prewrite := func(store *qualificationStore, target *cluster.ShardTarget, key []byte, manifest *cluster.PrimaryPrewrite) {
@@ -310,12 +310,12 @@ func TestTier1SafetySplitWithSharedStoreJournal(t *testing.T) {
 		t.Fatalf("cannot write split precondition: %+v", job)
 	}
 	old := f.stores[1].node.localReplica(2).shardState.Target()
-	pivot := mvcc.PhysicalPosition(1, []byte("a/"))
+	pivot := mvcc.PhysicalPosition("default", []byte("a/"))
 	id := qualificationChangeID(old.ClusterIncarnation, 33)
 	f.topology(&cluster.SubmitTopologyChangeRequest{Id: id,
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{Target: old, PhysicalSplitKey: pivot}}})
 	leader := f.leader(1)
-	child := leader.node.catalog.Lookup(mvcc.PhysicalPosition(1, job.Keys[0]))
+	child := leader.node.catalog.Lookup(mvcc.PhysicalPosition("default", job.Keys[0]))
 	if child.GetTarget().GetShardId() == old.ShardId || !bytes.Equal(child.GetRange().GetStart(), pivot) {
 		t.Fatalf("split did not establish a new owner: %v", child)
 	}
@@ -324,7 +324,7 @@ func TestTier1SafetySplitWithSharedStoreJournal(t *testing.T) {
 		t.Fatalf("SDK did not recover exact data after the split: %v, %v", record, err)
 	}
 	coordinator := clusterv1connect.NewStoreKVServiceClient(f.client(f.stores[1], f.writer), f.stores[1].origin)
-	oldRead, err := coordinator.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{Target: old, Request: &pb.GetRequest{KeyspaceId: 1, Key: job.Keys[0]}}))
+	oldRead, err := coordinator.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{Target: old, Request: &pb.GetRequest{Keyspace: "default", Key: job.Keys[0]}}))
 	if oldRead != nil || err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("stale target served data or timed out rather than rejecting: %v, %v", oldRead, err)
 	}

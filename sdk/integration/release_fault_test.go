@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,7 +35,7 @@ type releaseFixture struct {
 	nonce   string
 	origins []string
 	store   func(uint64) string
-	open    func(*testing.T, uint32) kvKeyspace
+	open    func(*testing.T, string) kvKeyspace
 	resolve func(context.Context, *testing.T, receiptWrite, string) string
 }
 
@@ -59,12 +58,12 @@ func releaseFixtureFor(t *testing.T) *releaseFixture {
 func (f *releaseFixture) keyspace(origins ...string) kvKeyspace {
 	f.t.Helper()
 	if f.open != nil && len(origins) == 0 {
-		return f.open(f.t, 1)
+		return f.open(f.t, sdk.DefaultKeyspace)
 	}
 	if len(origins) == 0 {
 		origins = f.origins
 	}
-	return keyspace(f.t, newGatewayClient(f.t, f.roots, f.client, origins...), 1)
+	return keyspace(f.t, newGatewayClient(f.t, f.roots, f.client, origins...), sdk.DefaultKeyspace)
 }
 
 func (f *releaseFixture) command(ctx context.Context, name string, args ...string) (string, error) {
@@ -107,7 +106,7 @@ func (f *releaseFixture) lookupPlacement(ctx context.Context, key []byte, requir
 	f.t.Helper()
 	httpClient := f.operatorHTTP()
 	defer httpClient.CloseIdleConnections()
-	physicalKey := append(binary.BigEndian.AppendUint32(nil, 1), key...)
+	physicalKey := physicalKeyFor(sdk.DefaultKeyspace, key)
 	for ctx.Err() == nil {
 		for id := uint64(1); id <= 3; id++ {
 			client := clusterv1connect.NewPlacementServiceClient(httpClient, f.storeOrigin(id))

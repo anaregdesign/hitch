@@ -34,7 +34,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	key := []byte("moving")
 	child := &cluster.ShardRoute{
 		Target: &cluster.ShardTarget{ShardId: 3, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: target.ClusterIncarnation},
-		Range:  &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, key)},
+		Range:  &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", key)},
 	}
 	for id := uint64(1); id <= 3; id++ {
 		endpoint := &cluster.StoreEndpoint{StoreId: id}
@@ -110,9 +110,9 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		command, err := mvcc.ApplyCommand(&cluster.ApplyRequest{
 			Target: target,
 			Transaction: &cluster.TxnRef{
-				AttemptId: attempt, KeyspaceId: 1, PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
+				AttemptId: attempt, Keyspace: "default", PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test",
 			},
-			Request: &kv.ApplyRequest{KeyspaceId: 1, Mutations: []*kv.Mutation{{
+			Request: &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{{
 				Key: key, Operation: &kv.Mutation_PutValue{PutValue: value},
 			}}},
 		}, start+1)
@@ -190,7 +190,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		t.Fatalf("the new term could not recover the lost fence outcome despite low disk: %v, %v", kind, err)
 	}
 	if _, err := machine.PinCurrentRead(ctx, &cluster.GetRequest{
-		Target: machine.Target(), Request: &kv.GetRequest{KeyspaceId: 1, Key: key},
+		Target: machine.Target(), Request: &kv.GetRequest{Keyspace: "default", Key: key},
 	}); !errors.Is(err, mvcc.ErrWrongShard) {
 		t.Fatalf("parent regained ownership after the bootstrap failure: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 	if err := receiver.Restore(0, seed); err != nil {
 		t.Fatal(err)
 	}
-	read := &cluster.GetRequest{Target: child.Target, Request: &kv.GetRequest{KeyspaceId: 1, Key: key}}
+	read := &cluster.GetRequest{Target: child.Target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	pin, err := receiver.PinCurrentRead(ctx, read)
 	if err != nil {
 		t.Fatal(err)

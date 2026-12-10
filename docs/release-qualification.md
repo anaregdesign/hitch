@@ -42,7 +42,7 @@ accepted window. Rerun the Tier 2 gates and the full regressions on the
 resulting shipping configuration, and check storage and mixed-version
 compatibility separately from equal-version performance.
 
-### Tier 2: distributed-KVS safety and v0.4.0 release
+### Tier 2: distributed-KVS safety and v0.5.0 release
 
 After Tier 1, run these five gates on the exact `main` revision in a
 disposable, real multi-voter mTLS fixture:
@@ -96,16 +96,17 @@ checks cross-shard 2PC with a committed-pair ledger, observations bracketed
 by reads on one participant, and a real two-shard revision guard. It does
 not assume a public cross-shard snapshot token or order opaque Read Views.
 
-After these gates pass and publication is approved, stage matching v0.4.0
+After these gates pass and publication is approved, stage matching v0.5.0
 artifacts and qualify the exact artifacts below before announcing a GitHub
 Release. State that automatic split and voter relocation default to `off`,
 require explicit operator opt-in, and are not yet Tier 3 qualified.
-See [#51](https://github.com/anaregdesign/hitch/issues/51) and
-[#65](https://github.com/anaregdesign/hitch/issues/65).
+See [#51](https://github.com/anaregdesign/hitch/issues/51),
+[#65](https://github.com/anaregdesign/hitch/issues/65), and
+[#88](https://github.com/anaregdesign/hitch/issues/88).
 
 ### Tier 3: independent-domain production capacity and `execute`
 
-Do not require this campaign for the v0.4.0 tag or release announcement.
+Do not require this campaign for the v0.5.0 tag or release announcement.
 Require four approved independent host and durable-storage failure domains
 before claiming one-host HA during the temporary four-voter `MoveReplica`
 transition. Run each representative mix for at least one hour, observe real
@@ -133,49 +134,54 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.4.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.5.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.4.0` (or `release: v0.3.0`). It runs only when dispatched or called; it cannot
+with `release: v0.5.0` (or `release: v0.4.0` / `release: v0.3.0`). It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
 failed step identifies the gate that failed; an artifact that no longer
 resolves or matches is a failure, not a reason to build or pull a substitute.
 
-The checked-in [v0.3.0 record](../.github/qualification/releases/v0.3.0.json)
-pins the service and module tag revisions, SDK `v0.2.0` and PB `v0.3.0`
-archive and `go.mod` checksums, and the Store and Gateway OCI indexes and
-Linux `amd64` and `arm64` manifests. The verifier hashes the raw index,
-manifest and config bytes from public GHCR and checks each platform's service
-revision. It builds the shared client probe with `GOWORK=off` and fresh
-public Go module and build caches, with no source-module replacement.
+The checked-in [v0.3.0](../.github/qualification/releases/v0.3.0.json) and
+[v0.4.0](../.github/qualification/releases/v0.4.0.json) records pin the
+service and module tag revisions, SDK and PB archive and `go.mod` checksums,
+and the Store and Gateway OCI indexes and Linux `amd64` and `arm64` manifests.
+The verifier hashes the raw index, manifest and config bytes from public GHCR
+and checks each platform's service revision. It builds the shared client probe
+with `GOWORK=off` and fresh public Go module and build caches, with no
+source-module replacement.
 
 The isolated Linux `amd64` job exercises Compose writes and restart/readback
 over both ingress paths, the Store-only and two-Gateway Kind profiles, and
-quiesced, format-1 migration from the pinned source release. For the
-historical v0.3.0 gate, that source is v0.2.0. The
-migration uses the old Store backup tool on copies of stopped source volumes
-and checks the original files remain unchanged. The new Store verifier must
-match all live ranges before the guarded write and reopening ingress. The
-published SDK and Gateway then read the migrated values after Stores restart
-without the cut mounted. The runner needs Docker Compose with `!reset` and
-`!override` support, free fixture ports, and at least 8 GiB of free space on
-the runner and Docker filesystems. This is a fixture requirement, not a
-production PVC or availability target.
+quiesced migration from the pinned source release (`v0.4.0 -> v0.5.0` for
+`v0.5.0`, `v0.3.0 -> v0.4.0` for `v0.4.0`, and `v0.2.0 -> v0.3.0` for
+`v0.3.0`). The migration uses the source release's Store backup tool on copies
+of stopped source volumes and checks the original files remain unchanged. For
+`v0.5.0`, it also verifies that `v0.5.0` rejects the untranslated format-1 cut,
+translates the format-1 cut into a format-2 cut offline with the `v0.5.0` Store
+image's `hitch-migrate-backup`, and verifies that the format-1 source cut
+remains untouched. The new Store verifier must match all live ranges before the
+guarded write and reopening ingress. The published SDK and Gateway then read
+the migrated values after Stores restart without the cut mounted. The runner
+needs Docker Compose with `!reset` and `!override` support, free fixture ports,
+and at least 8 GiB of free space on the runner and Docker filesystems. This is
+a fixture requirement, not a production PVC or availability target.
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record named for the exact service tag with
 its tag revision, actual Store/Gateway index and platform
 digests, and actual SDK/PB versions, revisions and checksums. Set
-`"migration": {"tag": "v0.3.0"}`. This selects the existing v0.3.0 record's
-service revision and image pins; inline overrides, other source versions and
+`"migration": {"tag": "v0.4.0"}` for `v0.5.0` (which selects the existing
+`v0.4.0` record's service revision and image pins; `v0.4.0` used
+`"migration": {"tag": "v0.3.0"}`). Inline overrides, older source versions and
 self-migrations are rejected. Require fresh public cache verification of the
 SDK and PB archives and `go.mod` files, and exact revision and digest matches
 for both Linux platforms. The workflow binds the fixture to those verified
-pins. Do not edit the historical
-v0.2.0 to v0.3.0 record or add a placeholder target record.
+pins. Do not edit historical release records or add a placeholder target
+record.
 
 Each source uses the Compose layout and PKI generator archived from its exact
 revision. The legacy v0.2.0 Store accepts the Gateway identity for coordinator

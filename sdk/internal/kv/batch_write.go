@@ -33,15 +33,15 @@ func (h *Coordinator) ApplySingleShard(ctx context.Context, input *pb.ApplyReque
 			h.observeApply("1pc", time.Since(start), response, err)
 		}()
 	}
-	if err := validateRequest(input.GetKeyspaceId(), input); err != nil {
+	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
 	keys, err := applyKeys(input)
 	if err != nil {
 		return nil, err
 	}
-	primaryPhysicalKey := physicalPosition(input.KeyspaceId, keys[0])
-	lastPhysicalKey := physicalPosition(input.KeyspaceId, keys[len(keys)-1])
+	primaryPhysicalKey := physicalPosition(input.Keyspace, keys[0])
+	lastPhysicalKey := physicalPosition(input.Keyspace, keys[len(keys)-1])
 	lookup := h.routes.Lookup
 	var retry bool
 	for attempt := 0; attempt < maxAttempts && ctx.Err() == nil; attempt++ {
@@ -75,7 +75,7 @@ func (h *Coordinator) ApplySingleShard(ctx context.Context, input *pb.ApplyReque
 			return nil, status(CodeInternal, "unable to generate one-phase attempt identity")
 		}
 		ref := &cluster.TxnRef{
-			KeyspaceId: input.KeyspaceId, PrimaryKey: keys[0],
+			Keyspace: input.Keyspace, PrimaryKey: keys[0],
 			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
 			AttemptId: attemptID[:],
 		}
@@ -97,9 +97,9 @@ func (h *Coordinator) ApplySingleShard(ctx context.Context, input *pb.ApplyReque
 // ApplyMutations validates mutations up front, partitions them by current shard
 // into bounded (<= 128 operations and <= 4 MiB) single-shard 1PC batches, and
 // executes them without triggering cross-shard 2PC.
-func (h *Coordinator) ApplyMutations(ctx context.Context, keyspaceID uint32, mutations []*pb.Mutation) ([]MutationBatch, error) {
-	if keyspaceID == 0 {
-		return nil, status(CodeInvalidArgument, "a nonzero Keyspace ID is required")
+func (h *Coordinator) ApplyMutations(ctx context.Context, keyspace string, mutations []*pb.Mutation) ([]MutationBatch, error) {
+	if !ValidKeyspace(keyspace) {
+		return nil, status(CodeInvalidArgument, "a valid Keyspace name is required")
 	}
 	if len(mutations) == 0 {
 		return nil, status(CodeInvalidArgument, "ApplyMutations requires at least one mutation")
@@ -117,12 +117,12 @@ func (h *Coordinator) ApplyMutations(ctx context.Context, keyspaceID uint32, mut
 	slices.SortFunc(sorted, func(a, b *pb.Mutation) int {
 		return bytes.Compare(a.Key, b.Key)
 	})
-	batches, err := h.partitionMutations(ctx, keyspaceID, sorted, false)
+	batches, err := h.partitionMutations(ctx, keyspace, sorted, false)
 	if err != nil {
 		return nil, err
 	}
 	if len(batches) == 1 {
-		return h.executePartitionedBatch(ctx, keyspaceID, batches[0], 0), nil
+		return h.executePartitionedBatch(ctx, keyspace, batches[0], 0), nil
 	}
 	slots := make([][]MutationBatch, len(batches))
 	sem := make(chan struct{}, min(len(batches), maxConcurrentBatchApplies))
@@ -138,7 +138,7 @@ func (h *Coordinator) ApplyMutations(ctx context.Context, keyspaceID uint32, mut
 				slots[index] = []MutationBatch{{Mutations: items, Err: unavailable(ctx)}}
 				return
 			}
-			slots[index] = h.executePartitionedBatch(ctx, keyspaceID, items, 0)
+			slots[index] = h.executePartitionedBatch(ctx, keyspace, items, 0)
 		}(i, batch)
 	}
 	wg.Wait()
@@ -149,29 +149,29 @@ func (h *Coordinator) ApplyMutations(ctx context.Context, keyspaceID uint32, mut
 	return out, nil
 }
 
-func (h *Coordinator) executePartitionedBatch(ctx context.Context, keyspaceID uint32, batch []*pb.Mutation, splitDepth int) []MutationBatch {
-	reply, err := h.ApplySingleShard(ctx, &pb.ApplyRequest{KeyspaceId: keyspaceID, Mutations: batch})
+func (h *Coordinator) executePartitionedBatch(ctx context.Context, keyspace string, batch []*pb.Mutation, splitDepth int) []MutationBatch {
+	reply, err := h.ApplySingleShard(ctx, &pb.ApplyRequest{Keyspace: keyspace, Mutations: batch})
 	if err == nil {
 		return []MutationBatch{{Mutations: batch, Applied: reply.GetApplied()}}
 	}
 	if failure := failureOf(err); failure != nil &&
 		failure.Reason == pb.ErrorReason_ERROR_REASON_CROSS_SHARD &&
 		splitDepth < maxAttempts && len(batch) > 1 {
-		subBatches, partErr := h.partitionMutations(ctx, keyspaceID, batch, true)
+		subBatches, partErr := h.partitionMutations(ctx, keyspace, batch, true)
 		if partErr != nil {
 			return []MutationBatch{{Mutations: batch, Err: partErr}}
 		}
 		var out []MutationBatch
 		for _, sub := range subBatches {
-			out = append(out, h.executePartitionedBatch(ctx, keyspaceID, sub, splitDepth+1)...)
+			out = append(out, h.executePartitionedBatch(ctx, keyspace, sub, splitDepth+1)...)
 		}
 		return out
 	}
 	return []MutationBatch{{Mutations: batch, Err: err}}
 }
 
-func (h *Coordinator) partitionMutations(ctx context.Context, keyspaceID uint32, sorted []*pb.Mutation, forceRefresh bool) ([][]*pb.Mutation, error) {
-	baseHeaderBytes := protowire.SizeTag(1) + protowire.SizeVarint(uint64(keyspaceID))
+func (h *Coordinator) partitionMutations(ctx context.Context, keyspace string, sorted []*pb.Mutation, forceRefresh bool) ([][]*pb.Mutation, error) {
+	baseHeaderBytes := protowire.SizeTag(1) + protowire.SizeBytes(len(keyspace))
 	var batches [][]*pb.Mutation
 	var current []*pb.Mutation
 	var currentBytes int
@@ -182,7 +182,7 @@ func (h *Coordinator) partitionMutations(ctx context.Context, keyspaceID uint32,
 		if baseHeaderBytes+entryBytes > MaxMessageBytes {
 			return nil, status(CodeResourceExhausted, "Apply mutation exceeds the 4 MiB request limit")
 		}
-		physicalKey := physicalPosition(keyspaceID, mutation.Key)
+		physicalKey := physicalPosition(keyspace, mutation.Key)
 		if route == nil || !contains(route.Range, physicalKey) {
 			if len(current) > 0 {
 				batches = append(batches, current)

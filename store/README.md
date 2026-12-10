@@ -4,15 +4,16 @@
 
 ## Binaries
 
-`store/Dockerfile` compiles three static binaries (`CGO_ENABLED=0`) into a non-root `scratch` image (`65532:65532`):
+`store/Dockerfile` compiles four static binaries (`CGO_ENABLED=0`) into a non-root `scratch` image (`65532:65532`):
 
 | Package | Container binary | Purpose |
 | --- | --- | --- |
 | `./cmd/store` | `/usr/local/bin/hitch-store` | Default image entrypoint. Runs the mTLS Connect/HTTP server, `Catalog` and `Shard` Raft groups, shared `StoreJournal`, MVCC state machines, recovery workers, joint leadership balancer, and background maintenance. |
-| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an offline, quorum-verified format-1 cluster backup cut (`manifest.json` + per-group images) from stopped Store directories sealed with `HITCH_STORE_BACKUP_CUT_ID`. |
+| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an offline, quorum-verified format-2 cluster backup cut (`manifest.json` + per-group images) from stopped Store directories sealed with `HITCH_STORE_BACKUP_CUT_ID`. |
+| `./cmd/migrate-backup` | `/usr/local/bin/hitch-migrate-backup` | Translates a stopped `v0.4.0` format-1 numeric-Keyspace backup cut into a verified `v0.5.0` format-2 string-Keyspace backup cut (`HITCH_MIGRATE_*`) using bounded `16 MiB`/`16 MiB` `Tarp` staging without modifying the source cut. |
 | `./cmd/verify-restore` | `/usr/local/bin/hitch-verify-restore` | Verifies a restored cluster on an isolated network before opening client ingress, checking the derived cluster incarnation, complete ordered physical shard map, and live quorum SHA-256 digests against the cut. |
 
-All three binaries take configuration exclusively through environment variables and reject command-line arguments. See [`docs/configuration.md`](../docs/configuration.md) for the complete reference.
+All four binaries take configuration exclusively through environment variables and reject command-line arguments. See [`docs/configuration.md`](../docs/configuration.md) for the complete reference.
 
 ## Internal package layout
 
@@ -23,9 +24,9 @@ All three binaries take configuration exclusively through environment variables 
 | `internal/mvcc` | `Tarp`-backed ordered MVCC engine: linearizable `ReadIndex` and fenced reads, `ReadView` generation tokens, Shard-Leader batch-ordered `1PC`, `Check-Before-Propose` + absent-delete elision, Percolator `2PC` intents/decisions, deterministic split-seed export, and foreground-paced history/terminal pruning. |
 | `internal/node` | Connect/HTTP server (`StoreKVService`, `TransactionService`, `PlacementService`, `TopologyAdminService`, `RaftTransportService`, `CredentialAdminService`), sorted key latches, pipelined/batched 2PC intent recovery, min-cost max-flow joint `1 / 1 / 1` leadership balancer, maintenance scheduler, and operator endpoints. |
 | `internal/checkpoint` | Streaming shard snapshot and split-seed staging, framing, SHA-256 verification, and filesystem free-space admission checks (`2 GiB` encoded cap + `256 MiB` reserve). |
-| `internal/backup` | Quiesced format-1 backup manifest, cut seals, offline replica quorum hashing, and live restore inspection types. |
+| `internal/backup` | Quiesced format-2 backup manifest, cut seals, offline replica quorum hashing, format-1 to format-2 backup migration (`hitch-migrate-backup`), and live restore inspection types. |
 | `internal/identity` | Hitch mTLS URI SAN parsing (`hitch://<role>/<id>`), authorization checks, and atomic live leaf/CA bundle rotation. |
-| `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, and `hitch-verify-restore`. |
+| `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, `hitch-migrate-backup`, and `hitch-verify-restore`. |
 | `internal/telemetry`, `internal/terminalpb` | Prometheus/`Tarp` metrics adapters and internal batched terminal-status/lock-resolution Protobuf messages. |
 
 ## mTLS identities and operator endpoints
@@ -44,22 +45,23 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.4.0` defaults
+## Key `HITCH_STORE_*` settings and `v0.5.0` defaults
 
-| Variable | `v0.4.0` default | Behavior |
+| Variable | `v0.5.0` default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |
 | `HITCH_STORE_BOOTSTRAP`, `HITCH_CLUSTER_INCARNATION` | `false` / bootstrap-only | Set `HITCH_STORE_BOOTSTRAP=true` with a shared 32-hex-digit incarnation on the three initial `Catalog` voters; omit incarnation on joining Stores (`store-4+`). |
+| `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` initial shard boundaries in strictly ascending physical key order above `0\x00` (empty hex suffix `<keyspace>:` splits at `<keyspace>\x00`). |
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Coalesces Raft Ready persistence across local groups into one `raft-wal` `StoreJournal`; preserves existing layout when reopening older directories. |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Reserves contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation (`0` disables windowing). |
 | `HITCH_STORE_CHECK_BEFORE_PROPOSE` | `true` | Evaluates 1PC `Apply` preconditions and absent unconditional deletes at a quorum `ReadIndex` cut before TSO/Raft proposal (`0` WAL writes on violated checks or absent deletes). |
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning. |
 | `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Triggers pipelined secondary 2PC lock resolution when reads observe terminal intents. |
 | `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `true` | Batches primary status lookups and secondary lock-resolution RPCs during recovery. |
-| `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | Keeps traffic sampling and automatic splitting disabled by default. `recommend` and `execute` require explicit operator opt-in (`execute` is not Tier 3 qualified in `v0.4.0`). |
+| `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | Keeps traffic sampling and automatic splitting disabled by default. `recommend` and `execute` require explicit operator opt-in (`execute` is not Tier 3 qualified in `v0.5.0`). |
 
-See [`docs/operations.md`](../docs/operations.md) for leadership balancing, capacity preflight, credential rotation, and `v0.3.0 -> v0.4.0` quiesced format-1 migration procedures.
+See [`docs/operations.md`](../docs/operations.md) for leadership balancing, capacity preflight, credential rotation, and `v0.4.0 -> v0.5.0` backup migration and isolated restore procedures.
 
 ## Build and test
 

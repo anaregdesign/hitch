@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	formatVersion    = 1
+	formatVersion    = 2
 	sealName         = "BACKUP-CUT.json"
 	manifestName     = "manifest.json"
 	catalogName      = "catalog.bin"

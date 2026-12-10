@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"fmt"
 	"log"
 	"net/http"
@@ -69,9 +68,9 @@ func check() error {
 	}
 	switch phase {
 	case "migration-read":
-		return readMigratedRecords(ctx, first, second)
+		return readMigratedRecords(ctx, origin, pki, roots)
 	case "write":
-		// The first transaction spans the default split at Keyspace 1 / 0x80.
+		// The first transaction spans the default split at Keyspace "default" / 0x80.
 		if err := put(ctx, first, low, []*pb.Mutation{mutation(low, "lower"), mutation(high, "upper")}); err != nil {
 			return err
 		}
@@ -99,28 +98,72 @@ func check() error {
 	return nil
 }
 
-func readMigratedRecords(ctx context.Context, first, second smokeKeyspace) error {
+func readMigratedRecords(ctx context.Context, origin string, certificate tls.Certificate, roots *x509.CertPool) error {
+	openSpace, closeAll, err := connectSpaceOpener(origin, certificate, roots)
+	if err != nil {
+		return err
+	}
+	defer closeAll()
+	binaryKey := []byte{0x48, 0x00, 0xff}
 	for _, record := range []struct {
-		space smokeKeyspace
+		space string
 		key   []byte
 		want  string
 	}{
-		{first, []byte{0x48, 0x00, 0xff}, "written after restore"},
-		{first, []byte{0xc2, 'b'}, "source upper shard"},
-		{second, []byte{0x48, 0x00, 0xff}, "source namespace 2"},
-		{first, []byte{0x49, 'c'}, "legacy 2PC lower"},
-		{first, []byte{0xa5, 'c'}, "legacy 2PC upper"},
+		{sdk.DefaultKeyspace, binaryKey, "written after restore"},
+		{sdk.DefaultKeyspace, []byte{0xc2, 'b'}, "source upper shard"},
+		{"secondary", binaryKey, "source namespace 2"},
+		{"empty-check", binaryKey, ""},
+		{"app", binaryKey, "prefix app"},
+		{"app-2", binaryKey, "prefix app-2"},
+		{"app/v2", binaryKey, "prefix app/v2"},
+		{sdk.DefaultKeyspace, []byte{0x49, 'c'}, "legacy 2PC lower"},
+		{sdk.DefaultKeyspace, []byte{0xa5, 'c'}, "legacy 2PC upper"},
 	} {
-		reply, err := record.space.Get(ctx, &pb.GetRequest{Key: record.key})
+		space, err := openSpace(record.space)
 		if err != nil {
-			return fmt.Errorf("read migrated key %x: %w", record.key, err)
+			return err
 		}
-		if !bytes.Equal(reply.GetRecord().GetValue(), []byte(record.want)) || len(reply.GetRecord().GetRevision()) == 0 {
-			return fmt.Errorf("migrated key %x differs: %v", record.key, reply)
+		reply, err := space.Get(ctx, &pb.GetRequest{Key: record.key})
+		if err != nil {
+			return fmt.Errorf("read migrated key %s:%x: %w", record.space, record.key, err)
+		}
+		if reply.GetRecord() == nil || !bytes.Equal(reply.GetRecord().GetValue(), []byte(record.want)) || len(reply.GetRecord().GetRevision()) == 0 {
+			return fmt.Errorf("migrated key %s:%x differs: %v", record.space, record.key, reply)
 		}
 	}
 	fmt.Println("verified migration records")
 	return nil
+}
+
+func connectSpaceOpener(origin string, certificate tls.Certificate, roots *x509.CertPool) (func(string) (smokeKeyspace, error), func(), error) {
+	if origin != "" {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots,
+		}
+		client := kvv1connect.NewKVServiceClient(&http.Client{
+			Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}, origin)
+		return func(name string) (smokeKeyspace, error) {
+			return gatewayKeyspace{name, client}, nil
+		}, transport.CloseIdleConnections, nil
+	}
+	seeds, err := smokeSeeds()
+	if err != nil {
+		return nil, nil, err
+	}
+	client, err := sdk.NewClient(sdk.Config{
+		SeedStores:  seeds,
+		Credentials: sdk.Credentials{Certificate: certificate, RootCAs: roots},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(name string) (smokeKeyspace, error) {
+		return client.Keyspace(name)
+	}, client.Close, nil
 }
 
 type smokeKeyspace interface {
@@ -138,7 +181,7 @@ func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.Ce
 		client := kvv1connect.NewKVServiceClient(&http.Client{
 			Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}, origin)
-		return gatewayKeyspace{1, client}, gatewayKeyspace{2, client}, transport.CloseIdleConnections, nil
+		return gatewayKeyspace{sdk.DefaultKeyspace, client}, gatewayKeyspace{"secondary", client}, transport.CloseIdleConnections, nil
 	}
 	seeds, err := smokeSeeds()
 	if err != nil {
@@ -151,12 +194,12 @@ func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.Ce
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	first, err := client.Keyspace(1)
+	first, err := client.Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		client.Close()
 		return nil, nil, nil, err
 	}
-	second, err := client.Keyspace(2)
+	second, err := client.Keyspace("secondary")
 	if err != nil {
 		client.Close()
 		return nil, nil, nil, err
@@ -198,8 +241,7 @@ func reportShardLeader(ctx context.Context, certificate tls.Certificate, roots *
 		return err
 	}
 	defer client.Close()
-	request := &cluster.LookupShardRequest{PhysicalKey: binary.BigEndian.AppendUint32(nil, 1)}
-	request.PhysicalKey = append(request.PhysicalKey, key...)
+	request := &cluster.LookupShardRequest{PhysicalKey: append([]byte("default\x00"), key...)}
 	for ctx.Err() == nil {
 		for _, seed := range seeds {
 			transport := &http.Transport{TLSClientConfig: &tls.Config{
@@ -240,12 +282,12 @@ func reportShardLeader(ctx context.Context, certificate tls.Certificate, roots *
 }
 
 type gatewayKeyspace struct {
-	id     uint32
+	name   string
 	client kvv1connect.KVServiceClient
 }
 
 func (s gatewayKeyspace) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
-	req.KeyspaceId = s.id
+	req.Keyspace = s.name
 	reply, err := s.client.Get(ctx, connect.NewRequest(req))
 	if err != nil {
 		return nil, err
@@ -254,7 +296,7 @@ func (s gatewayKeyspace) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetRe
 }
 
 func (s gatewayKeyspace) Apply(ctx context.Context, req *pb.ApplyRequest) (*pb.ApplyResponse, error) {
-	req.KeyspaceId = s.id
+	req.Keyspace = s.name
 	reply, err := s.client.Apply(ctx, connect.NewRequest(req))
 	if err != nil {
 		return nil, err

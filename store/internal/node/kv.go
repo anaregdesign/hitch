@@ -251,7 +251,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 	if err != nil {
 		return nil, err
 	}
-	observation.get(req.Msg.Request.KeyspaceId, req.Msg.Request.Key, len(resp.GetResponse().GetRecord().GetValue()))
+	observation.get(req.Msg.Request.Keyspace, req.Msg.Request.Key, len(resp.GetResponse().GetRecord().GetValue()))
 	return connect.NewResponse(resp), nil
 }
 
@@ -283,11 +283,12 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 	if observation.sampler != nil {
 		var span splitKeySpan
 		size := 0
+		prefixBytes := len(req.Msg.Request.Keyspace) + 1
 		for i, key := range req.Msg.Request.Keys {
 			span.add(key)
-			size += 4 + len(key) + len(resp.Response.Results[i].GetRecord().GetValue())
+			size += prefixBytes + len(key) + len(resp.Response.Results[i].GetRecord().GetValue())
 		}
-		observation.keys(splitBatchGet, req.Msg.Request.KeyspaceId, span, len(req.Msg.Request.Keys), 0, size)
+		observation.keys(splitBatchGet, req.Msg.Request.Keyspace, span, len(req.Msg.Request.Keys), 0, size)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -397,7 +398,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 			observation.attempt = splitRetry
 			reads = 0
 		}
-		observation.keys(splitOnePhase, req.Msg.Request.KeyspaceId, span, reads, writes, requestBytes)
+		observation.keys(splitOnePhase, req.Msg.Request.Keyspace, span, reads, writes, requestBytes)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -479,7 +480,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 		if resp.GetPrepared() != nil {
 			writes = len(set.Mutations)
 		}
-		observation.keys(splitParticipant, req.Msg.Transaction.KeyspaceId, span, len(set.Checks), writes, len(command))
+		observation.keys(splitParticipant, req.Msg.Transaction.Keyspace, span, len(set.Checks), writes, len(command))
 	}
 	return connect.NewResponse(resp), nil
 }

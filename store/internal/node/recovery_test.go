@@ -29,13 +29,13 @@ import (
 
 func TestRecoveryBatchesOnlyKeysOwnedByCurrentRange(t *testing.T) {
 	keys := [][]byte{[]byte("b"), []byte("m"), []byte("z")}
-	before := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(7, []byte("b")), End: mvcc.PhysicalPosition(8, nil)}
-	batch, remaining := recoveryRangeKeys(7, before, keys)
+	before := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("ks7", []byte("b")), End: mvcc.PhysicalPosition("ks8", nil)}
+	batch, remaining := recoveryRangeKeys("ks7", before, keys)
 	if !reflect.DeepEqual(batch, keys) || len(remaining) != 0 {
 		t.Fatalf("original range did not group the manifest: %q, %q", batch, remaining)
 	}
-	left := &cluster.PhysicalKeyRange{Start: before.Start, End: mvcc.PhysicalPosition(7, []byte("m"))}
-	batch, remaining = recoveryRangeKeys(7, left, keys)
+	left := &cluster.PhysicalKeyRange{Start: before.Start, End: mvcc.PhysicalPosition("ks7", []byte("m"))}
+	batch, remaining = recoveryRangeKeys("ks7", left, keys)
 	if !reflect.DeepEqual(batch, keys[:1]) || !reflect.DeepEqual(remaining, keys[1:]) {
 		t.Fatalf("changed bounds did not separate the manifest at its split key: %q, %q", batch, remaining)
 	}
@@ -99,7 +99,7 @@ func TestRecoveryYieldsBetweenRangesAndKeepsProgressAcrossRetry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	instance, primary, target := openRecoveryTestPrimary(t, ctx)
-	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
+	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, Keyspace: "default", StartTs: 1,
 		PrimaryKey: []byte("a"), CoordinatorId: "gateway"}
 	keys := [][]byte{txn.PrimaryKey}
 	for key := byte('b'); key <= 'z'; key++ {
@@ -204,10 +204,14 @@ type recoveryTestPeer struct {
 }
 
 func (p *recoveryTestPeer) LookupShard(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
-	key := req.Msg.PhysicalKey[4]
+	ks, logical, ok := mvcc.SplitPhysicalPosition(req.Msg.PhysicalKey)
+	if !ok || len(logical) == 0 {
+		return nil, rpcError(connect.CodeInvalidArgument, "invalid physical key")
+	}
+	key := logical[0]
 	route := &cluster.ShardRoute{
 		Target:   &cluster.ShardTarget{ShardId: uint64(key), RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: p.incarnation},
-		Range:    &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, []byte{key}), End: mvcc.PhysicalPosition(1, []byte{key + 1})},
+		Range:    &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(ks, []byte{key}), End: mvcc.PhysicalPosition(ks, []byte{key + 1})},
 		Replicas: []*cluster.ShardReplica{{ReplicaId: 2, Store: p.endpoint}}, LeaderReplicaId: 2,
 	}
 	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
@@ -233,7 +237,7 @@ func TestRecoveryTerminalStatusUsesExactAppliedDecision(t *testing.T) {
 	group := local.raft
 	store := instance.storeCaller(ctx)
 	coordinator := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole, ID: "coordinator"})
-	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: 1,
+	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, Keyspace: "default", StartTs: 1,
 		PrimaryKey: []byte("primary"), CoordinatorId: "coordinator"}
 	request := &cluster.GetPrimaryStatusRequest{Target: target, Transaction: txn}
 	prepareRecoveryTestPrimary(t, ctx, group, target, txn, [][]byte{[]byte("primary"), []byte("secondary")})
@@ -320,7 +324,7 @@ func TestRecoveryCompletionAfterProposalDeadline(t *testing.T) {
 			}
 			tasks, txns := make([]recoveryTask, tc.count), make([]*cluster.TxnRef, tc.count)
 			for i := range tasks {
-				txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, KeyspaceId: 1, StartTs: uint64(1 + 2*i),
+				txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, Keyspace: "default", StartTs: uint64(1 + 2*i),
 					PrimaryKey: []byte{byte('a' + i)}, CoordinatorId: "gateway"}
 				key := []byte{byte('x' + i)}
 				prepareRecoveryTestPrimary(t, ctx, primary.raft, target, txn, [][]byte{txn.PrimaryKey, key})
@@ -514,8 +518,8 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 	defer cancel()
 
 	incarnation := []byte("test incarnation")
-	primaryBounds := &cluster.PhysicalKeyRange{End: mvcc.PhysicalPosition(1, []byte("m"))}
-	secondaryBounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(1, []byte("m"))}
+	primaryBounds := &cluster.PhysicalKeyRange{End: mvcc.PhysicalPosition("default", []byte("m"))}
+	secondaryBounds := &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition("default", []byte("m"))}
 	primaryTarget := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
 	secondaryTarget := &cluster.ShardTarget{ShardId: 3, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation}
 
@@ -570,7 +574,7 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 
 	txn := &cluster.TxnRef{
 		ClusterIncarnation: incarnation,
-		KeyspaceId:         1,
+		Keyspace:           "default",
 		StartTs:            7,
 		PrimaryKey:         []byte("a"),
 		CoordinatorId:      "crashed-coordinator",
@@ -659,7 +663,7 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 	// Verify reader sees zero partial commit on secondary.
 	got, err := instance.Get(coordinatorCtx, connect.NewRequest(&cluster.GetRequest{
 		Target:  secondaryTarget,
-		Request: &kv.GetRequest{KeyspaceId: 1, Key: []byte("z")},
+		Request: &kv.GetRequest{Keyspace: "default", Key: []byte("z")},
 	}))
 	if err != nil || got.Msg.GetResponse().GetRecord() != nil {
 		t.Fatalf("expected clean empty read on secondary after orphan recovery, got %v, %v", got, err)

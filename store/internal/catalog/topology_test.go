@@ -115,7 +115,7 @@ func (f *testCatalog) snapshotTo(other *testCatalog) {
 
 func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.T) {
 	f := openTestCatalog(t)
-	address := []byte{0, 0, 0, 2}
+	address := []byte("secondary\x00")
 	split := requestSplit(1, f.machine.Route(2).Target, address)
 	change, err := f.submit(split)
 	if err != nil || change.GetState() != inProgress {
@@ -148,7 +148,7 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	if got := f.machine.Lookup(address); !proto.Equal(got, child) {
 		t.Fatalf("incorrect child boundary route: %v", got)
 	}
-	if route := f.machine.Lookup([]byte{0, 0, 0, 1, 'z'}); route.GetTarget().GetRangeEpoch() != 2 ||
+	if route := f.machine.Lookup([]byte("default\x00z")); route.GetTarget().GetRangeEpoch() != 2 ||
 		!bytes.Equal(route.GetRange().GetEnd(), address) {
 		t.Fatalf("incorrect post-split parent: %v", route)
 	}
@@ -164,7 +164,7 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 		t.Fatalf("same ID and intent did not survive split: %v (%v)", got, err)
 	}
 	conflictingIntent := proto.CloneOf(split)
-	conflictingIntent.GetSplitShard().PhysicalSplitKey = []byte{0, 0, 0, 3}
+	conflictingIntent.GetSplitShard().PhysicalSplitKey = []byte("tertiary\x00")
 	if _, err := restored.submit(conflictingIntent); !errors.Is(err, ErrAlreadyExists) {
 		t.Fatalf("same ID different intent: %v", err)
 	}
@@ -174,7 +174,7 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	if retained, err := restored.machine.SeedRetained(split.Id); err != nil || !retained {
 		t.Fatalf("split seed released early: %v (%v)", retained, err)
 	}
-	if _, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); !errors.Is(err, ErrBusy) {
+	if _, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte("default\x00m"))); !errors.Is(err, ErrBusy) {
 		t.Fatalf("parent topology changed while seed was required: %v", err)
 	}
 	if _, err := restored.report(3, boot); err != nil {
@@ -183,7 +183,7 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 	if retained, err := restored.machine.SeedRetained(split.Id); err != nil || retained {
 		t.Fatalf("finished split left an outstanding seed: %v (%v)", retained, err)
 	}
-	if next, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte{0, 0, 0, 1, 'm'})); err != nil ||
+	if next, err := restored.submit(requestSplit(2, restored.machine.Route(2).Target, []byte("default\x00m"))); err != nil ||
 		next.GetState() != inProgress {
 		t.Fatalf("parent no longer in use cannot be split: %v (%v)", next, err)
 	}
@@ -192,7 +192,7 @@ func TestSplitPublicationRetainsMissedVoterAssignmentThroughSnapshot(t *testing.
 func TestOversizedSplitReportIsTerminalAcrossCatalogSnapshot(t *testing.T) {
 	f := openTestCatalog(t)
 	parent := f.machine.Route(2)
-	boundary := []byte{0, 0, 0, 1, 'm'}
+	boundary := []byte("default\x00m")
 	request := requestSplit(1, parent.Target, boundary)
 	if _, err := f.submit(request); err != nil {
 		t.Fatal(err)
@@ -226,7 +226,7 @@ func TestOversizedSplitReportIsTerminalAcrossCatalogSnapshot(t *testing.T) {
 func TestSplitDeferralsPreserveOwnershipAndSurviveCatalogSnapshot(t *testing.T) {
 	f := openTestCatalog(t)
 	parent := f.machine.Route(2)
-	boundary := []byte{0, 0, 0, 1, 'm'}
+	boundary := []byte("default\x00m")
 	request := requestSplit(1, parent.Target, boundary)
 	if _, err := f.submit(request); err != nil {
 		t.Fatal(err)

@@ -105,13 +105,22 @@ type testStore struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedStoreKVServiceHandler
 	clusterv1connect.UnimplementedTransactionServiceHandler
-	route  atomic.Pointer[cluster.ShardRoute]
-	get    func(*cluster.GetRequest) (*kv.GetResponse, error)
-	apply  func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error)
-	status func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
+	route    atomic.Pointer[cluster.ShardRoute]
+	lookup   func([]byte) (*cluster.ShardRoute, error)
+	get      func(*cluster.GetRequest) (*kv.GetResponse, error)
+	batchGet func(*cluster.BatchGetRequest) (*kv.BatchGetResponse, error)
+	apply    func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error)
+	status   func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error)
 }
 
-func (s *testStore) LookupShard(context.Context, *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
+func (s *testStore) LookupShard(_ context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
+	if s.lookup != nil {
+		route, err := s.lookup(req.Msg.GetPhysicalKey())
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
+	}
 	if route := s.route.Load(); route != nil {
 		return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
 	}
@@ -124,6 +133,17 @@ func (s *testStore) Get(_ context.Context, req *connect.Request[cluster.GetReque
 		return nil, err
 	}
 	return connect.NewResponse(&cluster.GetResponse{Response: result}), nil
+}
+
+func (s *testStore) BatchGet(_ context.Context, req *connect.Request[cluster.BatchGetRequest]) (*connect.Response[cluster.BatchGetResponse], error) {
+	if s.batchGet == nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("BatchGet unavailable"))
+	}
+	result, err := s.batchGet(req.Msg)
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&cluster.BatchGetResponse{Response: result}), nil
 }
 
 func (s *testStore) Apply(_ context.Context, req *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
@@ -203,15 +223,15 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 			result := &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: &kv.Applied{Revision: []byte("revision")}}}
 			store := &testStore{
 				get: func(req *cluster.GetRequest) (*kv.GetResponse, error) {
-					if req.GetRequest().GetKeyspaceId() != 42 {
-						t.Errorf("Get did not bind Keyspace 42: %v", req)
+					if req.GetRequest().GetKeyspace() != "ks-42" {
+						t.Errorf("Get did not bind Keyspace ks-42: %v", req)
 					}
 					return &kv.GetResponse{Record: &kv.Record{Key: req.GetRequest().GetKey(), Value: []byte("receipt")}}, nil
 				},
 				apply: func(req *cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
 					dispatches.Add(1)
 					if txn := req.GetTransaction(); txn.GetCoordinatorId() != "sdk-test" ||
-						txn.GetKeyspaceId() != 42 || req.GetRequest().GetKeyspaceId() != 42 ||
+						txn.GetKeyspace() != "ks-42" || req.GetRequest().GetKeyspace() != "ks-42" ||
 						txn.GetStartTs() != 0 || len(txn.GetAttemptId()) != 16 || req.GetMinAfterTs() != 0 {
 						t.Errorf("unexpected direct Apply: %v", req)
 					}
@@ -237,7 +257,7 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 					observedApply = append(observedApply, event)
 				}
 			}, seed)
-			space, err := client.Keyspace(42)
+			space, err := client.Keyspace("ks-42")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -250,9 +270,9 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 			} else if !errors.Is(err, sdk.ErrUnknownCommit) {
 				t.Fatalf("unresolved Apply error = %v", err)
 			}
-			if input.KeyspaceId != 0 || dispatches.Load() != 1 || reconciliations.Load() == 0 {
-				t.Fatalf("request mutated or replayed: id=%d dispatches=%d reconciliations=%d",
-					input.KeyspaceId, dispatches.Load(), reconciliations.Load())
+			if input.Keyspace != "" || dispatches.Load() != 1 || reconciliations.Load() == 0 {
+				t.Fatalf("request mutated or replayed: keyspace=%q dispatches=%d reconciliations=%d",
+					input.Keyspace, dispatches.Load(), reconciliations.Load())
 			}
 			want := "ok"
 			if !canReadDecision {
@@ -288,7 +308,7 @@ func TestApplyDoesNotFollowRedirect(t *testing.T) {
 	}))
 	store.route.Store(testShard(initial))
 	client := pki.client(t, nil, initial, destination)
-	space, err := client.Keyspace(1)
+	space, err := client.Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,14 +335,32 @@ func TestTypedFailureSurvivesAndKeyspaceIsChecked(t *testing.T) {
 	seed := pki.seed(t, 1, store.handler())
 	store.route.Store(testShard(seed))
 	client := pki.client(t, nil, seed)
-	if _, err := client.Keyspace(0); connect.CodeOf(err) != connect.CodeInvalidArgument {
-		t.Fatalf("zero Keyspace returned %v", err)
+	var nilSpace *sdk.Keyspace
+	if nilSpace.Name() != "" {
+		t.Fatalf("nil Keyspace.Name() = %q, want empty", nilSpace.Name())
 	}
-	space, err := client.Keyspace(9)
+	for _, invalid := range []string{"", "-bad", ".bad", "_bad", "/bad", "bad space", "bad:1", "bad=1", "bad,1", string([]byte{'a', 0, 'b'})} {
+		if sdk.ValidKeyspace(invalid) {
+			t.Fatalf("ValidKeyspace(%q) = true, want false", invalid)
+		}
+		var rpcErr *sdk.RPCError
+		if _, err := client.Keyspace(invalid); !errors.As(err, &rpcErr) || rpcErr.Code != connect.CodeInvalidArgument || connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Fatalf("invalid Keyspace %q returned %v, want *RPCError with CodeInvalidArgument", invalid, err)
+		}
+	}
+	for _, valid := range []string{"0", "a", "A", "a-", "a.", "a_", "a/", "app/v2", sdk.DefaultKeyspace} {
+		if !sdk.ValidKeyspace(valid) {
+			t.Fatalf("ValidKeyspace(%q) = false, want true", valid)
+		}
+	}
+	space, err := client.Keyspace("ks-9")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := space.Apply(t.Context(), &kv.ApplyRequest{KeyspaceId: 16}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+	if space.Name() != "ks-9" {
+		t.Fatalf("space.Name() = %q, want ks-9", space.Name())
+	}
+	if _, err := space.Apply(t.Context(), &kv.ApplyRequest{Keyspace: "ks-16"}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("mismatched Keyspace returned %v", err)
 	}
 	if _, err := space.Apply(t.Context(), nil); connect.CodeOf(err) != connect.CodeInvalidArgument {
@@ -346,7 +384,7 @@ func TestCatalogFailureBeforeApplyIsDefinitive(t *testing.T) {
 	store := new(testStore)
 	seed := pki.seed(t, 1, store.handler())
 	client := pki.client(t, nil, seed)
-	space, err := client.Keyspace(9)
+	space, err := client.Keyspace("ks-9")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +404,7 @@ func TestPingChecksCatalogEvenWithCachedRoute(t *testing.T) {
 	seed := pki.seed(t, 1, store.handler())
 	store.route.Store(testShard(seed))
 	client := pki.client(t, nil, seed)
-	space, err := client.Keyspace(1)
+	space, err := client.Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +480,7 @@ func TestGetUsesLeaderHintAndRefreshesStaleTarget(t *testing.T) {
 			refreshes++
 		}
 	}, a, b, learner)
-	space, err := client.Keyspace(1)
+	space, err := client.Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +503,7 @@ func TestGetUsesLeaderHintAndRefreshesStaleTarget(t *testing.T) {
 }
 
 func TestReadContextErrorsRemainTyped(t *testing.T) {
-	space, err := newTestPKI(t).client(t, nil).Keyspace(1)
+	space, err := newTestPKI(t).client(t, nil).Keyspace(sdk.DefaultKeyspace)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,21 +527,64 @@ func TestReadContextErrorsRemainTyped(t *testing.T) {
 	}
 }
 
-func TestBatchGetRejectsKeysAcrossShards(t *testing.T) {
+func TestBatchGetRejectsKeysAcrossShardsAndBatchGetKeysPartitionsCleanly(t *testing.T) {
 	pki := newTestPKI(t)
-	store := new(testStore)
-	seed := pki.seed(t, 1, store.handler())
-	route := testShard(seed)
-	route.Range.End = []byte{0, 0, 0, 7, 'm'}
-	store.route.Store(route)
+	var store *testStore
+	var seed sdk.SeedStore
+	split := []byte("ks-7\x00m")
+	store = &testStore{
+		lookup: func(pos []byte) (*cluster.ShardRoute, error) {
+			left := testShard(seed)
+			left.Range.End = split
+			if string(pos) < string(split) {
+				return left, nil
+			}
+			right := testShard(seed)
+			right.Target.ShardId = 3
+			right.Range.Start = split
+			return right, nil
+		},
+		batchGet: func(req *cluster.BatchGetRequest) (*kv.BatchGetResponse, error) {
+			results := make([]*kv.BatchGetResult, len(req.GetRequest().GetKeys()))
+			for i, k := range req.GetRequest().GetKeys() {
+				if string(k) == "missing" {
+					results[i] = &kv.BatchGetResult{}
+					continue
+				}
+				results[i] = &kv.BatchGetResult{
+					Record: &kv.Record{
+						Key:      append([]byte(nil), k...),
+						Value:    append([]byte("val:"), k...),
+						Revision: []byte("rev"),
+					},
+				}
+			}
+			return &kv.BatchGetResponse{Results: results, ReadView: []byte("rv")}, nil
+		},
+	}
+	seed = pki.seed(t, 1, store.handler())
 	client := pki.client(t, nil, seed)
-	space, err := client.Keyspace(7)
+	space, err := client.Keyspace("ks-7")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = space.BatchGet(t.Context(), &kv.BatchGetRequest{Keys: [][]byte{[]byte("a"), []byte("z")}})
 	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("cross-shard BatchGet returned %v", err)
+	}
+	gotResults, err := space.BatchGetKeys(t.Context(), [][]byte{[]byte("z"), []byte("a"), []byte("missing"), []byte("z")})
+	if err != nil || len(gotResults) != 4 {
+		t.Fatalf("BatchGetKeys across shards = len(%d), err=%v", len(gotResults), err)
+	}
+	if string(gotResults[0].GetRecord().GetValue()) != "val:z" ||
+		string(gotResults[1].GetRecord().GetValue()) != "val:a" ||
+		gotResults[2].GetRecord() != nil ||
+		string(gotResults[3].GetRecord().GetValue()) != "val:z" {
+		t.Fatalf("unexpected BatchGetKeys ordering/values: %+v", gotResults)
+	}
+	gotResults[0].Record.Value[0] = 'X'
+	if string(gotResults[3].GetRecord().GetValue()) != "val:z" {
+		t.Fatalf("duplicate input key results aliased backing Record slice: %q", gotResults[3].GetRecord().GetValue())
 	}
 	_, err = space.ApplySingleShard(t.Context(), &kv.ApplyRequest{
 		Mutations: []*kv.Mutation{sdk.PutMutation([]byte("a"), []byte("1")), sdk.DeleteMutation([]byte("z"))},

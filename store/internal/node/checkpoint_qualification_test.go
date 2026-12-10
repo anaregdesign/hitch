@@ -22,7 +22,7 @@ import (
 )
 
 func TestCheckpointWireRejectionAndLostAcknowledgement(t *testing.T) {
-	f := openQualificationCluster(t, "off", false, "00000002")
+	f := openQualificationCluster(t, "off", false, "secondary:")
 	const group = 2
 	source := f.leader(group)
 	recipient := f.stores[source.ID%3+1]
@@ -179,7 +179,7 @@ func TestCheckpointWireRejectionAndLostAcknowledgement(t *testing.T) {
 		{Key: key, Value: []byte("complete snapshot"), Revision: revision},
 		{Key: []byte("after checkpoint"), Value: []byte("newer acknowledgement"), Revision: next},
 	} {
-		query := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{KeyspaceId: 1, Key: record.Key}}
+		query := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: record.Key}}
 		pin, err := m.PinCurrentRead(f.ctx, query)
 		if err != nil {
 			t.Fatal(err)

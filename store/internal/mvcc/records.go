@@ -20,7 +20,7 @@ const (
 
 	onePhasePrimarySuffixTag   byte = 1
 	onePhasePrimarySuffixBytes      = 1 + sha256.Size
-	maxPrimaryKeyBytes              = 7 + 2*MaxKeyBytes + onePhasePrimarySuffixBytes
+	maxPrimaryKeyBytes              = 1 + MaxKeyspaceBytes + 1 + 2*MaxKeyBytes + 2 + onePhasePrimarySuffixBytes
 )
 
 var deterministic = proto.MarshalOptions{Deterministic: true}
@@ -43,10 +43,10 @@ type intentRecord struct {
 
 func primaryKey(txn *cluster.TxnRef) []byte {
 	if txn.GetStartTs() != 0 {
-		return keyedTimestamp(primaryFamily, txn.KeyspaceId, txn.PrimaryKey, txn.StartTs)
+		return keyedTimestamp(primaryFamily, txn.Keyspace, txn.PrimaryKey, txn.StartTs)
 	}
 	sum := sha256.Sum256(appendField(appendField(nil, []byte(txn.GetCoordinatorId())), txn.GetAttemptId()))
-	prefix := orderedKey(primaryFamily, txn.KeyspaceId, txn.PrimaryKey)
+	prefix := orderedKey(primaryFamily, txn.Keyspace, txn.PrimaryKey)
 	out := make([]byte, 0, len(prefix)+onePhasePrimarySuffixBytes)
 	out = append(out, prefix...)
 	out = append(out, onePhasePrimarySuffixTag)
@@ -54,7 +54,7 @@ func primaryKey(txn *cluster.TxnRef) []byte {
 }
 
 func decidedKey(txn *cluster.TxnRef, key []byte) []byte {
-	return keyedTimestamp(decidedFamily, txn.KeyspaceId, key, txn.StartTs)
+	return keyedTimestamp(decidedFamily, txn.Keyspace, key, txn.StartTs)
 }
 
 func lookup(ctx context.Context, snapshot keyGetter, key []byte) ([]byte, error) {
@@ -139,13 +139,13 @@ func storeIntent(batch txnWrites, key []byte, intent intentRecord) error {
 	raw := binary.BigEndian.AppendUint64([]byte{1}, intent.minimum)
 	raw = append(raw, intent.hash[:]...)
 	raw = appendField(appendField(raw, encoded), mutation)
-	address := addressKey(indexFamily, intent.txn.KeyspaceId, key)
+	address := addressKey(indexFamily, intent.txn.Keyspace, key)
 	batch.Put(address, []byte{1})
-	batch.Put(addressKey(intentFamily, intent.txn.KeyspaceId, key), raw)
+	batch.Put(addressKey(intentFamily, intent.txn.Keyspace, key), raw)
 	return nil
 }
 
-func loadIntent(ctx context.Context, snapshot keyGetter, keyspace uint32, key []byte) (*intentRecord, error) {
+func loadIntent(ctx context.Context, snapshot keyGetter, keyspace string, key []byte) (*intentRecord, error) {
 	raw, err := lookup(ctx, snapshot, addressKey(intentFamily, keyspace, key))
 	if err != nil || raw == nil {
 		return nil, err
@@ -153,7 +153,7 @@ func loadIntent(ctx context.Context, snapshot keyGetter, keyspace uint32, key []
 	return decodeIntent(raw, keyspace, key)
 }
 
-func decodeIntent(raw []byte, keyspace uint32, key []byte) (*intentRecord, error) {
+func decodeIntent(raw []byte, keyspace string, key []byte) (*intentRecord, error) {
 	if len(raw) < 41 || raw[0] != 1 {
 		return nil, errCorrupt
 	}
@@ -177,7 +177,7 @@ func decodeIntent(raw []byte, keyspace uint32, key []byte) (*intentRecord, error
 			return nil, errCorrupt
 		}
 	}
-	if result.txn.KeyspaceId != keyspace || result.minimum <= result.txn.StartTs {
+	if result.txn.Keyspace != keyspace || result.minimum <= result.txn.StartTs {
 		return nil, errCorrupt
 	}
 	return result, nil
@@ -226,7 +226,7 @@ func matchesCheck(check *kv.Check, current version, incarnation []byte) bool {
 	}
 }
 
-func applyVersion(batch txnWrites, next *state, keyspace uint32, mutation *kv.Mutation, current version, ts uint64) {
+func applyVersion(batch txnWrites, next *state, keyspace string, mutation *kv.Mutation, current version, ts uint64) {
 	var value []byte
 	switch operation := mutation.Operation.(type) {
 	case *kv.Mutation_PutValue:

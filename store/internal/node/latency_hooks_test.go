@@ -11,7 +11,7 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 	ensureTestPKI(t)
 
 	// 1. Default configuration must attach the raw mTLS *http.Transport directly (zero wrapper overhead).
-	defaultCluster := openQualificationCluster(t, "off", true, "000000016d")
+	defaultCluster := openQualificationCluster(t, "off", true, "default:6d")
 	for id := uint64(1); id <= 3; id++ {
 		store := defaultCluster.stores[id]
 		store.node.mu.RLock()
@@ -69,7 +69,7 @@ func TestBenchmarkLatencyHooksZeroWhenUnsetAndActiveWhenConfigured(t *testing.T)
 	// 3. Verify end-to-end 3-Store cluster configured via Config.BenchmarkNetworkRTT + Config.BenchmarkWALSyncDelay.
 	syncDelay := 6 * time.Millisecond
 	netRTT := 8 * time.Millisecond
-	delayedCluster := newQualificationCluster(t, "off", true, "000000016d")
+	delayedCluster := newQualificationCluster(t, "off", true, "default:6d")
 	for id := uint64(1); id <= 3; id++ {
 		delayedCluster.stores[id].cfg.BenchmarkNetworkRTT = netRTT
 		delayedCluster.stores[id].cfg.BenchmarkWALSyncDelay = syncDelay

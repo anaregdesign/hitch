@@ -15,7 +15,7 @@ import (
 
 func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *testing.T) {
 	ctx := t.Context()
-	boundary := PhysicalPosition(1, []byte("s"))
+	boundary := PhysicalPosition("default", []byte("s"))
 	primary := openPhaseTestMachine(t, &cluster.ShardTarget{
 		ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("phase-test"),
 	}, &cluster.PhysicalKeyRange{End: boundary})
@@ -39,11 +39,11 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 		apply(m, command, want)
 	}
 	key := []byte("one")
-	successRequest := singlePut(primary, 1, key, []byte("acknowledged"), 1)
+	successRequest := singlePut(primary, "default", key, []byte("acknowledged"), 1)
 	success, err := ApplyCommand(successRequest, 2)
 	requireNoError(t, err)
 	ack := apply(primary, success, nil)
-	failureRequest := singlePut(primary, 1, key, []byte("not written"), 3)
+	failureRequest := singlePut(primary, "default", key, []byte("not written"), 3)
 	failureRequest.Request.Checks = []*kv.Check{{
 		Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
 	}}
@@ -55,7 +55,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	}
 
 	p, s, q, u := []byte("p"), []byte("s"), []byte("q"), []byte("u")
-	txn := transaction(primary, 1, p, 9)
+	txn := transaction(primary, "default", p, 9)
 	prewrite := &cluster.PrewriteRequest{
 		Target: primary.Target(), Transaction: txn,
 		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{p, s}},
@@ -80,7 +80,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	if committed.GetCommitted().GetCommitTs() != commit {
 		t.Fatalf("fixture primary was not committed: %v", committed)
 	}
-	query := getRequest(secondary, 1, s)
+	query := getRequest(secondary, "default", s)
 	pin := pinTestRead(t, secondary, secondary.Applied()+1, commit+1, query)
 	resolve := func(ref *cluster.TxnRef, key []byte, status *cluster.PrimaryStatus) []byte {
 		t.Helper()
@@ -94,7 +94,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	committedResolve := resolve(txn, s, committed)
 	seal(primary, ErrPending) // The primary no longer has a lock but its recovery is unfinished.
 
-	rolled := transaction(primary, 1, q, 17)
+	rolled := transaction(primary, "default", q, 17)
 	prepareTest(t, primary, primary.Applied()+1, rolled, [][]byte{q, u}, &cluster.TxnWriteSet{
 		Mutations: []*kv.Mutation{put(q, []byte("rolled back"))},
 	})
@@ -187,7 +187,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	cmd, err = PrewriteCommand(late)
 	requireNoError(t, err)
 	apply(secondary, cmd, ErrTxnConflict)
-	cmd, err = ApplyCommand(singlePut(primary, 1, []byte("other"), []byte("late"), through), through)
+	cmd, err = ApplyCommand(singlePut(primary, "default", []byte("other"), []byte("late"), through), through)
 	requireNoError(t, err)
 	apply(primary, cmd, ErrPhaseSealed)
 	if status, err := primary.TerminalPrimary(ctx, primary.Target(), late.Transaction); err != nil || status != nil {
@@ -212,12 +212,12 @@ func TestTransactionPhaseFloorSurvivesReopenSnapshotAndSplit(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "source")
 			source := openTestMachine(t, dir)
 			key := []byte("z")
-			original := singlePut(source, 1, key, []byte("acknowledged"), 1)
+			original := singlePut(source, "default", key, []byte("acknowledged"), 1)
 			write, err := ApplyCommand(original, 2)
 			requireNoError(t, err)
 			receipt := applyHistoryTest(t, source, write)
 			raiseHistoryFloor(t, source, readFloor)
-			fence, err := ReadFenceCommand(40, getRequest(source, 1, key))
+			fence, err := ReadFenceCommand(40, getRequest(source, "default", key))
 			requireNoError(t, err)
 			applyHistoryTest(t, source, fence)
 			seal, err := PhaseSealCommand(source.Target(), phaseFloor)
@@ -256,7 +256,7 @@ func TestTransactionPhaseFloorSurvivesReopenSnapshotAndSplit(t *testing.T) {
 			if got := applyHistoryTest(t, current, write); !bytes.Equal(got, receipt) {
 				t.Fatal("restored or split owner changed the exact original acknowledgement")
 			}
-			late, err := ApplyCommand(singlePut(current, 1, []byte("y"), []byte("late"), phaseFloor), phaseFloor)
+			late, err := ApplyCommand(singlePut(current, "default", []byte("y"), []byte("late"), phaseFloor), phaseFloor)
 			requireNoError(t, err)
 			got, err := current.Apply(current.Applied()+1, late)
 			requireNoError(t, err)

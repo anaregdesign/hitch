@@ -87,7 +87,7 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 			more = true
 			break
 		}
-		if len(key) < 16 || len(key) > 2*MaxKeyBytes+15 {
+		if len(key) < minTimestampedKeyBytes || len(key) > maxTimestampedKeyBytes {
 			return HistoryPage{}, errCorrupt
 		}
 		scanned++
@@ -177,7 +177,7 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 	for count := 0; len(raw) != 0; count++ {
 		key, rest, ok := readField(raw)
 		raw = rest
-		if !ok || count >= maxHistoryDeletes || len(key) < 16 || len(key) > 2*MaxKeyBytes+15 ||
+		if !ok || count >= maxHistoryDeletes || len(key) < minTimestampedKeyBytes || len(key) > maxTimestampedKeyBytes ||
 			key[0] != versionFamily || previous != nil && bytes.Compare(previous, key) <= 0 {
 			return nil, ErrInvalid
 		}

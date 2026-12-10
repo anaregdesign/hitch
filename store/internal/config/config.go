@@ -3,7 +3,6 @@ package config
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,16 +17,17 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 const (
 	defaultListenAddr             = ":8443"
-	defaultSplit                  = "0000000180"
+	defaultSplit                  = "default:80"
 	defaultCatalogTimestampWindow = 8192
 	seedCount                     = 3
 	incarnationSize               = 16
 	maxSplits                     = 32
-	maxPhysicalKey                = 4 + 16*1024
+	maxPhysicalKey                = 64 + 1 + 16*1024
 )
 
 type Config struct {
@@ -218,7 +218,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if cfg.InitialSplits, err = parseSplits(splitsText); err != nil {
+	if cfg.InitialSplits, err = ParseSplits(splitsText); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SPLITS: %w", err)
 	}
 	cfg.InitialSplitsExplicit = hasSplits
@@ -335,26 +335,88 @@ func CanonicalOrigin(address string) (string, error) {
 	return "https://" + hostname, nil
 }
 
-func parseSplits(value string) ([][]byte, error) {
+func ParseSplits(value string) ([][]byte, error) {
 	items := strings.Split(value, ",")
 	if len(items) > maxSplits {
 		return nil, fmt.Errorf("expected at most %d initial split boundaries", maxSplits)
 	}
 	splits := make([][]byte, 0, len(items))
-	previous := []byte{0, 0, 0, 1}
+	previous := mvcc.MinPhysicalPosition
 	for _, item := range items {
-		if len(item) < 8 || len(item) > 2*maxPhysicalKey {
-			return nil, errors.New("invalid hexadecimal split boundary length")
+		keyspace, hexSuffix, ok := strings.Cut(item, ":")
+		if !ok || !mvcc.ValidKeyspace(keyspace) {
+			return nil, errors.New("expected <keyspace>:<even-hex-logical-key> with a valid Keyspace name")
 		}
-		physical, err := hex.DecodeString(item)
-		if err != nil || binary.BigEndian.Uint32(physical[:4]) == 0 {
-			return nil, errors.New("expected a hexadecimal boundary with a nonzero Keyspace prefix")
+		if len(hexSuffix)%2 != 0 || len(hexSuffix) > 2*mvcc.MaxKeyBytes {
+			return nil, errors.New("invalid hexadecimal logical split key length")
+		}
+		logicalKey, err := hex.DecodeString(hexSuffix)
+		if err != nil {
+			return nil, errors.New("expected an even-length hexadecimal logical split key")
+		}
+		physical := mvcc.PhysicalPosition(keyspace, logicalKey)
+		if len(physical) > maxPhysicalKey || !mvcc.ValidPhysicalPosition(physical) {
+			return nil, errors.New("invalid physical split boundary")
 		}
 		if bytes.Compare(physical, previous) <= 0 {
-			return nil, errors.New("split boundaries must increase strictly above the start of Keyspace 1")
+			return nil, errors.New("split boundaries must increase strictly above the minimum Keyspace start")
 		}
 		splits = append(splits, physical)
 		previous = physical
 	}
 	return splits, nil
+}
+
+// MigrateBackupConfig holds validated environment settings for hitch-migrate-backup.
+type MigrateBackupConfig struct {
+	Options backup.MigrateOptions
+}
+
+// LoadMigrateBackup loads hitch-migrate-backup settings from os.Args and os.LookupEnv.
+func LoadMigrateBackup() (MigrateBackupConfig, error) {
+	return ParseMigrateBackup(os.Args[1:], os.LookupEnv)
+}
+
+// ParseMigrateBackup validates environment-only startup settings for hitch-migrate-backup.
+func ParseMigrateBackup(args []string, lookup func(string) (string, bool)) (MigrateBackupConfig, error) {
+	if len(args) != 0 {
+		return MigrateBackupConfig{}, errors.New("backup migration uses environment variables and rejects command-line arguments")
+	}
+	var opts backup.MigrateOptions
+	for _, item := range []struct {
+		name  string
+		value *string
+	}{
+		{"HITCH_MIGRATE_SOURCE_DIR", &opts.SourceDir},
+		{"HITCH_MIGRATE_DEST_DIR", &opts.DestDir},
+	} {
+		value, ok := lookup(item.name)
+		if !ok || strings.TrimSpace(value) == "" || strings.ContainsRune(value, 0) {
+			return MigrateBackupConfig{}, fmt.Errorf("%s must contain a path", item.name)
+		}
+		*item.value = value
+	}
+	switch unmapped, _ := valueOrDefault(lookup, "HITCH_MIGRATE_UNMAPPED_KEYSPACES", "reject"); unmapped {
+	case "reject":
+	case "decimal":
+		opts.DecimalFallback = true
+	default:
+		return MigrateBackupConfig{}, errors.New("HITCH_MIGRATE_UNMAPPED_KEYSPACES must be reject or decimal")
+	}
+	if mapText, ok := lookup("HITCH_MIGRATE_KEYSPACE_MAP"); ok && mapText != "" {
+		mappings, err := backup.ParseMappings(mapText)
+		if err != nil {
+			return MigrateBackupConfig{}, fmt.Errorf("HITCH_MIGRATE_KEYSPACE_MAP: %w", err)
+		}
+		opts.Mappings = mappings
+	}
+	if splitsText, ok := lookup("HITCH_MIGRATE_SPLITS"); ok {
+		splits, err := ParseSplits(splitsText)
+		if err != nil {
+			return MigrateBackupConfig{}, fmt.Errorf("HITCH_MIGRATE_SPLITS: %w", err)
+		}
+		opts.Splits = splits
+		opts.SplitsExplicit = true
+	}
+	return MigrateBackupConfig{Options: opts}, nil
 }

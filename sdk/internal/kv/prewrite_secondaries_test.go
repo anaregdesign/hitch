@@ -42,7 +42,7 @@ func (s secondaryTestStore) Prewrite(ctx context.Context, req *cluster.PrewriteR
 }
 
 func secondaryApply(keys ...string) *pb.ApplyRequest {
-	r := &pb.ApplyRequest{KeyspaceId: 1}
+	r := &pb.ApplyRequest{Keyspace: "default"}
 	for _, key := range keys {
 		r.Checks = append(r.Checks, absent(key))
 		r.Mutations = append(r.Mutations, &pb.Mutation{Key: []byte(key), Operation: &pb.Mutation_PutValue{PutValue: []byte("value")}})
@@ -54,7 +54,7 @@ func secondaryTestRoutes(splits ...string) []*cluster.ShardRoute {
 	var out []*cluster.ShardRoute
 	var start []byte
 	for i, split := range splits {
-		end := physicalPosition(1, []byte(split))
+		end := physicalPosition("default", []byte(split))
 		out = append(out, makeRoute(uint64(i+2), start, end))
 		start = end
 	}
@@ -232,14 +232,15 @@ func TestParallelSecondaryPrewriteRegroupsOnlyItsOwnKeys(t *testing.T) {
 					key := string(item.Key)
 					preparedKeys[key]++
 					if !validTransactionRoute(routeByTarget(t, req.Target, old, newRoutes),
-						physicalPosition(1, item.Key), req.Transaction) || req.WriteSet.Checks[i].RequestIndex != uint32(slices.Index(keys, key)) {
+						physicalPosition("default", item.Key), req.Transaction) || req.WriteSet.Checks[i].RequestIndex != uint32(slices.Index(keys, key)) {
 						t.Errorf("prewrite escaped its range or check index changed: %v", req)
 					}
 				}
 				return prepared(11), nil
 			}}
 			h := New(secondaryTestRouter{transactionRouter: r, store: store, lookup: func(ctx context.Context, key []byte) (*cluster.ShardRoute, error) {
-				if scenario == "lookup_failure" && string(key[4:]) == "h" && lookupFailures.Add(1) <= 2 {
+				_, logicalKey, ok := SplitPhysicalPosition(key)
+				if scenario == "lookup_failure" && ok && string(logicalKey) == "h" && lookupFailures.Add(1) <= 2 {
 					return nil, status(CodeUnavailable, "planning route temporarily absent")
 				}
 				if didSplit.Load() {
@@ -462,9 +463,9 @@ func TestConcurrentWaveConditionFailedResolvesCheckOnlySecondaries(t *testing.T)
 	h := New(secondaryTestRouter{transactionRouter: r, store: store}, "coordinator")
 	h.SetParallelSecondaryPrewriteLimit(8)
 	resp, err := h.Apply(t.Context(), &pb.ApplyRequest{
-		KeyspaceId: 1,
-		Checks:     []*pb.Check{absent("a"), absent("e")},
-		Mutations:  []*pb.Mutation{{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v")}}},
+		Keyspace:  "default",
+		Checks:    []*pb.Check{absent("a"), absent("e")},
+		Mutations: []*pb.Mutation{{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v")}}},
 	})
 	if err != nil || resp.GetConditionFailed() == nil || resp.GetConditionFailed().GetCheckIndex() != 0 {
 		t.Fatalf("expected ConditionFailed(0), got resp=%v err=%v", resp, err)

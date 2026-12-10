@@ -43,13 +43,13 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 	txn := req.Transaction
 	keys := make(map[string]version, len(req.Request.Checks)+len(req.Request.Mutations))
 	for _, check := range req.Request.Checks {
-		if err := m.owns(txn.KeyspaceId, check.Key); err != nil {
+		if err := m.owns(txn.Keyspace, check.Key); err != nil {
 			return nil, err
 		}
 		keys[string(check.Key)] = version{}
 	}
 	for _, mutation := range req.Request.Mutations {
-		if err := m.owns(txn.KeyspaceId, mutation.Key); err != nil {
+		if err := m.owns(txn.Keyspace, mutation.Key); err != nil {
 			return nil, err
 		}
 		keys[string(mutation.Key)] = version{}
@@ -84,14 +84,14 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 	}
 	record := primaryRecord{mode: onePhaseMode, txn: txn, minimum: commitTs, requestHash: hash, status: abortedStatus()}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		intent, err := loadIntent(ctx, snapshot, txn.KeyspaceId, []byte(key))
+		intent, err := loadIntent(ctx, snapshot, txn.Keyspace, []byte(key))
 		if err != nil {
 			return nil, err
 		}
 		if intent != nil {
 			return nil, onePhaseConflict(batch, record)
 		}
-		current, err := snapshot.latestVersion(ctx, txn.KeyspaceId, []byte(key), math.MaxUint64)
+		current, err := snapshot.latestVersion(ctx, txn.Keyspace, []byte(key), math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
@@ -110,7 +110,7 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 	}
 	applied := &kv.Applied{}
 	for _, mutation := range req.Request.Mutations {
-		applyVersion(batch, next, txn.KeyspaceId, mutation, keys[string(mutation.Key)], commitTs)
+		applyVersion(batch, next, txn.Keyspace, mutation, keys[string(mutation.Key)], commitTs)
 		if _, put := mutation.Operation.(*kv.Mutation_PutValue); put {
 			applied.Revision = Revision(txn.ClusterIncarnation, commitTs)
 		}
@@ -216,13 +216,13 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 		return ApplyPrecheckResult{}, err
 	}
 	for _, check := range in.Checks {
-		if err := m.owns(txn.KeyspaceId, check.Key); err != nil {
+		if err := m.owns(txn.Keyspace, check.Key); err != nil {
 			m.readMu.Unlock()
 			return ApplyPrecheckResult{}, err
 		}
 	}
 	for _, mutation := range in.Mutations {
-		if err := m.owns(txn.KeyspaceId, mutation.Key); err != nil {
+		if err := m.owns(txn.Keyspace, mutation.Key); err != nil {
 			m.readMu.Unlock()
 			return ApplyPrecheckResult{}, err
 		}
@@ -283,7 +283,7 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 					return false, nil
 				}
 				seen[string(key)] = struct{}{}
-				intent, err := loadIntent(ctx, reader, txn.KeyspaceId, key)
+				intent, err := loadIntent(ctx, reader, txn.Keyspace, key)
 				return intent != nil, err
 			}
 			for _, check := range in.Checks {
@@ -312,7 +312,7 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 		if cached, ok := versions[string(key)]; ok {
 			return cached, nil
 		}
-		current, err := reader.latestVersion(ctx, txn.KeyspaceId, key, math.MaxUint64)
+		current, err := reader.latestVersion(ctx, txn.Keyspace, key, math.MaxUint64)
 		if err != nil {
 			return version{}, err
 		}

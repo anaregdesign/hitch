@@ -122,47 +122,49 @@ func TestGetRawAndBatchGetRawMatchDecodedResponsesAndRejectInvalidWire(t *testin
 	}
 	coord := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{route}, store: store}}
 
-	for _, key := range []string{"hit", "missing", "bare-miss"} {
-		req := &pb.GetRequest{KeyspaceId: 1, Key: []byte(key)}
-		want, err := coord.Get(t.Context(), req)
-		if err != nil {
-			t.Fatalf("Get(%s) err = %v", key, err)
-		}
-		raw, err := coord.GetRaw(t.Context(), req)
-		if err != nil {
-			t.Fatalf("GetRaw(%s) err = %v", key, err)
-		}
-		var got pb.GetResponse
-		if err := proto.Unmarshal(raw.Bytes(), &got); err != nil {
+	for _, keyspaceName := range []string{"default", "a"} {
+		for _, key := range []string{"hit", "missing", "bare-miss"} {
+			req := &pb.GetRequest{Keyspace: keyspaceName, Key: []byte(key)}
+			want, err := coord.Get(t.Context(), req)
+			if err != nil {
+				t.Fatalf("Get(%s/%s) err = %v", keyspaceName, key, err)
+			}
+			raw, err := coord.GetRaw(t.Context(), req)
+			if err != nil {
+				t.Fatalf("GetRaw(%s/%s) err = %v", keyspaceName, key, err)
+			}
+			var got pb.GetResponse
+			if err := proto.Unmarshal(raw.Bytes(), &got); err != nil {
+				raw.Release()
+				t.Fatalf("unmarshal GetRaw(%s/%s): %v", keyspaceName, key, err)
+			}
 			raw.Release()
-			t.Fatalf("unmarshal GetRaw(%s): %v", key, err)
+			if !proto.Equal(&got, want) {
+				t.Fatalf("GetRaw(%s/%s) = %v, want %v", keyspaceName, key, &got, want)
+			}
 		}
-		raw.Release()
-		if !proto.Equal(&got, want) {
-			t.Fatalf("GetRaw(%s) = %v, want %v", key, &got, want)
-		}
-	}
 
-	batchReq := &pb.BatchGetRequest{
-		KeyspaceId: 1,
-		Keys:       [][]byte{[]byte("k0"), []byte("k1"), []byte("k0"), []byte("k3")},
-	}
-	wantBatch, err := coord.BatchGet(t.Context(), batchReq)
-	if err != nil {
-		t.Fatalf("BatchGet err = %v", err)
-	}
-	rawBatch, err := coord.BatchGetRaw(t.Context(), batchReq)
-	if err != nil {
-		t.Fatalf("BatchGetRaw err = %v", err)
-	}
-	var gotBatch pb.BatchGetResponse
-	if err := proto.Unmarshal(rawBatch.Bytes(), &gotBatch); err != nil {
+		batchReq := &pb.BatchGetRequest{
+			Keyspace: keyspaceName,
+			Keys:     [][]byte{[]byte("x"), []byte("k1"), []byte("x"), []byte("k3")},
+		}
+		wantBatch, err := coord.BatchGet(t.Context(), batchReq)
+		if err != nil {
+			t.Fatalf("BatchGet(%s) err = %v", keyspaceName, err)
+		}
+		rawBatch, err := coord.BatchGetRaw(t.Context(), batchReq)
+		if err != nil {
+			t.Fatalf("BatchGetRaw(%s) err = %v", keyspaceName, err)
+		}
+		var gotBatch pb.BatchGetResponse
+		if err := proto.Unmarshal(rawBatch.Bytes(), &gotBatch); err != nil {
+			rawBatch.Release()
+			t.Fatalf("unmarshal BatchGetRaw(%s): %v", keyspaceName, err)
+		}
 		rawBatch.Release()
-		t.Fatalf("unmarshal BatchGetRaw: %v", err)
-	}
-	rawBatch.Release()
-	if !proto.Equal(&gotBatch, wantBatch) {
-		t.Fatalf("BatchGetRaw = %v, want %v", &gotBatch, wantBatch)
+		if !proto.Equal(&gotBatch, wantBatch) {
+			t.Fatalf("BatchGetRaw(%s) = %v, want %v", keyspaceName, &gotBatch, wantBatch)
+		}
 	}
 
 	// Empty outer cluster.GetResponse (nil inner response) -> CodeInternal.
@@ -174,7 +176,7 @@ func TestGetRawAndBatchGetRawMatchDecodedResponsesAndRejectInvalidWire(t *testin
 			},
 		},
 	}}
-	if _, err := emptyGetCoord.GetRaw(t.Context(), &pb.GetRequest{KeyspaceId: 1, Key: []byte("k")}); failureOf(err) == nil || failureOf(err).Code != CodeInternal {
+	if _, err := emptyGetCoord.GetRaw(t.Context(), &pb.GetRequest{Keyspace: "default", Key: []byte("k")}); failureOf(err) == nil || failureOf(err).Code != CodeInternal {
 		t.Fatalf("empty GetResponse = %v, want CodeInternal", err)
 	}
 
@@ -191,7 +193,7 @@ func TestGetRawAndBatchGetRawMatchDecodedResponsesAndRejectInvalidWire(t *testin
 			},
 		},
 	}}
-	if _, err := badGetCoord.GetRaw(t.Context(), &pb.GetRequest{KeyspaceId: 1, Key: []byte("k")}); failureOf(err) == nil || failureOf(err).Code != CodeInternal {
+	if _, err := badGetCoord.GetRaw(t.Context(), &pb.GetRequest{Keyspace: "default", Key: []byte("k")}); failureOf(err) == nil || failureOf(err).Code != CodeInternal {
 		t.Fatalf("malformed GetResponse = %v, want CodeInternal", err)
 	}
 
@@ -207,15 +209,15 @@ func TestGetRawAndBatchGetRawMatchDecodedResponsesAndRejectInvalidWire(t *testin
 		},
 	}}
 	if _, err := incompleteBatchCoord.BatchGetRaw(t.Context(), &pb.BatchGetRequest{
-		KeyspaceId: 1,
-		Keys:       [][]byte{[]byte("a"), []byte("b")},
+		Keyspace: "default",
+		Keys:     [][]byte{[]byte("a"), []byte("b")},
 	}); failureOf(err) == nil || failureOf(err).Code != CodeInternal {
 		t.Fatalf("incomplete BatchGetRaw = %v, want CodeInternal", err)
 	}
 }
 
 func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.T) {
-	boundary := physicalPosition(1, []byte("m"))
+	boundary := physicalPosition("a", []byte("m"))
 	left, right := makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)
 	store := rawFixtureStore{
 		scan: func(req *cluster.ScanRequest) (*cluster.ScanResponse, error) {
@@ -239,11 +241,11 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 
 	var tokenDecoded, tokenRaw []byte
 	for step := range 3 {
-		want, err := coord.Scan(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: tokenDecoded})
+		want, err := coord.Scan(t.Context(), &pb.ScanRequest{Keyspace: "a", PageToken: tokenDecoded})
 		if err != nil {
 			t.Fatalf("step %d Scan err = %v", step, err)
 		}
-		raw, err := coord.ScanRaw(t.Context(), &pb.ScanRequest{KeyspaceId: 1, PageToken: tokenRaw})
+		raw, err := coord.ScanRaw(t.Context(), &pb.ScanRequest{Keyspace: "a", PageToken: tokenRaw})
 		if err != nil {
 			t.Fatalf("step %d ScanRaw err = %v", step, err)
 		}
@@ -265,7 +267,7 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 
 	// Oversized 8 * 512 KiB Scan page must truncate identically to scanPage (7 records + cursor <= 4 MiB).
 	singleRoute := makeRoute(2, nil, nil)
-	start, end := physicalPosition(1, nil), physicalPosition(2, nil)
+	start, end := physicalPosition("default", nil), keyspaceEnd("default")
 	bounds := &cluster.PhysicalKeyRange{Start: start, End: end}
 	large := &cluster.ScanResponse{ReadView: []byte("rv-large")}
 	for i := range 8 {
@@ -274,7 +276,7 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 			Value: make([]byte, maxValueBytes),
 		})
 	}
-	wantPage, err := scanPage(1, start, end, scanCursor{position: start}, singleRoute, bounds, proto.CloneOf(large))
+	wantPage, err := scanPage("default", start, end, scanCursor{position: start}, singleRoute, bounds, proto.CloneOf(large))
 	if err != nil {
 		t.Fatalf("scanPage err = %v", err)
 	}
@@ -282,7 +284,7 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawOut, err := scanPageRaw(1, start, end, scanCursor{position: start}, singleRoute, bounds, rawIn)
+	rawOut, err := scanPageRaw("default", start, end, scanCursor{position: start}, singleRoute, bounds, rawIn)
 	if err != nil {
 		t.Fatalf("scanPageRaw err = %v", err)
 	}
@@ -312,7 +314,7 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 	interleaved = protowire.AppendBytes(interleaved, rec2)
 	interleaved = protowire.AppendTag(interleaved, 3, protowire.BytesType)
 	interleaved = protowire.AppendBytes(interleaved, []byte("rv"))
-	nonContigOut, err := scanPageRaw(1, start, end, scanCursor{position: start}, singleRoute, bounds, NewRawBufferFrom(interleaved))
+	nonContigOut, err := scanPageRaw("default", start, end, scanCursor{position: start}, singleRoute, bounds, NewRawBufferFrom(interleaved))
 	if err != nil {
 		t.Fatalf("interleaved scanPageRaw err = %v", err)
 	}

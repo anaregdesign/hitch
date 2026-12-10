@@ -20,8 +20,8 @@ func TestTerminalBatchResolutionMatchesSerialAndSurvivesReplay(t *testing.T) {
 	batched := openTestMachine(t, dir)
 	serial := openTestMachine(t, filepath.Join(root, "serial"))
 	keyA, keyB := []byte("z/commit"), []byte("z/rollback")
-	a := transaction(batched, 1, []byte("primary-a"), 2)
-	b := transaction(batched, 1, []byte("primary-b"), 3)
+	a := transaction(batched, "default", []byte("primary-a"), 2)
+	b := transaction(batched, "default", []byte("primary-b"), 3)
 	for _, m := range []*Machine{batched, serial} {
 		prepareTest(t, m, 1, a, nil, &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(keyA, []byte("committed"))}})
 		prepareTest(t, m, 2, b, nil, &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(keyB, []byte("rolled back"))}})
@@ -100,10 +100,10 @@ func TestTerminalBatchResolutionMatchesSerialAndSurvivesReplay(t *testing.T) {
 	cmd, err = BatchResolveCommand(raw)
 	requireNoError(t, err)
 	applyTopologyTest(t, child, 2, cmd)
-	pin, err := child.PinCurrentRead(t.Context(), getRequest(child, 1, keyA))
+	pin, err := child.PinCurrentRead(t.Context(), getRequest(child, "default", keyA))
 	requireNoError(t, err)
 	defer pin.Close()
-	got, err := pin.Get(t.Context(), getRequest(child, 1, keyA))
+	got, err := pin.Get(t.Context(), getRequest(child, "default", keyA))
 	requireNoError(t, err)
 	if r := got.GetResponse().GetRecord(); !bytes.Equal(r.GetValue(), []byte("committed")) ||
 		!bytes.Equal(r.GetRevision(), Revision(target.ClusterIncarnation, 10)) ||
@@ -115,7 +115,7 @@ func TestTerminalBatchResolutionMatchesSerialAndSurvivesReplay(t *testing.T) {
 func TestTerminalBatchCompletionIsAtomicAndIdempotent(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "primary")
 	m := openTestMachine(t, dir)
-	txns := []*cluster.TxnRef{transaction(m, 1, []byte("a"), 1), transaction(m, 1, []byte("b"), 2)}
+	txns := []*cluster.TxnRef{transaction(m, "default", []byte("a"), 1), transaction(m, "default", []byte("b"), 2)}
 	for i, txn := range txns {
 		prepareTest(t, m, uint64(i+1), txn, [][]byte{txn.PrimaryKey, []byte("secondary")},
 			&cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(txn.PrimaryKey, []byte("pending"))}})
@@ -160,7 +160,7 @@ func TestTerminalBatchCompletionIsAtomicAndIdempotent(t *testing.T) {
 
 func TestTerminalBatchRejectsRepeatedRefsAndOversizedCommands(t *testing.T) {
 	m := openTestMachine(t, filepath.Join(t.TempDir(), "limits"))
-	a, b := transaction(m, 1, []byte("a"), 1), transaction(m, 1, []byte("b"), 2)
+	a, b := transaction(m, "default", []byte("a"), 1), transaction(m, "default", []byte("b"), 2)
 	collision := proto.CloneOf(a)
 	collision.CoordinatorId = "different-coordinator"
 	if _, err := BatchRecoveryCompleteCommand(m.Target(), []*cluster.TxnRef{a, collision}); !errors.Is(err, ErrInvalid) {
