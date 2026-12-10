@@ -1,6 +1,8 @@
 x-benchmark-store-latency: &benchmark-store-latency
   HITCH_BENCHMARK_NETWORK_RTT: ${HITCH_BENCHMARK_NETWORK_RTT:-}
   HITCH_BENCHMARK_WAL_SYNC_DELAY: ${HITCH_BENCHMARK_WAL_SYNC_DELAY:-}
+  HITCH_STORE_TRAFFIC_SPLIT_MODE: ${HITCH_STORE_TRAFFIC_SPLIT_MODE:-off}
+  HITCH_STORE_RECLAIM_TRANSACTIONS: ${HITCH_STORE_RECLAIM_TRANSACTIONS:-true}
 
 services:
   store-1:
@@ -16,6 +18,14 @@ services:
       <<: *benchmark-store-latency
 
   store-4:
+    environment:
+      <<: *benchmark-store-latency
+
+  store-5:
+    environment:
+      <<: *benchmark-store-latency
+
+  store-6:
     environment:
       <<: *benchmark-store-latency
 

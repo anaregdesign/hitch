@@ -399,6 +399,22 @@ func (n *Node) planAutomaticSplit(ctx context.Context, term uint64, policy *cata
 	if err != nil {
 		return "missing_evidence", nil
 	}
+	if err := n.catalog.CheckAutomaticSplitPrecheck(input.Target, policy.Revision, time.Now().Unix()); err != nil {
+		switch {
+		case errors.Is(err, catalog.ErrAutomaticDisabled):
+			return "off", nil
+		case errors.Is(err, catalog.ErrAutomaticBudget):
+			return "budget", nil
+		case errors.Is(err, catalog.ErrAutomaticCooldown):
+			return "cooldown_or_oversized_seed", nil
+		case errors.Is(err, catalog.ErrBusy):
+			return splitReasonNames[splitTopologyBusy], nil
+		case errors.Is(err, catalog.ErrStale), errors.Is(err, catalog.ErrNotFound):
+			return splitReasonNames[splitStaleTarget], nil
+		default:
+			return "", err
+		}
+	}
 	probe := n.splitCatalogProbe(ctx, splitProbeInput{Target: input.Target, Catalog: true, MaxLag: input.Policy.MaxReplicaLag})
 	if probe.Reason != splitRecommended {
 		return splitReasonNames[probe.Reason], nil
@@ -560,12 +576,14 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 			}
 		}
 	}
+	effectiveVoters := mapsCloneWithDeltas(voters, n.catalog.PendingAutomaticVoterDeltas())
 	assigned := make(map[uint64]bool)
 	from := uint64(0)
 	for _, replica := range route.Replicas {
 		id := replica.Store.StoreId
 		assigned[id] = true
-		if from == 0 || voters[id] > voters[from] || (voters[id] == voters[from] && id < from) {
+		if from == 0 || effectiveVoters[id] > effectiveVoters[from] ||
+			(effectiveVoters[id] == effectiveVoters[from] && (voters[id] > voters[from] || (voters[id] == voters[from] && id < from))) {
 			from = id
 		}
 	}
@@ -574,7 +592,8 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 		if a == b {
 			return 0
 		}
-		if voters[a] < voters[b] || voters[a] == voters[b] && a < b {
+		if effectiveVoters[a] < effectiveVoters[b] ||
+			(effectiveVoters[a] == effectiveVoters[b] && (voters[a] < voters[b] || (voters[a] == voters[b] && a < b))) {
 			return -1
 		}
 		return 1
@@ -582,7 +601,8 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 	reasons := make([]splitReason, len(destinations))
 	var checks sync.WaitGroup
 	for i, id := range destinations {
-		if !assigned[id] && voters[id] < voters[from] && n.catalog.CanPlanAutomaticPlacement(route.Target, from, id) {
+		if !assigned[id] && effectiveVoters[id] < effectiveVoters[from] && voters[id] < voters[from] &&
+			n.catalog.CanPlanAutomaticPlacement(route.Target, from, id) {
 			checks.Go(func() { reasons[i] = n.placementDestination(ctx, id, lag) })
 		}
 	}
@@ -593,6 +613,17 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 		}
 	}
 	return 0, 0
+}
+
+func mapsCloneWithDeltas(base, deltas map[uint64]int) map[uint64]int {
+	out := make(map[uint64]int, len(base)+len(deltas))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, d := range deltas {
+		out[k] += d
+	}
+	return out
 }
 
 func (n *Node) placementDestination(ctx context.Context, id, lag uint64) splitReason {

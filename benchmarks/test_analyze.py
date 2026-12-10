@@ -47,6 +47,34 @@ class ExternalTargetsTest(unittest.TestCase):
         invalid = json.loads((self.results / 'invalid-windows.json').read_text())
         self.assertIn(self.stores[-1], invalid[0]['error'])
 
+    def test_prior_window_restart_lazy_counter_init_does_not_false_trigger_reset(self):
+        w1 = dict(self.window, profile='fault-window', started_unix_ms=10000, ended_unix_ms=15000)
+        w2 = dict(self.window, profile='post-recovery-window', started_unix_ms=20000, ended_unix_ms=25000)
+        data = self.samples(fourth_up=False)
+        for series in data['result']:
+            for stamp in range(24, 28):
+                val = '1' if series['metric']['__name__'] == 'up' else ('0.1' if series['metric']['__name__'] == 'scrape_duration_seconds' else '0')
+                series['values'].append([stamp, val])
+        # Counter had value 5 before outage at stamp 15, was absent at w2 baseline (stamp 19),
+        # and lazily initialized at stamp 21 with value 1 -> 2.
+        data['result'].append({
+            'metric': {'job': 'hitch-store', 'instance': self.stores[-1],
+                       '__name__': 'hitch_store_raft_ready_persist_duration_seconds_count', 'group': 'catalog'},
+            'values': [[10, '5'], [14, '5'], [21, '1'], [25, '2'], [26, '2']],
+        })
+        data['result'].append({
+            'metric': {'job': 'hitch-store', 'instance': self.stores[-1],
+                       '__name__': 'hitch_store_raft_ready_persist_duration_seconds_bucket', 'group': 'catalog', 'le': '+Inf'},
+            'values': [[10, '5'], [14, '5'], [21, '1'], [25, '2'], [26, '2']],
+        })
+        analyze.summarize(self.results, [w1, w2], data, 0.01, 0, allow_partial=True)
+        windows = json.loads((self.results / 'windows.json').read_text())
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0]['workload']['profile'], 'post-recovery-window')
+        deltas = [row['delta'] for row in windows[0]['counters']
+                  if row['labels']['__name__'] == 'hitch_store_raft_ready_persist_duration_seconds_count']
+        self.assertEqual(deltas, [2.0])
+
     def test_drain_is_not_confirmed_if_relocation_destination_has_intents(self):
         analyze.summarize(self.results, [self.window], self.samples(fourth_intents=1), 0.01, 0)
         windows = json.loads((self.results / 'windows.json').read_text())
@@ -394,6 +422,126 @@ class CrudSummaryTest(unittest.TestCase):
         self.assertIn('Offer ops/s', md)
         self.assertIn('SkipBusy', md)
         self.assertIn('network_rtt=2ms', md)
+
+    def test_six_store_layout_register_stores_and_scaleout_summary(self):
+        balance_payload = {
+            'voter_stores': [1, 2, 3, 4, 5, 6],
+            'data_shards_balanced': True,
+            'joint_leaders_balanced': True,
+            'groups': [
+                {'group_id': 1, 'is_catalog': True, 'leader_store_id': 1},
+                {'group_id': 2, 'is_catalog': False, 'leader_store_id': 2},
+                {'group_id': 3, 'is_catalog': False, 'leader_store_id': 3},
+                {'group_id': 4, 'is_catalog': False, 'leader_store_id': 4},
+                {'group_id': 5, 'is_catalog': False, 'leader_store_id': 5},
+                {'group_id': 6, 'is_catalog': False, 'leader_store_id': 6},
+            ],
+            'stores': [{'store_id': idx, 'total_leaders': 1} for idx in range(1, 7)],
+        }
+        route_lower = {
+            'target': {'shardId': '6', 'clusterIncarnation': 'MDEyMzQ1Njc4OWFiY2RlZg=='},
+            'leaderReplicaId': '0',
+            'replicas': [{'replicaId': '18', 'store': {'storeId': '6'}}],
+        }
+        route_upper = {
+            'target': {'shardId': '3', 'clusterIncarnation': 'MDEyMzQ1Njc4OWFiY2RlZg=='},
+            'leaderReplicaId': '3',
+            'replicas': [{'replicaId': '3', 'store': {'storeId': '3'}}],
+        }
+
+        def fake_six_store_run(cmd, **_kwargs):
+            url = cmd[-1]
+            res = unittest.mock.Mock(returncode=0, stdout='')
+            if url.endswith('/metrics'):
+                res.stdout = (
+                    'hitch_store_raft_local_leaders 1\n'
+                    'hitch_store_raft_elections_observed_total 2\n'
+                    'hitch_store_raft_leader_losses_total 0\n'
+                )
+                return res
+            if url.endswith('/LookupShard'):
+                if 'localhost:18441' not in url:
+                    res.returncode = 1
+                    return res
+                payload = route_upper if any('AAAAAaQ=' in arg for arg in cmd) else route_lower
+                res.stdout = json.dumps({'route': payload})
+                return res
+            if url.endswith('/operator/topology/balance-leaders'):
+                res.stdout = json.dumps(balance_payload)
+                return res
+            if url.endswith('/SubmitTopologyChange'):
+                res.stdout = json.dumps({'operation': {'state': 'TOPOLOGY_CHANGE_STATE_SUCCEEDED'}})
+                return res
+            res.returncode = 1
+            return res
+
+        with unittest.mock.patch.object(analyze.subprocess, 'run', side_effect=fake_six_store_run):
+            six_layout = analyze.inspect_leader_layout(
+                self.results, ports=(18441, 18442, 18443, 18444, 18445, 18446),
+            )
+            reg = analyze.register_stores(self.results, (4, 5, 6))
+        self.assertTrue(six_layout['joint_leaders_balanced'])
+        self.assertEqual(six_layout['lower_shard_leader_store'], 6)
+        self.assertEqual(six_layout['upper_shard_leader_store'], 3)
+        self.assertEqual(six_layout['data_shard_count'], 5)
+        self.assertEqual(len(six_layout['local_leaders_by_store']), 6)
+        self.assertEqual([item['store_id'] for item in reg['registered']], [4, 5, 6])
+
+        scaleout_window = {
+            'workload': {
+                'path': 'direct',
+                'suite': 'scaleout',
+                'commit_mode': '1pc',
+                'profile': 'scaleout-write-1pc',
+                'repetition': 1,
+                'workers': 24,
+                'put_value_bytes': 1024,
+                'requested_duration_ms': 10000,
+                'elapsed_ms': 10002.0,
+                'offered': 4000,
+                'attempted': 4000,
+                'skipped_busy': 0,
+                'skipped_late': 0,
+                'successful_latency_ms': {'p50': 2.0, 'p95': 4.0, 'p99': 6.0, 'mean': 2.3},
+                'all_latency_ms': {'p50': 2.0, 'p95': 4.0, 'p99': 6.0, 'mean': 2.3},
+                'operations': {
+                    'scaleout_write_1pc': {
+                        'offered': 4000, 'attempted': 4000, 'successful': 4000, 'successful_per_sec': 400.0,
+                        'records': 4000, 'logical_value_bytes': 4096000, 'outcomes': {'ok': 4000},
+                        'successful_latency_ms': {'p50': 2.0, 'p95': 4.0, 'p99': 6.0, 'mean': 2.3},
+                    },
+                },
+                'slices': [
+                    {'slice_index': 0, 'offset_start_ms': 0, 'offset_end_ms': 5000, 'attempted': 2000, 'successful': 2000},
+                ],
+            },
+            'counters': [
+                {
+                    'labels': {
+                        '__name__': 'hitch_store_tarp_commit_duration_seconds_count',
+                        'instance': 'store-4:8443', 'phase': 'data_sync', 'outcome': 'committed',
+                    },
+                    'delta': 120,
+                },
+                {
+                    'labels': {
+                        '__name__': 'hitch_store_tarp_commit_duration_seconds_sum',
+                        'instance': 'store-4:8443', 'phase': 'data_sync', 'outcome': 'committed',
+                    },
+                    'delta': 0.18,
+                },
+            ],
+            'gauges': [],
+        }
+        (self.results / 'workloads.log').write_text(
+            'HITCH_WORKLOAD_CONFIG {"suite":"scaleout","path":"direct","duration_ms":10000,"quiet_ms":3000,"repetitions":1,"offer_rate":0}\n'
+            'HITCH_SCALEOUT_VERIFICATION {"intact_ordered_scan":true,"acked_1pc_total":4000,"acked_1pc_verified":4000,"lost_acked_1pc":0,"partial_2pc_commits":0}\n'
+        )
+        scaleout_summary = analyze.build_crud_summary(self.results, measured_windows=[scaleout_window])
+        self.assertTrue(scaleout_summary['scaleout_verification']['intact_ordered_scan'])
+        self.assertEqual(scaleout_summary['windows'][0]['slices'][0]['successful'], 2000)
+        by_store = scaleout_summary['profiles'][0]['prometheus_stages']['store_wal_data_sync']['by_store']
+        self.assertEqual(by_store['store-4:8443']['syncs_per_sec'], 12.0)
 
 
 if __name__ == '__main__':

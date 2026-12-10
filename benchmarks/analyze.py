@@ -2,10 +2,12 @@
 """Verify and collect raw Prometheus samples for SDK benchmark windows."""
 
 import argparse
+import base64
 from bisect import bisect_left, bisect_right
 import gzip
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 import subprocess
@@ -21,6 +23,7 @@ CONFIG_MARKER = 'HITCH_WORKLOAD_CONFIG '
 WINDOW_MARKER = 'HITCH_WORKLOAD_WINDOW '
 LAYOUT_MARKER = 'HITCH_WORKLOAD_LAYOUT '
 READBACK_MARKER = 'HITCH_WORKLOAD_READBACK_START '
+SCALEOUT_VERIFY_MARKER = 'HITCH_SCALEOUT_VERIFICATION '
 COUNTER_SUFFIXES = ('_total', '_bucket', '_count', '_sum')
 
 
@@ -154,8 +157,16 @@ def summarize_window(window, following, offset, indexed, health, scrape_duration
             right = bisect_right(stamps, after) - 1
             if right < 0 or stamps[right] != after:
                 continue
-            previous = values[left] if left >= 0 else 0
-            observed = values[max(0, left):right + 1]
+            if left >= 0 and stamps[left] == before:
+                previous = values[left]
+                observed = values[left:right + 1]
+            else:
+                # Series was not exported at the healthy baseline scrape `before`
+                # (lazily initialized on first observation in `(before, after]`,
+                # including after a prior-window target restart).
+                first_in_window = bisect_left(stamps, before)
+                previous = 0
+                observed = [0, *values[first_in_window:right + 1]]
             if any(second < first for first, second in zip(observed, observed[1:])):
                 raise ValueError(f'counter reset in {window["profile"]}: {labels}')
             delta = values[right] - previous
@@ -310,7 +321,7 @@ def summarize_intent_drain(end, cutoff, intents, health, scrape_durations, store
     }
 
 
-def collect(base, results):
+def collect(base, results, allow_partial=False):
     windows, readback_ms = read_workload_log(results / 'workloads.log')
     rtt, server_from_host = server_offset(base)
     offset = 0 if windows[0].get('clock_domain') == 'compose_vm' else server_from_host
@@ -323,7 +334,7 @@ def collect(base, results):
     with gzip.open(results / 'prometheus-samples.json.gz', 'wt') as file:
         json.dump({'query': query, 'clock_rtt_seconds': rtt, 'clock_offset_seconds': offset,
                    'data': data}, file, separators=(',', ':'))
-    summarize(results, windows, data, rtt, offset, readback_ms=readback_ms)
+    summarize(results, windows, data, rtt, offset, allow_partial=allow_partial, readback_ms=readback_ms)
 
 
 def summarize(results, windows, data, rtt, offset, allow_partial=False, readback_ms=None):
@@ -373,7 +384,7 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False, readback
 
 
 def is_crud_window(window):
-    return window.get('suite') in ('crud', 'crud-mixed', 'crud-openloop') or bool(window.get('crud_category'))
+    return window.get('suite') in ('crud', 'crud-mixed', 'crud-openloop', 'scaleout', 'capacity') or bool(window.get('crud_category'))
 
 
 def read_workload_metadata(path):
@@ -387,6 +398,45 @@ def read_workload_metadata(path):
         elif LAYOUT_MARKER in line:
             layout = json.loads(line.split(LAYOUT_MARKER, 1)[1])
     return config, layout
+
+
+def read_scaleout_verification(path):
+    verification = None
+    if not path.exists():
+        return verification
+    for line in path.read_text().splitlines():
+        if SCALEOUT_VERIFY_MARKER in line:
+            verification = json.loads(line.split(SCALEOUT_VERIFY_MARKER, 1)[1])
+    return verification
+
+
+def _histogram_delta_by_instance(counters, metric_prefix, match_fn=None):
+    sum_name = metric_prefix + '_sum'
+    count_name = metric_prefix + '_count'
+    grouped = {}
+    for row in counters:
+        labels = row['labels']
+        name = labels.get('__name__')
+        if name not in (sum_name, count_name):
+            continue
+        if match_fn is not None and not match_fn(labels):
+            continue
+        inst = labels.get('instance') or 'unknown'
+        bucket = grouped.setdefault(inst, {'count': 0, 'sum_seconds': 0.0})
+        if name == sum_name:
+            bucket['sum_seconds'] += float(row['delta'])
+        else:
+            bucket['count'] += int(round(float(row['delta'])))
+    out = {}
+    for inst in sorted(grouped):
+        cnt = grouped[inst]['count']
+        tot = grouped[inst]['sum_seconds']
+        out[inst] = {
+            'count': cnt,
+            'sum_seconds': round(tot, 6),
+            'mean_ms': round(1000.0 * tot / cnt, 4) if cnt > 0 else None,
+        }
+    return out
 
 
 def _histogram_delta(counters, metric_prefix, match_fn=None):
@@ -475,6 +525,10 @@ def extract_prometheus_stages(measured_window):
         counters, 'hitch_store_tarp_commit_duration_seconds',
         lambda lb: lb.get('phase') == 'data_sync' and lb.get('outcome') == 'committed',
     )
+    wal_by_store = _histogram_delta_by_instance(
+        counters, 'hitch_store_tarp_commit_duration_seconds',
+        lambda lb: lb.get('phase') == 'data_sync' and lb.get('outcome') == 'committed',
+    )
     ready_persist = _histogram_delta(
         counters, 'hitch_store_raft_ready_persist_duration_seconds',
         lambda lb: lb.get('kind') == 'entries' and lb.get('outcome') == 'ok',
@@ -516,6 +570,7 @@ def extract_prometheus_stages(measured_window):
             'total_count': wal_all_sync['count'],
             'total_sum_seconds': wal_all_sync['sum_seconds'],
             'total_mean_ms': wal_all_sync['mean_ms'],
+            'by_store': wal_by_store,
         },
         'raft_ready_persist_entries': ready_persist,
         'unresolved_intents': {
@@ -529,7 +584,7 @@ def extract_prometheus_stages(measured_window):
 
 
 def _infer_crud_category(profile_name):
-    for prefix in ('create', 'read', 'update', 'delete', 'mixed', 'openloop'):
+    for prefix in ('create', 'read', 'update', 'delete', 'mixed', 'openloop', 'scaleout'):
         if profile_name.startswith(prefix + '-') or profile_name == prefix:
             return prefix
     return 'other'
@@ -656,6 +711,8 @@ def summarize_crud_window_entry(measured_window):
     }
     if len(operation_breakdown) > 1:
         entry['operation_breakdown'] = operation_breakdown
+    if w.get('slices'):
+        entry['slices'] = w['slices']
     return entry
 
 
@@ -737,6 +794,20 @@ def aggregate_crud_profiles(window_entries):
         wal_state_sum = sum(w['state_sum_seconds'] for w in wal_entries)
         wal_total_count = sum(w['total_count'] for w in wal_entries)
         wal_total_sum = sum(w['total_sum_seconds'] for w in wal_entries)
+        wal_by_store_agg = {}
+        for w in wal_entries:
+            for inst, info in w.get('by_store', {}).items():
+                slot = wal_by_store_agg.setdefault(inst, {'count': 0, 'sum_seconds': 0.0})
+                slot['count'] += info['count']
+                slot['sum_seconds'] += info['sum_seconds']
+        wal_by_store_summary = {
+            inst: {
+                'count': slot['count'],
+                'syncs_per_sec': round(slot['count'] / total_duration_s, 3) if total_duration_s > 0 else 0.0,
+                'mean_ms': round(1000.0 * slot['sum_seconds'] / slot['count'], 4) if slot['count'] > 0 else None,
+            }
+            for inst, slot in sorted(wal_by_store_agg.items())
+        }
 
         drains = [r['prometheus_stages']['unresolved_intents']['confirmed_zero_seconds']
                   for r in runs if r['prometheus_stages']['unresolved_intents']['confirmed_zero_seconds'] is not None]
@@ -832,6 +903,7 @@ def aggregate_crud_profiles(window_entries):
                     'state_mean_ms': round(1000.0 * wal_state_sum / wal_state_count, 4) if wal_state_count > 0 else None,
                     'total_count': wal_total_count,
                     'total_mean_ms': round(1000.0 * wal_total_sum / wal_total_count, 4) if wal_total_count > 0 else None,
+                    'by_store': wal_by_store_summary,
                 },
                 'unresolved_intents': {
                     'max_store_gauge': max(r['prometheus_stages']['unresolved_intents']['max_store_gauge'] for r in runs),
@@ -859,7 +931,7 @@ def build_crud_summary(results, measured_windows=None):
     path = window_entries[0]['path'] if window_entries else (config or {}).get('path', 'gateway')
     suite = (config or {}).get('suite') or 'crud'
 
-    return {
+    summary_obj = {
         'schema_version': 1,
         'suite': suite,
         'path': path,
@@ -882,6 +954,10 @@ def build_crud_summary(results, measured_windows=None):
         'profiles': profiles,
         'windows': window_entries,
     }
+    scaleout_verify = read_scaleout_verification(results / 'workloads.log')
+    if scaleout_verify is not None:
+        summary_obj['scaleout_verification'] = scaleout_verify
+    return summary_obj
 
 
 def _fmt_ms(val):
@@ -1162,7 +1238,8 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
         and max(counts) <= (total_groups + store_count - 1) // store_count
     )
     joint_balanced = bool(data_balanced and all_distinct and per_store_bounds_ok)
-    if store_count > 0 and (total_groups != 3 or lower_leader is None or upper_leader is None):
+    balance_detail = None
+    if store_count > 0 and (total_groups != 3 or store_count != 3 or lower_leader is None or upper_leader is None):
         for port in ports:
             bal_proc = subprocess.run(
                 [*base_cmd, '--fail', f'https://localhost:{port}/operator/topology/balance-leaders'],
@@ -1177,8 +1254,31 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
                     joint_balanced = bool(bal['joint_leaders_balanced'])
                 if 'data_shards_balanced' in bal:
                     data_balanced = bool(bal['data_shards_balanced'])
+                if 'groups' in bal or 'voter_stores' in bal:
+                    groups = bal.get('groups') or []
+                    group_leaders = {
+                        int(g['group_id']): int(g['leader_store_id'])
+                        for g in groups
+                        if g.get('group_id') is not None and g.get('leader_store_id')
+                    }
+                    if catalog_leader is None:
+                        catalog_leader = group_leaders.get(1)
+                    if lower_leader is None and lower_route and 'target' in lower_route:
+                        lower_leader = group_leaders.get(int(lower_route['target']['shardId']))
+                    if upper_leader is None and upper_route and 'target' in upper_route:
+                        upper_leader = group_leaders.get(int(upper_route['target']['shardId']))
+                    if 'data_shards_balanced' not in bal:
+                        data_balanced = (
+                            lower_leader is not None and upper_leader is not None and lower_leader != upper_leader
+                        )
+                    balance_detail = {
+                        'voter_stores': bal.get('voter_stores') or [],
+                        'data_shard_count': sum(1 for g in groups if not g.get('is_catalog')),
+                        'groups': groups,
+                        'stores': bal.get('stores') or [],
+                    }
                 break
-    return {
+    result = {
         'catalog_leader_store': catalog_leader,
         'lower_shard_id': int(lower_route['target']['shardId']) if lower_route and 'target' in lower_route else None,
         'lower_shard_leader_store': lower_leader,
@@ -1191,6 +1291,73 @@ def inspect_leader_layout(pki, ports=(18441, 18442, 18443)):
         'all_three_groups_distinct': all_distinct,
         'joint_leaders_balanced': joint_balanced,
     }
+    if balance_detail is not None:
+        result.update(balance_detail)
+    return result
+
+
+def register_stores(pki, store_ids, seed_ports=(18441, 18442, 18443), timeout=30):
+    pki = Path(pki)
+    base_cmd = [
+        'curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '5',
+        '--cacert', str(pki / 'ca.pem'),
+        '--cert', str(pki / 'operator/cert.pem'),
+        '--key', str(pki / 'operator/key.pem'),
+        '-H', 'Content-Type: application/json',
+    ]
+    incarnation = None
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not incarnation:
+        for port in seed_ports:
+            proc = subprocess.run(
+                [*base_cmd, '-d', '{"physicalKey":"AAAAAQ=="}',
+                 f'https://localhost:{port}/hitch.cluster.v1.PlacementService/LookupShard'],
+                capture_output=True, text=True, check=False,
+            )
+            if proc.returncode == 0:
+                try:
+                    incarnation = json.loads(proc.stdout)['route']['target']['clusterIncarnation']
+                    break
+                except (KeyError, TypeError, json.JSONDecodeError):
+                    continue
+        if not incarnation:
+            time.sleep(0.25)
+    if not incarnation:
+        raise ValueError('could not discover clusterIncarnation from seed Stores')
+
+    registered = []
+    for store_id in store_ids:
+        req_id = base64.b64encode(os.urandom(16)).decode('ascii')
+        body = json.dumps({
+            'id': {'clusterIncarnation': incarnation, 'requestId': req_id},
+            'registerStore': {'storeId': str(store_id), 'origin': f'https://store-{store_id}:8443'},
+        })
+        done = False
+        while time.monotonic() < deadline and not done:
+            for port in seed_ports:
+                proc = subprocess.run(
+                    [*base_cmd, '-d', body,
+                     f'https://localhost:{port}/hitch.cluster.v1.TopologyAdminService/SubmitTopologyChange'],
+                    capture_output=True, text=True, check=False,
+                )
+                if proc.returncode != 0:
+                    continue
+                try:
+                    op = json.loads(proc.stdout).get('operation', {})
+                except json.JSONDecodeError:
+                    continue
+                state = op.get('state')
+                if state == 'TOPOLOGY_CHANGE_STATE_SUCCEEDED':
+                    registered.append({'store_id': int(store_id), 'origin': f'https://store-{store_id}:8443'})
+                    done = True
+                    break
+                if state == 'TOPOLOGY_CHANGE_STATE_FAILED':
+                    raise ValueError(f'RegisterStore({store_id}) failed: {op}')
+            if not done:
+                time.sleep(0.25)
+        if not done:
+            raise ValueError(f'timed out registering store-{store_id}')
+    return {'registered': registered}
 
 
 def main():
@@ -1202,7 +1369,7 @@ def main():
             command.add_argument('--path', choices=('direct', 'gateway'), default='gateway')
         if action != 'summarize':
             command.add_argument('prometheus')
-        else:
+        if action in ('collect', 'summarize'):
             command.add_argument('--allow-partial', action='store_true')
         command.add_argument('results', type=Path)
 
@@ -1220,11 +1387,16 @@ def main():
     layout_cmd.add_argument('--ports', default='18441,18442,18443')
     layout_cmd.add_argument('--output', type=Path)
 
+    reg_cmd = commands.add_parser('register-stores')
+    reg_cmd.add_argument('--pki', type=Path, required=True)
+    reg_cmd.add_argument('--stores', required=True)
+    reg_cmd.add_argument('--seed-ports', default='18441,18442,18443')
+
     args = parser.parse_args()
     if args.action == 'ready':
         check_targets(args.prometheus, args.results, args.path)
     elif args.action == 'collect':
-        collect(args.prometheus, args.results)
+        collect(args.prometheus, args.results, allow_partial=args.allow_partial)
     elif args.action == 'summarize':
         with gzip.open(args.results / 'prometheus-samples.json.gz', 'rt') as file:
             captured = json.load(file)
@@ -1248,6 +1420,10 @@ def main():
             write_json(args.output, info)
         else:
             print(json.dumps(info))
+    elif args.action == 'register-stores':
+        stores = tuple(int(s) for s in args.stores.split(',') if s.strip())
+        seeds = tuple(int(p) for p in args.seed_ports.split(',') if p.strip())
+        print(json.dumps(register_stores(args.pki, stores, seed_ports=seeds)))
 
 
 if __name__ == '__main__':

@@ -393,6 +393,54 @@ func (c *Machine) AutomaticFence(store uint64, id *cluster.TopologyStepId, targe
 	}, nil
 }
 
+func (c *Machine) CheckAutomaticSplitPrecheck(target *cluster.ShardTarget, revision uint64, now int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.topology == nil {
+		return ErrAutomaticDisabled
+	}
+	return c.topology.precheckAutomaticSplit(target, revision, now)
+}
+
+func (t *topology) precheckAutomaticSplit(target *cluster.ShardTarget, revision uint64, now int64) error {
+	p, err := t.checkAutomaticPolicy(revision)
+	if err != nil {
+		return err
+	}
+	route, err := t.checkedRoute(target)
+	if err != nil {
+		return err
+	}
+	if p.Measurement(target) == nil {
+		return ErrStale
+	}
+	if t.conflictingTopology(route, nil, nil) {
+		return ErrBusy
+	}
+	var reservedShards int
+	for _, op := range t.operations {
+		if op.intent.GetSplitShard() != nil && op.status.State == inProgress {
+			reservedShards++
+		}
+		if op.status.State == failed && op.status.Detail == splitSeedFailure &&
+			proto.Equal(op.intent.GetSplitShard().GetTarget(), target) {
+			return ErrAutomaticCooldown
+		}
+		if op.automatic != nil && (target.ShardId == op.step.Source.Target.ShardId ||
+			target.ShardId == op.step.GetChild().GetTarget().GetShardId()) &&
+			(op.automatic.CoolUntil == 0 || now < op.automatic.CoolUntil) {
+			return ErrAutomaticCooldown
+		}
+	}
+	if len(t.routes)+reservedShards >= p.Limits.Shards {
+		return ErrAutomaticBudget
+	}
+	if err := t.checkActiveBudget(route, nil); err != nil {
+		return err
+	}
+	return t.checkAutomaticHeadroom(1, 0)
+}
+
 func (c *Machine) CanPlanAutomaticPlacement(target *cluster.ShardTarget, from, to uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -401,7 +449,30 @@ func (c *Machine) CanPlanAutomaticPlacement(target *cluster.ShardTarget, from, t
 	}
 	route, err := c.topology.checkedRoute(target)
 	return err == nil && c.topology.usefulPlacement(route, from, to) &&
-		!c.topology.conflictingTopology(nil, []uint64{to}, nil)
+		!c.topology.hasPendingAutomaticDestination(to) &&
+		!c.topology.conflictingTopology(nil, []uint64{to}, nil) &&
+		c.topology.checkAutomaticHeadroom(2, maxMoveReservation) == nil
+}
+
+func (c *Machine) PendingAutomaticVoterDeltas() map[uint64]int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.topology == nil {
+		return nil
+	}
+	deltas := make(map[uint64]int)
+	for _, op := range c.topology.operations {
+		if op.automatic == nil || op.automatic.Move == nil || op.status.State == failed ||
+			op.automatic.Note == PlacementSuperseded {
+			continue
+		}
+		moveOp := c.topology.operations[op.automatic.Move.ID]
+		if moveOp == nil || moveOp.status.State == inProgress {
+			deltas[op.automatic.Move.SourceStore]--
+			deltas[op.automatic.Move.Destination]++
+		}
+	}
+	return deltas
 }
 
 func (t *topology) applyAutomatic(input AutomaticCommandInput) (*topology, AutomaticCommandResult, error) {
@@ -526,7 +597,9 @@ func (t *topology) admitAutomaticSplit(input AutomaticCommandInput) error {
 	if input.ToStore != 0 {
 		moveID := automaticMoveID(input.ID)
 		if _, exists := t.operations[moveID]; exists || !slices.Contains(p.Destinations, input.ToStore) ||
-			!t.usefulPlacement(route, input.FromStore, input.ToStore) || t.conflictingTopology(nil, []uint64{input.ToStore}, nil) {
+			!t.usefulPlacement(route, input.FromStore, input.ToStore) ||
+			t.hasPendingAutomaticDestination(input.ToStore) ||
+			t.conflictingTopology(nil, []uint64{input.ToStore}, nil) {
 			return ErrStale
 		}
 		a.Move = &AutomaticPlacement{ID: moveID, SourceStore: input.FromStore, Destination: input.ToStore}
@@ -649,6 +722,19 @@ func (t *topology) usefulPlacement(route *cluster.ShardRoute, from, to uint64) b
 	return t.voterCount(to) < t.voterCount(from)
 }
 
+func (t *topology) hasPendingAutomaticDestination(store uint64) bool {
+	for _, op := range t.operations {
+		if op.automatic == nil || op.automatic.Move == nil || op.status.State == failed ||
+			op.automatic.Note == PlacementSuperseded {
+			continue
+		}
+		if t.operations[op.automatic.Move.ID] == nil && op.automatic.Move.Destination == store {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *topology) voterCount(store uint64) int {
 	count := 0
 	for _, route := range t.routes {
@@ -744,6 +830,14 @@ func (t *topology) checkActiveBudget(route *cluster.ShardRoute, extras []uint64)
 }
 
 func (t *topology) checkAutomaticBytes(applyLimits bool) error {
+	return t.checkAutomaticBytesDelta(applyLimits, 0, 0)
+}
+
+func (t *topology) checkAutomaticHeadroom(extraOps int, extraOpBytes uint64) error {
+	return t.checkAutomaticBytesDelta(true, extraOps, extraOpBytes)
+}
+
+func (t *topology) checkAutomaticBytesDelta(applyLimits bool, extraOps int, extraOpBytes uint64) error {
 	// Reserve Raft response space, phase-floor receipts, and growth from
 	// already admitted splits and membership transitions.
 	total := uint64(2*maxTopologyCommand + 96*len(t.routes))
@@ -754,8 +848,8 @@ func (t *topology) checkAutomaticBytes(applyLimits bool) error {
 	for _, row := range rows {
 		total += uint64(8 + len(row.key) + len(row.value))
 	}
-	var operationBytes uint64
-	count := len(t.operations)
+	operationBytes := extraOpBytes
+	count := len(t.operations) + extraOps
 	for _, op := range t.operations {
 		size, err := automaticRowBytes(op)
 		if err != nil {

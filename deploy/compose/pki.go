@@ -96,6 +96,8 @@ func generate() error {
 		{dir: "store-2", role: "store", id: "2"},
 		{dir: "store-3", role: "store", id: "3"},
 		{dir: "store-4", role: "store", id: "4"},
+		{dir: "store-5", role: "store", id: "5"},
+		{dir: "store-6", role: "store", id: "6"},
 		{dir: "gateway-1", role: "gateway", id: "gateway-1"},
 		{dir: "gateway-2", role: "gateway", id: "gateway-2"},
 		{dir: "coordinator", role: "coordinator", id: "test-coordinator"},
@@ -104,6 +106,11 @@ func generate() error {
 		{dir: "client", role: "client", id: "test-client"},
 		{dir: "operator", role: "operator", id: "test-operator"},
 		{dir: "split-controller-1", role: "split-controller", id: "1"},
+		{dir: "split-controller-2", role: "split-controller", id: "2"},
+		{dir: "split-controller-3", role: "split-controller", id: "3"},
+		{dir: "split-controller-4", role: "split-controller", id: "4"},
+		{dir: "split-controller-5", role: "split-controller", id: "5"},
+		{dir: "split-controller-6", role: "split-controller", id: "6"},
 	} {
 		dest := filepath.Join(pkiDir, instance.dir)
 		leaf := &x509.Certificate{

@@ -21,44 +21,106 @@ export HITCH_WORKLOAD_PATH=${HITCH_WORKLOAD_PATH:-gateway}
 default_balance=false
 default_timeout=15m
 case "$HITCH_WORKLOAD_SUITE" in
-    crud|crud-mixed|crud-openloop)
+    crud|crud-mixed|crud-openloop|capacity)
         default_balance=true
         default_timeout=30m
         ;;
+    scaleout)
+        default_balance=true
+        default_timeout=45m
+        ;;
 esac
 balance_leaders=${HITCH_WORKLOAD_BALANCE_LEADERS:-$default_balance}
-store_services=(store-1 store-2 store-3)
+store_count=${HITCH_BENCHMARK_STORES:-3}
+case "$store_count" in
+    3)
+        store_services=(store-1 store-2 store-3)
+        store_ports=(18441 18442 18443)
+        extra_store_ids=""
+        ;;
+    4)
+        store_services=(store-1 store-2 store-3 store-4)
+        store_ports=(18441 18442 18443 18444)
+        extra_store_ids="4"
+        ;;
+    6)
+        store_services=(store-1 store-2 store-3 store-4 store-5 store-6)
+        store_ports=(18441 18442 18443 18444 18445 18446)
+        extra_store_ids="4,5,6"
+        ;;
+    *)
+        echo 'HITCH_BENCHMARK_STORES must be 3, 4, or 6' >&2
+        exit 2
+        ;;
+esac
+store_ports_csv=$(IFS=,; printf '%s' "${store_ports[*]}")
 services=("${store_services[@]}")
-ports=(18441 18442 18443)
+ports=("${store_ports[@]}")
 case "$HITCH_WORKLOAD_PATH" in
     gateway) services+=(gateway-1 gateway-2); ports+=(18451 18452); credential=client ;;
     direct) credential=coordinator ;;
     *) echo 'HITCH_WORKLOAD_PATH must be direct or gateway' >&2; exit 2 ;;
 esac
+if [[ -n "${HITCH_BENCHMARK_RESTORE_VOLUME:-}" ]]; then
+    export HITCH_WORKLOAD_DATA_MODE=${HITCH_WORKLOAD_DATA_MODE:-preseeded}
+fi
 timeout=${HITCH_WORKLOAD_TEST_TIMEOUT:-$default_timeout}
 runtime=$(mktemp -d -t hitch-workloads)
 fixture=''
 stats_pid=''
+sidecar_pid=''
 export HITCH_BENCHMARK_PROMETHEUS_CONFIG="$runtime/prometheus.yaml"
-compose() { sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/benchmark.yaml" "$@"; }
+extra_compose_args=()
+if [[ -n "${HITCH_BENCHMARK_EXTRA_COMPOSE:-}" ]]; then
+    IFS=',' read -r -a extra_compose_files <<<"$HITCH_BENCHMARK_EXTRA_COMPOSE"
+    for ef in "${extra_compose_files[@]}"; do
+        [[ -n "$ef" ]] && extra_compose_args+=(-f "$ef")
+    done
+fi
+compose() { sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/benchmark.yaml" ${extra_compose_args[@]+"${extra_compose_args[@]}"} "$@"; }
 cleanup() {
+    if [[ -n "$sidecar_pid" ]]; then
+        kill "$sidecar_pid" 2>/dev/null || true
+        wait "$sidecar_pid" 2>/dev/null || true
+    fi
     if [[ -n "$stats_pid" ]]; then
         kill "$stats_pid" 2>/dev/null || true
         wait "$stats_pid" 2>/dev/null || true
     fi
     if [[ -n "$fixture" ]]; then
-        compose logs --tail 80 >"$results/services.log" 2>&1 || true
+        compose --profile '*' logs --tail 80 >"$results/services.log" 2>&1 || true
         compose --profile '*' down --volumes >"$results/cleanup.log" 2>&1 || cat "$results/cleanup.log" >&2
     fi
     rm -r -- "$runtime"
 }
 trap cleanup EXIT
 
-if [[ "$HITCH_WORKLOAD_PATH" == direct ]]; then
-    sed '/^  - job_name: hitch-gateway/,$d' benchmarks/prometheus.yaml >"$HITCH_BENCHMARK_PROMETHEUS_CONFIG"
-else
-    cp benchmarks/prometheus.yaml "$HITCH_BENCHMARK_PROMETHEUS_CONFIG"
-fi
+python3 - "$HITCH_WORKLOAD_PATH" "$store_count" "$HITCH_BENCHMARK_PROMETHEUS_CONFIG" "$results" <<'PY'
+import json, pathlib, sys
+
+path_mode = sys.argv[1]
+store_count = int(sys.argv[2])
+prom_out = pathlib.Path(sys.argv[3])
+results_dir = pathlib.Path(sys.argv[4])
+store_targets = [f'store-{i}:8443' for i in range(1, store_count + 1)]
+base = pathlib.Path('benchmarks/prometheus.yaml').read_text()
+old = "[store-1:8443, store-2:8443, store-3:8443]"
+new = "[" + ", ".join(store_targets) + "]"
+base = base.replace(old, new)
+if path_mode == 'direct':
+    lines = []
+    for line in base.splitlines():
+        if line.startswith('  - job_name: hitch-gateway'):
+            break
+        lines.append(line)
+    base = '\n'.join(lines) + '\n'
+prom_out.write_text(base)
+if store_count != 3:
+    targets = {'hitch-store': store_targets}
+    if path_mode == 'gateway':
+        targets['hitch-gateway'] = ['gateway-1:8443', 'gateway-2:8443']
+    (results_dir / 'targets.json').write_text(json.dumps(targets, indent=2) + '\n')
+PY
 fixture=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)
 project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
 if [[ -n "${HITCH_BENCHMARK_SUBNET:-}" ]]; then
@@ -88,8 +150,8 @@ PY
     docker version --format 'Docker Engine {{.Server.Version}}'
     docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
     docker compose version
-    printf 'suite=%s path=%s balance_leaders=%s network_rtt=%s wal_sync_delay=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
-        "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$balance_leaders" \
+    printf 'suite=%s path=%s stores=%s traffic_split_mode=%s balance_leaders=%s network_rtt=%s wal_sync_delay=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
+        "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$store_count" "${HITCH_STORE_TRAFFIC_SPLIT_MODE:-off}" "$balance_leaders" \
         "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}" "$timeout"
 } >"$results/environment.txt"
 
@@ -97,33 +159,49 @@ images=(store-1)
 if [[ "$HITCH_WORKLOAD_PATH" == gateway ]]; then images+=(gateway-1); fi
 compose build "${images[@]}" >"$results/build.log" 2>&1 || { tail -60 "$results/build.log" >&2; exit 1; }
 pki=$(dirname "$fixture")
-compose up -d --no-build "${store_services[@]}"
+if [[ -n "${HITCH_BENCHMARK_RESTORE_VOLUME:-}" ]]; then
+    HITCH_COMPOSE_RESTORE_VOLUME="$HITCH_BENCHMARK_RESTORE_VOLUME" \
+        sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/restore.yaml" up -d --no-build store-1 store-2 store-3
+    HITCH_COMPOSE_RESTORE_VOLUME="$HITCH_BENCHMARK_RESTORE_VOLUME" \
+        sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/restore.yaml" run --rm restore-verify >"$results/restore-verify.txt"
+    HITCH_COMPOSE_RESTORE_VOLUME="$HITCH_BENCHMARK_RESTORE_VOLUME" \
+        sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/restore.yaml" down >/dev/null 2>&1
+fi
+compose up -d --no-build store-1 store-2 store-3
 
 wait_store_layout() {
+    local expected_count="${1:-$store_count}"
+    local ports_csv="${2:-$store_ports_csv}"
     local attempt layout
     for attempt in $(seq 1 40); do
-        layout=$(python3 benchmarks/analyze.py inspect-layout --pki "$pki" 2>/dev/null || true)
+        layout=$(python3 benchmarks/analyze.py inspect-layout --pki "$pki" --ports "$ports_csv" 2>/dev/null || true)
         if [[ -n "$layout" ]] && python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
+expected_stores = int(sys.argv[2])
 ok = (
     d.get("catalog_leader_store") is not None
     and d.get("lower_shard_leader_store") is not None
     and d.get("upper_shard_leader_store") is not None
-    and len(d.get("local_leaders_by_store", {})) == 3
+    and len(d.get("local_leaders_by_store", {})) == expected_stores
 )
 sys.exit(0 if ok else 1)
-' "$layout"; then
+' "$layout" "$expected_count"; then
             printf '%s\n' "$layout"
             return 0
         fi
         sleep 0.5
     done
-    echo 'timed out waiting for initial Store shard leader placement' >&2
+    echo "timed out waiting for initial Store shard leader placement (last=${layout:-empty})" >&2
     return 1
 }
 
-raw_initial_layout=$(wait_store_layout)
+raw_initial_layout=$(wait_store_layout 3 "18441,18442,18443")
+if [[ -n "$extra_store_ids" ]]; then
+    compose up -d --no-build "${store_services[@]:3}"
+    raw_initial_layout=$(wait_store_layout "$store_count" "$store_ports_csv")
+    python3 benchmarks/analyze.py register-stores --pki "$pki" --stores "$extra_store_ids" >"$results/registered-stores.json"
+fi
 initial_layout="$raw_initial_layout"
 rebalanced=false
 if [[ "$balance_leaders" == true ]]; then
@@ -151,7 +229,7 @@ before_layout=$(wait_store_layout)
 
 compose up -d --no-build "${services[@]}" prometheus
 compose images --format json >"$results/images.json"
-compose ps --format json >"$results/instances.ndjson"
+compose --profile '*' ps --format json >"$results/instances.ndjson"
 compose exec -T prometheus /bin/promtool check config /etc/prometheus/prometheus.yml >"$results/promtool.txt"
 prometheus="http://$(compose port prometheus 9090)"
 python3 benchmarks/analyze.py ready --path "$HITCH_WORKLOAD_PATH" "$prometheus" "$results"
@@ -181,7 +259,7 @@ done
 
 arch=$(docker version --format '{{.Server.Arch}}')
 CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go -C sdk test -c -o "$runtime/hitch-workload" ./integration
-ids=$(compose ps -q "${services[@]}")
+ids=$(compose --profile '*' ps -q "${services[@]}")
 (
     while true; do
         date -u '+%Y-%m-%dT%H:%M:%SZ'
@@ -190,8 +268,15 @@ ids=$(compose ps -q "${services[@]}")
     done
 ) >"$results/resources.ndjson" 2>&1 &
 stats_pid=$!
+if [[ -n "${HITCH_BENCHMARK_SIDECAR_CMD:-}" ]]; then
+    HITCH_SIDECAR_PKI="$pki" HITCH_SIDECAR_RESULTS="$results" HITCH_SIDECAR_PORTS="$store_ports_csv" \
+        HITCH_SIDECAR_PROJECT="$project" \
+        bash -c "$HITCH_BENCHMARK_SIDECAR_CMD" >"$results/sidecar.log" 2>&1 &
+    sidecar_pid=$!
+fi
 
-docker run --rm --network "${project}_default" --cpus 2 --memory 2g \
+driver_cpus=${HITCH_BENCHMARK_DRIVER_CPUS:-2}
+docker run --rm --network "${project}_default" --cpus "$driver_cpus" --memory 2g \
     --read-only --cap-drop ALL --security-opt no-new-privileges --user 0:0 \
     -v "$runtime/hitch-workload:/hitch-workload:ro" -v "$pki/ca.pem:/fixture/ca.pem:ro" \
     -v "$pki/operator:/fixture/operator:ro" -v "$pki/$credential:/fixture/$credential:ro" \
@@ -200,8 +285,15 @@ docker run --rm --network "${project}_default" --cpus 2 --memory 2g \
     --env HITCH_WORKLOAD_GATEWAY_ORIGINS=https://gateway-1:8443,https://gateway-2:8443 \
     --env HITCH_WORKLOAD_SUITE --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
     --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE --env HITCH_WORKLOAD_SWEEP_RATES \
+    --env HITCH_WORKLOAD_DATA_MODE --env HITCH_SCALEOUT_WORKERS \
+    --env HITCH_SCALEOUT_TRANSITION_DURATION --env HITCH_SCALEOUT_TRANSITION_OFFER_RATE \
     --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
     -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
+if [[ -n "$sidecar_pid" ]]; then
+    kill "$sidecar_pid" 2>/dev/null || true
+    wait "$sidecar_pid" 2>/dev/null || true
+    sidecar_pid=''
+fi
 sleep 3
 after_layout=$(wait_store_layout)
 python3 -c '
@@ -228,5 +320,9 @@ payload = {
 }
 pathlib.Path(sys.argv[5]).write_text(json.dumps(payload, indent=2) + "\n")
 ' "$raw_initial_layout" "$before_layout" "$after_layout" "$rebalanced" "$results/leader-layout.json" "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}"
-python3 benchmarks/analyze.py collect "$prometheus" "$results"
+collect_flags=()
+if [[ "${HITCH_BENCHMARK_ALLOW_PARTIAL_WINDOWS:-false}" == true ]]; then
+    collect_flags+=(--allow-partial)
+fi
+python3 benchmarks/analyze.py collect "${collect_flags[@]}" "$prometheus" "$results"
 printf '%s\n' "$results"

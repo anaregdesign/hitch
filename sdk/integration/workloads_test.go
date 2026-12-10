@@ -37,6 +37,7 @@ type workloadProfile struct {
 	name            string
 	workers         int
 	offerRate       int
+	duration        time.Duration
 	batch           int
 	readKind        byte
 	skew            bool
@@ -47,6 +48,7 @@ type workloadProfile struct {
 	payload         int
 	mix             []workloadShare
 	crud            *crudProfileSpec
+	scaleout        *scaleoutProfileSpec
 }
 
 type workloadShare struct {
@@ -114,9 +116,6 @@ func TestComposeWorkloads(t *testing.T) {
 	duration := workloadDuration(t, "HITCH_WORKLOAD_DURATION", 6*time.Second, time.Second, 2*time.Hour)
 	pause := workloadDuration(t, "HITCH_WORKLOAD_PAUSE", 3*time.Second, 3*time.Second, time.Minute)
 	offerRate := workloadOfferRate(t)
-	if (duration > time.Minute && offerRate == 0) || workloadOfferCount(int64(offerRate), duration) > workloadOfferLimit {
-		t.Fatalf("longer windows require pacing; at most %d paced offers per window", workloadOfferLimit)
-	}
 	repeats := 2
 	if raw := os.Getenv("HITCH_WORKLOAD_REPEATS"); raw != "" {
 		value, err := strconv.Atoi(raw)
@@ -141,14 +140,17 @@ func TestComposeWorkloads(t *testing.T) {
 		profiles = crudMixedProfiles()
 	case "crud-openloop":
 		profiles = crudOpenLoopProfiles(t)
+	case "scaleout":
+		profiles = scaleoutProfiles(t)
 	default:
-		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity, crud, crud-mixed or crud-openloop, got %q", suite)
+		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity, crud, crud-mixed, crud-openloop or scaleout, got %q", suite)
 	}
 	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
 	if sequence != "" {
 		catalog := append(append(workloadProfiles(), capacityProfiles()...), crudProfiles()...)
 		catalog = append(catalog, crudMixedProfiles()...)
 		catalog = append(catalog, crudOpenLoopProfiles(t)...)
+		catalog = append(catalog, scaleoutProfiles(t)...)
 		var selected []workloadProfile
 		for name := range strings.SplitSeq(sequence, ",") {
 			name = strings.TrimSpace(name)
@@ -173,14 +175,22 @@ func TestComposeWorkloads(t *testing.T) {
 			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
 		}
 	}
-	hasLegacy := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud == nil })
+	hasLegacy := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud == nil && profile.scaleout == nil })
 	hasCrud := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud != nil })
+	hasScaleout := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.scaleout != nil })
+	var scaleoutReceipts *scaleoutTracker
+	if hasScaleout {
+		scaleoutReceipts = &scaleoutTracker{}
+	}
 	if dataMode == "preseeded" {
 		if hasLegacy {
 			verifyWorkloadSeed(t, spaces[0])
 		}
 		if hasCrud {
 			verifyCrudSeed(t, spaces[0], profiles)
+		}
+		if hasScaleout {
+			verifyScaleoutSeed(t, spaces[0])
 		}
 	} else {
 		if hasLegacy {
@@ -190,8 +200,16 @@ func TestComposeWorkloads(t *testing.T) {
 		if hasCrud {
 			seedCrud(t, spaces[0], profiles)
 		}
+		if hasScaleout {
+			seedScaleout(t, spaces[0])
+		}
 	}
-	layout := fixture.layout(t)
+	var layout workloadLayout
+	if hasScaleout {
+		layout = fixture.scaleoutLayout(t)
+	} else {
+		layout = fixture.layout(t)
+	}
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
 		"keyspace": 1, "suite": suite, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
 		"data_mode": dataMode, "profile_sequence": sequence,
@@ -212,11 +230,15 @@ func TestComposeWorkloads(t *testing.T) {
 				index = len(profiles) - 1 - offset
 			}
 			profile := profiles[index]
+			effectiveDuration := duration
+			if profile.duration > 0 {
+				effectiveDuration = profile.duration
+			}
 			effectiveOfferRate := offerRate
 			if effectiveOfferRate == 0 {
 				effectiveOfferRate = profile.offerRate
 			}
-			if (duration > time.Minute && effectiveOfferRate == 0) || workloadOfferCount(int64(effectiveOfferRate), duration) > workloadOfferLimit {
+			if (effectiveDuration > time.Minute && effectiveOfferRate == 0) || workloadOfferCount(int64(effectiveOfferRate), effectiveDuration) > workloadOfferLimit {
 				t.Fatalf("longer windows require pacing; at most %d paced offers per window", workloadOfferLimit)
 			}
 			name := fmt.Sprintf("%s/run-%d", profile.name, repeat+1)
@@ -226,7 +248,7 @@ func TestComposeWorkloads(t *testing.T) {
 					if window > 0 && !workloadQuiet(t.Context(), pause) {
 						t.Fatal(t.Context().Err())
 					}
-					crudState = profile.crud.prepare(t, spaces[0], duration, effectiveOfferRate, nonce, window)
+					crudState = profile.crud.prepare(t, spaces[0], effectiveDuration, effectiveOfferRate, nonce, window)
 				} else if profile.crud != nil {
 					crudState = &crudWindowState{}
 				}
@@ -236,7 +258,7 @@ func TestComposeWorkloads(t *testing.T) {
 				if !workloadQuiet(t.Context(), pause) {
 					t.Fatal(t.Context().Err())
 				}
-				runWorkloadWithCrud(t, fixture, profile, crudState, repeat+1, duration, pause, nonce, window, effectiveOfferRate, &readbacks)
+				runWorkloadWithState(t, fixture, profile, crudState, scaleoutReceipts, repeat+1, effectiveDuration, pause, nonce, window, effectiveOfferRate, &readbacks)
 				window++
 			})
 		}
@@ -244,9 +266,17 @@ func TestComposeWorkloads(t *testing.T) {
 	if !workloadQuiet(t.Context(), pause) {
 		t.Fatal(t.Context().Err())
 	}
-	endLayout := fixture.layout(t)
+	var endLayout workloadLayout
+	if hasScaleout {
+		endLayout = fixture.scaleoutLayout(t)
+	} else {
+		endLayout = fixture.layout(t)
+	}
 	workloadEvent(t, "HITCH_WORKLOAD_LAYOUT", map[string]any{"final": endLayout, "changed": !layout.equal(endLayout)})
 	readbacks.verify(t, spaces[0])
+	if hasScaleout {
+		verifyScaleoutPostWindow(t, spaces[0], scaleoutReceipts)
+	}
 }
 
 func workloadOfferRate(t *testing.T) int {
@@ -359,6 +389,7 @@ type workloadCall struct {
 	operation string
 	outcome   string
 	latency   time.Duration
+	completed time.Time
 	records   int
 	bytes     int
 	receipt   string
@@ -375,6 +406,7 @@ type workloadWorker struct {
 	slot                int64
 	writes              int
 	crudState           *crudWindowState
+	scaleoutTracker     *scaleoutTracker
 }
 
 func (w *workloadWorker) noteRPC(operation string, started time.Time, err error) string {
@@ -391,6 +423,10 @@ func (w *workloadWorker) noteRPC(operation string, started time.Time, err error)
 func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
 	if profile.crud != nil {
 		w.invokeCrud(ctx, profile)
+		return
+	}
+	if profile.scaleout != nil {
+		w.invokeScaleout(ctx, profile)
 		return
 	}
 	started := time.Now()
@@ -676,6 +712,7 @@ type workloadResult struct {
 	Operations      map[string]*workloadStats `json:"operations"`
 	RPC             map[string]*workloadStats `json:"rpc"`
 	SDK             map[string]*workloadStats `json:"sdk_events,omitempty"`
+	Slices          []scaleoutSliceSummary    `json:"slices,omitempty"`
 }
 
 type workloadStats struct {
@@ -757,10 +794,15 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 
 func runWorkload(t *testing.T, fixture *workloadFixture, profile workloadProfile, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
 	t.Helper()
-	runWorkloadWithCrud(t, fixture, profile, nil, repeat, duration, pause, nonce, window, offerRate, readbacks)
+	runWorkloadWithState(t, fixture, profile, nil, nil, repeat, duration, pause, nonce, window, offerRate, readbacks)
 }
 
 func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloadProfile, crudState *crudWindowState, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
+	t.Helper()
+	runWorkloadWithState(t, fixture, profile, crudState, nil, repeat, duration, pause, nonce, window, offerRate, readbacks)
+}
+
+func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile workloadProfile, crudState *crudWindowState, scaleoutReceipts *scaleoutTracker, repeat int, duration, pause time.Duration, nonce [8]byte, window, offerRate int, readbacks *workloadReadbacks) {
 	t.Helper()
 	spaces := fixture.spaces
 	started := time.Now()
@@ -774,6 +816,10 @@ func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloa
 		meta.CrudCategory = profile.crud.category
 		meta.CommitMode = profile.crud.commitMode
 		meta.ScanLimit = profile.crud.scanLimit
+	} else if profile.scaleout != nil {
+		meta.Suite = "scaleout"
+		meta.CommitMode = profile.scaleout.commitMode
+		meta.ScanLimit = profile.scaleout.scanLimit
 	}
 	if profile.batch > 0 {
 		meta.BatchValueBytes = workloadDocumentLen
@@ -789,14 +835,14 @@ func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloa
 		jobs = make(chan int64)
 	}
 	writeLimit := workloadWriteLimit
-	if profile.crud != nil {
-		writeLimit = max(workloadWriteLimit, int(duration/time.Second)*4096)
+	if profile.crud != nil || profile.scaleout != nil {
+		writeLimit = max(workloadWriteLimit, int(duration/time.Second)*8192)
 	}
 	fixture.observer.start()
 	for id := range profile.workers {
 		worker := workloadWorker{
 			space: spaces[id%len(spaces)], rng: rand.New(rand.NewPCG(uint64(repeat), uint64(id+1))),
-			nonce: nonce, window: window, id: id, slot: -1, crudState: crudState,
+			nonce: nonce, window: window, id: id, slot: -1, crudState: crudState, scaleoutTracker: scaleoutReceipts,
 		}
 		go func() {
 			invoke := func() {
@@ -856,6 +902,9 @@ func runWorkloadWithCrud(t *testing.T, fixture *workloadFixture, profile workloa
 		SuccessLatency:  workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
 		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
 		SDK: summarizeWorkload(sdkCalls, duration)}
+	if profile.scaleout != nil {
+		result.Slices = summarizeScaleoutSlices(operations, started, duration)
+	}
 	if jobs == nil {
 		for _, stat := range result.Operations {
 			stat.Offered = stat.Attempted

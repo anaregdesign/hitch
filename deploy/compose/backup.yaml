@@ -11,6 +11,10 @@ services:
     <<: *backup-cut
   store-4:
     <<: *backup-cut
+  store-5:
+    <<: *backup-cut
+  store-6:
+    <<: *backup-cut
 
   cluster-backup:
     image: hitch-store-dev:${COMPOSE_PROJECT_NAME:?generate the fixture environment with pki.go}
@@ -26,6 +30,8 @@ services:
       - store-2-data:/sources/2
       - store-3-data:/sources/3
       - store-4-data:/sources/4
+      - store-5-data:/sources/5
+      - store-6-data:/sources/6
       - backup-data:/var/lib/hitch
 
 volumes:

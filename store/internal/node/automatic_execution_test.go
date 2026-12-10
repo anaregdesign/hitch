@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -470,7 +471,7 @@ func TestAutomaticSplitExpiresWithoutFencing(t *testing.T) {
 type qualificationCluster struct {
 	t                *testing.T
 	ctx              context.Context
-	stores           [5]*qualificationStore
+	stores           []*qualificationStore
 	operator         *identity.Credentials
 	controller       *identity.Credentials
 	writer           *identity.Credentials
@@ -483,6 +484,7 @@ type qualificationStore struct {
 	origin             string
 	listener           net.Listener
 	credentials        *identity.Credentials
+	clientsMu          sync.Mutex
 	clients            map[*identity.Credentials]*http.Client
 	node               *Node
 	http               *http.Server
@@ -503,6 +505,14 @@ func openQualificationCluster(t *testing.T, mode string, reclaim bool, split str
 
 func newQualificationCluster(t *testing.T, mode string, reclaim bool, split string) *qualificationCluster {
 	t.Helper()
+	return newQualificationClusterWithStores(t, mode, reclaim, split, 4)
+}
+
+func newQualificationClusterWithStores(t *testing.T, mode string, reclaim bool, split string, storeCount int) *qualificationCluster {
+	t.Helper()
+	if storeCount < 3 {
+		t.Fatalf("storeCount must be >= 3, got %d", storeCount)
+	}
 	dir := os.Getenv("HITCH_NATIVE_PKI_DIR")
 	if dir == "" {
 		t.Skip("set HITCH_NATIVE_PKI_DIR to a disposable deploy/compose/pki.go fixture")
@@ -522,12 +532,13 @@ func newQualificationCluster(t *testing.T, mode string, reclaim bool, split stri
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	t.Cleanup(cancel)
 	f := &qualificationCluster{t: t, ctx: ctx,
+		stores:     make([]*qualificationStore, storeCount+1),
 		operator:   load("operator", identity.Identity{Role: identity.OperatorRole, ID: "test-operator"}),
 		controller: load("split-controller-1", identity.SplitController(1)),
 		writer:     load("coordinator", identity.Identity{Role: identity.CoordinatorRole, ID: "test-coordinator"}),
 	}
 	seed := make(map[uint64]string)
-	for id := uint64(1); id <= 4; id++ {
+	for id := uint64(1); id <= uint64(storeCount); id++ {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
@@ -552,16 +563,18 @@ func newQualificationCluster(t *testing.T, mode string, reclaim bool, split stri
 		}
 		peer.cfg = testBootstrapConfig(t, values)
 		peer.cfg.StoreID, peer.cfg.ListenAddr = peer.ID, peer.listener.Addr().String()
-		if peer.ID == 4 {
+		if peer.ID > 3 {
 			peer.cfg.Bootstrap, peer.cfg.Incarnation, peer.cfg.InitialSplits = false, nil, nil
 		}
 		t.Cleanup(func() {
 			if peer.node != nil {
 				f.stop(peer)
 			}
+			peer.clientsMu.Lock()
 			for _, client := range peer.clients {
 				client.CloseIdleConnections()
 			}
+			peer.clientsMu.Unlock()
 		})
 	}
 	return f
@@ -676,6 +689,8 @@ func (f *qualificationCluster) leader(group uint64) *qualificationStore {
 }
 
 func (f *qualificationCluster) client(p *qualificationStore, credential *identity.Credentials) *http.Client {
+	p.clientsMu.Lock()
+	defer p.clientsMu.Unlock()
 	if p.clients[credential] == nil {
 		p.clients[credential] = &http.Client{Transport: credential.ClientTransport(identity.Store(p.ID)), Timeout: 11 * time.Second}
 	}

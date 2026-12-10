@@ -46,7 +46,7 @@ func seedCapacity(t *testing.T, space kvKeyspace, profiles []workloadProfile) {
 	t.Helper()
 	done := make(map[string]bool)
 	for _, profile := range profiles {
-		if done[profile.name] || (profile.payload == 0 && profile.name != "ordered-queue") {
+		if profile.crud != nil || profile.scaleout != nil || done[profile.name] || (profile.payload == 0 && profile.name != "ordered-queue") {
 			continue
 		}
 		done[profile.name] = true

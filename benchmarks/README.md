@@ -296,7 +296,7 @@ Alongside `workloads.log`, `windows.json`, `prometheus-samples.json.gz`, and
   - `throughput`: `ack_ops_s`, `completed_ops_s`, `attempted_ops_s`, `offered_ops_s`, `records_s`, `logical_mib_s`.
   - `rates_pct`: `ack_rate_pct` (`ack / attempted`), `normal_rpc_rate_pct` (`(ack + condition_failed) / attempted`), and per-outcome percentages.
   - `ack_latency_ms` & `all_latency_ms`: `p50`, `p95`, `p99`, and `mean` (ms).
-  - `prometheus_stages`: `catalog_tso_commit`, `data_raft_commit`, `tso_allocate`, `read_fence`, `read_barrier`, `read_fallbacks`, `store_wal_data_sync` (`journal_mean_ms`, `state_mean_ms`, `total_mean_ms`), `unresolved_intents`, `raft_elections_delta`, and `raft_leader_losses_delta`.
+  - `prometheus_stages`: `catalog_tso_commit`, `data_raft_commit`, `tso_allocate`, `read_fence`, `read_barrier`, `read_fallbacks`, `store_wal_data_sync` (`journal_mean_ms`, `state_mean_ms`, `total_mean_ms`, plus per-Store `per_store.<instance>.syncs_per_sec` across `store-1..store-6`), `unresolved_intents`, `raft_elections_delta`, and `raft_leader_losses_delta`.
 - `crud-summary.md`: Markdown tables summarizing throughput, outcome rates, latency (`p50`/`p95`/`p99`/`mean`), and Prometheus stage timings per profile.
 - Rebuild or compare existing captures offline with:
   ```sh
@@ -307,6 +307,63 @@ Alongside `workloads.log`, `windows.json`, `prometheus-samples.json.gz`, and
     --output-json /tmp/hitch-crud-comparison.json \
     --output-md /tmp/hitch-crud-comparison.md
   ```
+
+### Scale-out, sustained soak, and recovery RTO qualification (`benchmarks/run-tier3.sh`)
+
+`benchmarks/run-tier3.sh` orchestrates the standardized `#57` qualification
+campaigns on top of `benchmarks/run.sh`, `benchmarks/analyze.py`,
+`benchmarks/tier3_driver.py`, and `benchmarks/tier3_rto.py` without changing
+default 3-Store `run.sh` or `run-crud.sh` behavior (`HITCH_WORKLOAD_STORE_COUNT`
+defaults to `3` and `HITCH_STORE_TRAFFIC_SPLIT_MODE` defaults to `off`):
+
+```sh
+# 1. Build a deterministic quiesced hotspot preseed cut (2,560 x 1 KiB records,
+#    80% on Shard 2 across separable prefixes {0x10, 0x30, 0x50, 0x70} and 20% on Shard 3 {0xb0}):
+./benchmarks/run-tier3.sh prepare-preseed /tmp/hitch-preseed-cut
+
+# 2. Run matched traffic-aware split & multi-Store scale-out arms from the exact same cut
+#    (arms: recommend-3s | split-only-3s | split-move-4s | split-move-6s;
+#     latency: 0ms | 2ms_1ms; paths: direct | gateway):
+for lat in 0ms 2ms_1ms; do
+  for path in direct gateway; do
+    for arm in recommend-3s split-only-3s split-move-4s split-move-6s; do
+      ./benchmarks/run-tier3.sh scaleout "$arm" "$path" "$lat" \
+        /tmp/hitch-preseed-cut "/tmp/hitch-tier3/scaleout/${lat}_${path}_${arm}"
+    done
+  done
+done
+./benchmarks/run-tier3.sh scaleout-summary /tmp/hitch-tier3/scaleout
+
+# 3. Run sustained multi-cycle soak, MVCC/2PC history GC & 16 MiB Tarp compaction attribution:
+for lat in 0ms 2ms_1ms; do
+  for path in direct gateway; do
+    ./benchmarks/run-tier3.sh soak "$path" "$lat" "/tmp/hitch-tier3/soak/${lat}_${path}"
+  done
+done
+./benchmarks/run-tier3.sh soak-summary /tmp/hitch-tier3/soak
+
+# 4. Run single-Store live-load catch-up RTO (log-tail & snapshot) and quiesced backup/restore RTO:
+for mode in log-tail snapshot; do
+  for lat in 0ms 2ms_1ms; do
+    for path in direct gateway; do
+      ./benchmarks/run-tier3.sh catchup-rto "$mode" "$path" "$lat" \
+        "/tmp/hitch-tier3/rto/catchup_${mode}_${lat}_${path}"
+    done
+  done
+done
+for lat in 0ms 2ms_1ms; do
+  ./benchmarks/run-tier3.sh backup-restore-rto "$lat" "/tmp/hitch-tier3/rto/backup_restore_${lat}"
+done
+./benchmarks/run-tier3.sh rto-summary /tmp/hitch-tier3/rto
+
+# 5. Remove the retained preseed Docker volumes when finished:
+./benchmarks/run-tier3.sh cleanup-preseed /tmp/hitch-preseed-cut
+```
+
+Key multi-Store and `scaleout` controls:
+- `HITCH_WORKLOAD_STORE_COUNT`: `3` (default), `4`, or `6`. Starts `store-1..store-N`, registers `store-4..store-N` (`https://store-4:8443`..`https://store-6:8443`), writes `targets.json`, and verifies joint `Catalog + Data Shard` leader balance (`1/1/1`, `1/1/1/1`, or `1/1/1/1/1/1`).
+- `HITCH_WORKLOAD_SUITE=scaleout`: runs `scaleout-transition` (paced `400 ops/s` `80R/20W` `1PC + 2PC` live topology transition window with post-convergence receipt & ordered `Scan` verification), followed by matched post-convergence steady-state windows `scaleout-write-1pc` (`32` workers), `scaleout-read-scan` (`32` workers, `75%` `Get` + `25%` ordered `Scan`), and `scaleout-mixed-80r-20w` (`32` workers, `60%` `Get` + `20%` `Scan` + `15%` `1PC` + `5%` `2PC`).
+- Campaign-specific artifacts: `scaleout-transition.json` + `scaleout-matrix.{json,md}`, `soak-attribution.json` + `soak-summary.{json,md}`, and `catchup-rto.json` / `backup-restore-rto.json` + `rto-summary.{json,md}`. All single-host Compose runs record their container CPU/volume/latency topology explicitly and never claim multi-host hardware fault-domain independence.
 
 Use matching profiles and deployment settings when comparing revisions. For
 write mixes, compare the per-Store `hitch_store_raft_local_leaders` gauges and

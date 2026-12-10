@@ -94,11 +94,20 @@ Stores continuously reconcile `Raft` leadership jointly across `Catalog`
 (`group_id = 1`) and all data `Shard`s (`>= 2`) so both data-shard leadership
 and total (`Catalog` + data `Shard`) leadership stay within
 `floor(groups / stores)..ceil(groups / stores)` across Stores hosting voter
-replicas (`1 / 1 / 1` on a 3-Store cluster with `Catalog` and two data
-`Shard`s). Background transfers run only after sustained imbalance hysteresis,
-cooldown, and a quiet foreground window, and require the target voter to be in
+replicas (`1 / 1 / 1` on 3 Stores, `1 / 1 / 1 / 1` on 4 Stores, and
+`1 / 1 / 1 / 1 / 1 / 1` on 6 Stores). On an unchanged topology, background
+transfers run only after sustained imbalance hysteresis, cooldown, and a
+15-second quiet foreground window (`requireQuiet = true`), preserving zero
+spontaneous elections under steady-state load. When a topology change settles
+(`SplitShard` bootstrap or `MoveReplica` voter replacement advances the Catalog's
+settled placement revision) and every destination voter reaches
 `StateReplicate` with zero commit lag (`Match == Commit`), unfenced, not
-joining as a learner, and outside any active topology transition.
+joining as a learner, and outside any active topology transition, the cluster
+executes a one-shot non-quiet (`requireQuiet = false`) min-cost max-flow
+leadership rebalance so newly split or newly populated Stores immediately take
+their share of Raft leaders even while foreground traffic continues. If any
+voter Store cannot be inspected during planning, the planner defers rather than
+computing transfers from partial visibility.
 
 To inspect or deterministically stabilize leadership on demand (for example
 after maintenance or before a benchmark run), connect to any seed or registered
@@ -223,7 +232,10 @@ contains:
 | `destination_stores` | Optional list of up to 16 distinct registered Store IDs eligible for split-bound placement. List only Stores in appropriate failure domains; Hitch checks identities and placement, not physical host independence. |
 
 The Catalog retains exact request IDs and outcomes, including pre-fence
-rejections. It charges unfinished and manual operations to the shared
+rejections, while evaluating read-only policy, cooldown, active-operation, and
+capacity gates (`CheckAutomaticSplitPrecheck`) before allocating or persisting
+an automatic request ID so repeated deferrals under low disk or replica lag do
+not churn Catalog checkpoints or retained operation slots. It charges unfinished and manual operations to the shared
 admission limits and will not reuse an oversized generation. The parent
 rechecks the original boundary against fresh samples and verifies the exact
 seed and all assigned voter resources inside the bounded proposal window.
@@ -234,16 +246,23 @@ applies to the parent and child. Read-only recommendations still use the
 separate operator endpoint and are unaffected by the execute policy.
 
 When useful, the Catalog plans one actual child voter replacement on a less
-occupied eligible Store, keeping parent voters unchanged. After both ranges
+occupied eligible Store, keeping parent voters unchanged and accounting for
+in-flight automatic move reservations across `destination_stores` (`PendingAutomaticVoterDeltas`)
+so multi-Store scale-outs (for example `destination_stores: [4, 5, 6]`) spread
+child voters evenly across newly added Stores rather than piling onto a single
+destination. After both ranges
 publish and **all** inherited child voters bootstrap, it checks the exact
 placement, both quorums, lag, and maintenance. It checks the current encoded
 child checkpoint and requires space for two maximum-sized checkpoint copies
 plus the reserve on current voters and the destination. These observations
 do not reserve space. The move then uses the existing learner catch-up,
-promotion, leadership handoff and source removal. If there is no useful
+promotion, leadership handoff and source removal, followed by automatic
+post-settlement joint leadership balancing across all voter Stores. If there is no useful
 destination at planning time, the split can still complete; a deferred move
 retries its original plan, and a changed parent or child supersedes that plan.
-Do not treat the movement of voters as a guarantee of workload relief.
+Do not treat the movement of voters as a guarantee of workload relief; see the
+[standardized single-host scale-out, soak, and RTO measurements](capacity-regression.md#standardized-harness-qualification-57)
+for measured `3 -> 4 -> 6` Store curves and single-host `StoreWAL` disk-queue boundaries.
 
 `GET /operator/topology/automatic-split/status` lists up to 16 results in
 request ID order; pass the returned hexadecimal `next` value as

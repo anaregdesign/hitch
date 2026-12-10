@@ -519,33 +519,84 @@ func (n *Node) inspectLocalLeaderState(ctx context.Context) internalStoreInspect
 			opState := local.raft.OperationalState()
 			status, err := local.raft.Status(ctx)
 			if err == nil && status.Lead == local.replicaID {
-				item.IsLeader = true
-				item.LeaderStoreID = n.cfg.StoreID
-				item.CanTransferOut = !fenced && !local.joining &&
-					!opState.SnapshotInProgress && status.LeadTransferee == 0 &&
-					status.Applied == status.GetCommit()
+				baselineCommit := status.GetCommit()
 				routeVoters := make(map[uint64]bool)
 				for _, replica := range local.Route().GetReplicas() {
 					if !replica.GetLearner() && replica.GetStore().GetStoreId() != 0 {
 						routeVoters[replica.Store.StoreId] = true
 					}
 				}
-				voters := status.Config.Voters.IDs()
-				for voterReplicaID := range voters {
-					if voterReplicaID == 0 || voterReplicaID == local.replicaID {
-						continue
+				needsCatchUpPoll := func(applied uint64, cfg tracker.Config, progress map[uint64]tracker.Progress) bool {
+					if applied < baselineCommit {
+						return true
 					}
-					pr, ok := status.Progress[voterReplicaID]
-					if !ok || pr.IsLearner || !pr.RecentActive ||
-						pr.State != tracker.StateReplicate || pr.Match != status.GetCommit() {
-						continue
+					for voterReplicaID := range cfg.Voters.IDs() {
+						if voterReplicaID == 0 || voterReplicaID == local.replicaID {
+							continue
+						}
+						pr, ok := progress[voterReplicaID]
+						if !ok || pr.IsLearner || !pr.RecentActive || pr.State != tracker.StateReplicate {
+							continue
+						}
+						storeID := replicaStoreID(local, voterReplicaID)
+						if storeID != 0 && routeVoters[storeID] && pr.Match < baselineCommit {
+							return true
+						}
 					}
-					storeID := replicaStoreID(local, voterReplicaID)
-					if storeID != 0 && routeVoters[storeID] {
-						item.CaughtUpVoterStores = append(item.CaughtUpVoterStores, storeID)
+					return false
+				}
+				if !fenced && !local.joining && !opState.SnapshotInProgress && status.LeadTransferee == 0 &&
+					needsCatchUpPoll(status.Applied, status.Config, status.Progress) {
+					for range 3 {
+						timer := time.NewTimer(8 * time.Millisecond)
+						select {
+						case <-ctx.Done():
+							timer.Stop()
+						case <-timer.C:
+						}
+						if ctx.Err() != nil {
+							break
+						}
+						nextStatus, nextErr := local.raft.Status(ctx)
+						if nextErr != nil || nextStatus.Lead != local.replicaID {
+							status = nextStatus
+							err = nextErr
+							break
+						}
+						status = nextStatus
+						opState = local.raft.OperationalState()
+						if opState.SnapshotInProgress || status.LeadTransferee != 0 ||
+							!needsCatchUpPoll(status.Applied, status.Config, status.Progress) {
+							break
+						}
 					}
 				}
-				item.CaughtUpVoterStores = sortedUniqueIDs(item.CaughtUpVoterStores)
+				if err == nil && status.Lead == local.replicaID {
+					item.IsLeader = true
+					item.LeaderStoreID = n.cfg.StoreID
+					appliedCaughtUp := status.Applied == status.GetCommit() || (fg && status.Applied >= baselineCommit)
+					item.CanTransferOut = !fenced && !local.joining &&
+						!opState.SnapshotInProgress && status.LeadTransferee == 0 && appliedCaughtUp
+					voters := status.Config.Voters.IDs()
+					for voterReplicaID := range voters {
+						if voterReplicaID == 0 || voterReplicaID == local.replicaID {
+							continue
+						}
+						pr, ok := status.Progress[voterReplicaID]
+						if !ok || pr.IsLearner || !pr.RecentActive || pr.State != tracker.StateReplicate {
+							continue
+						}
+						voterCaughtUp := pr.Match == status.GetCommit() || (fg && pr.Match >= baselineCommit)
+						if !voterCaughtUp {
+							continue
+						}
+						storeID := replicaStoreID(local, voterReplicaID)
+						if storeID != 0 && routeVoters[storeID] {
+							item.CaughtUpVoterStores = append(item.CaughtUpVoterStores, storeID)
+						}
+					}
+					item.CaughtUpVoterStores = sortedUniqueIDs(item.CaughtUpVoterStores)
+				}
 			}
 		}
 		groups = append(groups, item)
@@ -609,7 +660,44 @@ func (n *Node) executeLocalLeaderTransfer(ctx context.Context, groupID, targetSt
 		n.recordLeaderBalance(metricGroup, "deferred")
 		return internalTransferResult{Outcome: "deferred", Reason: "not_leader"}
 	}
-	if status.LeadTransferee != 0 || status.Applied < status.GetCommit() {
+	baselineCommit := status.GetCommit()
+	if !requireQuiet && status.LeadTransferee == 0 {
+		for range 4 {
+			pr, ok := status.Progress[targetReplicaID]
+			appliedDone := status.Applied >= baselineCommit
+			voterDone := ok && !pr.IsLearner && pr.RecentActive && pr.State == tracker.StateReplicate && pr.Match >= baselineCommit
+			if appliedDone && voterDone {
+				break
+			}
+			if !ok || pr.IsLearner || !pr.RecentActive || pr.State != tracker.StateReplicate {
+				break
+			}
+			timer := time.NewTimer(8 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			nextStatus, nextErr := local.raft.Status(ctx)
+			if nextErr != nil {
+				n.recordLeaderBalance(metricGroup, "failed")
+				return internalTransferResult{Outcome: "failed", Reason: "raft_status_error"}
+			}
+			status = nextStatus
+			if status.Lead != local.replicaID {
+				n.recordLeaderBalance(metricGroup, "deferred")
+				return internalTransferResult{Outcome: "deferred", Reason: "not_leader"}
+			}
+			if status.LeadTransferee != 0 {
+				break
+			}
+		}
+	}
+	appliedReady := status.Applied == status.GetCommit() || (!requireQuiet && status.Applied >= baselineCommit)
+	if status.LeadTransferee != 0 || !appliedReady {
 		n.recordLeaderBalance(metricGroup, "deferred")
 		return internalTransferResult{Outcome: "deferred", Reason: "leader_busy"}
 	}
@@ -618,7 +706,9 @@ func (n *Node) executeLocalLeaderTransfer(ctx context.Context, groupID, targetSt
 		return internalTransferResult{Outcome: "deferred", Reason: "not_voter"}
 	}
 	pr, ok := status.Progress[targetReplicaID]
-	if !ok || pr.IsLearner || !pr.RecentActive || pr.State != tracker.StateReplicate || pr.Match != status.GetCommit() {
+	voterReady := ok && !pr.IsLearner && pr.RecentActive && pr.State == tracker.StateReplicate &&
+		(pr.Match == status.GetCommit() || (!requireQuiet && pr.Match >= baselineCommit))
+	if !voterReady {
 		n.recordLeaderBalance(metricGroup, "deferred")
 		return internalTransferResult{Outcome: "deferred", Reason: "replica_lagging"}
 	}
@@ -826,10 +916,25 @@ func (n *Node) collectClusterLeaderPlan(ctx context.Context, requireQuiet bool) 
 		models = append(models, buildModel(route.GetTarget().GetShardId(), false, placed))
 	}
 
+	incompleteInspection := len(inspections) < len(voterStores)
+	for _, m := range models {
+		if m.LeaderStoreID == 0 {
+			incompleteInspection = true
+			break
+		}
+	}
+
 	plan := evaluateLeaderBalance(voterStores, models)
+	if incompleteInspection {
+		plan.JointLeadersBalanced = false
+		plan.DataShardsBalanced = false
+		plan.Transfers = nil
+	}
 	holdDuration := n.leaderBalanceHoldDuration()
 	reason := "deferred"
 	switch {
+	case incompleteInspection:
+		reason = "incomplete_inspection"
 	case plan.JointLeadersBalanced:
 		reason = "balanced"
 	case len(busyGroups) > 0 && len(plan.Transfers) == 0:
@@ -1096,6 +1201,13 @@ func (n *Node) localClusterAlreadyBalanced() (knownLocally, balanced bool) {
 	return true, plan.JointLeadersBalanced
 }
 
+func (n *Node) settledPlacementRevision() ([32]byte, bool) {
+	if n.catalog == nil {
+		return [32]byte{}, false
+	}
+	return n.catalog.SettledPlacementRevision()
+}
+
 func (n *Node) recordLeaderBalance(group, outcome string) {
 	if n.operations != nil {
 		n.operations.recordLeaderBalance(group, outcome)
@@ -1117,6 +1229,8 @@ func (n *Node) startLeaderBalancer() {
 		defer ticker.Stop()
 		var imbalancedSince time.Time
 		var cooldownUntil time.Time
+		var balancedPlacementRev [32]byte
+		var hasBalancedPlacementRev bool
 		for {
 			select {
 			case <-n.ctx.Done():
@@ -1132,9 +1246,57 @@ func (n *Node) startLeaderBalancer() {
 				imbalancedSince = time.Time{}
 				continue
 			}
+			placementRev, hasPlacementRev := n.settledPlacementRevision()
 			if known, balanced := n.localClusterAlreadyBalanced(); known && balanced {
 				imbalancedSince = time.Time{}
+				if hasPlacementRev {
+					balancedPlacementRev = placementRev
+					hasBalancedPlacementRev = true
+				}
 				n.recordLeaderBalance("cluster", "balanced")
+				continue
+			}
+			postTopologyRebalance := hasPlacementRev && (!hasBalancedPlacementRev || placementRev != balancedPlacementRev)
+			if postTopologyRebalance {
+				ctx, cancel := context.WithTimeout(n.ctx, 4*time.Second)
+				var transferredAny bool
+				for range 8 {
+					if n.leaderTransferFenced() || n.leaderBalancing.Load() {
+						break
+					}
+					curCat := n.localReplica(catalogGroupID)
+					if curCat == nil || curCat.raft == nil || !curCat.raft.IsLeader() || curCat.raft.Err() != nil {
+						break
+					}
+					curRev, curOK := n.settledPlacementRevision()
+					if !curOK || curRev != placementRev {
+						break
+					}
+					plan, _, err := n.collectClusterLeaderPlan(ctx, false)
+					if err != nil {
+						break
+					}
+					if plan.JointLeadersBalanced {
+						balancedPlacementRev = placementRev
+						hasBalancedPlacementRev = true
+						imbalancedSince = time.Time{}
+						if transferredAny {
+							cooldownUntil = time.Now().Add(cooldownDuration)
+						}
+						n.recordLeaderBalance("cluster", "balanced")
+						break
+					}
+					if len(plan.Transfers) == 0 {
+						n.recordLeaderBalance("cluster", "deferred")
+						break
+					}
+					res := n.requestStoreLeaderTransfer(ctx, plan.Transfers[0], false)
+					if res.Outcome != "transferred" {
+						break
+					}
+					transferredAny = true
+				}
+				cancel()
 				continue
 			}
 			now := time.Now()
@@ -1153,6 +1315,10 @@ func (n *Node) startLeaderBalancer() {
 			}
 			if plan.JointLeadersBalanced {
 				imbalancedSince = time.Time{}
+				if hasPlacementRev {
+					balancedPlacementRev = placementRev
+					hasBalancedPlacementRev = true
+				}
 				n.recordLeaderBalance("cluster", "balanced")
 				cancel()
 				continue

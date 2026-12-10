@@ -105,6 +105,7 @@ type Node struct {
 	tarpMetrics              telemetry.Tarp
 	backupReady              bool
 	inspection               atomic.Bool
+	forceLowSplitSpace       atomic.Bool
 	splitSampler             *splitSampler
 	splitAssessing           atomic.Bool
 	splitProbeBusy           atomic.Bool

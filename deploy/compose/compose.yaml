@@ -72,6 +72,11 @@ services:
   store-4:
     <<: *store
     profiles: ["scale-out"]
+    depends_on:
+      - store-1
+      - store-2
+      - store-3
+    restart: on-failure
     environment:
       <<: *store-common
       HITCH_STORE_ID: "4"
@@ -80,6 +85,40 @@ services:
       - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/store-4:/etc/hitch/pki:ro
     ports:
       - "127.0.0.1:18444:8443"
+
+  store-5:
+    <<: *store
+    profiles: ["scale-out"]
+    depends_on:
+      - store-1
+      - store-2
+      - store-3
+    restart: on-failure
+    environment:
+      <<: *store-common
+      HITCH_STORE_ID: "5"
+    volumes:
+      - store-5-data:/var/lib/hitch
+      - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/store-5:/etc/hitch/pki:ro
+    ports:
+      - "127.0.0.1:18445:8443"
+
+  store-6:
+    <<: *store
+    profiles: ["scale-out"]
+    depends_on:
+      - store-1
+      - store-2
+      - store-3
+    restart: on-failure
+    environment:
+      <<: *store-common
+      HITCH_STORE_ID: "6"
+    volumes:
+      - store-6-data:/var/lib/hitch
+      - ${HITCH_COMPOSE_PKI_DIR:?generate the fixture environment with pki.go}/store-6:/etc/hitch/pki:ro
+    ports:
+      - "127.0.0.1:18446:8443"
 
   gateway-1:
     <<: *gateway
@@ -108,3 +147,5 @@ volumes:
   store-2-data:
   store-3-data:
   store-4-data:
+  store-5-data:
+  store-6-data:

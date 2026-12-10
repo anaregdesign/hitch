@@ -97,13 +97,30 @@ fault drill, not multi-host qualification or a published-artifact smoke.
 
 ## Online scale-out
 
-Once the three seed Stores are serving, add the fourth Store to the same project.
+Once the three seed Stores are serving, add the fourth Store (or up to six
+Stores via `store-4`, `store-5`, and `store-6`) to the same project. Default
+`up -d` still starts only the three seed Stores (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off`).
 
 ```sh
 sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build store-4
+# Or start all three scale-out Stores (https://localhost:18444..18446):
+sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build store-4 store-5 store-6
 ```
 
-The fourth Store discovers the cluster from the seeds and exposes its port at `https://localhost:18444`. Present `operator/cert.pem` and `operator/key.pem` to the catalog topology RPCs. Register Store ID 4 with its in-cluster origin `https://store-4:8443` before requesting a replica move.
+Additional Stores discover the cluster from the seeds and expose ports
+`https://localhost:18444` (`store-4`), `https://localhost:18445` (`store-5`),
+and `https://localhost:18446` (`store-6`). Present `operator/cert.pem` and
+`operator/key.pem` to the catalog topology RPCs. Register each Store ID (`4`,
+`5`, `6`) with its in-cluster origin (`https://store-4:8443`..`https://store-6:8443`)
+before requesting a replica move or listing it in `destination_stores`.
+
+`pki.go` also generates a dedicated `split-controller/` client key pair mounted
+read-only at `/etc/hitch/split-controller` on `store-1..store-6`. To opt into
+traffic-based split recommendations or automatic split execution in local
+Compose benchmarking without altering the default `compose.yaml` (`off`), layer
+`deploy/compose/split-execute.yaml` (`HITCH_STORE_TRAFFIC_SPLIT_MODE=${HITCH_STORE_TRAFFIC_SPLIT_MODE:-execute}`)
+and optionally `deploy/compose/store-cpus.yaml` (`HITCH_BENCHMARK_STORE_CPUS=1.5`,
+`HITCH_BENCHMARK_GATEWAY_CPUS=2.0`) for matched single-host CPU envelopes.
 
 Run the online topology suite with a fresh fixture and both Gateways running.
 The suite starts Store 4 as needed. It verifies pre-fence deferral with a
@@ -199,7 +216,10 @@ sh deploy/compose/hitch-compose.sh "$restore_env" down
 
 The backup overlay adds the `cluster-backup` command and stores the completed cut
 in the project's `backup-data` volume. Set `HITCH_COMPOSE_BACKUP_CUT_ID` when
-using that overlay. For a source with a joined fourth Store, include its stopped
-data volume by setting `HITCH_COMPOSE_BACKUP_SOURCES=/sources/1,/sources/2,/sources/3,/sources/4`.
-Set `HITCH_COMPOSE_RESTORE_VOLUME` to the source project's full `backup-data`
-volume name when using the restore overlay.
+using that overlay. For a source with joined scale-out Stores (`store-4..store-6`),
+include their stopped data volumes by setting
+`HITCH_COMPOSE_BACKUP_SOURCES=/sources/1,/sources/2,/sources/3,/sources/4` (up to
+`/sources/6`). Set `HITCH_COMPOSE_RESTORE_VOLUME` to the source project's full
+`backup-data` volume name when using the restore overlay (`restore.yaml` keeps
+`store-1..store-6` on an internal-only network with `HITCH_STORE_TRAFFIC_SPLIT_MODE=off`
+until live verification completes).

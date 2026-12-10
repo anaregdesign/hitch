@@ -1,0 +1,38 @@
+services:
+  store-1:
+    environment: &split-execute-seed-env
+      HITCH_STORE_TRAFFIC_SPLIT_MODE: execute
+      HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE: /etc/hitch/split-controller/cert.pem
+      HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE: /etc/hitch/split-controller/key.pem
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-1:/etc/hitch/split-controller:ro
+
+  store-2:
+    environment:
+      <<: *split-execute-seed-env
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-2:/etc/hitch/split-controller:ro
+
+  store-3:
+    environment:
+      <<: *split-execute-seed-env
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-3:/etc/hitch/split-controller:ro
+
+  store-4:
+    environment:
+      <<: *split-execute-seed-env
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-4:/etc/hitch/split-controller:ro
+
+  store-5:
+    environment:
+      <<: *split-execute-seed-env
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-5:/etc/hitch/split-controller:ro
+
+  store-6:
+    environment:
+      <<: *split-execute-seed-env
+    volumes:
+      - ${HITCH_COMPOSE_PKI_DIR}/split-controller-6:/etc/hitch/split-controller:ro
