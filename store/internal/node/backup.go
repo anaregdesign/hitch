@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
+	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	"github.com/anaregdesign/hitch/store/internal/backup"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+	"google.golang.org/protobuf/proto"
 )
 
 // Stage every application generation before opening any Raft replica. INITIALIZED
@@ -38,7 +41,6 @@ func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, inde
 	}
 	if record != nil {
 		if len(record.Seed) != 0 {
-			// A legacy restore using the same Store format may already have staged a seed.
 			return nil
 		}
 		if _, err := os.Stat(filepath.Join(dir, "CURRENT")); err != nil {
@@ -52,49 +54,228 @@ func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, inde
 	return errors.Join(cut.RestoreShard(ctx, index, data, route), data.Close())
 }
 
-func (n *Node) sealBackup() error {
-	if !n.backupReady || n.cfg.BackupCutID == "" {
-		return nil
+func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[cluster.BeginOnlineBackupRequest]) (*connect.Response[cluster.BeginOnlineBackupResponse], error) {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
+		return nil, err
 	}
-	seal := backup.Seal{
-		CutID: n.cfg.BackupCutID, StoreID: n.cfg.StoreID,
-		Incarnation: n.cfg.Incarnation, Catalog: n.catalog != nil,
+	local := n.localReplica(catalogGroupID)
+	if n.isShuttingDown() || local == nil || !local.raft.IsLeader() {
+		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
-	for item, err := range n.assignments.ScanPrefix(context.Background(), replicaAssignmentPrefix) {
+	nowUnixMs := uint64(time.Now().UnixMilli())
+	command, err := catalog.BeginOnlineBackupCommand(req.Msg, nowUnixMs)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	var applied []byte
+	if n.cfg.CatalogTimestampWindow > 1 {
+		term, err := local.raft.QuorumLeaderTerm(ctx)
 		if err != nil {
-			return err
+			return nil, proposalError(err)
 		}
-		record, err := decodeAssignment(item.Value)
+		existing, statusErr := n.catalog.OnlineBackupStatus(req.Msg.GetClusterIncarnation(), req.Msg.GetBackupId(), nowUnixMs)
+		if statusErr == nil && len(existing.GetActivePins()) == 0 {
+			n.timestamps.drainForBackup(term)
+		}
+		applied, err = local.raft.ProposeIfTerm(ctx, term, command)
 		if err != nil {
-			return err
+			return nil, proposalError(err)
 		}
-		if record.Retired || !record.Ready {
-			continue
+	} else {
+		applied, err = local.raft.Propose(ctx, command)
+		if err != nil {
+			return nil, proposalError(err)
 		}
-		id := record.Initial.Target.ShardId
-		name := fmt.Sprint(id)
-		if !record.Bootstrap {
-			name = fmt.Sprintf("%d-replica-%d", id, record.ReplicaID)
-		}
-		seal.Replicas = append(seal.Replicas, backup.LocalReplica{ShardID: id, ReplicaID: record.ReplicaID, Name: name})
 	}
-	return backup.WriteSeal(n.cfg.DataDir, seal)
+	resp, err := catalog.DecodeBeginOnlineBackup(applied)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	if n.cfg.CatalogTimestampWindow > 1 {
+		n.timestamps.advancePastBackup(resp.GetPin().GetBackupTs())
+	}
+	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(nowUnixMs))
+	return connect.NewResponse(resp), nil
 }
 
-func (n *Node) blocksBackupRPC(role identity.Role, procedure string) bool {
-	if n.cfg.BackupCutID == "" {
-		return false
+func (n *Node) RenewOnlineBackup(ctx context.Context, req *connect.Request[cluster.RenewOnlineBackupRequest]) (*connect.Response[cluster.RenewOnlineBackupResponse], error) {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
+		return nil, err
 	}
-	switch procedure {
-	case clusterv1connect.TopologyAdminServiceSubmitTopologyChangeProcedure:
-		return true
-	case clusterv1connect.StoreKVServiceGetProcedure, clusterv1connect.StoreKVServiceBatchGetProcedure,
-		clusterv1connect.StoreKVServiceScanProcedure, clusterv1connect.StoreKVServiceApplyProcedure,
-		clusterv1connect.TransactionServicePrewriteProcedure, clusterv1connect.TransactionServiceFinishPrimaryProcedure,
-		clusterv1connect.TransactionServiceGetPrimaryStatusProcedure,
-		clusterv1connect.PlacementServiceAllocateTimestampProcedure:
-		return role == identity.CoordinatorRole
-	default:
-		return false
+	local := n.localReplica(catalogGroupID)
+	if n.isShuttingDown() || local == nil || !local.raft.IsLeader() {
+		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
+	nowUnixMs := uint64(time.Now().UnixMilli())
+	command, err := catalog.RenewOnlineBackupCommand(req.Msg, nowUnixMs)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	applied, err := local.raft.Propose(ctx, command)
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	resp, err := catalog.DecodeRenewOnlineBackup(applied)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(nowUnixMs))
+	return connect.NewResponse(resp), nil
+}
+
+func (n *Node) ReleaseOnlineBackup(ctx context.Context, req *connect.Request[cluster.ReleaseOnlineBackupRequest]) (*connect.Response[cluster.ReleaseOnlineBackupResponse], error) {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
+		return nil, err
+	}
+	local := n.localReplica(catalogGroupID)
+	if n.isShuttingDown() || local == nil || !local.raft.IsLeader() {
+		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
+	}
+	nowUnixMs := uint64(time.Now().UnixMilli())
+	command, err := catalog.ReleaseOnlineBackupCommand(req.Msg, nowUnixMs)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	applied, err := local.raft.Propose(ctx, command)
+	if err != nil {
+		return nil, proposalError(err)
+	}
+	resp, err := catalog.DecodeReleaseOnlineBackup(applied)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(nowUnixMs))
+	return connect.NewResponse(resp), nil
+}
+
+func (n *Node) GetOnlineBackup(ctx context.Context, req *connect.Request[cluster.GetOnlineBackupRequest]) (*connect.Response[cluster.GetOnlineBackupResponse], error) {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
+		return nil, err
+	}
+	if err := n.catalogBarrier(ctx); err != nil {
+		return nil, err
+	}
+	nowUnixMs := uint64(time.Now().UnixMilli())
+	if n.catalog.HasExpiredBackupPins(nowUnixMs) {
+		if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
+			if reclaimCmd, cmdErr := catalog.ReclaimExpiredBackupsCommand(n.cfg.Incarnation, nowUnixMs); cmdErr == nil {
+				if applied, propErr := local.raft.Propose(ctx, reclaimCmd); propErr == nil {
+					_ = catalog.DecodeReclaimExpiredBackups(applied)
+				}
+			}
+		}
+	}
+	resp, err := n.catalog.OnlineBackupStatus(req.Msg.GetClusterIncarnation(), req.Msg.GetBackupId(), nowUnixMs)
+	if err != nil {
+		return nil, topologyError(err)
+	}
+	n.appliedBackupHoldTs.Store(resp.GetMinActiveBackupTs())
+	return connect.NewResponse(resp), nil
+}
+
+func (n *Node) ExportBackupRange(
+	ctx context.Context,
+	req *connect.Request[cluster.ExportBackupRangeRequest],
+	stream *connect.ServerStream[cluster.ExportBackupRangeResponse],
+) error {
+	if _, err := permit(ctx, identity.OperatorRole); err != nil {
+		return err
+	}
+	current, err := n.routeTarget(req.Msg.GetTarget())
+	if err != nil {
+		return err
+	}
+	cmd, err := mvcc.BackupReadFenceCommand(req.Msg)
+	if err != nil {
+		return stateError(err, current)
+	}
+	result, err := current.raft.Propose(ctx, cmd)
+	if err != nil {
+		return proposalError(err)
+	}
+	if err := mvcc.CheckOutcome(result); err != nil {
+		return backupExportError(err, current)
+	}
+	if err := n.validateCurrentReadReplica(current, req.Msg.GetTarget()); err != nil {
+		return err
+	}
+	pin, err := current.shardState.OpenBackupExport(req.Msg)
+	if err != nil {
+		return backupExportError(err, current)
+	}
+	defer pin.Close()
+
+	headerRoute := routeFor(current)
+	exportedRange := pin.Route().GetRange()
+	headerRoute.Range = exportedRange
+	if err := stream.Send(&cluster.ExportBackupRangeResponse{
+		Frame: &cluster.ExportBackupRangeResponse_Header{
+			Header: &cluster.BackupRangeHeader{
+				Route:         headerRoute,
+				ExportedRange: proto.CloneOf(exportedRange),
+				AppliedIndex:  pin.AppliedIndex(),
+			},
+		},
+	}); err != nil {
+		return err
+	}
+
+	resolveCtx := mvcc.WithPrimaryResolver(ctx, n.resolveBackupPrimary)
+	complete, err := pin.Export(resolveCtx, req.Msg.GetMaxChunkBytes(), func(batch *cluster.BackupRecordBatch) error {
+		return stream.Send(&cluster.ExportBackupRangeResponse{
+			Frame: &cluster.ExportBackupRangeResponse_Batch{
+				Batch: batch,
+			},
+		})
+	})
+	if err != nil {
+		return backupExportError(err, current)
+	}
+	return stream.Send(&cluster.ExportBackupRangeResponse{
+		Frame: &cluster.ExportBackupRangeResponse_Complete{
+			Complete: complete,
+		},
+	})
+}
+
+func backupExportError(err error, current *raftReplica) error {
+	if errors.Is(err, mvcc.ErrReadTooOld) {
+		return connect.NewError(connect.CodeFailedPrecondition, err)
+	}
+	var pending *mvcc.PendingIntentError
+	if errors.As(err, &pending) {
+		if pending.Cause != nil {
+			return pending.Cause
+		}
+		return connect.NewError(connect.CodeUnavailable, err)
+	}
+	return stateError(err, current)
+}
+
+func (n *Node) resolveBackupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+	delay := 25 * time.Millisecond
+	for ctx.Err() == nil {
+		status, err := n.lookupPrimary(ctx, txn)
+		if err != nil {
+			return nil, err
+		}
+		if status.GetCommitted() != nil || status.GetRolledBack() != nil {
+			return status, nil
+		}
+		expired, expErr := n.expireRemotePrimary(ctx, txn)
+		if expErr == nil && (expired.GetCommitted() != nil || expired.GetRolledBack() != nil) {
+			return expired, nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, proposalError(ctx.Err())
+		case <-timer.C:
+		}
+		if delay < 150*time.Millisecond {
+			delay *= 2
+		}
+	}
+	return nil, proposalError(ctx.Err())
 }

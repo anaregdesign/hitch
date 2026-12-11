@@ -13,6 +13,12 @@ services:
     <<: *store
   store-4:
     <<: *store
+  store-5:
+    <<: *store
+  store-6:
+    <<: *store
+  restore-verify:
+    <<: *store
   gateway-1:
     <<: *gateway
   gateway-2:

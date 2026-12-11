@@ -67,21 +67,28 @@ func (r splitRate) fits(limit splitRate) bool {
 }
 
 type splitPolicy struct {
-	ShardCeiling         splitRate `json:"shard_ceiling"`
-	Trigger              float64   `json:"trigger"`
-	Clear                float64   `json:"clear"`
-	MinSideFraction      float64   `json:"min_side_fraction"`
-	MinReliefFraction    float64   `json:"min_relief_fraction"`
-	MaxUnattributed      float64   `json:"max_unattributed_fraction"`
-	MaxAddedTwoPhase     float64   `json:"max_added_2pc_per_second"`
-	MaxAddedParticipants float64   `json:"max_added_participants_per_second"`
-	MaxReplicaLag        uint64    `json:"max_replica_lag_entries"`
-	MaxSeedBytes         uint64    `json:"max_seed_bytes"`
+	ShardCeiling         splitRate             `json:"shard_ceiling"`
+	Trigger              float64               `json:"trigger"`
+	Clear                float64               `json:"clear"`
+	MinSideFraction      float64               `json:"min_side_fraction"`
+	MinReliefFraction    float64               `json:"min_relief_fraction"`
+	MaxUnattributed      float64               `json:"max_unattributed_fraction"`
+	MaxAddedTwoPhase     float64               `json:"max_added_2pc_per_second"`
+	MaxAddedParticipants float64               `json:"max_added_participants_per_second"`
+	MaxReplicaLag        uint64                `json:"max_replica_lag_entries"`
+	MaxSeedBytes         uint64                `json:"max_seed_bytes"`
+	Hysteresis           *SizeHysteresisPolicy `json:"hysteresis,omitempty"`
 }
 
 func finite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }
 
 func (p splitPolicy) valid() bool {
+	if p.Hysteresis != nil && !p.Hysteresis.Valid() {
+		return false
+	}
+	if p.Hysteresis != nil && p.Trigger == 0 && p.Clear == 0 {
+		return p.MaxSeedBytes <= mvcc.MaxSplitSeedBytes
+	}
 	limit := p.ShardCeiling
 	return validSplitRate(limit) && min(limit.Reads, limit.Writes, limit.Bytes, limit.Examined) > 0 &&
 		finite(p.Trigger) && p.Trigger > p.Clear && p.Clear > 0 &&

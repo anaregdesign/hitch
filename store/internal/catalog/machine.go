@@ -26,6 +26,9 @@ const (
 	phaseCommand             byte = 6
 	automaticCommand         byte = 7
 	ReserveTimestampsCommand byte = 8
+	protocolCommand          byte = 9
+	backupCommand            byte = 10
+	maxCatalogCommand        byte = backupCommand
 
 	MaxSnapshotBytes   = 64 << 20
 	MaxTimestampWindow = 65536
@@ -114,11 +117,14 @@ func (c *Machine) load(identity []byte, requireExisting bool) error {
 		if err != nil {
 			return err
 		}
-		rows = append(rows, catalogRow{entry.Key, entry.Value})
+		rows = append(rows, catalogRow{key: entry.Key, value: entry.Value})
 	}
 	c.topology, err = readTopology(rows)
 	if err == nil && c.topology != nil {
 		err = c.topology.validatePhase(c.timestampHighWater)
+	}
+	if err == nil && c.topology != nil {
+		err = c.topology.validateBackup(c.timestampHighWater)
 	}
 	return err
 }
@@ -219,7 +225,7 @@ func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 				outcome = binary.BigEndian.AppendUint64(nil, first)
 				outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
 			}
-		case submitCommand, reconcileCommand:
+		case submitCommand, reconcileCommand, protocolCommand:
 			var err error
 			nextTopology, outcome, err = applyTopologyFrom(workTopology, command, data[1:])
 			if err != nil {
@@ -250,6 +256,19 @@ func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 			next, result, err := workTopology.applyAutomatic(input)
 			nextTopology = next
 			outcome, err = controlOutcome(result, err)
+			if err != nil {
+				return nil, err
+			}
+		case backupCommand:
+			if workTopology == nil {
+				return nil, errors.New("catalog topology is uninitialized")
+			}
+			var input backupCommandInput
+			if err := json.Unmarshal(data[1:], &input); err != nil {
+				return nil, err
+			}
+			var err error
+			nextTopology, nextValue, outcome, err = workTopology.applyBackup(input, nextValue)
 			if err != nil {
 				return nil, err
 			}
@@ -343,7 +362,7 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 		if err != nil {
 			return err
 		}
-		rows = append(rows, catalogRow{key, data})
+		rows = append(rows, catalogRow{key: key, value: data})
 		raw = tail
 	}
 	topology, err := readTopology(rows)
@@ -352,6 +371,9 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 	}
 	if topology != nil {
 		if err := topology.validatePhase(value); err != nil {
+			return err
+		}
+		if err := topology.validateBackup(value); err != nil {
 			return err
 		}
 	}
@@ -371,6 +393,9 @@ func (c *Machine) Restore(index uint64, data []byte) error {
 	if c.topology != nil && c.topology.automatic != nil &&
 		(topology.automatic == nil || topology.automatic.Revision < c.topology.automatic.Revision) {
 		return errors.New("catalog snapshot would regress automatic topology policy")
+	}
+	if c.topology != nil && topology.activeProtocolVersion() < c.topology.activeProtocolVersion() {
+		return fmt.Errorf("%w: catalog snapshot would regress cluster protocol version", ErrProtocolDowngrade)
 	}
 	return c.persist(index, value, command, outcome, topology, true)
 }
@@ -416,7 +441,7 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > ReserveTimestampsCommand {
+	if len(data) != 17 || data[16] > maxCatalogCommand {
 		return 0, 0, 0, errors.New("invalid catalog state encoding")
 	}
 	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
@@ -463,6 +488,12 @@ func applyTopologyFrom(base *topology, command byte, data []byte) (*topology, []
 			return nil, nil, err
 		}
 		response, logicErr = t.reconcile(request)
+	case protocolCommand:
+		request := new(cluster.UpgradeClusterProtocolRequest)
+		if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(data, request); err != nil {
+			return nil, nil, err
+		}
+		response, logicErr = t.upgradeProtocol(request)
 	}
 	outcome, err := topologyOutcome(response, logicErr)
 	if logicErr != nil {

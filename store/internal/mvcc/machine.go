@@ -24,9 +24,10 @@ var (
 )
 
 const (
-	readFloorStateVersion  = 2
-	phaseFloorStateVersion = 3
-	maxRecordSize          = 8 << 20
+	readFloorStateVersion   = 2
+	phaseFloorStateVersion  = 3
+	mergeFencedStateVersion = 4
+	maxRecordSize           = 8 << 20
 )
 
 type state struct {
@@ -37,12 +38,15 @@ type state struct {
 	intents     uint64
 	readFloor   uint64
 	phaseFloor  uint64
+	mergeFenced bool
 	lastOutcome []byte
 }
 
 func (s state) encode() []byte {
 	version := byte(readFloorStateVersion)
-	if s.phaseFloor != 0 {
+	if s.mergeFenced {
+		version = mergeFencedStateVersion
+	} else if s.phaseFloor != 0 {
 		version = phaseFloorStateVersion
 	}
 	result := binary.BigEndian.AppendUint64([]byte{version}, s.applied)
@@ -51,17 +55,21 @@ func (s state) encode() []byte {
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
 	result = binary.BigEndian.AppendUint64(result, s.readFloor)
-	if version == phaseFloorStateVersion {
+	if version >= phaseFloorStateVersion {
 		result = binary.BigEndian.AppendUint64(result, s.phaseFloor)
+	}
+	if version == mergeFencedStateVersion {
+		result = append(result, 1)
 	}
 	return append(result, s.lastOutcome...)
 }
 
 func decodeState(raw []byte) (state, error) {
-	if len(raw) < 41 || raw[0] < 1 || raw[0] > phaseFloorStateVersion {
+	if len(raw) < 41 || raw[0] < 1 || raw[0] > mergeFencedStateVersion {
 		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
 	}
 	var floor, phaseFloor uint64
+	var mergeFenced bool
 	outcome := raw[41:]
 	if raw[0] >= readFloorStateVersion {
 		if len(outcome) < 8 {
@@ -72,14 +80,20 @@ func decodeState(raw []byte) (state, error) {
 			return state{}, errCorrupt
 		}
 	}
-	if raw[0] == phaseFloorStateVersion {
+	if raw[0] >= phaseFloorStateVersion {
 		if len(outcome) < 8 {
 			return state{}, errCorrupt
 		}
 		phaseFloor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
-		if phaseFloor == 0 {
+		if raw[0] == phaseFloorStateVersion && phaseFloor == 0 {
 			return state{}, errCorrupt
 		}
+	}
+	if raw[0] == mergeFencedStateVersion {
+		if len(outcome) < 1 || outcome[0] != 1 {
+			return state{}, errCorrupt
+		}
+		mergeFenced, outcome = true, outcome[1:]
 	}
 	return state{
 		applied:     binary.BigEndian.Uint64(raw[1:]),
@@ -89,6 +103,7 @@ func decodeState(raw []byte) (state, error) {
 		intents:     binary.BigEndian.Uint64(raw[33:]),
 		readFloor:   floor,
 		phaseFloor:  phaseFloor,
+		mergeFenced: mergeFenced,
 		lastOutcome: bytes.Clone(outcome),
 	}, nil
 }
@@ -280,6 +295,12 @@ func (m *Machine) Applied() uint64 {
 	return m.state.applied
 }
 
+func (m *Machine) MergeFenced() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.state.mergeFenced
+}
+
 func (m *Machine) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -348,7 +369,7 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	// Consensus entries with no user command still advance the applied index.
 	if len(raw) != 0 {
 		switch raw[1] {
-		case fenceSplit, setTarget, provedFenceSplit:
+		case fenceSplit, setTarget, provedFenceSplit, provedFenceMerge, stageMergeChunk, commitMergeAbsorb:
 			topology, failure = m.applyTopology(&batch, &next, raw[1], raw[2:])
 		default:
 			message, timestamp, failure = m.evaluate(&batch, &next, raw[1], raw[2:])
@@ -384,7 +405,7 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 
 func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) (proto.Message, uint64, error) {
 	switch kind {
-	case fenceGet, fenceBatch, fenceScan, fencePrimary:
+	case fenceGet, fenceBatch, fenceScan, fencePrimary, fenceBackup:
 		timestamp, err := m.applyReadFence(next, kind, payload)
 		return nil, timestamp, err
 	case onePhase:

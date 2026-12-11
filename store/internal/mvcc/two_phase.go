@@ -134,7 +134,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 		m.mu.Unlock()
 		return PrewritePrecheck{}, tarp.ErrClosed
 	}
-	if checkTarget(request.Target, m.target) != nil {
+	if m.checkActiveTarget(request.Target) != nil {
 		m.mu.Unlock()
 		return PrewritePrecheck{}, nil
 	}
@@ -241,7 +241,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 	if err := validatePrewrite(request); err != nil {
 		return nil, err
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		return nil, err
 	}
 	txn := request.Transaction
@@ -368,7 +368,7 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 	if err := validateFinish(req); err != nil {
 		return nil, err
 	}
-	if err := checkTarget(req.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(req.Target); err != nil {
 		return nil, err
 	}
 	txn := req.Transaction
@@ -413,39 +413,70 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 	return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
 }
 
-func validateResolve(request *cluster.ResolveLocksRequest) error {
-	if err := validateTxn(request.GetTarget(), request.GetTransaction()); err != nil {
-		return err
+func SingleResolveRequest(target *cluster.ShardTarget, txn *cluster.TxnRef, keys [][]byte) *cluster.ResolveLocksRequest {
+	return &cluster.ResolveLocksRequest{
+		Target:  target,
+		Entries: []*cluster.ResolveLocksEntry{{Transaction: txn, Keys: keys}},
 	}
-	if len(request.Keys) == 0 {
+}
+
+func validateResolveEntry(target *cluster.ShardTarget, entry *cluster.ResolveLocksEntry) error {
+	if entry == nil {
 		return ErrInvalid
 	}
-	if len(request.Keys) > MaxOperations {
+	txn := entry.GetTransaction()
+	if err := validateTxn(target, txn); err != nil {
+		return err
+	}
+	if len(entry.Keys) == 0 {
+		return ErrInvalid
+	}
+	if len(entry.Keys) > MaxOperations {
 		return ErrTooLarge
 	}
-	keys := make(map[string]bool)
-	for _, key := range request.Keys {
-		if !validLogicalKey(key) || keys[string(key)] || bytes.Equal(key, request.Transaction.PrimaryKey) {
+	keys := make(map[string]bool, len(entry.Keys))
+	for _, key := range entry.Keys {
+		if !validLogicalKey(key) || keys[string(key)] || bytes.Equal(key, txn.PrimaryKey) {
 			return ErrInvalid
 		}
 		keys[string(key)] = true
 	}
+	if c := entry.GetPushedPrimaryStatus().GetCommitted(); c != nil && c.GetCommitTs() <= txn.StartTs {
+		return ErrInvalid
+	}
 	return nil
+}
+
+func validateResolve(request *cluster.ResolveLocksRequest) error {
+	if len(request.GetEntries()) != 1 {
+		return ErrInvalid
+	}
+	return validateResolveEntry(request.GetTarget(), request.Entries[0])
 }
 
 func (m *Machine) checkResolution(request *cluster.ResolveLocksRequest) error {
 	if err := validateResolve(request); err != nil {
 		return err
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		return err
 	}
 	return m.checkResolutionKeys(request)
 }
 
+func (m *Machine) checkResolutionEntryKeys(entry *cluster.ResolveLocksEntry) error {
+	keyspace := entry.GetTransaction().GetKeyspace()
+	for _, key := range entry.GetKeys() {
+		if err := m.owns(keyspace, key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Machine) checkResolutionKeys(request *cluster.ResolveLocksRequest) error {
-	for _, key := range request.Keys {
-		if err := m.owns(request.Transaction.Keyspace, key); err != nil {
+	for _, entry := range request.GetEntries() {
+		if err := m.checkResolutionEntryKeys(entry); err != nil {
 			return err
 		}
 	}
@@ -487,17 +518,18 @@ func (m *Machine) applyResolveWithView(batch txnWrites, next *state, snapshot mv
 	if err := validateResolve(request); err != nil {
 		return err
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		return err
 	}
-	if timestamp != 0 && timestamp <= request.Transaction.StartTs {
+	entry := request.Entries[0]
+	if timestamp != 0 && timestamp <= entry.Transaction.StartTs {
 		return ErrInvalid
 	}
-	if err := m.checkResolutionKeys(request); err != nil {
+	if err := m.checkResolutionEntryKeys(entry); err != nil {
 		return err
 	}
-	for _, key := range request.Keys {
-		if err := resolveKey(batch, next, snapshot, request.Transaction, key, timestamp); err != nil {
+	for _, key := range entry.Keys {
+		if err := resolveKey(batch, next, snapshot, entry.Transaction, key, timestamp); err != nil {
 			return err
 		}
 	}

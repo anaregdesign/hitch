@@ -45,10 +45,13 @@ In `RaftTransportService`, the Protobuf names `RaftMessage.shard_id` and `Snapsh
 | --- | --- |
 | `KVService` | Public KV operations on the optional Gateway, used by authenticated Connect clients. |
 | `StoreKVService` | Internal KV operations on a Store that target one shard. The SDK calls this service after routing the request. |
-| `TransactionService` | Internal transaction phases on a Store, including prewrite, primary decisions and status, and lock resolution. |
-| `PlacementService` | Catalog lookup, timestamp allocation, and Store reconciliation on seed Store endpoints. |
-| `RaftTransportService` | Store-to-Store Raft message and snapshot delivery for shard and catalog Raft groups. Use *Raft transport* for the mechanism. |
-| `TopologyAdminService` | Operator procedures on seed Store endpoints for submitting and inspecting topology changes. |
+| `StoreMergeService` | Store-to-Store streaming export of a fenced right-hand shard's MVCC history, terminal receipts, and watermarks during `MergeShard`. |
+| `StoreBackupService` | Operator-authenticated streaming export of a shard's visible records at a pinned `backup_ts`. |
+| `TransactionService` | Internal transaction phases on a Store, including prewrite, primary decisions, terminal status, and batched lock resolution. |
+| `PlacementService` | Catalog lookup, batched timestamp allocation, and Store reconciliation on seed Store endpoints. |
+| `RaftTransportService` | Store-to-Store Raft message and chunked snapshot delivery (with `QuerySnapshotProgress` resume) for shard and catalog Raft groups. Use *Raft transport* for the mechanism. |
+| `TopologyAdminService` | Operator procedures on seed Store endpoints for submitting/inspecting topology changes and managing `active_protocol_version`. |
+| `BackupAdminService` | Operator procedures on seed Store endpoints for acquiring, renewing, inspecting, and releasing online `BackupPin` leases. |
 | `CredentialAdminService` | Operator credential rotation on the target Gateway or Store. |
 
 Use *Gateway* for the public process, *shard routing* for the SDK's route selection, `StoreKVService` for its internal KV destination, and *Raft transport* for Store-to-Store replication traffic. These names replace ambiguous phrases such as *Shard Gateway* and *Raft Gateway*.
@@ -85,8 +88,9 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 | MVCC read snapshot | The local Tarp snapshot pinned at a shard's applied state for a single read RPC. |
 | Raft snapshot | The state-machine image and Raft metadata at an applied index, used to catch up another replica in the same group. |
 | Shard split | Dividing a shard's range and assigning the upper range to a new child shard Raft group. The *split seed* is the frozen state used to bootstrap the child. |
+| Shard merge | Combining two adjacent shards into the left-hand shard Raft group after fencing, exporting, and absorbing the right-hand source shard's MVCC history, terminal receipts, and watermarks. |
 | Replica move | Replacing one replica of a shard Raft group with a replica on a different Store. The incoming replica first joins as a learner. |
-| Cluster backup cut | A coordinated, durable recovery point across the catalog and shard Raft groups. A *restore seed* initializes fresh replica state from the verified backup. |
+| Cluster backup cut | A consistent, snapshot-pinned recovery point (`backup_ts`) captured online across the catalog and physical key domain without blocking foreground writes. A *restore seed* initializes fresh replica state from the verified backup. |
 
 ## Verification
 

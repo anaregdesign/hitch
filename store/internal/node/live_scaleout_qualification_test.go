@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -457,9 +458,13 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 
 	ackedMu.Lock()
 	expected := make(map[string]keyExpectation, len(acked))
+	var ackedExpected int
 	for k, v := range acked {
 		cp := keyExpectation{acked: v.acked, attempts: slices.Clone(v.attempts)}
 		expected[k] = cp
+		if len(v.acked.revision) > 0 {
+			ackedExpected++
+		}
 	}
 	ackedMu.Unlock()
 
@@ -467,7 +472,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 	if len(routes) != 5 {
 		t.Fatalf("expected 5 data shards after 3->4->6 scale-out, got %d", len(routes))
 	}
-	var scannedTotal int
+	var scannedAcked int
 	var prevKey []byte
 	ks1Start := mvcc.PhysicalPosition("default", nil)
 	ks1End := mvcc.KeyspaceEnd("default")
@@ -498,7 +503,9 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 				}
 				prevKey = slices.Clone(rec.Key)
 				if exp, ok := expected[string(rec.Key)]; ok {
-					matchedAcked := bytes.Equal(rec.Value, exp.acked.value) && bytes.Equal(rec.Revision, exp.acked.revision)
+					matchedAcked := len(exp.acked.revision) > 0 &&
+						bytes.Equal(rec.Value, exp.acked.value) &&
+						bytes.Equal(rec.Revision, exp.acked.revision)
 					matchedAmbiguous := false
 					if !matchedAcked {
 						for _, amb := range exp.attempts {
@@ -512,7 +519,9 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 						t.Fatalf("key %x mismatch: got (%q, %x), want acked (%q, %x) or subsequent ambiguous attempt %q",
 							rec.Key, rec.Value, rec.Revision, exp.acked.value, exp.acked.revision, exp.attempts)
 					}
-					scannedTotal++
+					if len(exp.acked.revision) > 0 {
+						scannedAcked++
+					}
 				}
 				after = mvcc.PhysicalPosition("default", rec.Key)
 			}
@@ -521,8 +530,8 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 			}
 		}
 	}
-	if scannedTotal != len(expected) {
-		t.Fatalf("verified %d keys via ordered cross-shard scan, want all %d acknowledged keys", scannedTotal, len(expected))
+	if scannedAcked != ackedExpected {
+		t.Fatalf("verified %d keys via ordered cross-shard scan, want all %d acknowledged keys", scannedAcked, ackedExpected)
 	}
 }
 
@@ -542,11 +551,58 @@ func TestAutomaticSplitPreflightDeferralsAndBoundedCatalogHistory(t *testing.T) 
 			StoreId: 4, Origin: f.stores[4].origin,
 		}},
 	})
+	f.wait("initial Store capabilities reconciled", func() bool {
+		cat := catalogLeader().node.catalog
+		for id := uint64(1); id <= 4; id++ {
+			if cat.StoreCapabilities(id) == nil {
+				return false
+			}
+		}
+		return true
+	})
 
 	keys := [][]byte{[]byte("alpha"), []byte("bravo"), []byte("mike"), []byte("zulu")}
 	for i, k := range keys {
 		f.apply(2, f.onePhase(route2.Target, k, []byte(fmt.Sprintf("v-%d", i))))
 	}
+	shardsCaughtUp := func() bool {
+		catRep := catalogLeader().node.localReplica(catalogGroupID)
+		if !splitLeaderHealthy(f.ctx, catRep, 2, nil) {
+			return false
+		}
+		for _, r := range catalogLeader().node.catalog.Routes() {
+			gid := r.Target.ShardId
+			var leaderRep *raftReplica
+			for _, rep := range r.Replicas {
+				if rep.Learner {
+					continue
+				}
+				local := f.stores[rep.Store.StoreId].node.localReplica(gid)
+				if local != nil && local.raft.IsLeader() {
+					leaderRep = local
+					break
+				}
+			}
+			if leaderRep == nil || !splitLeaderHealthy(f.ctx, leaderRep, 2, r) {
+				return false
+			}
+			st, err := leaderRep.raft.Status(f.ctx)
+			if err != nil || st.GetCommit() == 0 {
+				return false
+			}
+			for _, rep := range r.Replicas {
+				if rep.Learner {
+					continue
+				}
+				local := f.stores[rep.Store.StoreId].node.localReplica(gid)
+				if local == nil || local.raft.Applied() < st.GetCommit() {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	f.wait("shard voters caught up after initial writes", shardsCaughtUp)
 
 	policy := testSplitPolicy()
 	policy.MaxReplicaLag = 2
@@ -597,12 +653,30 @@ func TestAutomaticSplitPreflightDeferralsAndBoundedCatalogHistory(t *testing.T) 
 
 	unthrottledTick := func() automaticTickResult {
 		t.Helper()
-		ldr := catalogLeader()
-		ldr.node.automaticBusy.Store(false)
-		ldr.node.automaticNext = time.Time{}
-		var out automaticTickResult
-		f.call(ldr, f.controller, http.MethodPost, automaticTickPath, tickInput, &out, http.StatusOK)
-		return out
+		for {
+			ldr := catalogLeader()
+			for !ldr.node.automaticBusy.CompareAndSwap(false, true) {
+				time.Sleep(time.Millisecond)
+			}
+			ldr.node.automaticNext = time.Time{}
+			ldr.node.automaticBusy.Store(false)
+			code, raw, err := f.exchange(ldr, f.controller, http.MethodPost, automaticTickPath, tickInput)
+			if err == nil && code == http.StatusConflict {
+				time.Sleep(2 * time.Millisecond)
+				continue
+			}
+			if err != nil {
+				t.Fatalf("POST %s: %v", automaticTickPath, err)
+			}
+			if code != http.StatusOK {
+				t.Fatalf("POST %s: status %d (%s)", automaticTickPath, code, raw)
+			}
+			var out automaticTickResult
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatalf("decode %s: %v", automaticTickPath, err)
+			}
+			return out
+		}
 	}
 
 	// 1. Low-space preflight deferral ("headroom") must emit 0 Catalog operations and 0 Raft commits across repeated ticks.
@@ -658,13 +732,7 @@ func TestAutomaticSplitPreflightDeferralsAndBoundedCatalogHistory(t *testing.T) 
 		t.Fatalf("replica-lag deferral churned Catalog Raft log (%d -> %d)", commitBeforeLag, got)
 	}
 	follower.pauseRaftMessages.Store(false)
-	f.wait("lagging voter catches up", func() bool {
-		stLeader, err1 := serving2.node.localReplica(2).raft.Status(f.ctx)
-		if err1 != nil {
-			return false
-		}
-		return follower.node.localReplica(2).raft.Applied() >= stLeader.GetCommit()
-	})
+	f.wait("lagging voter catches up", shardsCaughtUp)
 
 	// 3. Destination Store 4 low-space deferral ("capacity"): admit split while Store 4 has space
 	// (so placement to Store 4 is planned), then induce low space on Store 4 before placement executes.
@@ -677,12 +745,13 @@ func TestAutomaticSplitPreflightDeferralsAndBoundedCatalogHistory(t *testing.T) 
 	f.stores[4].node.forceLowSplitSpace.Store(true)
 	f.wait("split settles with placement deferred by destination capacity", func() bool {
 		_ = unthrottledTick()
-		ops := statuses()
-		if len(ops) != 1 || ops[0].PlacementState != "pending" || ops[0].PlacementNote != catalog.PlacementCapacity {
+		plan, _, err := catalogLeader().node.collectClusterLeaderPlan(f.ctx, false)
+		if err != nil || !plan.JointLeadersBalanced || !shardsCaughtUp() {
 			return false
 		}
-		plan, _, err := catalogLeader().node.collectClusterLeaderPlan(f.ctx, false)
-		return err == nil && plan.JointLeadersBalanced
+		_ = unthrottledTick()
+		ops := statuses()
+		return len(ops) == 1 && ops[0].PlacementState == "pending" && ops[0].PlacementNote == catalog.PlacementCapacity
 	})
 	commitDuringCapacityDeferral := catalogCommit()
 	for range 20 {

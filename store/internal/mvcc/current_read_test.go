@@ -272,9 +272,7 @@ func TestAppliedIntentHintFollowsDurableState(t *testing.T) {
 	if count := restored.AppliedIntents(); count != 1 {
 		t.Fatalf("restore reported %d durable intents", count)
 	}
-	resolution, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target: restored.Target(), Transaction: txn, Keys: [][]byte{key},
-	}, abortedStatus())
+	resolution, err := ResolveCommand(SingleResolveRequest(restored.Target(), txn, [][]byte{key}), abortedStatus())
 	requireNoError(t, err)
 	applyTopologyTest(t, restored, 2, resolution)
 	if count := restored.AppliedIntents(); count != 0 {
@@ -362,9 +360,7 @@ func TestConcurrentApplyBatchAndPinCurrentRead(t *testing.T) {
 			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(intentKey, []byte("uncommitted"))}},
 		})
 		requireNoError(t, err)
-		res, err := ResolveCommand(&cluster.ResolveLocksRequest{
-			Target: machine.Target(), Transaction: txn, Keys: [][]byte{intentKey},
-		}, abortedStatus())
+		res, err := ResolveCommand(SingleResolveRequest(machine.Target(), txn, [][]byte{intentKey}), abortedStatus())
 		requireNoError(t, err)
 		if batchNum%2 == 0 {
 			entries = append(entries, BatchEntry{Index: nextIndex, Data: prep})

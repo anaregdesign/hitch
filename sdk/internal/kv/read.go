@@ -119,8 +119,8 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 				if failure := failureOf(err); failure != nil {
 					if routing := failure.Routing; routing != nil {
 						routes.ObserveRouteHint(routing.RouteHint)
+						sawTransient = true
 						if routing.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
-							sawTransient = true
 							continue
 						}
 						break

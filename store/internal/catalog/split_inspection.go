@@ -38,7 +38,13 @@ func (c *Machine) SplitInspectionRoute(ctx context.Context, target *cluster.Shar
 		if op.step == nil {
 			continue
 		}
-		if (op.status.State == inProgress && op.step.GetSource().GetTarget().GetShardId() == target.ShardId) ||
+		if merge := op.step.GetMerge(); merge != nil {
+			if (op.status.State == inProgress || op.retireOutstanding()) &&
+				(merge.GetLeftTarget().GetTarget().GetShardId() == target.ShardId ||
+					merge.GetRightSource().GetTarget().GetShardId() == target.ShardId) {
+				return nil, ErrBusy
+			}
+		} else if (op.status.State == inProgress && op.step.GetSource().GetTarget().GetShardId() == target.ShardId) ||
 			(op.outstanding() && (op.step.GetSource().GetTarget().GetShardId() == target.ShardId ||
 				op.step.GetChild().GetTarget().GetShardId() == target.ShardId)) {
 			return nil, ErrBusy
@@ -68,6 +74,15 @@ func (c *Machine) ActiveTransitionShards() map[uint64]bool {
 		}
 		if busy == nil {
 			busy = make(map[uint64]bool)
+		}
+		if merge := op.step.GetMerge(); merge != nil {
+			if left := merge.GetLeftTarget().GetTarget().GetShardId(); left != 0 {
+				busy[left] = true
+			}
+			if right := merge.GetRightSource().GetTarget().GetShardId(); right != 0 {
+				busy[right] = true
+			}
+			continue
 		}
 		if source := op.step.GetSource().GetTarget().GetShardId(); source != 0 {
 			busy[source] = true

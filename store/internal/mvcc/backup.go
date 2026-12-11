@@ -10,16 +10,19 @@ import (
 	"hash"
 	"io"
 	"math"
-	"os"
-	"path/filepath"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
-const backupMagic = "hitch-logical-shard\x03"
+const (
+	backupMagic            = "hitch-logical-shard\x03"
+	BackupShardMagic       = backupMagic
+	defaultBackupChunkSize = 256 << 10
+)
 
 type ImageDigest struct {
 	Records      uint64
@@ -28,118 +31,289 @@ type ImageDigest struct {
 	DecisionHash [sha256.Size]byte
 }
 
-type BackupState struct {
-	ImageDigest
-	Index        uint64
-	MaxTimestamp uint64
-}
-
 func backupStorageOptions() tarp.Options {
 	return tarp.Options{
 		MaxRecordBytes: maxRecordSize, BTreeMemoryBudgetBytes: 16 << 20, ValueCacheBudgetBytes: 16 << 20,
 	}
 }
 
-// WriteBackup exports visible records from an initialized stopped replica.
-// The source retains its full local MVCC and transaction history.
-func WriteBackup(ctx context.Context, dir string, route *cluster.ShardRoute, w io.Writer) (_ BackupState, err error) {
-	current, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
-	if err != nil {
-		return BackupState{}, err
+func validateBackupExportRequest(request *cluster.ExportBackupRangeRequest) error {
+	if request == nil || validateTarget(request.GetTarget()) != nil {
+		return ErrInvalid
 	}
-	if !validGeneration(string(current)) {
-		return BackupState{}, errors.New("invalid MVCC generation at backup cut")
+	if len(request.GetBackupId()) != 16 || request.GetBackupTs() == 0 {
+		return ErrInvalid
 	}
-	db, err := tarp.OpenExisting(ctx, filepath.Join(dir, string(current)), backupStorageOptions())
-	if err != nil {
-		return BackupState{}, err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	snapshot, err := db.Snapshot()
-	if err != nil {
-		return BackupState{}, err
-	}
-	defer func() { err = errors.Join(err, snapshot.Close()) }()
-	for _, expected := range []struct {
-		key   []byte
-		value proto.Message
-	}{{targetKey, route.Target}, {rangeKey, route.Range}} {
-		actual, err := snapshot.Get(expected.key)
-		if err != nil {
-			return BackupState{}, err
+	_, err := normalizeBackupRange(request.GetPhysicalRange())
+	return err
+}
+
+func normalizeBackupRange(bounds *cluster.PhysicalKeyRange) (*cluster.PhysicalKeyRange, error) {
+	normalized := &cluster.PhysicalKeyRange{}
+	if bounds != nil {
+		if len(bounds.GetStart()) != 0 {
+			normalized.Start = bytes.Clone(bounds.GetStart())
 		}
-		descriptor := expected.value.ProtoReflect().New().Interface()
-		if err := proto.Unmarshal(actual, descriptor); err != nil || !proto.Equal(expected.value, descriptor) {
-			return BackupState{}, errors.New("applied shard route differs from the catalog backup cut")
+		if len(bounds.GetEnd()) != 0 {
+			normalized.End = bytes.Clone(bounds.GetEnd())
 		}
 	}
-	raw, err := snapshot.Get(stateKey)
+	if err := validateRange(normalized); err != nil {
+		return nil, err
+	}
+	return normalized, nil
+}
+
+func (m *Machine) checkBackupExport(request *cluster.ExportBackupRangeRequest) error {
+	if err := validateBackupExportRequest(request); err != nil {
+		return err
+	}
+	if err := m.checkActiveTarget(request.GetTarget()); err != nil {
+		return err
+	}
+	requested, err := normalizeBackupRange(request.GetPhysicalRange())
 	if err != nil {
-		return BackupState{}, err
+		return err
 	}
-	applied, err := decodeState(raw)
+	if !Contains(m.bounds, requested.Start) {
+		return ErrWrongShard
+	}
+	return nil
+}
+
+func clipBackupRange(shardBounds, requested *cluster.PhysicalKeyRange) *cluster.PhysicalKeyRange {
+	clipped := &cluster.PhysicalKeyRange{}
+	if len(requested.GetStart()) != 0 {
+		clipped.Start = bytes.Clone(requested.GetStart())
+	} else if len(shardBounds.GetStart()) != 0 {
+		clipped.Start = bytes.Clone(shardBounds.GetStart())
+	}
+	switch {
+	case len(shardBounds.GetEnd()) == 0 && len(requested.GetEnd()) == 0:
+		clipped.End = nil
+	case len(shardBounds.GetEnd()) == 0:
+		clipped.End = bytes.Clone(requested.GetEnd())
+	case len(requested.GetEnd()) == 0:
+		clipped.End = bytes.Clone(shardBounds.GetEnd())
+	case bytes.Compare(shardBounds.GetEnd(), requested.GetEnd()) <= 0:
+		clipped.End = bytes.Clone(shardBounds.GetEnd())
+	default:
+		clipped.End = bytes.Clone(requested.GetEnd())
+	}
+	return clipped
+}
+
+// BackupExportPin holds an immutable MVCC snapshot opened after a non-blocking
+// backup read fence at backupTs has committed on the shard.
+type BackupExportPin struct {
+	snapshot      *tarp.Snapshot
+	route         *cluster.ShardRoute
+	exportedRange *cluster.PhysicalKeyRange
+	appliedIndex  uint64
+	backupTs      uint64
+	hasIntents    bool
+}
+
+// OpenBackupExport opens an immutable snapshot for streaming [clipped.Start, clipped.End)
+// at request.BackupTs. The caller must have committed BackupReadFenceCommand first so
+// m.state.readFence >= request.BackupTs.
+func (m *Machine) OpenBackupExport(request *cluster.ExportBackupRangeRequest) (*BackupExportPin, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil, tarp.ErrClosed
+	}
+	if err := m.checkBackupExport(request); err != nil {
+		return nil, err
+	}
+	if request.BackupTs < m.state.readFloor {
+		return nil, ErrReadTooOld
+	}
+	if m.state.readFence < request.BackupTs {
+		return nil, ErrStaleTarget
+	}
+	requested, err := normalizeBackupRange(request.GetPhysicalRange())
 	if err != nil {
-		return BackupState{}, err
+		return nil, err
 	}
-	if applied.intents != 0 || applied.applied == 0 {
-		return BackupState{}, errors.New("shard still has intents or has no applied backup cut")
+	clipped := clipBackupRange(m.bounds, requested)
+	snapshot, err := m.db.Snapshot()
+	if err != nil {
+		return nil, err
 	}
-	if err := settledSnapshot(ctx, snapshot, route.Range); err != nil {
-		return BackupState{}, err
+	route := &cluster.ShardRoute{
+		Target: proto.CloneOf(m.target),
+		Range:  proto.CloneOf(clipped),
 	}
-	if _, err := io.WriteString(w, backupMagic); err != nil {
-		return BackupState{}, err
+	return &BackupExportPin{
+		snapshot:      snapshot,
+		route:         route,
+		exportedRange: clipped,
+		appliedIndex:  m.state.applied,
+		backupTs:      request.BackupTs,
+		hasIntents:    m.state.intents > 0,
+	}, nil
+}
+
+func (p *BackupExportPin) Route() *cluster.ShardRoute {
+	return proto.CloneOf(p.route)
+}
+
+func (p *BackupExportPin) AppliedIndex() uint64 {
+	return p.appliedIndex
+}
+
+func (p *BackupExportPin) Close() error {
+	if p == nil || p.snapshot == nil {
+		return nil
 	}
-	result := BackupState{Index: applied.applied, MaxTimestamp: max(applied.readFence, applied.lastCommit, applied.phaseFloor)}
+	snap := p.snapshot
+	p.snapshot = nil
+	return snap.Close()
+}
+
+// Export streams visible records at backupTs across p.exportedRange in canonical
+// physical order. Pre-existing mutating intents with start_ts < backupTs and
+// minimum <= backupTs are selectively resolved via WithPrimaryResolver; all
+// non-blocking intents (start_ts >= backupTs, minimum > backupTs, or ReadSet checks)
+// are skipped without primary lookup or coordinator delay.
+func (p *BackupExportPin) Export(ctx context.Context, maxChunkBytes uint32, emit func(*cluster.BackupRecordBatch) error) (*cluster.BackupRangeComplete, error) {
+	if p == nil || p.snapshot == nil {
+		return nil, tarp.ErrClosed
+	}
+	chunkLimit := int(maxChunkBytes)
+	if chunkLimit <= 0 {
+		chunkLimit = defaultBackupChunkSize
+	} else if chunkLimit > MaxPublicBytes {
+		chunkLimit = MaxPublicBytes
+	}
+	lower, upper := []byte{indexFamily}, []byte{indexFamily + 1}
+	if len(p.exportedRange.Start) != 0 {
+		lower = append(lower, p.exportedRange.Start...)
+	}
+	if len(p.exportedRange.End) != 0 {
+		upper = append([]byte{indexFamily}, p.exportedRange.End...)
+	}
+	incarnation := p.route.GetTarget().GetClusterIncarnation()
 	sum := sha256.New()
-	if err := visitBackupRecords(ctx, snapshot, route.Range, func(address []byte, version version) error {
-		result.MaxTimestamp = max(result.MaxTimestamp, version.timestamp)
-		if version.timestamp == 0 || version.deleted {
+	var (
+		batch       []*cluster.BackupRecord
+		batchBytes  int
+		recordCount uint64
+	)
+	flush := func() error {
+		if len(batch) == 0 {
 			return nil
 		}
-		result.Records++
-		digestRecord(sum, address, version.value)
-		var header [5]byte
-		header[0] = indexFamily
-		binary.BigEndian.PutUint32(header[1:], uint32(len(address)))
-		if _, err := w.Write(header[:]); err != nil {
-			return err
-		}
-		if _, err := w.Write(address); err != nil {
-			return err
-		}
-		var timestamp [8]byte
-		binary.BigEndian.PutUint64(timestamp[:], version.timestamp)
-		if _, err := w.Write(timestamp[:]); err != nil {
-			return err
-		}
-		return writeSizedField(w, version.value)
-	}); err != nil {
-		return BackupState{}, err
+		err := emit(&cluster.BackupRecordBatch{Records: batch})
+		batch = nil
+		batchBytes = 0
+		return err
 	}
-	copy(result.LogicalHash[:], sum.Sum(nil))
-	sum.Reset()
-	for entry, err := range snapshot.ScanRange(ctx, decisionBound(route.Range.Start, primaryFamily), decisionBound(route.Range.End, primaryFamily+1)) {
+	for rawKey, err := range p.snapshot.KeysRange(ctx, lower, upper) {
 		if err != nil {
-			return BackupState{}, err
+			return nil, err
 		}
-		timestamp, err := validateDecision(entry.Key, entry.Value, route.Range)
+		if len(rawKey) < 4 {
+			return nil, errCorrupt
+		}
+		address := rawKey[1:]
+		ks, logicalKey, ok := SplitPhysicalPosition(address)
+		if !ok || len(logicalKey) == 0 || !Contains(p.exportedRange, address) {
+			return nil, errCorrupt
+		}
+		current, err := visibleVersion(ctx, p.snapshot, ks, logicalKey, p.backupTs)
 		if err != nil {
-			return BackupState{}, err
+			return nil, err
 		}
-		result.MaxTimestamp = max(result.MaxTimestamp, timestamp)
-		result.Decisions++
-		digestField(sum, entry.Key)
-		digestField(sum, entry.Value)
-		if _, err := w.Write([]byte{primaryFamily}); err != nil {
-			return BackupState{}, err
+		if p.hasIntents {
+			intent, err := loadIntent(ctx, p.snapshot, ks, logicalKey)
+			if err != nil {
+				return nil, err
+			}
+			if intent != nil && intent.mutation != nil && intent.txn.StartTs < p.backupTs && intent.minimum <= p.backupTs {
+				primary, err := readPrimary(ctx, intent.txn)
+				if err != nil {
+					return nil, err
+				}
+				if primary.GetCommitted() == nil && primary.GetRolledBack() == nil {
+					return nil, &PendingIntentError{Transaction: proto.CloneOf(intent.txn), Key: bytes.Clone(logicalKey)}
+				}
+				if committed := primary.GetCommitted(); committed != nil {
+					commitTs := committed.GetCommitTs()
+					if commitTs < intent.minimum {
+						return nil, errCorrupt
+					}
+					if commitTs <= p.backupTs && commitTs > current.timestamp {
+						switch mutation := intent.mutation.Operation.(type) {
+						case *kv.Mutation_PutValue:
+							current = version{timestamp: commitTs, value: mutation.PutValue}
+						case *kv.Mutation_Delete:
+							current = version{timestamp: commitTs, deleted: true}
+						default:
+							return nil, errCorrupt
+						}
+					}
+				}
+			}
 		}
-		if err := writeSnapshotRecord(w, entry.Key, entry.Value); err != nil {
-			return BackupState{}, err
+		if current.timestamp == 0 || current.deleted {
+			continue
 		}
+		recordCount++
+		digestRecord(sum, address, current.value)
+		rec := &cluster.BackupRecord{
+			Keyspace:   ks,
+			LogicalKey: bytes.Clone(logicalKey),
+			Value:      bytes.Clone(current.value),
+			Revision:   Revision(incarnation, current.timestamp),
+			CommitTs:   current.timestamp,
+		}
+		recSize := proto.Size(rec) + 4
+		if len(batch) > 0 && batchBytes+recSize > chunkLimit {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+		}
+		batch = append(batch, rec)
+		batchBytes += recSize
 	}
-	copy(result.DecisionHash[:], sum.Sum(nil))
-	return result, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return &cluster.BackupRangeComplete{
+		CoveredEnd:  bytes.Clone(p.exportedRange.End),
+		RecordCount: recordCount,
+		RangeSha256: sum.Sum(nil),
+	}, nil
+}
+
+// DigestBackupRecord appends the canonical [len(address)][address][len(value)][value]
+// logical digest frame to digest.
+func DigestBackupRecord(digest io.Writer, address, value []byte) {
+	digestRecord(digest, address, value)
+}
+
+// WriteBackupRecord writes one canonical logical backup row for PrepareBackup / BackupDigest.
+func WriteBackupRecord(w io.Writer, address []byte, commitTs uint64, value []byte) error {
+	var header [5]byte
+	header[0] = indexFamily
+	binary.BigEndian.PutUint32(header[1:], uint32(len(address)))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	if _, err := w.Write(address); err != nil {
+		return err
+	}
+	var timestamp [8]byte
+	binary.BigEndian.PutUint64(timestamp[:], commitTs)
+	if _, err := w.Write(timestamp[:]); err != nil {
+		return err
+	}
+	return writeSizedField(w, value)
 }
 
 func visitBackupRecords(ctx context.Context, snapshot *tarp.Snapshot, bounds *cluster.PhysicalKeyRange, visit func([]byte, version) error) error {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,9 +22,11 @@ import (
 
 type catalogFixture struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
-	lookup      func(context.Context, []byte) (*cluster.ShardRoute, error)
-	allocate    func() *cluster.AllocateTimestampResponse
-	allocateErr func(context.Context) (*cluster.AllocateTimestampResponse, error)
+	lookup        func(context.Context, []byte) (*cluster.ShardRoute, error)
+	lookupVersion atomic.Uint32
+	allocate      func() *cluster.AllocateTimestampResponse
+	allocateErr   func(context.Context) (*cluster.AllocateTimestampResponse, error)
+	allocateReq   func(context.Context, *cluster.AllocateTimestampRequest) (*cluster.AllocateTimestampResponse, error)
 }
 
 func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[cluster.LookupShardRequest]) (*connect.Response[cluster.LookupShardResponse], error) {
@@ -31,10 +34,20 @@ func (f *catalogFixture) LookupShard(ctx context.Context, req *connect.Request[c
 	if err != nil {
 		return nil, err
 	}
-	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
+	return connect.NewResponse(&cluster.LookupShardResponse{
+		Route:                 route,
+		ActiveProtocolVersion: f.lookupVersion.Load(),
+	}), nil
 }
 
-func (f *catalogFixture) AllocateTimestamp(ctx context.Context, _ *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+func (f *catalogFixture) AllocateTimestamp(ctx context.Context, req *connect.Request[cluster.AllocateTimestampRequest]) (*connect.Response[cluster.AllocateTimestampResponse], error) {
+	if f.allocateReq != nil {
+		value, err := f.allocateReq(ctx, req.Msg)
+		if err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(value), nil
+	}
 	if f.allocateErr != nil {
 		value, err := f.allocateErr(ctx)
 		if err != nil {
@@ -378,3 +391,151 @@ func TestValidPhysicalPositionEnforcesStringKeyspaceGrammar(t *testing.T) {
 		}
 	}
 }
+
+func TestAllocateTimestampCoalescesConcurrentAndCausalWaiters(t *testing.T) {
+	incarnation := []byte("current")
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var rpcCalls atomic.Int32
+	var highWater atomic.Uint64
+
+	server := serveCatalog(t, &catalogFixture{
+		allocateReq: func(_ context.Context, req *cluster.AllocateTimestampRequest) (*cluster.AllocateTimestampResponse, error) {
+			call := rpcCalls.Add(1)
+			if call == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+			count := uint64(req.GetCount())
+			if count == 0 {
+				count = 1
+			}
+			for {
+				prev := highWater.Load()
+				base := max(prev, req.GetMinAfterTs())
+				first := base + 1
+				last := first + count - 1
+				if highWater.CompareAndSwap(prev, last) {
+					return &cluster.AllocateTimestampResponse{
+						FirstTimestamp:     first,
+						LastTimestamp:      last,
+						ClusterIncarnation: incarnation,
+					}, nil
+				}
+			}
+		},
+	})
+	router := newFixtureRouter(t, server)
+
+	var wg sync.WaitGroup
+	var leaderTS uint64
+	var leaderErr error
+	wg.Go(func() {
+		leaderTS, leaderErr = router.AllocateTimestamp(t.Context(), incarnation)
+	})
+	<-firstEntered
+
+	const followers = 8
+	followerTS := make([]uint64, followers)
+	followerErr := make([]error, followers)
+	var ready sync.WaitGroup
+	ready.Add(followers)
+	for i := range followers {
+		wg.Go(func() {
+			minAfter := uint64((i + 1) * 10)
+			ready.Done()
+			followerTS[i], followerErr[i] = router.AllocateTimestampAfter(t.Context(), incarnation, minAfter)
+		})
+	}
+	ready.Wait()
+	// Ensure followers are queued behind the in-flight leader RPC.
+	for range 200 {
+		router.tsMu.Lock()
+		queued := len(router.tsPending)
+		router.tsMu.Unlock()
+		if queued == followers {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseFirst)
+	wg.Wait()
+
+	if leaderErr != nil || leaderTS != 1 {
+		t.Fatalf("leader AllocateTimestamp = (%d, %v), want (1, nil)", leaderTS, leaderErr)
+	}
+	if got := rpcCalls.Load(); got != 2 {
+		t.Fatalf("AllocateTimestamp RPC count = %d, want 2 (1 leader + 1 coalesced batch of %d)", got, followers)
+	}
+	seen := make(map[uint64]bool, followers)
+	for i := range followers {
+		minAfter := uint64((i + 1) * 10)
+		if followerErr[i] != nil {
+			t.Fatalf("follower[%d] error = %v", i, followerErr[i])
+		}
+		if followerTS[i] <= minAfter || followerTS[i] <= 80 {
+			t.Fatalf("follower[%d] ts = %d, want > max(minAfter=%d, batchMaxMinAfter=80)", i, followerTS[i], minAfter)
+		}
+		if seen[followerTS[i]] {
+			t.Fatalf("duplicate coalesced timestamp %d", followerTS[i])
+		}
+		seen[followerTS[i]] = true
+	}
+}
+
+func TestRouterActiveProtocolVersionMonotonic(t *testing.T) {
+	incarnation := bytes.Repeat([]byte{0x44}, 16)
+	fixture := &catalogFixture{
+		lookup: func(_ context.Context, _ []byte) (*cluster.ShardRoute, error) {
+			return &cluster.ShardRoute{
+				Target: &cluster.ShardTarget{
+					ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: incarnation,
+				},
+				Range: &cluster.PhysicalKeyRange{},
+				Replicas: []*cluster.ShardReplica{
+					{ReplicaId: 1, Store: &cluster.StoreEndpoint{StoreId: 1, Origin: "https://127.0.0.1:2001"}},
+				},
+			}, nil
+		},
+	}
+	fixture.lookupVersion.Store(1)
+	catalogServer := serveCatalog(t, fixture)
+
+	router, err := New(
+		[]*cluster.StoreEndpoint{{StoreId: 1, Origin: catalogServer.URL}},
+		func(uint64, string) (*http.Client, error) { return catalogServer.Client(), nil },
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer router.Close()
+
+	if got := router.ActiveProtocolVersion(); got != 0 {
+		t.Fatalf("initial ActiveProtocolVersion = %d, want 0", got)
+	}
+	if _, err := router.Refresh(t.Context(), position('a')); err != nil {
+		t.Fatalf("Refresh(v1): %v", err)
+	}
+	if got := router.ActiveProtocolVersion(); got != 1 {
+		t.Fatalf("ActiveProtocolVersion after v1 lookup = %d, want 1", got)
+	}
+
+	fixture.lookupVersion.Store(2)
+	if _, err := router.Refresh(t.Context(), position('a')); err != nil {
+		t.Fatalf("Refresh(v2): %v", err)
+	}
+	if got := router.ActiveProtocolVersion(); got != 2 {
+		t.Fatalf("ActiveProtocolVersion after v2 lookup = %d, want 2", got)
+	}
+
+	// Stale LookupShard response carrying an older version must never regress ActiveProtocolVersion.
+	fixture.lookupVersion.Store(1)
+	if _, err := router.Refresh(t.Context(), position('a')); err != nil {
+		t.Fatalf("Refresh(stale v1): %v", err)
+	}
+	if got := router.ActiveProtocolVersion(); got != 2 {
+		t.Fatalf("ActiveProtocolVersion after stale v1 lookup = %d, want 2", got)
+	}
+}
+
+

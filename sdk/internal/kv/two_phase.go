@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"sync"
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -71,7 +72,14 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		}
 	}
 	electionWait := initialBudget >= time.Second
+	var prefetchWG sync.WaitGroup
+	if inspector, ok := h.routes.(routeCacheInspector); ok && len(keys) > 1 {
+		prefetchWG.Go(func() {
+			h.prefetchSecondaryRoutes(prewriteCtx, inspector, input.Keyspace, keys)
+		})
+	}
 	ref, primaryRoute, err := h.beginTwoPhase(prewriteCtx, input.Keyspace, keys[0])
+	prefetchWG.Wait()
 	if err != nil {
 		return nil, false, err
 	}
@@ -94,17 +102,27 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 	}
 	commitTimestamp, err := h.allocateCommitTimestamp(ctx, ref, wave.minCommitTimestamp)
 	if err != nil {
-		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, err, nil, electionWait)
+		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, err, wave.preparedSecondaries, electionWait)
 		canRetryFailover := rolledBack && rbErr != nil && !effectFreeApplyError(err)
 		return resp, canRetryFailover, rbErr
 	}
 	decision := h.finishPrimary(ctx, ref, commitTimestamp)
 	if terminalPrimaryDecision(decision) {
+		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
+			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
+		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
+			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
+		}
 		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
 		return resp, false, err
 	}
 	decision = h.primaryStatus(ctx, ref)
 	if terminalPrimaryDecision(decision) {
+		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
+			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
+		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
+			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
+		}
 		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
 		return resp, false, err
 	}
@@ -119,13 +137,18 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 			}
 		}
 		if terminalPrimaryDecision(decision) {
+			if decision.GetCommitted().GetCommitTs() > ref.StartTs {
+				h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
+			} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
+				h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
+			}
 			resp, err := twoPhaseResult(input, ref, decision, nil, nil)
 			return resp, false, err
 		}
 	}
 	// The primary shard orders rollback against any delayed commit and returns
 	// the resulting terminal decision.
-	resp, _, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, nil, electionWait)
+	resp, _, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, wave.preparedSecondaries, electionWait)
 	return resp, false, rbErr
 }
 
@@ -151,6 +174,34 @@ func (h *Coordinator) recordPhase(phase string, start time.Time, outcome string,
 	}
 }
 
+func (h *Coordinator) prefetchSecondaryRoutes(ctx context.Context, inspector routeCacheInspector, keyspace string, keys [][]byte) {
+	primaryCached, ok := inspector.PeekCachedRoute(physicalPosition(keyspace, keys[0]))
+	if !ok || primaryCached.GetRange() == nil {
+		return
+	}
+	i := 1
+	for i < len(keys) && contains(primaryCached.Range, physicalPosition(keyspace, keys[i])) {
+		i++
+	}
+	for i < len(keys) && ctx.Err() == nil {
+		pos := physicalPosition(keyspace, keys[i])
+		var route *cluster.ShardRoute
+		if cached, hit := inspector.PeekCachedRoute(pos); hit && cached.GetRange() != nil {
+			route = cached
+		} else {
+			fetched, err := h.routes.Lookup(ctx, pos)
+			if err != nil || fetched.GetRange() == nil {
+				return
+			}
+			route = fetched
+		}
+		i++
+		for i < len(keys) && contains(route.Range, physicalPosition(keyspace, keys[i])) {
+			i++
+		}
+	}
+}
+
 func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspace string, primaryKey []byte) (_ *cluster.TxnRef, _ *cluster.ShardRoute, err error) {
 	start := time.Now()
 	defer func() { h.recordPhase("begin", start, "", err) }()
@@ -162,6 +213,49 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspace string, primar
 	lookup := h.routes.Lookup
 	var lastRoute *cluster.ShardRoute
 	for attempt := 0; ctx.Err() == nil; attempt++ {
+		if attempt == 0 && lastRoute == nil {
+			if inspector, ok := h.routes.(routeCacheInspector); ok && !inspector.HasCachedRoute(primaryPhysicalKey) {
+				var (
+					route    *cluster.ShardRoute
+					routeErr error
+					allocTS  uint64
+					allocInc []byte
+					allocErr error
+					wg       sync.WaitGroup
+				)
+				wg.Go(func() {
+					route, routeErr = lookup(ctx, primaryPhysicalKey)
+				})
+				wg.Go(func() {
+					allocTS, allocInc, allocErr = inspector.AllocateTimestampWithIncarnation(ctx, nil, 0)
+				})
+				wg.Wait()
+				lookup = h.routes.Refresh
+				if routeErr != nil && effectFreeApplyError(routeErr) {
+					return nil, nil, routeErr
+				}
+				if routeErr == nil && len(route.GetTarget().GetClusterIncarnation()) > 0 {
+					lastRoute = route
+					incarnation := route.Target.ClusterIncarnation
+					if allocErr == nil && allocTS != 0 && allocTS < math.MaxUint64 && bytes.Equal(allocInc, incarnation) {
+						return &cluster.TxnRef{
+							Keyspace: keyspace, PrimaryKey: primaryKey, StartTs: allocTS,
+							ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
+						}, route, nil
+					}
+					if effectFreeApplyError(allocErr) {
+						return nil, nil, allocErr
+					}
+				}
+				if attempt+1 >= maxAttempts && !electionRetryAllowed(ctx, initialBudget, 150*time.Millisecond) {
+					break
+				}
+				if pause(ctx, min(attempt, 2)) != nil {
+					break
+				}
+				continue
+			}
+		}
 		route := lastRoute
 		var routeErr error
 		if route == nil {
@@ -272,8 +366,8 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 				}
 				if rejection := routeFailure(err); rejection != nil {
 					h.routes.ObserveRouteHint(rejection.RouteHint)
+					sawTransient = true
 					if rejection.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
-						sawTransient = true
 						continue
 					}
 					break
@@ -335,8 +429,18 @@ func (h *Coordinator) allocateCommitTimestamp(ctx context.Context, ref *cluster.
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)
 	}
+	minAfterTs := ref.StartTs
+	if minCommitTimestamp > 0 && minCommitTimestamp-1 > minAfterTs {
+		minAfterTs = minCommitTimestamp - 1
+	}
+	causal, hasCausal := h.routes.(causalTimestampAllocator)
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		ts, err := h.routes.AllocateTimestamp(ctx, ref.ClusterIncarnation)
+		var ts uint64
+		if hasCausal {
+			ts, err = causal.AllocateTimestampAfter(ctx, ref.ClusterIncarnation, minAfterTs)
+		} else {
+			ts, err = h.routes.AllocateTimestamp(ctx, ref.ClusterIncarnation)
+		}
 		if err == nil && ts > ref.StartTs && ts >= minCommitTimestamp {
 			return ts, nil
 		}
@@ -379,7 +483,9 @@ func (h *Coordinator) requestTwoPhaseRollbackWithBudget(ctx context.Context, inp
 	}
 	rolledBack := decision.GetRolledBack() != nil
 	if rolledBack && len(cleanupSecondaries) != 0 {
-		h.resolveRolledBackSecondaries(ctx, ref, cleanupSecondaries)
+		h.resolveRolledBackSecondaries(ctx, ref, decision, cleanupSecondaries)
+	} else if decision.GetCommitted().GetCommitTs() > ref.StartTs && len(cleanupSecondaries) != 0 {
+		h.enqueueCommittedSecondaries(ref, decision, cleanupSecondaries)
 	}
 	resp, err := twoPhaseResult(input, ref, decision, condition, failure)
 	return resp, rolledBack, err
@@ -512,10 +618,10 @@ func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, u
 				}
 				if rejection := routeFailure(err); rejection != nil {
 					h.routes.ObserveRouteHint(rejection.RouteHint)
+					sawTransient = true
 					if rejection.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 						break
 					}
-					sawTransient = true
 				} else if cached {
 					chargeAttempt = true
 					break

@@ -4,12 +4,11 @@ import (
 	"context"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
-const MaxTerminalBatch = 8
+const MaxTerminalBatch = 64
 
 type logicalAddress struct {
 	keyspace string
@@ -19,6 +18,28 @@ type logicalAddress struct {
 type txnAddress struct {
 	logicalAddress
 	start uint64
+}
+
+func ResolutionEntry(txn *cluster.TxnRef, keys [][]byte, commitTs uint64) *cluster.ResolveLocksEntry {
+	status := abortedStatus()
+	if commitTs != 0 {
+		status = committedStatus(commitTs)
+	}
+	return &cluster.ResolveLocksEntry{
+		Transaction:         txn,
+		Keys:                keys,
+		PushedPrimaryStatus: status,
+	}
+}
+
+func TerminalDecisionCommitTs(txn *cluster.TxnRef, status *cluster.PrimaryStatus) (uint64, bool) {
+	if status.GetRolledBack() != nil {
+		return 0, true
+	}
+	if ts := status.GetCommitted().GetCommitTs(); ts > txn.GetStartTs() {
+		return ts, true
+	}
+	return 0, false
 }
 
 func batchCount(n int) error {
@@ -56,28 +77,27 @@ func validatePrimaryBatch(target *cluster.ShardTarget, txns []*cluster.TxnRef) e
 	return nil
 }
 
-func validateResolutionBatch(target *cluster.ShardTarget, n, keyLimit int, item func(int) *terminalpb.SecondaryKeys, disjoint bool) error {
-	if err := batchCount(n); err != nil {
+func validateResolutionBatch(target *cluster.ShardTarget, entries []*cluster.ResolveLocksEntry, keyLimit int, disjoint bool) error {
+	if err := batchCount(len(entries)); err != nil {
 		return err
 	}
-	seen := make(map[txnAddress]bool, n)
+	seen := make(map[txnAddress]bool, len(entries))
 	keys := make(map[logicalAddress]bool)
 	total := 0
-	for i := range n {
-		s := item(i)
-		txn := s.GetTransaction()
-		if err := validateResolve(&cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: s.GetKeys()}); err != nil {
+	for _, entry := range entries {
+		if err := validateResolveEntry(target, entry); err != nil {
 			return err
 		}
+		txn := entry.GetTransaction()
 		if !distinctTxn(seen, txn) {
 			return ErrInvalid
 		}
-		total += len(s.Keys)
+		total += len(entry.Keys)
 		if total > keyLimit {
 			return ErrTooLarge
 		}
 		if disjoint {
-			for _, key := range s.Keys {
+			for _, key := range entry.Keys {
 				id := logicalAddress{txn.Keyspace, string(key)}
 				if keys[id] {
 					return ErrTxnConflict
@@ -89,21 +109,19 @@ func validateResolutionBatch(target *cluster.ShardTarget, n, keyLimit int, item 
 	return nil
 }
 
-func validateApplyResolutions(r *terminalpb.ApplyTerminalResolutions) error {
-	if err := validateResolutionBatch(r.GetTarget(), len(r.GetItems()), MaxOperations, func(i int) *terminalpb.SecondaryKeys {
-		return r.Items[i].GetSecondary()
-	}, true); err != nil {
+func validateApplyResolutions(r *cluster.ResolveLocksRequest) error {
+	if err := validateResolutionBatch(r.GetTarget(), r.GetEntries(), MaxOperations, true); err != nil {
 		return err
 	}
-	for _, item := range r.Items {
-		if item.CommitTs != 0 && item.CommitTs <= item.Secondary.Transaction.StartTs {
+	for _, entry := range r.GetEntries() {
+		if _, ok := TerminalDecisionCommitTs(entry.GetTransaction(), entry.GetPushedPrimaryStatus()); !ok {
 			return ErrInvalid
 		}
 	}
 	return nil
 }
 
-func BatchResolveCommand(r *terminalpb.ApplyTerminalResolutions) ([]byte, error) {
+func BatchResolveCommand(r *cluster.ResolveLocksRequest) ([]byte, error) {
 	if err := validateApplyResolutions(r); err != nil {
 		return nil, err
 	}
@@ -114,11 +132,11 @@ func BatchRecoveryCompleteCommand(target *cluster.ShardTarget, txns []*cluster.T
 	if err := validatePrimaryBatch(target, txns); err != nil {
 		return nil, err
 	}
-	return command(batchRecoveryComplete, nil, &terminalpb.PrimaryTransactions{Target: target, Transactions: txns})
+	return command(batchRecoveryComplete, nil, &cluster.GetTerminalPrimaryStatusRequest{Target: target, Transactions: txns})
 }
 
 func (m *Machine) checkPrimaryOwners(target *cluster.ShardTarget, txns []*cluster.TxnRef) error {
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return err
 	}
 	for _, txn := range txns {
@@ -176,22 +194,22 @@ func (m *Machine) TerminalPrimaryBatch(ctx context.Context, target *cluster.Shar
 	return result, nil
 }
 
-func (m *Machine) checkBatchResolution(target *cluster.ShardTarget, keys []*terminalpb.SecondaryKeys, limit int) error {
-	if err := validateResolutionBatch(target, len(keys), limit, func(i int) *terminalpb.SecondaryKeys { return keys[i] }, false); err != nil {
+func (m *Machine) checkBatchResolution(target *cluster.ShardTarget, entries []*cluster.ResolveLocksEntry, limit int) error {
+	if err := validateResolutionBatch(target, entries, limit, false); err != nil {
 		return err
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return err
 	}
-	for _, item := range keys {
-		if err := m.checkResolutionKeys(&cluster.ResolveLocksRequest{Transaction: item.Transaction, Keys: item.Keys}); err != nil {
+	for _, entry := range entries {
+		if err := m.checkResolutionEntryKeys(entry); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *Machine) CheckBatchResolution(r *terminalpb.BatchResolveLocksRequest) error {
+func (m *Machine) CheckBatchResolution(r *cluster.ResolveLocksRequest) error {
 	if proto.Size(r) > MaxCommandBytes {
 		return ErrTooLarge
 	}
@@ -200,21 +218,17 @@ func (m *Machine) CheckBatchResolution(r *terminalpb.BatchResolveLocksRequest) e
 	if m.db == nil {
 		return tarp.ErrClosed
 	}
-	return m.checkBatchResolution(r.GetTarget(), r.GetItems(), MaxOperations)
+	return m.checkBatchResolution(r.GetTarget(), r.GetEntries(), MaxOperations)
 }
 
 // The caller supplies previously authenticated exact decisions, not RPC input.
-func (m *Machine) AlreadyResolvedBatch(ctx context.Context, target *cluster.ShardTarget, items []*terminalpb.TerminalResolution) ([]bool, error) {
-	keys := make([]*terminalpb.SecondaryKeys, len(items))
-	for i, item := range items {
-		keys[i] = item.GetSecondary()
-	}
+func (m *Machine) AlreadyResolvedBatch(ctx context.Context, target *cluster.ShardTarget, entries []*cluster.ResolveLocksEntry) ([]bool, error) {
 	m.mu.Lock()
 	if m.db == nil {
 		m.mu.Unlock()
 		return nil, tarp.ErrClosed
 	}
-	if err := m.checkBatchResolution(target, keys, MaxOperations*MaxTerminalBatch); err != nil {
+	if err := m.checkBatchResolution(target, entries, MaxOperations*MaxTerminalBatch); err != nil {
 		m.mu.Unlock()
 		return nil, err
 	}
@@ -224,9 +238,13 @@ func (m *Machine) AlreadyResolvedBatch(ctx context.Context, target *cluster.Shar
 		return nil, err
 	}
 	defer snapshot.Close()
-	result := make([]bool, len(items))
-	for i, item := range items {
-		result[i], err = alreadyResolved(ctx, snapshot, item.Secondary.Transaction, item.Secondary.Keys, item.CommitTs)
+	result := make([]bool, len(entries))
+	for i, entry := range entries {
+		commitTs, ok := TerminalDecisionCommitTs(entry.Transaction, entry.PushedPrimaryStatus)
+		if !ok {
+			return nil, ErrInvalid
+		}
+		result[i], err = alreadyResolved(ctx, snapshot, entry.Transaction, entry.Keys, commitTs)
 		if err != nil {
 			return nil, err
 		}
@@ -268,26 +286,24 @@ func (m *Machine) applyTerminalBatch(batch *tarp.WriteBatch, next *state, kind b
 }
 
 func (m *Machine) applyTerminalBatchWithView(batch txnWrites, next *state, snapshot mvccReader, kind byte, payload []byte) error {
-	var resolve *terminalpb.ApplyTerminalResolutions
-	var complete *terminalpb.PrimaryTransactions
+	var resolve *cluster.ResolveLocksRequest
+	var complete *cluster.GetTerminalPrimaryStatusRequest
 	if kind == batchResolve {
-		resolve = new(terminalpb.ApplyTerminalResolutions)
+		resolve = new(cluster.ResolveLocksRequest)
 		if err := unmarshalCommand(payload, resolve); err != nil {
 			return err
 		}
 		if err := validateApplyResolutions(resolve); err != nil {
 			return err
 		}
-		if err := checkTarget(resolve.Target, m.target); err != nil {
+		if err := m.checkActiveTarget(resolve.Target); err != nil {
 			return err
 		}
-		for _, item := range resolve.Items {
-			if err := m.checkResolutionKeys(&cluster.ResolveLocksRequest{Transaction: item.Secondary.Transaction, Keys: item.Secondary.Keys}); err != nil {
-				return err
-			}
+		if err := m.checkResolutionKeys(resolve); err != nil {
+			return err
 		}
 	} else {
-		complete = new(terminalpb.PrimaryTransactions)
+		complete = new(cluster.GetTerminalPrimaryStatusRequest)
 		if err := unmarshalCommand(payload, complete); err != nil {
 			return err
 		}
@@ -300,9 +316,10 @@ func (m *Machine) applyTerminalBatchWithView(batch txnWrites, next *state, snaps
 	}
 	planned := &sizedTxnWrites{txnWrites: batch, plan: m.db.WriteBatchSizer()}
 	if resolve != nil {
-		for _, item := range resolve.Items {
-			for _, key := range item.Secondary.Keys {
-				if err := resolveKey(planned, next, snapshot, item.Secondary.Transaction, key, item.CommitTs); err != nil {
+		for _, entry := range resolve.Entries {
+			commitTs, _ := TerminalDecisionCommitTs(entry.Transaction, entry.PushedPrimaryStatus)
+			for _, key := range entry.Keys {
+				if err := resolveKey(planned, next, snapshot, entry.Transaction, key, commitTs); err != nil {
 					return err
 				}
 			}

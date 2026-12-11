@@ -48,18 +48,6 @@ theorem storage_envelope_reopens_supported_and_rejects_downgrade
     have notLe : ¬ (onDiskCompat ≤ window.maxCompat) := Nat.not_le.mpr downgraded
     simp [reopenStorageEnvelope, CompatWindow.supports, notLe]
 
-def v050StoreCompatibility : Nat := 5
-
-theorem v050_storage_compatibility_is_singleton_window (onDiskCompat : Nat) :
-    reopenStorageEnvelope ⟨v050StoreCompatibility, v050StoreCompatibility⟩ onDiskCompat =
-      decide (onDiskCompat = v050StoreCompatibility) := by
-  by_cases eqCompat : onDiskCompat = v050StoreCompatibility
-  · subst eqCompat
-    simp [reopenStorageEnvelope, CompatWindow.valid, CompatWindow.supports]
-  · have notBoth : ¬ (v050StoreCompatibility ≤ onDiskCompat ∧
-        onDiskCompat ≤ v050StoreCompatibility) := by omega
-    simp [reopenStorageEnvelope, CompatWindow.valid, CompatWindow.supports, eqCompat, notBoth]
-
 structure VoterCapabilities where
   storeId : Nat
   protocol : ProtocolWindow

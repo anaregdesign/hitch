@@ -63,7 +63,6 @@ structure StoreStartupInputs where
   localSeed : Bool
   incarnationProvided : Bool
   splitsProvided : Bool
-  backupCut : Bool
   restore : Bool
 
 inductive StoreStartupPlan where
@@ -78,7 +77,7 @@ def planStoreStartup (input : StoreStartupInputs) : Option StoreStartupPlan :=
   if input.bootstrap then
     if input.localSeed && input.incarnationProvided then
       if input.restore then
-        if input.backupCut || input.splitsProvided then none else some .bootstrapFromManifest
+        if input.splitsProvided then none else some .bootstrapFromManifest
       else some .bootstrapFromConfiguration
     else none
   else if input.localSeed || input.incarnationProvided || input.splitsProvided || input.restore then
@@ -88,17 +87,17 @@ def planStoreStartup (input : StoreStartupInputs) : Option StoreStartupPlan :=
 theorem restore_startup_requires_seed_bootstrap_inputs (input : StoreStartupInputs) :
     planStoreStartup input = some .bootstrapFromManifest ↔
       input.restore = true ∧ input.bootstrap = true ∧ input.localSeed = true ∧
-      input.incarnationProvided = true ∧ input.backupCut = false ∧ input.splitsProvided = false := by
-  rcases input with ⟨boot, seed, incarnation, splits, backup, restore⟩
-  cases boot <;> cases seed <;> cases incarnation <;> cases splits <;> cases backup <;>
+      input.incarnationProvided = true ∧ input.splitsProvided = false := by
+  rcases input with ⟨boot, seed, incarnation, splits, restore⟩
+  cases boot <;> cases seed <;> cases incarnation <;> cases splits <;>
     cases restore <;> decide
 
 theorem join_startup_excludes_bootstrap_inputs (input : StoreStartupInputs) :
     planStoreStartup input = some .discoverFromSeeds ↔
       input.bootstrap = false ∧ input.localSeed = false ∧ input.incarnationProvided = false ∧
       input.splitsProvided = false ∧ input.restore = false := by
-  rcases input with ⟨boot, seed, incarnation, splits, backup, restore⟩
-  cases boot <;> cases seed <;> cases incarnation <;> cases splits <;> cases backup <;>
+  rcases input with ⟨boot, seed, incarnation, splits, restore⟩
+  cases boot <;> cases seed <;> cases incarnation <;> cases splits <;>
     cases restore <;> decide
 
 inductive SplitMode where

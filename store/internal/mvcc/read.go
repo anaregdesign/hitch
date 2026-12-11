@@ -108,6 +108,9 @@ func (m *Machine) PinFencedRead(timestamp uint64) (*ReadPin, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
+	if m.state.mergeFenced {
+		return nil, ErrStaleTarget
+	}
 	if timestamp < m.state.readFloor {
 		return nil, ErrReadTooOld
 	}
@@ -351,7 +354,7 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 		if err := unmarshalCommand(payload, request); err != nil {
 			return err
 		}
-		if err := checkTarget(request.Target, m.target); err != nil {
+		if err := m.checkActiveTarget(request.Target); err != nil {
 			return err
 		}
 		txn := request.GetTransaction()
@@ -359,12 +362,18 @@ func (m *Machine) checkRead(kind byte, payload []byte) error {
 			return err
 		}
 		return m.owns(txn.Keyspace, txn.PrimaryKey)
+	case fenceBackup:
+		request := new(cluster.ExportBackupRangeRequest)
+		if err := unmarshalCommand(payload, request); err != nil {
+			return err
+		}
+		return m.checkBackupExport(request)
 	}
 	return nil
 }
 
 func (m *Machine) checkGet(request *cluster.GetRequest) error {
-	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+	if err := m.checkActiveTarget(request.GetTarget()); err != nil {
 		return err
 	}
 	input := request.GetRequest()
@@ -375,7 +384,7 @@ func (m *Machine) checkGet(request *cluster.GetRequest) error {
 }
 
 func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
-	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+	if err := m.checkActiveTarget(request.GetTarget()); err != nil {
 		return err
 	}
 	input := request.GetRequest()
@@ -397,7 +406,7 @@ func (m *Machine) checkBatchGet(request *cluster.BatchGetRequest) error {
 }
 
 func (m *Machine) checkScan(request *cluster.ScanRequest) error {
-	if err := checkTarget(request.GetTarget(), m.target); err != nil {
+	if err := m.checkActiveTarget(request.GetTarget()); err != nil {
 		return err
 	}
 	return m.scanRange(request)

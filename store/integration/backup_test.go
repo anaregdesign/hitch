@@ -72,6 +72,7 @@ func TestClusterBackupCompose(t *testing.T) {
 		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: split}},
 	})
 	stopRead := watchPublicValue(t, public, upper, "source upper shard")
+	awaitChange(t, admins, id)
 	cutOptions := []string{"HITCH_COMPOSE_BACKUP_CUT_ID=integration-cut"}
 	cut := func(args ...string) string {
 		t.Helper()
@@ -81,54 +82,21 @@ func TestClusterBackupCompose(t *testing.T) {
 		}
 		return output
 	}
-	cut("up", "-d", "--no-build", "store-1", "store-2", "store-3")
-	stopRead()
-	awaitChange(t, admins, id)
-	for id := uint64(1); id <= 3; id++ {
-		f.setup[id] = f.client(id, "store-1", identity.Store(1))
-	}
-	primary := f.lookup(txnPhysical(abandoned.ref.PrimaryKey), 0)
-	for {
-		status := f.status(primary, abandoned.ref)
-		if status.GetRolledBack() != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("pending primary did not expire while the cut was fenced")
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	fencedCtx, finish := context.WithTimeout(ctx, 2*time.Second)
-	_, err = public.Get(fencedCtx, connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: key}))
-	finish()
-	if err == nil {
-		t.Fatal("fenced Stores still accepted a Gateway read")
-	}
-	direct := f.client(leaderStore(primary), "coordinator", sourceIdentity)
-	fencedCtx, finish = context.WithTimeout(ctx, 2*time.Second)
-	_, err = direct.kv.Get(fencedCtx, connect.NewRequest(&cluster.GetRequest{
-		Target:  primary.Target,
-		Request: &kv.GetRequest{Keyspace: "default", Key: abandoned.ref.PrimaryKey},
-	}))
-	finish()
-	if connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "quiescing") {
-		t.Fatalf("source coordinator during backup cut returned %v", err)
-	}
-	awaitMigrationDrain(t, ctx, sourceEnv)
-	cut("stop", "gateway-1", "store-1", "store-2", "store-3")
-	cutoffAge := time.Since(lastAck)
-	limited := append([]string{}, cutOptions...)
-	limited = append(limited, "HITCH_COMPOSE_BACKUP_SOURCES=/sources/1")
-	output, err = composeCommand(ctx, sourceEnv, limited, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
-	if err == nil || !strings.Contains(output, "at least two stopped Store directories are required") {
-		t.Fatalf("capture with one Store = %v\n%s", err, output)
-	}
 	completed := strings.TrimSpace(cut("run", "--rm", "cluster-backup"))
-	t.Logf("backup after a split and pending transaction recovery: %s", completed)
+	stopRead()
+	t.Logf("online backup after a split and pending transaction recovery: %s", completed)
 	if !strings.Contains(completed, "logical_sha256=") {
 		t.Fatal("backup did not report its logical digest")
 	}
+	primary := f.lookup(txnPhysical(abandoned.ref.PrimaryKey), 0)
+	if status := f.status(primary, abandoned.ref); status.GetRolledBack() == nil {
+		t.Fatalf("online backup did not resolve pre-cut abandoned primary: %v", status)
+	}
+	// Post-cut reads and writes continue unblocked on the live source cluster.
+	if result := backupPut(t, ctx, public, "default", []byte{0xc4, 'p'}, "written after online backup", nil); result.GetApplied() == nil {
+		t.Fatal("live source cluster rejected a write after online backup")
+	}
+	cutoffAge := time.Since(lastAck)
 	output, err = composeCommand(ctx, sourceEnv, cutOptions, "-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	if err == nil || !strings.Contains(output, "create fresh backup destination") {
 		t.Fatalf("recapture attempted to replace the completed backup: %v\n%s", err, output)
@@ -140,16 +108,19 @@ func TestClusterBackupCompose(t *testing.T) {
 	}
 	cutVolume := project + "_backup-data"
 	verifyRejectedBackup(t, ctx, composeCommand, restoreEnv, cutVolume, "")
-	runRestoreAndVerify(t, ctx, composeCommand, restoreEnv, cutVolume, "", 3,
-		primary.Target.ClusterIncarnation, get.Msg.ReadView, scan.Msg.NextPageToken, get.Msg.Record.Revision, cutoffAge, nil)
+	restored := runRestoreAndVerify(t, ctx, composeCommand, restoreEnv, cutVolume, "", 3,
+		parent.Target.ClusterIncarnation, get.Msg.ReadView, scan.Msg.NextPageToken, get.Msg.Record.Revision, cutoffAge, nil)
+	if rec := transactionGet(t, ctx, restored, "default", afterSplit); rec != nil {
+		t.Fatalf("restored cluster included pre-cut abandoned write: %v", rec)
+	}
+	if rec := transactionGet(t, ctx, restored, "default", []byte{0xc4, 'p'}); rec != nil {
+		t.Fatalf("restored cluster included post-cut live write: %v", rec)
+	}
 }
 
-func TestPublishedClusterMigrationCompose(t *testing.T) {
-	wrapper := os.Getenv("HITCH_MIGRATION_COMPOSE")
-	if wrapper == "" {
-		t.Skip("run the published migration qualification harness")
-	}
-	testPublishedClusterMigrationCompose(t, wrapper)
+func restoreProbeFlags() []string {
+	return []string{"--pull", "never", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+		"--user", "65532:65532"}
 }
 
 type composeRunner func(context.Context, string, []string, ...string) (string, error)
@@ -328,7 +299,7 @@ func runRestoreProbe(t *testing.T, ctx context.Context, env, network, binary, mo
 	if helperImage == "" {
 		helperImage = "golang:1.26.11-bookworm"
 	} else {
-		args = append(args, migrationProbeFlags()...)
+		args = append(args, restoreProbeFlags()...)
 	}
 	// The coordinator's CA copy is readable by the probe UID even under umask 077.
 	command := exec.CommandContext(ctx, "docker", append(args,
@@ -434,7 +405,7 @@ func verifyRejectedBackup(t *testing.T, ctx context.Context, compose composeRunn
 	}
 	varied := []struct{ detail, edit string }{
 		{"unsupported or incomplete cluster backup manifest", `sed -i 's/"Format": 2/"Format": 49/' /invalid/cut/manifest.json`},
-		{"unexpected size or file type", `printf x >> /invalid/cut/catalog.bin`},
+		{"unexpected size or file type", `printf x >> /invalid/cut/shard-2.bin`},
 	}
 	for index, variant := range varied {
 		invalid := fmt.Sprintf("%s-rejected-%d", original, index)

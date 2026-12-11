@@ -5,11 +5,11 @@ capacity assumptions that operators and application owners share.
 
 | Task | Procedure |
 | --- | --- |
-| Split a Shard, relocate a voter, or rebalance leaders | [Online shard placement](#online-shard-placement) |
-| Evaluate traffic-aware split policy or enable the controller | [Recommendations](#traffic-based-split-recommendations) and [automatic execution and placement](#automatic-split-execution-and-placement) |
+| Split or merge Shards, relocate a voter, upgrade protocol, or rebalance leaders | [Online shard placement](#online-shard-placement) |
+| Evaluate traffic-aware split/merge policy or enable the controller | [Recommendations](#traffic-based-split-recommendations) and [automatic execution and placement](#automatic-split-execution-and-placement) |
 | Diagnose readiness, transactions, or storage pressure | [Gateway readiness](#gateway-readiness), [transaction recovery](#transaction-recovery), [metrics](#metrics-and-physical-ordering), and [capacity preflight](#store-capacity-preflight) |
 | Rotate certificates | [Credential rotation](#credential-rotation) |
-| Take a cut, restore, or migrate a cluster | [Quiesced backup and restore](#quiesced-backup-and-restore) and [v0.4.0 to v0.5.0 migration](#move-from-v040-to-v050) |
+| Take an online cut or restore a cluster | [Online backup and isolated restore](#online-backup-and-isolated-restore) |
 
 ## Online shard placement
 
@@ -94,6 +94,44 @@ fence, publish a child manually, or reuse the ID with a different boundary.
 The catalog resumes interrupted work with the same request ID. Preserve the
 data directories while restarting members during a change. The Store binds
 each data directory to its original incarnation and refuses mismatched data.
+
+### Merge adjacent shards
+
+Look up two contiguous routes `[a,m)` (`left_target`) and `[m,z)`
+(`right_target`) hosted on the same voter Store set (relocate voters with
+`move_replica` first if their Store sets differ). Submit `merge_shard` via
+`TopologyAdminService.SubmitTopologyChange` with a fresh 16-byte request ID and
+the current cluster incarnation:
+
+1. If the right-hand source shard still has open Percolator intents or pending
+   recovery work, the leader reports `DEFER_MERGE_QUIESCE` (or
+   `EXPIRE_MERGE_QUIESCE` after bounded backoff under continuous writes) while
+   keeping both ranges serving normally.
+2. Once quiesced, the right-hand shard commits an irreversible
+   `FENCE_MERGE_SOURCE` step, permanently rejecting new writes with a retryable
+   fenced-route detail so SDKs and Gateways refresh placement.
+3. The left-hand shard streams the fenced source's verified MVCC versions,
+   `1PC` and `2PC` terminal receipts, and watermarks via
+   `StoreMergeService.ExportMergeSource`, applies `ABSORB_MERGE_SOURCE` to widen
+   ownership to `[a,z)` at an epoch strictly above both pre-merge shards while
+   monotonically advancing `highWater`, `readFence`, `phaseFloor`, and
+   `readFloor`, publishes the merged route atomically in the Catalog, and
+   retires the merged source replicas (`RETIRE_MERGE_SOURCE`).
+
+### Upgrade cluster protocol
+
+Stores advertise `StoreCapabilities` (`min_protocol_version`,
+`max_protocol_version`, `min_storage_format`, `max_storage_format`,
+`build_version`) on every `ReconcileStore` heartbeat. The Catalog rejects any
+Store registration or voter rejoin whose `max_protocol_version` falls below the
+cluster's durable `active_protocol_version`.
+
+Inspect cluster protocol status with `TopologyAdminService.GetClusterProtocol`
+(returning `active_protocol_version` and per-Store reported capabilities).
+After rolling Store binaries across all voters so every registered voter and
+active shard supports the target version, activate it monotonically with
+`TopologyAdminService.UpgradeClusterProtocol`. Downgrades and premature
+upgrades with any un-upgraded voter are rejected.
 
 [RPC topology contract](rpc-contract.md#placement-and-topology) · [Startup settings](configuration.md)
 
@@ -206,12 +244,16 @@ acknowledgments.
 
 ### Automatic split execution and placement
 
-Automatic split execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`) is **not
-Tier 3 qualified** in `v0.5.0` (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as
-the default and requires explicit operator opt-in; v0.3.0 did not include this
-controller). Use matching Store builds throughout the cluster;
-do not mix Raft peers or downgrade after a new command or record has been
-written. Use the documented [quiesced cut and restore](#quiesced-backup-and-restore)
+Automatic split/merge execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`,
+`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.6.0`
+(`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as the default and requires
+explicit operator opt-in). When enabled, automatic split and merge candidates
+enforce a `4x` byte hysteresis gap (`merge_threshold * 4 <= split_threshold`),
+suppress auto-merges when rolling traffic windows show rising demand, and apply
+per-keyspace post-transition cooldowns to prevent split/merge oscillation. Use
+matching Store builds or follow the [protocol upgrade gate](#upgrade-cluster-protocol);
+never downgrade Store directories in place. Use the documented
+[online cut and isolated restore](#online-backup-and-isolated-restore)
 from the published format. Automatic policy, requests and cooldowns survive
 restart and Raft checkpoint in the same incarnation; a logical restore to a
 new incarnation starts with automation off and does not replay old plans.
@@ -493,16 +535,21 @@ must understand compact terminal rows.
 
 ### Checkpoint budgets and format
 
-- The encoded limit is **2 GiB** per shard snapshot or split seed, including
-  history, intents, decisions, topology metadata and bytes retained for a
-  frozen child. It is not a 2 GiB live-value capacity target. The separate
-  Catalog path encodes at most 64 MiB in memory and is not shard streaming.
+- `v0.6.0` uses **format 6** chunked shard checkpoints (`SnapshotHeader` +
+  indexed `SnapshotChunk` frames of at most `1 MiB` with per-chunk and total
+  SHA-256 digests), lifting the legacy `2 GiB` monolithic single-payload cap.
+  Interrupted multi-GiB transfers query `RaftTransportService.QuerySnapshotProgress`
+  and resume from `verified_chunks` / `verified_bytes` without resending
+  already-verified prefix chunks. Co-located split children initialize directly
+  from the fenced parent's local Tarp snapshot via family-prefix seek (`0`
+  loopback network transfer). The separate Catalog path encodes at most 64 MiB
+  in memory.
 - Shard capture pins the exact applied index and exports ordered rows
   off-loop. A Store admits at most two captures (shared with split sizing and
   seed export), two sends and two incoming stages, including restore
-  preparation. The sender reads 1 MiB at a time; the receiver validates
-  one bounded frame at a time, stages through a 64 KiB writer, and decodes
-  through a 64 KiB reader into at most 8 MiB / 256 rows per restore batch.
+  preparation. The sender streams `1 MiB` verified chunks; the receiver
+  validates each chunk frame's index and SHA-256 digest before staging and
+  decodes into at most 8 MiB / 256 rows per restore batch.
   Protobuf and Tarp may keep their own copies; these are payload and batch
   bounds, not a process heap limit. Tarp indexes, journals, caches and the
   old and prepared application generations can coexist.
@@ -510,9 +557,8 @@ must understand compact terminal rows.
   the encoded image plus a 256 MiB filesystem reserve. Staging and restore
   check free space as they write. These checks are not reservations; budget
   for concurrent artifacts, old generations and Tarp's retained files.
-  A too-large split seed is rejected before the parent fences. If disk
-  pressure later interrupts a valid fenced split, restore capacity so its
-  deterministic seed can be retried.
+  If disk pressure interrupts a valid fenced split or merge, restore capacity
+  so its deterministic transfer can resume.
 - Capture is triggered by applied-index growth or about 64 MiB of applied
   log payload. At 512 MiB or 16,384 retained applied entries, proposals and
   further follower appends backpressure while a new transferable artifact
@@ -520,37 +566,24 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-Do not roll between Store formats. The published v0.3.0 Store uses format 1
-for peer snapshots, bootstrap and assignments, a v1 Raft journal, and a
-1 GiB snapshot and seed cap. The v0.4.0 streamed Store uses peer, bootstrap and
-assignment format 4, `StoreJournal` (`raft-wal`) on new Stores, and a 2 GiB
-shard snapshot and seed cap; the streamed shard journal remains v2. The v0.5.0
-string-Keyspace Store advances peer, bootstrap and assignment formats to
-format 5 and cluster backup cuts to format 2 (`hitch-logical-shard\x03`). MVCC
-state v2 carries the read floor; v3 also carries the transaction admission
-floor once installed, including on logical restore. Use matching v0.5.0 builds
-for string-Keyspace routing, compact terminal rows, automatic Catalog
-operations, and their shard dispositions. Earlier Store releases cannot join
-the v0.5.0 peer protocol or open a v0.5.0 directory (nor can v0.5.0 open a
-v0.4.0 directory or restore an untranslated format-1 cut). The quiesced backup
-cut uses format 2 on v0.5.0 (format 1 on v0.4.0 and earlier): use the matching
-source tools and settle pending topology and transactions before capture, and
-translate a v0.4.0 format-1 cut offline with `hitch-migrate-backup` before
-restoring on v0.5.0. Restore into fresh volumes and a new incarnation on
-isolated networking, then verify every range and a guarded write before opening
-ingress. Keep the source cut and binaries; never downgrade volumes in place or
-resume the old incarnation after the destination has accepted writes.
+`Hitch v0.6.0` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
+(`min_storage_format = 6`, `max_storage_format = 6`), cluster protocol window
+`[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
+state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
+while online backup pins are active) and the certified transaction `phaseFloor`.
+Restore into fresh volumes and a new incarnation on isolated networking, then
+verify every range and a guarded write before opening ingress; never downgrade
+volumes in place or resume the old incarnation after the destination has
+accepted writes.
 
 ## Store capacity preflight
 
-Use the limits and observed peaks of the exact build in use. On the
-**published v0.3.0 Store** (`5453d2e`), the Raft
-snapshot transfer and split seed each have a **1 GiB encoded payload cap**.
-History, intents, retained decisions, and metadata count against that cap;
-it is neither a live-value capacity target nor the space needed on disk. The
-sender and receiver still materialize the snapshot even though the wire uses
-chunks. The [Kubernetes 1 GiB PVC request](../deploy/kubernetes/README.md#render-the-manifests)
-is a test/reference default, not enough to budget for a near-limit image.
+Use the limits and observed peaks of the exact build in use. Format-6 Raft
+snapshot transfers and split/merge streams transfer in bounded verified chunks,
+and history, intents, retained decisions, and metadata count toward staged
+generation size on disk. The
+[Kubernetes 1 GiB PVC request](../deploy/kubernetes/README.md#render-the-manifests)
+is a test/reference default, not a production storage sizing budget.
 
 Before a split, voter move, catch-up, backup, or restore:
 
@@ -587,12 +620,12 @@ high-water metric. Collect those measurements outside the scraper and record
 cut age and time to verified service explicitly; the recovery histogram is
 not end-to-end restore time.
 
-The v0.4.0 Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
-use a **2 GiB** shard snapshot/seed cap and require free space for twice the
-encoded payload plus a 256 MiB filesystem reserve. Logical backups and restores
-have [separate working budgets](#backup-and-restore-resource-limits). The
-checks are not reservations or PVC-sizing rules; do not apply v0.4.0's
-limits to v0.3.0 builds. The [local trials](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#integrated-scale-branch-follow-up)
+The Store's [checkpoint and split budgets](#checkpoint-budgets-and-format)
+require free space for twice the incoming staged image plus a 256 MiB
+filesystem reserve. Logical backups and restores have
+[separate working budgets](#backup-and-restore-resource-limits). The
+checks are not reservations or PVC-sizing rules. The
+[local trials](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#integrated-scale-branch-follow-up)
 do not establish [#57](https://github.com/anaregdesign/hitch/issues/57)
 production margins or an RPO/RTO: sustained, near-limit mixed workloads on
 independently hosted Linux and size-matched fault and restore drills still
@@ -620,41 +653,35 @@ need measurement.
 
 [Generation encoding and error details](rpc-contract.md#administrative-credential-rotation)
 
-## Quiesced backup and restore
+## Online backup and isolated restore
 
-1. Check [Store headroom](#store-capacity-preflight). If automatic splitting
-   is configured, [disable admission](#automatic-split-execution-and-placement)
-   and drain accepted work. Withdraw both Direct SDK and public Gateway
-   ingress, close or drain established client and coordinator connections,
-   and stop submitting topology changes. Start
-   every source Store with the same `HITCH_STORE_BACKUP_CUT_ID`, retaining
-   its data directory and identity. The Store rejects coordinator mTLS calls
-   to `Get`, `BatchGet`, `Scan`, `Apply`, `Prewrite`, `FinishPrimary`,
-   `GetPrimaryStatus`, and `AllocateTimestamp`
-   with `Unavailable`, and rejects operator `SubmitTopologyChange`
-   (including resubmissions). The fence applies at the Store to both a
-   Direct SDK and the ordinary Gateway's outbound coordinator. It checks each
-   incoming RPC, not just new TLS connections, and does not undo work already
-   admitted. Lookups and topology status reads remain available; a ready
-   Gateway is not proof that coordinator requests are admitted.
-2. Wait for active topology operations to reach a terminal state and for
-   unresolved intents and replication lag to drain. Raft peer traffic,
-   already-admitted topology work and Store-role transaction recovery remain
-   allowed, including timestamp allocation and participant lock resolution.
-   Keep the source fenced. Stop all source Stores gracefully. Shutdown seals
-   the final allocator position; a successful shutdown writes the cut seal
-   for that Store.
-3. Run `hitch-cluster-backup` against the stopped directories. Capture requires
-   a matching durable majority of the catalog and of every published shard.
-   Capture will not replace an existing destination. It publishes `manifest.json`
-   only after the complete images and their directory entries are durable. If
-   capture fails or stops partway, retain the previous completed cut. Ignore any
-   destination without a manifest and retry to a new destination. If replicas
-   disagree, bring the fenced Stores up to let replication or recovery advance
-   before stopping and capturing again.
-4. Restore to a new, isolated network using fresh Store directories. Give all
-   three seeds the same read-only completed cut and new
-   `HITCH_CLUSTER_INCARNATION`, **without** the source backup cut variable.
+1. Check [Store headroom](#store-capacity-preflight) and destination disk
+   capacity. Foreground Direct SDK and Gateway reads/writes, `1PC` and `2PC`
+   transactions, and online `SplitShard` / `MergeShard` operations stay open
+   throughout online backup; **do not** stop source Stores or fence client
+   traffic.
+2. Run [`hitch-cluster-backup`](configuration.md#cluster-backup-command) over
+   operator mTLS against `HITCH_STORE_SEEDS` with a fresh `HITCH_BACKUP_DEST_DIR`
+   and `HITCH_BACKUP_CUT_ID`. The coordinator calls
+   `BackupAdminService.BeginOnlineBackup` to pin `backup_ts` strictly above
+   `Catalog`'s high-water mark with a bounded TTL (`HITCH_BACKUP_LEASE_TTL`,
+   default `5m`), renews the lease automatically while streaming, and releases
+   it via `ReleaseOnlineBackup` on completion. While the pin is active,
+   `ReconcileStore` propagates `min_active_backup_ts` so every shard holds its
+   MVCC `readFloor <= min_active_backup_ts` (and deterministically reclaims the
+   hold on lease expiry if the backup process crashes). Each shard applies a
+   non-blocking `ReadFence(backup_ts)` barrier, selectively resolves only
+   pre-existing intents with `start_ts <= backup_ts` and
+   `lowerBound <= backup_ts`, and streams its clipped `[shard_start, shard_end)`
+   records and SHA-256 digest via `StoreBackupService.ExportBackupRange` while
+   the coordinator advances its physical cursor seamlessly across concurrent
+   splits and merges. Capture publishes `manifest.json` last after all images
+   and directory entries are durable; if capture is interrupted, retain the
+   previous completed cut and retry to a new destination directory.
+3. Restore to a new, isolated network using fresh Store directories. Give all
+   three seeds the same read-only completed cut (`HITCH_STORE_RESTORE_BACKUP_DIR`)
+   and a new `HITCH_CLUSTER_INCARNATION`, omitting `HITCH_STORE_SPLITS` and
+   keeping `HITCH_STORE_TRAFFIC_SPLIT_MODE=off`.
    The restore setting and new incarnation do not replace network isolation.
    Block ordinary SDK and Gateway coordinator access to every advertised
    Store origin, including origins cached by old SDK clients and traffic on
@@ -664,14 +691,14 @@ need measurement.
    Service or load balancer. Permit Store peer traffic, the verifier and the
    isolated probe. DNS cutover and Gateway readiness alone cannot fence
    Direct SDKs or close established connections.
-5. From that network run [`hitch-verify-restore`](configuration.md#live-restore-verifier)
+4. From that network run [`hitch-verify-restore`](configuration.md#live-restore-verifier)
    with operator mTLS, the original read-only cut and the exact restore seed and
    incarnation inputs. Startup artifact checks are not a live verdict. The
    verifier compares the effective incarnation and full ordered physical range
    map, then the live count and digest of each quorum-confirmed shard. It
    rechecks the Catalog before reporting success. Do not submit writes or
    topology changes while it checks the restored state.
-6. Only after the verifier succeeds, run an isolated coordinator read and
+5. Only after the verifier succeeds, run an isolated coordinator read and
    revision-guarded conditional write and check its result. Restart the Stores
    from their retained directories without the cut mounted, still on the
    isolated network. Read the exact probe value and revision using a new Direct
@@ -689,29 +716,25 @@ different backup cut, seed origin, or ordinary bootstrap settings. Preserve the
 configured input and seed origins when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
-identifies the timestamp and per-group positions covered by the backup. Its
-cluster SHA-256 hashes the ordered visible records, encoding each Keyspace
-name, logical key, and value as length-delimited byte fields in physical key
-order (`<keyspace>\x00<logical_key>`). Separate image digests cover retained
-terminal transaction decisions, which keep their source transaction identities.
-After a successful source capture, remove the cut variable when resuming the
-source cluster. For a restored cluster, the restore variable can be removed
-after the initialization of all new Stores is complete.
+identifies the pinned `backup_ts` and physical range images covered by the
+backup. Its cluster SHA-256 hashes the ordered visible records, encoding each
+Keyspace name, logical key, and value as length-delimited byte fields in
+physical key order (`<keyspace>\x00<logical_key>`). For a restored cluster,
+`HITCH_STORE_RESTORE_BACKUP_DIR` is removed after initial bootstrap and live
+verification complete.
 
 ### Backup and restore resource limits
 
-The public cut uses format 2 (`hitch-logical-shard\x03` on `v0.5.0`; `v0.4.0`
-and earlier used format 1). Capture hashes replicas serially and writes
-only the matching shard image, one at a time. Verification reads the entire cut
-in range order without retaining the images. Each Store then rechecks each
+The public cut uses format 2 (`hitch-logical-shard\x03`). Online capture streams
+ranges sequentially over bounded Connect chunks and writes verified shard images
+one at a time before publishing `manifest.json`. Verification reads the entire
+cut in range order without retaining the images. Each Store then rechecks each
 image while importing directly into a fresh application generation. It uses
 a 64 KiB read buffer, a bounded record at a time (512 KiB live values or an
 8 MiB encoded terminal row), and batches of at most 8 MiB or 256 rows. The
-offline shard reader and builder each configure 16 MiB for Tarp's B-tree work
-and 16 MiB for its value cache. These are working budgets, not a process memory
+shard reader and builder each configure 16 MiB for Tarp's B-tree work and
+16 MiB for its value cache. These are working budgets, not a process memory
 limit; manifest, Catalog and the normal Store startup have separate costs.
-Checkpoint transport limits do not apply to logical shard images or aggregate
-cut size.
 
 Capture needs room for the whole new cut alongside any retained cut. It checks
 space before writing each artifact. On restore, each Store needs room for a
@@ -729,192 +752,30 @@ discards unreferenced generations and reuses completed ones. Do not remove the
 original cut from an unfinished Store, and keep ingress closed until the live
 checks and restart probe succeed.
 
-On arm64 macOS/APFS with Go 1.27.3, a one-Store startup test restored three
-ranges of 512 KiB values with `GOMEMLIMIT=96MiB` and `GOMAXPROCS=2`.
-Heap and file sizes were sampled every 5 ms; RSS is the process high-water
-mark. The unreferenced generation is included in the Store total.
-
-| Cut bytes | Sampled peak heap (bytes) | Peak RSS (bytes) | Peak Store bytes | Peak unreferenced generation bytes |
-|---:|---:|---:|---:|---:|
-| 25,169,651 | 33,008,240 | 64,094,208 | 26,853,669 | 8,946,124 |
-| 201,339,512 | 64,633,976 | 90,832,896 | 214,424,430 | 71,469,710 |
-
-Both runs observed one pending generation. To reproduce, run
-`go test -count=1 -run '^TestStreamingRestoreBudget$' -v ./store/internal/node`
-with those Go settings and `HITCH_TEST_RESTORE_MIB_PER_SHARD` set to `8` or
-`64`. These measurements use synthetic cuts, count logical file bytes rather
-than allocated filesystem blocks and do not establish a production envelope.
-
-For an end-to-end envelope check, `TestFormatOneCaptureQualification` runs
-the capture tool's code against three sealed disposable Stores, loads the
-cut, and restores and verifies all three live ranges. Set
-`HITCH_TEST_CAPTURE_MIB_PER_SHARD` to `8` or `64`, use the same Go memory
-settings, and supply disposable test certificates via `HITCH_NATIVE_PKI_DIR`
-from `deploy/compose/pki.go`. The fixture checks a 96 MiB sampled heap budget
-and at most one staging generation per Store. It logs free space and
-process RSS separately; neither the fixture budgets nor those local
-measurements prescribe production sizing.
-
-A separate isolated Linux/arm64 fixture used the published v0.2.0 Store and
-Gateway to take a 9,301-byte cut. All three live range digests matched (one
-record each). A Direct SDK probe rejected a source revision, then applied a
-write guarded by the fresh revision. After restarting without the cut, Direct
-SDK and Gateway returned the exact values and revisions while no host ports
-were exposed. A 32 MiB destination refused restore before creating Raft
-journals or `INITIALIZED`. A capture missing the last range's quorum left no
-new manifest and preserved the previous completed manifest unchanged.
+To exercise end-to-end online capture and isolated restore memory bounds locally,
+`TestOnlineCaptureQualification` captures a live multi-shard cut via
+`backup.CaptureOnline` against three running mTLS Stores, loads the cut, and
+restores and verifies all live ranges under a fresh incarnation (`HITCH_TEST_CAPTURE_MIB_PER_SHARD=8`
+or `64`), checking a 96 MiB sampled heap budget on restore and at most one
+staging generation per Store. `TestStreamingRestoreBudget` likewise exercises
+restore staging (`HITCH_TEST_RESTORE_MIB_PER_SHARD=8` or `64`). Neither local
+fixture budget prescribes production sizing.
 
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
-
-### Move from v0.4.0 to v0.5.0
-
-Hitch `v0.5.0` replaces numeric `uint32` `keyspace_id` fields with `1..64`-byte
-ASCII string `Keyspace` names (`pb@v0.6.0`, `sdk@v0.4.0`), advances Store
-compatibility from format 4 to format 5, and advances cluster backup cuts from
-format 1 (`hitch-logical-shard\x02`) to format 2 (`hitch-logical-shard\x03`).
-**Neither a mixed-version rolling upgrade, reusing `v0.4.0` Store data
-directories in place, nor restoring an untranslated format-1 cut onto `v0.5.0`
-is supported.**
-
-Migrate a `v0.4.0` cluster offline using `hitch-migrate-backup`:
-
-1. Withdraw `sdk@v0.3.0` Direct SDK and `v0.4.0` Gateway ingress, restart all
-   `v0.4.0` Stores on their existing directories with a shared
-   `HITCH_STORE_BACKUP_CUT_ID`, wait for active topology changes, unresolved
-   2PC intents and replication lag to drain to zero, then stop all `v0.4.0`
-   Stores cleanly.
-2. Run the `v0.4.0` Store's `/usr/local/bin/hitch-cluster-backup` against
-   copies of the stopped `v0.4.0` directories (leaving the original stopped
-   directories untouched) to produce a verified format-1 `manifest.json` and
-   shard cut.
-3. Run the `v0.5.0` Store image's `/usr/local/bin/hitch-migrate-backup` with no
-   command-line arguments and environment variables configured per
-   [`docs/configuration.md`](configuration.md#numeric-keyspace-backup-migrator):
-   `HITCH_MIGRATE_SOURCE_DIR` (read-only format-1 cut), `HITCH_MIGRATE_DEST_DIR`
-   (empty destination directory), `HITCH_MIGRATE_KEYSPACE_MAP` (comma-separated
-   `<id>=<name>` entries covering every needed `uint32` Keyspace ID in visible
-   records, settled primary decisions, and source shard boundaries, or
-   `HITCH_MIGRATE_UNMAPPED_KEYSPACES=decimal` for canonical decimal ASCII
-   names), and optional `HITCH_MIGRATE_SPLITS` (`<keyspace>:<even-hex-logical-key>`
-   target boundaries; when unset, translated source boundaries above `0\x00`
-   are sorted and deduplicated in bytewise physical order). The migrator
-   verifies all format-1 digests first, stages translated records and rewritten
-   primary decisions in bounded `16 MiB`/`16 MiB` `Tarp` storage, repartitions
-   and verifies format-2 shard images and digests before publishing
-   `manifest.json`, and leaves the format-1 source cut untouched.
-4. On an isolated network blocking ordinary coordinator and client traffic,
-   provision fresh `v0.5.0` Store directories and a new 32-hex-digit
-   `HITCH_CLUSTER_INCARNATION`, mount the read-only format-2 cut via
-   `HITCH_STORE_RESTORE_BACKUP_DIR` (omitting `HITCH_STORE_SPLITS` and
-   `HITCH_STORE_BACKUP_CUT_ID`), and start the matching `v0.5.0` seed Stores
-   (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` by default).
-5. Run `v0.5.0` `/usr/local/bin/hitch-verify-restore` against the format-2 cut
-   to confirm the derived incarnation, ordered physical shard map, and live
-   quorum SHA-256 digests, execute an isolated coordinator read and
-   revision-guarded write, and restart all `v0.5.0` Stores without
-   `HITCH_STORE_RESTORE_BACKUP_DIR` mounted.
-6. Reopen ingress with `v0.5.0` Gateways and `sdk@v0.4.0` (`pb@v0.6.0`)
-   clients using string `Keyspace` names, discarding all `v0.4.0` revisions,
-   `ReadView` tokens, and `Scan` continuations. Keep the `v0.4.0` directories
-   and both cuts through verification; never revert to `v0.4.0` once `v0.5.0`
-   has accepted writes.
-
-The [published-artifact gate](release-qualification.md#published-artifact-gate)
-exercises this exact `v0.4.0 -> v0.5.0` isolated migration with digest-pinned
-GHCR images via `TestPublishedClusterMigrationCompose` (`"migration": {"tag": "v0.4.0"}`).
-
-### Move from v0.3.0 to v0.4.0
-
-Hitch `v0.4.0` advances peer, bootstrap and assignment formats to format 4,
-enables shared `StoreJournal` (`raft-wal`) on new Stores, enables foreground-paced
-terminal metadata retirement (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`, MVCC
-state v3), and updates the wire protocol to `pb@v0.5.0` (`sdk@v0.3.0`) for
-windowed `TSO` and `attempt_id`-keyed `1PC`. **Neither a mixed-version rolling
-upgrade nor reusing `v0.3.0` Store data directories in place is supported.**
-
-Migrate a `v0.3.0` cluster using a quiesced format-1 backup cut:
-
-1. Withdraw `sdk@v0.2.0` Direct SDK and `v0.3.0` Gateway ingress, restart all
-   `v0.3.0` Stores on their existing directories with a shared
-   `HITCH_STORE_BACKUP_CUT_ID`, wait for active topology changes, unresolved
-   2PC intents and replication lag to drain to zero, then stop all `v0.3.0`
-   Stores cleanly.
-2. Run the `v0.3.0` Store's `/usr/local/bin/hitch-cluster-backup` against
-   copies of the stopped `v0.3.0` directories (leaving the original stopped
-   directories untouched) to produce a verified format-1 `manifest.json` and
-   shard cut.
-3. On an isolated network blocking ordinary coordinator and client traffic,
-   provision fresh `v0.4.0` Store directories and a new 32-hex-digit
-   `HITCH_CLUSTER_INCARNATION`, mount the read-only format-1 cut via
-   `HITCH_STORE_RESTORE_BACKUP_DIR`, and start the matching `v0.4.0` seed
-   Stores (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` by default).
-4. Run `v0.4.0` `/usr/local/bin/hitch-verify-restore` to confirm the derived
-   incarnation, ordered physical shard map, and live quorum SHA-256 digests,
-   execute an isolated coordinator read and revision-guarded write, and restart
-   all `v0.4.0` Stores without `HITCH_STORE_RESTORE_BACKUP_DIR` mounted.
-5. Reopen ingress with `v0.4.0` Gateways and `sdk@v0.3.0` (`pb@v0.5.0`)
-   clients, discarding all `v0.3.0` revisions, `ReadView` tokens, and `Scan`
-   continuations. Keep the `v0.3.0` directories and format-1 cut through
-   verification; never revert to `v0.3.0` once `v0.4.0` has accepted writes.
-
-The [published-artifact gate](release-qualification.md#published-artifact-gate)
-exercises this exact `v0.3.0 -> v0.4.0` isolated migration with digest-pinned
-GHCR images via `TestPublishedClusterMigrationCompose` (`"migration": {"tag": "v0.3.0"}`).
-
-### Move from v0.2.0 to the direct SDK architecture
-
-The published v0.2.0 service images use Gateway coordination. Do not enable the
-direct SDK against those Stores or mix old and new Catalog voters. Every new
-Catalog voter must support timestamp-pair allocation. Start all new Stores and
-Gateways at one matching revision, and give the SDK and Gateway coordinator
-identities distinct from the Gateway's serving credential.
-
-Use the v0.2.0 Store's `hitch-cluster-backup` to create the quiesced cut.
-Close ingress, fence source writes, and let participant recovery and replication
-settle before stopping the Stores. A rolled-back primary alone does not prove
-that its participants are resolved. Keep the stopped source directories intact
-and capture from copies if the backup tool needs write access to open the
-journals.
-
-Restore into fresh directories with a new incarnation input. Follow the
-isolated live verification and guarded-write sequence above before reopening
-ingress. Reconnect clients with matching credentials and discard source
-revisions, read views and scan continuations. Keep the old source directories
-and cut through verification. Do not resume the old cluster once the destination
-has accepted writes not present on the source. A mixed-version rolling upgrade
-is not qualified.
-
-The [v0.3.0 release qualification](https://github.com/anaregdesign/hitch/releases/tag/v0.3.0)
-verified this quiesced direction with published v0.2.0 and v0.3.0 service
-images. The [published-artifact gate](release-qualification.md#published-artifact-gate)
-tests the appropriate migration source with immutable release images. The
-[qualification tiers](release-qualification.md#qualification-tiers) separate
-that release gate from independent four-domain production capacity and
-`execute` qualification. Neither a source-built rehearsal nor a v0.3.0
-result qualifies a newer released artifact or a mixed-version rolling upgrade.
-The v0.2.0-to-v0.3.0 result also does not qualify migration to the newer
-streamed checkpoint format described above.
-
-### Move a v0.1.0 cluster to layout-bound bootstrap
-
-Use the original v0.1.0 Store binary to capture and verify a quiesced cut. Restore
-it with the new binaries into fresh directories and choose a fresh incarnation
-input. Keep the original directories available until the restored cluster has
-passed read and write verification. The new Store refuses to open an initialized
-bootstrap directory without its layout marker. Keep all seed binaries on the
-same startup format through bootstrap and restore.
 
 ## Verification
 
 - `Hitch.Topology.split_never_publishes_without_quorum_and_retains_seed_for_missing_voter` gates modeled Split publication on a quorum and preserves a seed for a missing voter.
+- `Hitch.Topology.merge_preserves_one_phase_and_primary_terminal_receipts` preserves `1PC` and `2PC` Primary terminal receipts across `MergeShard`.
 - `Hitch.Topology.move_cannot_retire_before_caught_up_promotion_or_current_transfer` gates retirement on promotion, an eligible current leader, and an applied incoming no-op proof.
 - `Hitch.Topology.recommend_mode_never_creates_topology` keeps recommendations from starting a modeled topology change.
+- `Hitch.Operations.Upgrade.advance_protocol_requires_every_registered_voter` gates `active_protocol_version` activation on support from every registered voter.
 - `Hitch.Operations.failed_catalog_probe_withdraws_readiness` withdraws Gateway readiness on a failed Catalog probe.
 - `Hitch.Storage.maintenanceYieldsToForeground` blocks modeled physical sorting under foreground pressure.
 - `Hitch.Operations.installed_rotation_is_atomic_for_new_work` installs one active credential set for new authenticated work.
+- `Hitch.Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows` proves cursor-based online backup range assembly produces the exact ordered rows across concurrent splits and merges.
 - `Hitch.Operations.Backup.live_verification_checks_all_shards_routes_and_quorums` checks each modeled shard's routes and quorum during restore verification.
 - `Hitch.Operations.Backup.restart_must_precede_opening_ingress` requires a normal restart before opening ingress in the modeled restore.
-- `Hitch.Migration.published_cut_keeps_translated_payloads_and_repartitions_every_occurrence` preserves translated rows in the new backup cut.
 
 Run the [Compose topology and recovery drills](../deploy/compose/README.md)
 and [release qualification](release-qualification.md) for live RPCs, process

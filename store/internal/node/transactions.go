@@ -9,7 +9,6 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 )
 
 const transactionRPCBudget = 3 * time.Second
@@ -64,15 +63,42 @@ func (n *Node) lookupPrimary(ctx context.Context, txn *cluster.TxnRef) (*cluster
 		})
 }
 
-func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
+func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (_ *connect.Response[cluster.ResolveLocksResponse], err error) {
 	id, err := permit(ctx, identity.CoordinatorRole, identity.StoreRole)
 	if err != nil {
 		return nil, err
 	}
-	if id.Role == identity.CoordinatorRole {
-		if err := requireCoordinator(req.Msg.GetTransaction(), id.ID); err != nil {
-			return nil, err
+	entries := req.Msg.GetEntries()
+	if len(entries) == 0 {
+		return nil, rpcError(connect.CodeInvalidArgument, "missing resolution entries")
+	}
+	if len(entries) > mvcc.MaxTerminalBatch {
+		return nil, stateError(mvcc.ErrTooLarge, nil)
+	}
+	for _, entry := range entries {
+		if entry == nil {
+			return nil, rpcError(connect.CodeInvalidArgument, "nil resolution entry")
 		}
+		txn := entry.GetTransaction()
+		if id.Role == identity.CoordinatorRole {
+			if err := requireCoordinator(txn, id.ID); err != nil {
+				return nil, err
+			}
+		}
+		if pushed := entry.GetPushedPrimaryStatus(); pushed.GetCommitted() != nil &&
+			pushed.GetCommitted().GetCommitTs() <= txn.GetStartTs() {
+			return nil, rpcError(connect.CodeInvalidArgument, "invalid pushed commit timestamp")
+		}
+	}
+	if len(entries) > 1 {
+		start := n.terminalTrialStart()
+		defer func() {
+			source := "local"
+			if req.Peer().Addr != "" {
+				source = "rpc"
+			}
+			n.traceTerminalRead(start, batchResolveOperation, "batch_resolve_rpc", source, req.Msg.GetTarget().GetShardId(), nil, len(entries), err)
+		}()
 	}
 	ctx, cancel := context.WithTimeout(ctx, transactionRPCBudget)
 	defer cancel()
@@ -80,39 +106,60 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 	if err != nil {
 		return nil, err
 	}
-	txn := req.Msg.GetTransaction()
-	if err := n.checkRecoveryRef(txn); err != nil {
-		return nil, err
+	for _, entry := range entries {
+		if err := n.checkRecoveryRef(entry.GetTransaction()); err != nil {
+			return nil, err
+		}
+		keys := entry.GetKeys()
+		if len(keys) == 0 || len(keys) > mvcc.MaxOperations {
+			return nil, rpcError(connect.CodeInvalidArgument, "invalid resolution key count")
+		}
 	}
-	keys := req.Msg.GetKeys()
-	if len(keys) == 0 || len(keys) > mvcc.MaxOperations {
-		return nil, rpcError(connect.CodeInvalidArgument, "invalid resolution key count")
+	if n.cfg.BatchTerminalResolution || len(entries) > 1 {
+		if err := current.shardState.CheckBatchResolution(req.Msg); err != nil {
+			return nil, stateError(err, current)
+		}
 	}
 	if n.cfg.BatchTerminalResolution {
-		item := &terminalpb.SecondaryKeys{Transaction: txn, Keys: keys}
-		if err := n.resolveTerminalItems(ctx, current, req.Msg.Target, []*terminalpb.SecondaryKeys{item}, resolveLocksOperation, false); err != nil {
+		op := resolveLocksOperation
+		if len(entries) > 1 {
+			op = batchResolveOperation
+		}
+		if err := n.resolveTerminalItems(ctx, current, req.Msg.Target, entries, op, false); err != nil {
 			return nil, err
 		}
 		return connect.NewResponse(new(cluster.ResolveLocksResponse)), nil
 	}
 	if n.cfg.ResolveTerminalIntentsOnRead {
-		if err := n.resolveTerminalBatch(ctx, current, req.Msg, resolveLocksOperation); err != nil {
-			return nil, err
+		for _, entry := range entries {
+			single := &cluster.ResolveLocksRequest{Target: req.Msg.Target, Entries: []*cluster.ResolveLocksEntry{entry}}
+			if err := n.resolveTerminalBatch(ctx, current, single, resolveLocksOperation); err != nil {
+				return nil, err
+			}
 		}
 		return connect.NewResponse(new(cluster.ResolveLocksResponse)), nil
 	}
-	status, err := n.lookupPrimary(ctx, txn)
-	if err != nil {
-		return nil, err
+	var last *cluster.ResolveLocksResponse
+	for _, entry := range entries {
+		txn := entry.GetTransaction()
+		var status *cluster.PrimaryStatus
+		if _, ok := mvcc.TerminalDecisionCommitTs(txn, entry.GetPushedPrimaryStatus()); ok {
+			status = entry.GetPushedPrimaryStatus()
+		} else {
+			status, err = n.lookupPrimary(ctx, txn)
+			if err != nil {
+				return nil, err
+			}
+			if status.GetCommitted() == nil && status.GetRolledBack() == nil {
+				return nil, rpcError(connect.CodeUnavailable, "primary has no durable terminal decision")
+			}
+		}
+		last, err = n.proposeResolution(ctx, current, mvcc.SingleResolveRequest(req.Msg.Target, txn, entry.Keys), status)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if status.GetCommitted() == nil && status.GetRolledBack() == nil {
-		return nil, rpcError(connect.CodeUnavailable, "primary has no durable terminal decision")
-	}
-	response, err := n.proposeResolution(ctx, current, req.Msg, status)
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(response), nil
+	return connect.NewResponse(last), nil
 }
 
 func (n *Node) proposeResolution(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, status *cluster.PrimaryStatus) (*cluster.ResolveLocksResponse, error) {
@@ -134,14 +181,21 @@ func (n *Node) proposeResolution(ctx context.Context, current *raftReplica, requ
 // resolveSecondaryBatch advances one participant range. Each retry locates
 // the first unresolved key again, so split ranges can reduce the batch.
 func (n *Node) resolveSecondaryBatch(ctx context.Context, txn *cluster.TxnRef, keys [][]byte) (int, error) {
-	return n.resolveSecondaryBatchVia(ctx, txn, keys, txnOwnerRoute{})
+	return n.resolveSecondaryBatchVia(ctx, txn, keys, nil, txnOwnerRoute{})
 }
 
-func (n *Node) resolveSecondaryBatchVia(ctx context.Context, txn *cluster.TxnRef, keys [][]byte, first txnOwnerRoute) (int, error) {
+func (n *Node) resolveSecondaryBatchVia(ctx context.Context, txn *cluster.TxnRef, keys [][]byte, status *cluster.PrimaryStatus, first txnOwnerRoute) (int, error) {
 	return callTxnOwner(ctx, n, txnResolveLocks, txn.Keyspace, keys[0], first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (int, error) {
 			batch, _ := recoveryRangeKeys(txn.Keyspace, route.Range, keys)
-			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Transaction: txn, Keys: batch})
+			request := connect.NewRequest(&cluster.ResolveLocksRequest{
+				Target: route.Target,
+				Entries: []*cluster.ResolveLocksEntry{{
+					Transaction:         txn,
+					Keys:                batch,
+					PushedPrimaryStatus: status,
+				}},
+			})
 			var err error
 			if remote == nil {
 				_, err = n.ResolveLocks(n.storeCaller(ctx), request)

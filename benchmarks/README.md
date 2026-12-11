@@ -206,7 +206,7 @@ counter resets in regular workload windows.
 
 The driver normally seeds on every invocation. To compare three Stores
 against the same data after split and relocation, prepare separate arms
-from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restore):
+from one settled [online backup cut](../docs/operations.md#online-backup-and-isolated-restore):
 
 1. On a clean dedicated source, run the Go command above with
    `HITCH_WORKLOAD_DATA_MODE=seed-only` and the superset of profiles to be

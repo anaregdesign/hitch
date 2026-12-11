@@ -77,13 +77,11 @@ verify_images() {
 }
 
 verify_tag "$(jq -er .tag "$record")" "$(jq -er .revision "$record")"
-verify_tag "$(jq -er .migration.tag "$record")" "$(jq -er .migration.revision "$record")"
 for module in sdk pb; do
     verify_tag "$module/$(jq -er ".modules.$module.version" "$record")" \
         "$(jq -er ".modules.$module.revision" "$record")"
 done
 verify_images ''
-verify_images '.migration'
 
 sdk_version=$(jq -er .modules.sdk.version "$record")
 pb_version=$(jq -er .modules.pb.version "$record")

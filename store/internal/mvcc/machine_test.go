@@ -265,9 +265,7 @@ func testPrimaryAndIntentRestoreBeforeResolution(t *testing.T, minimum uint64) {
 	if terminal.GetStatus().GetCommitted().GetCommitTs() != commitTS {
 		t.Fatal("prepared primary did not survive restore")
 	}
-	resolve, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target: restored.target, Transaction: txn, Keys: [][]byte{[]byte("s")},
-	}, terminal.Status)
+	resolve, err := ResolveCommand(SingleResolveRequest(restored.target, txn, [][]byte{[]byte("s")}), terminal.Status)
 	requireNoError(t, err)
 	outcome, err = restored.Apply(index+3, resolve)
 	requireNoError(t, err)
@@ -411,9 +409,7 @@ func TestApplyBatchIntraBatchVisibilityAndSingleSync(t *testing.T) {
 		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 6}},
 	}, false)
 	requireNoError(t, err)
-	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target: target, Transaction: twoPhase, Keys: [][]byte{[]byte("k3")},
-	}, committedStatus(6))
+	resolveCmd, err := ResolveCommand(SingleResolveRequest(target, twoPhase, [][]byte{[]byte("k3")}), committedStatus(6))
 	requireNoError(t, err)
 	pendingTwoPhase := transaction(machine, "default", []byte("k4"), 7)
 	pendingPrewriteCmd, err := PrewriteCommand(&cluster.PrewriteRequest{

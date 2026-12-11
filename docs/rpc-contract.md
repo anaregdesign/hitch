@@ -15,12 +15,11 @@ Authorize a separately provisioned coordinator identity for the SDK's placement 
 
 Treat an Apply as one logical operation. Reroute an internal phase with its original transaction identity where the protocol permits. Start a fresh transaction after an ambiguous dispatch only after the original attempt is known to have had no effects or has a durable rollback. If the SDK cannot resolve the outcome, return `ErrUnknownCommit`. A remote Gateway client whose Apply response is lost must treat the result as potentially committed. The Store retains primary decisions and recovers unfinished participant work after coordinator failure.
 
-Apply the Store backup admission fence to coordinator calls from both direct SDK runtimes and Gateways, including established connections. Keep Store recovery available while in-flight work drains.
+Online backup pins (`BackupAdminService`) hold each shard's MVCC `readFloor` at or below `min_active_backup_ts` without fencing foreground coordinator or Gateway admissions.
 
 ## Keyspaces, keys, and ranges
 
-The string Keyspace contract applies to `pb/v0.6.0` and service `v0.5.0`.
-Published service releases through `v0.4.0` use the numeric contract.
+The string Keyspace contract applies to `pb/v0.7.0` and service `v0.6.0` (introduced in `v0.5.0`).
 Every public request carries one `string keyspace` at field 1. The SDK validates
 the [ASCII name grammar](specification.md#keyspaces) before interpreting a token
 or looking up a route. An authorized client can select any valid name without
@@ -153,8 +152,8 @@ Flashlight can spread one issuer's write workload across independent key ranges 
 | `StoreKVService`, transaction `Prewrite`, and coordinator `FinishPrimary` | Coordinator |
 | `LookupShard` | Coordinator, Store, Operator |
 | `AllocateTimestamp`, `GetPrimaryStatus`, and `ResolveLocks` | Coordinator, Store |
-| `ReconcileStore`, `RaftTransportService`, and expiry `FinishPrimary` | Store |
-| Submit or inspect topology changes and rotate credentials | Operator |
+| `GetTerminalPrimaryStatus`, `ReconcileStore`, `RaftTransportService`, `StoreMergeService`, and expiry `FinishPrimary` | Store |
+| `TopologyAdminService`, `BackupAdminService`, `StoreBackupService`, and `CredentialAdminService` | Operator |
 
 Credential rotation targets one instance directly. The receiving service also
 validates the asserted identity, target or transaction as required by the
@@ -204,7 +203,7 @@ deadline. Retired pending messages release queue capacity when a replacement
 replica begins sending, while already-sent messages retain their charge and
 order until the active RPC completes.
 
-An incoming Raft snapshot stream starts with one header followed by nonempty chunks of at most 1 MiB. Wire version 5 frames carry the sender term, index, membership, encoded length and SHA-256 digest; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify length and digest, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
+An incoming Raft snapshot stream (`format_version = 6`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
 
@@ -268,19 +267,7 @@ fresh-route retry. An ambiguous decision still uses authoritative routing for
 before `FinishPrimary` commits or rolls back, and aged orphan secondary intents
 whose primary never prepared expire deterministically after the primary lease.
 
-Private terminal probing and batch resolution are Store-authenticated
-procedures outside the public Protobuf module. A missing terminal record
-does not prove rollback. Only an exact durable outcome permits resolution;
-pending and protected Read View reads retain their normal fence behavior.
-Batch resolution and reserved timestamps introduce private Raft commands:
-do not enable them on groups with voters that cannot replay the commands.
-The private shared-journal mode likewise requires a fresh Store or a logical
-restore; it does not migrate existing per-replica journals in place.
-Store startup enables shared journaling on new Stores, terminal resolution on
-reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal
-resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog
-timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default;
-each has an explicit environment opt-out for mixed-version or fallback testing.
+`TransactionService.GetTerminalPrimaryStatus` and batch-capable `TransactionService.ResolveLocks` (`repeated ResolveLocksEntry`) are part of the canonical `pb/v0.7.0` wire contract. After `FinishPrimary` commits or rolls back, the authenticated coordinator pushes `pushed_primary_status` inside batched `ResolveLocks` entries per secondary shard so secondary locks resolve in one RPC and one Raft batch without pulling back from the Primary shard; each secondary validates incarnation, `start_ts`, and `commit_ts` bounds before materializing, and falls back to `GetTerminalPrimaryStatus` when `pushed_primary_status` is omitted (such as Store-driven crash recovery). A missing terminal record does not prove rollback. Only an exact durable outcome permits resolution; pending and protected Read View reads retain their normal fence behavior. Store startup enables shared journaling on new Stores, terminal resolution on reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default.
 
 With opt-in transaction retirement, a replicated allocator seal prevents an
 old start from creating new work once the shard has drained. An unknown
@@ -313,8 +300,11 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 
 | Change | Durable progress and completion |
 | --- | --- |
-| Split | Keep the lower range on the parent shard. Allocate a Raft group for the child shard and fresh replica IDs on the same Stores. Size the encoded child seed from a pinned parent snapshot, then compare the proof against the preceding applied index and the exact assignment in the parent fence proposal. An oversized proof that still matches records a durable rejection without fencing; the `REJECT_SPLIT_SEED` report makes the operation terminal in the catalog. A stale proof makes no ownership change. An admitted fence preserves recoverable upper-range state, including versions, locks, decisions and fences. Each child voter creates fresh Raft state from that seed on its local Store. The catalog publishes both contiguous descriptors in one entry once a majority report child bootstrap. A stale route can receive a retryable rejection during transfer. |
+| Split | Keep the lower range on the parent shard. Allocate a Raft group for the child shard and fresh replica IDs on the same Stores. Size the encoded child seed from a pinned parent snapshot, then compare the proof against the preceding applied index and the exact assignment in the parent fence proposal. An oversized proof that still matches records a durable rejection without fencing; the `REJECT_SPLIT_SEED` report makes the operation terminal in the catalog. A stale proof makes no ownership change. An admitted fence preserves recoverable upper-range state, including versions, locks, decisions and fences. Co-located child voters bootstrap via local storage seek on the fenced parent snapshot (`0` loopback network transfer) before publishing both contiguous descriptors once a majority report child bootstrap. |
+| Merge | Require adjacent shards `[a,m)` and `[m,z)` on matching voter Stores. Wait for the right-hand source shard to drain open intents and recovery work (`DEFER_MERGE_QUIESCE` / `EXPIRE_MERGE_QUIESCE`), then commit irreversible `FENCE_MERGE_SOURCE` on the right shard, stream its verified MVCC versions, `1PC`/`2PC` terminal receipts, and watermarks via `StoreMergeService.ExportMergeSource`, apply `ABSORB_MERGE_SOURCE` on the left shard advancing range `[a,z)` and monotonic watermarks, publish the merged route atomically in the Catalog, and retire the merged source replicas (`RETIRE_MERGE_SOURCE`). |
 | Move | Allocate a fresh replica on a registered Store outside the group membership. Stage the replica, commit learner addition, and catch up through a committed index before promotion. Use Raft configuration changes to promote the learner and remove the outgoing voter. Transfer leadership to the incoming voter and have it commit and apply a no-op Raft proposal before proposing removal. A delayed transfer report establishes a past event. If leadership changes before removal, re-establish eligibility before proposing it. Publish the applied membership version at each change. Mark complete after the replacement is a voter and the outgoing replica has been removed. |
+
+Stores report `StoreCapabilities` (`min_protocol_version`, `max_protocol_version`, `min_storage_format`, `max_storage_format`, `build_version`) on `ReconcileStore`, receiving `active_protocol_version` and `min_active_backup_ts`. `TopologyAdminService.GetClusterProtocol` inspects cluster protocol state and `UpgradeClusterProtocol` advances `active_protocol_version` monotonically only when every registered voter and active shard supports the target version. `BackupAdminService` (`BeginOnlineBackup`, `RenewOnlineBackup`, `ReleaseOnlineBackup`, `GetOnlineBackup`) manages lease-bounded `BackupPin` safe points and `StoreBackupService.ExportBackupRange` streams clipped `[shard_start, shard_end)` records and digests at `backup_ts`.
 
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 

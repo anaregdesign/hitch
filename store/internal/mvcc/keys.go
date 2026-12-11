@@ -179,6 +179,16 @@ func checkTarget(target, actual *cluster.ShardTarget) error {
 	return nil
 }
 
+func (m *Machine) checkActiveTarget(target *cluster.ShardTarget) error {
+	if err := checkTarget(target, m.target); err != nil {
+		return err
+	}
+	if m.state.mergeFenced {
+		return ErrStaleTarget
+	}
+	return nil
+}
+
 func (m *Machine) owns(keyspace string, key []byte) error {
 	if !ValidKeyspace(keyspace) || !validLogicalKey(key) {
 		return ErrInvalid
@@ -358,7 +368,7 @@ func (m *Machine) ValidateApply(request *cluster.ApplyRequest) error {
 	if m.db == nil {
 		return errors.New("shard state machine is closed")
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		return err
 	}
 	keyspace := request.Transaction.Keyspace

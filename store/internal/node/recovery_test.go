@@ -218,10 +218,10 @@ func (p *recoveryTestPeer) LookupShard(_ context.Context, req *connect.Request[c
 }
 
 func (p *recoveryTestPeer) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
-	if len(req.Msg.Keys) != 1 {
+	if len(req.Msg.GetEntries()) != 1 || len(req.Msg.Entries[0].GetKeys()) != 1 {
 		return nil, rpcError(connect.CodeInvalidArgument, "wrong fixture participant range")
 	}
-	key := req.Msg.Keys[0][0]
+	key := req.Msg.Entries[0].Keys[0][0]
 	p.calls <- key
 	if key == 'c' && p.stall.Load() {
 		<-ctx.Done()
@@ -348,7 +348,7 @@ func TestRecoveryCompletionAfterProposalDeadline(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				propose(mvcc.ResolveCommand(&cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: [][]byte{key}}, status))
+				propose(mvcc.ResolveCommand(mvcc.SingleResolveRequest(target, txn, [][]byte{key}), status))
 				work, err := primary.shardState.FindRecoveryWork(ctx, target, txn)
 				if err != nil || work == nil || len(work.Keys) != 1 {
 					t.Fatalf("missing recovery work before completion: %v, %v", work, err)

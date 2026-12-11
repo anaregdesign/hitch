@@ -10,7 +10,6 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -27,10 +26,10 @@ func TestTerminalBatchResolutionMatchesSerialAndSurvivesReplay(t *testing.T) {
 		prepareTest(t, m, 2, b, nil, &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(keyB, []byte("rolled back"))}})
 	}
 	target := batched.Target()
-	item := func(txn *cluster.TxnRef, key []byte, ts uint64) *terminalpb.TerminalResolution {
-		return &terminalpb.TerminalResolution{Secondary: &terminalpb.SecondaryKeys{Transaction: txn, Keys: [][]byte{key}}, CommitTs: ts}
+	item := func(txn *cluster.TxnRef, key []byte, ts uint64) *cluster.ResolveLocksEntry {
+		return ResolutionEntry(txn, [][]byte{key}, ts)
 	}
-	raw := &terminalpb.ApplyTerminalResolutions{Target: target, Items: []*terminalpb.TerminalResolution{
+	raw := &cluster.ResolveLocksRequest{Target: target, Entries: []*cluster.ResolveLocksEntry{
 		item(a, keyA, 10), item(b, []byte("missing"), 11),
 	}}
 	cmd, err := BatchResolveCommand(raw)
@@ -43,23 +42,18 @@ func TestTerminalBatchResolutionMatchesSerialAndSurvivesReplay(t *testing.T) {
 		t.Fatal("replicated rejection partially applied an earlier item")
 	}
 
-	raw.Items[1] = item(b, keyA, 0)
+	raw.Entries[1] = item(b, keyA, 0)
 	if _, err := BatchResolveCommand(raw); !errors.Is(err, ErrTxnConflict) {
 		t.Fatalf("different transactions on the same logical key entered one snapshot: %v", err)
 	}
-	raw.Items[1] = item(b, keyB, 0)
+	raw.Entries[1] = item(b, keyB, 0)
 	cmd, err = BatchResolveCommand(raw)
 	requireNoError(t, err)
 	response, err := batched.Apply(4, cmd)
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(response))
-	for i, r := range raw.Items {
-		status := abortedStatus()
-		if r.CommitTs != 0 {
-			status = committedStatus(r.CommitTs)
-		}
-		one, err := ResolveCommand(&cluster.ResolveLocksRequest{Target: serial.Target(),
-			Transaction: r.Secondary.Transaction, Keys: r.Secondary.Keys}, status)
+	for i, r := range raw.Entries {
+		one, err := ResolveCommand(SingleResolveRequest(serial.Target(), r.Transaction, r.Keys), r.PushedPrimaryStatus)
 		requireNoError(t, err)
 		applyTopologyTest(t, serial, uint64(3+i), one)
 	}
@@ -166,12 +160,12 @@ func TestTerminalBatchRejectsRepeatedRefsAndOversizedCommands(t *testing.T) {
 	if _, err := BatchRecoveryCompleteCommand(m.Target(), []*cluster.TxnRef{a, collision}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("two references to the same durable primary row were batched: %v", err)
 	}
-	msg := &terminalpb.ApplyTerminalResolutions{Target: m.Target(), Items: []*terminalpb.TerminalResolution{
-		{Secondary: &terminalpb.SecondaryKeys{Transaction: a}},
-		{Secondary: &terminalpb.SecondaryKeys{Transaction: b, Keys: [][]byte{[]byte("extra")}}},
+	msg := &cluster.ResolveLocksRequest{Target: m.Target(), Entries: []*cluster.ResolveLocksEntry{
+		ResolutionEntry(a, nil, 0),
+		ResolutionEntry(b, [][]byte{[]byte("extra")}, 0),
 	}}
 	for i := range MaxOperations {
-		msg.Items[0].Secondary.Keys = append(msg.Items[0].Secondary.Keys, []byte(fmt.Sprintf("key-%d", i)))
+		msg.Entries[0].Keys = append(msg.Entries[0].Keys, []byte(fmt.Sprintf("key-%d", i)))
 	}
 	if _, err := BatchResolveCommand(msg); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("more than the total operation count was encoded: %v", err)

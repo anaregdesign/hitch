@@ -31,7 +31,7 @@ trusted application authorization layer or separate clusters for isolation.
 | `Get`, `BatchGet` | One linearizable read point. `BatchGet` preserves order, duplicates and misses, but all keys must resolve to one shard. A split can invalidate a previously valid batch; use `Keyspace.BatchGetKeys` in the Go SDK when distinct per-shard read points across splits or >128 keys are acceptable. |
 | `Scan` | Ascending byte order and one linearizable read point **per page**; there is no global scan snapshot. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
 | Read view | A guard on a shard-local observation, not a cursor or snapshot across shards. If the view changed, rerun the dependent query only if a fresh read point is allowed. Do not ignore a rejected guard when the result depends on the original view. |
-| `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. A split can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
+| `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Attach `sdk.ReadSet` via `ApplyWithOptions` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
 
 Budget **16 KiB per logical key**, **512 KiB per value**, and **4 MiB per
 encoded Protobuf request or response before framing**. `BatchGet` accepts up to
@@ -85,6 +85,13 @@ Returning `(nil, nil)` from the callback stops cleanly when observed state needs
 no write, and exhausting `MaxAttempts` returns the last `ConditionFailed`
 response alongside `sdk.ErrCASMaxAttemptsExceeded`.
 
+When a transaction reads keys on multiple shards and writes based on their joint
+state (such as checking two accounts before withdrawing from one), record the
+observed point reads in an `sdk.ReadSet` and pass `sdk.WriteOptions{ReadSet: rs}`
+to `ApplyWithOptions`. The SDK lowers each recorded key into a revision or
+`EXISTENCE_ABSENT` `Check` so concurrent writes to any observed key conflict
+cleanly under both `1PC` and Percolator `2PC` without writing dummy mutations.
+
 After an unknown outcome, `Get` the receipt in the same Keyspace. A receipt
 matching the original resource and action proves that the write committed.
 If it names another request, treat that as an operation-ID conflict. **An
@@ -118,12 +125,12 @@ API or deployment profile.
 
 ## Operate within the tested envelope
 
-Choose split boundaries and replica moves explicitly. Keep disk, memory and
+Choose split and merge operations and replica moves explicitly. Keep disk, memory and
 transfer headroom for seed and snapshot generation; check the
-[topology limits](operations.md#online-shard-placement) before scheduling a split.
+[topology limits](operations.md#online-shard-placement) before scheduling topology changes.
 Place the three voters on independent node failure domains; multiple processes
-on one host do not protect against host loss. Take a quiesced backup and verify
-the restored live state before reopening either client path. Start with the
+on one host do not protect against host loss. Take an online backup and verify
+the restored live state on an isolated network before reopening either client path. Start with the
 [operations guide](operations.md) and [measured qualification](release-qualification.md)
 for the release in use. Local drills are not a production capacity or SLO claim.
 
@@ -135,6 +142,7 @@ for the release in use. Local drills are not a production capacity or SLO claim.
 - `Hitch.KV.scan_returns_ascending_keys` Preserves ascending keys in a Scan page.
 - `Hitch.KV.failed_condition_changes_nothing` Prevents publication when a modeled revision or existence check fails.
 - `Hitch.KV.absent_guard_prevents_replay` Models replay protection from a retained receipt and its absence check.
+- `Hitch.KV.read_set_prevents_cross_shard_write_skew` Proves point-key `ReadSet` guards prevent cross-shard write skew without synthetic writes.
 - `Hitch.KV.committed_transaction_reads_as_atomic_write_set` Models a committed cross-shard transaction as one visible write set.
 - `Hitch.Qualification.productionSplitRequiresIndependentHosts` Requires independent hosts in the modeled production split qualification.
 

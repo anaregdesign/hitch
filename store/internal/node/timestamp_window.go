@@ -30,6 +30,7 @@ type timestampWindow struct {
 	termFloor   uint64
 	issued      uint64
 	phaseCut    uint64
+	backupFloor uint64
 	next        uint64
 	upper       uint64
 	queuedNext  uint64
@@ -201,8 +202,8 @@ func (n *Node) takeTimestamps(ctx context.Context, current *raftReplica, term, c
 			w.nearLimit = false
 			w.inflight = nil
 		}
-		// Never allocate at or below a committed retirement cut or caller floor.
-		floor := max(n.catalog.PhaseFloor().Through, w.phaseCut, minAfter)
+		// Never allocate at or below a committed retirement cut, backup cut, or caller floor.
+		floor := max(n.catalog.PhaseFloor().Through, w.phaseCut, w.backupFloor, minAfter)
 		w.advancePastLocked(floor)
 		if w.remaining() < count && w.queuedRemaining() > 0 {
 			w.promoteQueuedLocked()
@@ -428,4 +429,23 @@ func (w *timestampWindow) fencePhaseCut(term, highWater uint64) uint64 {
 	w.phaseCut = max(w.phaseCut, cut)
 	w.advancePastLocked(w.phaseCut)
 	return cut
+}
+
+func (w *timestampWindow) drainForBackup(term uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.term == term {
+		w.next, w.upper = 1, 0
+		w.queuedNext, w.queuedUpper = 1, 0
+	}
+}
+
+func (w *timestampWindow) advancePastBackup(backupTs uint64) {
+	if backupTs == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.backupFloor = max(w.backupFloor, backupTs)
+	w.advancePastLocked(w.backupFloor)
 }

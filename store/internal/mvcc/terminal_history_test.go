@@ -84,9 +84,7 @@ func TestCertifiedTerminalHistoryPreservesExactReplaysAndPinnedRemoteRead(t *tes
 	pin := pinTestRead(t, secondary, secondary.Applied()+1, commit+1, query)
 	resolve := func(ref *cluster.TxnRef, key []byte, status *cluster.PrimaryStatus) []byte {
 		t.Helper()
-		cmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
-			Target: secondary.Target(), Transaction: ref, Keys: [][]byte{key},
-		}, status)
+		cmd, err := ResolveCommand(SingleResolveRequest(secondary.Target(), ref, [][]byte{key}), status)
 		requireNoError(t, err)
 		apply(secondary, cmd, nil)
 		return cmd

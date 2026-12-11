@@ -528,6 +528,30 @@ func tier1Readback(f *qualificationCluster, space *sdk.Keyspace, expected map[st
 func tier1CutAndRestore(f *qualificationCluster, row *tier1Trial, expected map[string]*pb.Record) {
 	t := f.t
 	t.Helper()
+	const cutID = "tier1-causal-integration"
+	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
+	seeds := make(map[uint64]string, 3)
+	for id := uint64(1); id <= 3; id++ {
+		seeds[id] = f.stores[id].origin
+	}
+	destination := filepath.Join(t.TempDir(), "online-cut")
+	cut, err := backup.CaptureOnline(f.ctx, backup.OnlineConfig{
+		Seeds:       seeds,
+		Incarnation: incarnation,
+		Credentials: f.operator,
+		Destination: destination,
+		CutID:       cutID,
+	})
+	tier1Must(t, err)
+	row.BackupSHA, row.BackupClock = fmt.Sprintf("%x", cut.LogicalHash), cut.Timestamp
+	var total uint64
+	for _, shard := range cut.Shards {
+		total += shard.Records
+	}
+	if total != uint64(len(expected)) {
+		t.Fatalf("backup record population mismatch: %d != %d", total, len(expected))
+	}
+
 	var indexes [5]uint64
 	for i, store := range tier1Leaders {
 		group := uint64(i + 1)
@@ -547,8 +571,6 @@ func tier1CutAndRestore(f *qualificationCluster, row *tier1Trial, expected map[s
 		}
 		return true
 	})
-	const cutID = "tier1-causal-integration"
-	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
 	var dirs []string
 	// Cut peer traffic before stopping any voter so the surviving pair
 	// cannot elect a leader and append a new entry during shutdown.
@@ -562,38 +584,23 @@ func tier1CutAndRestore(f *qualificationCluster, row *tier1Trial, expected map[s
 	}
 	for _, p := range f.stores[1:4] {
 		p.node.worker.Wait()
-		p.node.cfg.BackupCutID = cutID
 		f.stop(p)
 	}
 	var terms [5]uint64
 	for j, dir := range dirs {
 		for i, index := range indexes {
 			group, store := uint64(i+1), uint64(j+1)
-			cut, err := consensus.InspectCut(f.ctx, filepath.Join(dir, fmt.Sprintf("raft-%d", group)), store)
+			cutPos, err := consensus.InspectCut(f.ctx, filepath.Join(dir, fmt.Sprintf("raft-%d", group)), store)
 			tier1Must(t, err)
 			if j == 0 {
-				terms[i] = cut.Term
+				terms[i] = cutPos.Term
 			}
-			if cut.Index != index || cut.Term != terms[i] || !slices.Equal(cut.Conf.GetVoters(), []uint64{1, 2, 3}) {
+			if cutPos.Index != index || cutPos.Term != terms[i] || !slices.Equal(cutPos.Conf.GetVoters(), []uint64{1, 2, 3}) {
 				t.Fatalf("stopped cut Store %d group %d differs: %+v; want index %d term %d voters [1 2 3]",
-					store, group, cut, index, terms[i])
+					store, group, cutPos, index, terms[i])
 			}
-			row.Cuts = append(row.Cuts, tier1Cut{store, group, cut.Index, cut.Term, cut.Conf.GetVoters()})
+			row.Cuts = append(row.Cuts, tier1Cut{store, group, cutPos.Index, cutPos.Term, cutPos.Conf.GetVoters()})
 		}
-	}
-	destination := filepath.Join(t.TempDir(), "majority")
-	cut, err := backup.Capture(f.ctx, dirs[:2], destination, cutID)
-	tier1Must(t, err)
-	row.BackupSHA, row.BackupClock = fmt.Sprintf("%x", cut.LogicalHash), cut.Timestamp
-	var total uint64
-	for _, shard := range cut.Shards {
-		total += shard.Records
-		if shard.Image.Index != indexes[shard.Route.GetTarget().GetShardId()-1] {
-			t.Fatal("backup shard index differs from stopped consensus cut")
-		}
-	}
-	if total != uint64(len(expected)) || cut.Catalog.Index != indexes[0] {
-		t.Fatalf("backup record population or catalog cut mismatch: %d", total)
 	}
 	restored := tier1Start(t, row.Options, destination, nil)
 	leader := restored.leader(catalogGroupID)

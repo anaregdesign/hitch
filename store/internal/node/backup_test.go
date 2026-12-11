@@ -249,14 +249,11 @@ func writeFormatOneCut(t *testing.T, dir string, records, valueBytes int) uint64
 		Timestamp: 2, Incarnation: []byte("format-2-source!"),
 	}
 	artifact := func(name string, size uint64, digest [32]byte) backup.Artifact {
-		return backup.Artifact{File: name, Index: 42, Term: 7, Voters: []uint64{1, 2, 3}, Bytes: size, SHA256: digest}
+		return backup.Artifact{File: name, Bytes: size, SHA256: digest}
 	}
-	catalog := []byte("format-2 catalog artifact")
-	manifest.Catalog = artifact("catalog.bin", uint64(len(catalog)), sha256.Sum256(catalog))
-	mustWriteRestoreFile(t, filepath.Join(dir, "catalog.bin"), catalog)
 	logical := sha256.New()
 	value := make([]byte, valueBytes)
-	var total = manifest.Catalog.Bytes
+	var total uint64
 	for i := uint32(1); i <= 3; i++ {
 		ks := fmt.Sprintf("ks%d", i)
 		name := fmt.Sprintf("shard-%d.bin", i+1)

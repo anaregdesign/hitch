@@ -28,11 +28,12 @@ import (
 )
 
 const (
-	maxPositionBytes = kv.MaxPhysicalPositionBytes
-	maxMessageBytes  = 8 << 20
-	maxCachedRoutes  = 4096
-	cacheTTL         = 15 * time.Second
-	seedStoreTimeout = 1500 * time.Millisecond
+	maxPositionBytes  = kv.MaxPhysicalPositionBytes
+	maxMessageBytes   = 8 << 20
+	maxCachedRoutes   = 4096
+	maxTimestampBatch = 256
+	cacheTTL          = 15 * time.Second
+	seedStoreTimeout  = 1500 * time.Millisecond
 )
 
 var (
@@ -69,6 +70,16 @@ type Observers struct {
 	RouteRefresh   func()
 }
 
+type tsWaiter struct {
+	ctx                 context.Context
+	expectedIncarnation []byte
+	minAfterTs          uint64
+	done                chan struct{}
+	ts                  uint64
+	incarnation         []byte
+	err                 error
+}
+
 type Router struct {
 	seedStores []storeEndpointKey
 	factory    func(uint64, string) (*http.Client, error)
@@ -78,12 +89,17 @@ type Router struct {
 	clients   map[storeEndpointKey]storeClients
 	closed    bool
 
+	tsMu       sync.Mutex
+	tsInFlight bool
+	tsPending  []*tsWaiter
+
 	routesMu              sync.RWMutex
 	routes                []cachedRoute
 	routeCacheIncarnation []byte
 	lastAcceptedRead      uint64
 	lookupSequence        atomic.Uint64
 	preferredSeedStore    atomic.Uint32
+	activeProtocolVersion atomic.Uint32
 }
 
 func New(seedStores []*cluster.StoreEndpoint, factory func(uint64, string) (*http.Client, error)) (*Router, error) {
@@ -271,6 +287,7 @@ func (r *Router) Refresh(ctx context.Context, position []byte) (*cluster.ShardRo
 		if !validLeaderReplica(route, route.LeaderReplicaId) {
 			route.LeaderReplicaId = 0
 		}
+		r.observeProtocolVersion(reply.Msg.GetActiveProtocolVersion())
 		return nil
 	})
 	if err != nil {
@@ -280,24 +297,258 @@ func (r *Router) Refresh(ctx context.Context, position []byte) (*cluster.ShardRo
 	return route, nil
 }
 
+// ActiveProtocolVersion returns the highest cluster active_protocol_version
+// observed on LookupShard responses, or 0 before any route lookup succeeds.
+func (r *Router) ActiveProtocolVersion() uint32 {
+	if r == nil {
+		return 0
+	}
+	return r.activeProtocolVersion.Load()
+}
+
+func (r *Router) observeProtocolVersion(version uint32) {
+	if version == 0 {
+		return
+	}
+	for {
+		cur := r.activeProtocolVersion.Load()
+		if version <= cur {
+			return
+		}
+		if r.activeProtocolVersion.CompareAndSwap(cur, version) {
+			return
+		}
+	}
+}
+
+// PeekCachedRoute returns a cloned non-expired cached route covering position
+// without mutating cache hit/miss metrics.
+func (r *Router) PeekCachedRoute(position []byte) (*cluster.ShardRoute, bool) {
+	if !validPhysicalPosition(position) {
+		return nil, false
+	}
+	r.routesMu.RLock()
+	defer r.routesMu.RUnlock()
+	index := sort.Search(len(r.routes), func(i int) bool {
+		return bytes.Compare(r.routes[i].route.Range.Start, position) > 0
+	}) - 1
+	if index < 0 {
+		return nil, false
+	}
+	entry := r.routes[index]
+	if !time.Now().Before(entry.expires) || !contains(entry.route.Range, position) {
+		return nil, false
+	}
+	return cloneCachedRoute(entry.route), true
+}
+
+// HasCachedRoute reports whether position currently hits a valid non-expired
+// cached route without mutating cache metrics.
+func (r *Router) HasCachedRoute(position []byte) bool {
+	_, ok := r.PeekCachedRoute(position)
+	return ok
+}
+
+// CachedIncarnation returns the cluster incarnation observed by the route cache,
+// or nil when no route has been cached yet.
+func (r *Router) CachedIncarnation() []byte {
+	r.routesMu.RLock()
+	defer r.routesMu.RUnlock()
+	return bytes.Clone(r.routeCacheIncarnation)
+}
+
 func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []byte) (uint64, error) {
-	var value uint64
-	err := r.callCatalog(ctx, "allocate_timestamp", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
-		reply, err := client.AllocateTimestamp(attempt, connect.NewRequest(&cluster.AllocateTimestampRequest{}))
+	ts, _, err := r.AllocateTimestampWithIncarnation(ctx, expectedIncarnation, 0)
+	return ts, err
+}
+
+func (r *Router) AllocateTimestampAfter(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, error) {
+	ts, _, err := r.AllocateTimestampWithIncarnation(ctx, expectedIncarnation, minAfterTs)
+	return ts, err
+}
+
+func (r *Router) AllocateTimestampWithIncarnation(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, []byte, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
+	if minAfterTs >= math.MaxUint64-1 {
+		return 0, nil, ErrInvalidRoute
+	}
+	waiter := &tsWaiter{
+		ctx:                 ctx,
+		expectedIncarnation: expectedIncarnation,
+		minAfterTs:          minAfterTs,
+		done:                make(chan struct{}),
+	}
+	r.tsMu.Lock()
+	if !r.tsInFlight {
+		r.tsInFlight = true
+		r.tsMu.Unlock()
+		r.executeTimestampBatch([]*tsWaiter{waiter})
+		r.finishTimestampLeader()
+		return waiter.ts, waiter.incarnation, waiter.err
+	}
+	r.tsPending = append(r.tsPending, waiter)
+	r.tsMu.Unlock()
+
+	select {
+	case <-waiter.done:
+		return waiter.ts, waiter.incarnation, waiter.err
+	case <-ctx.Done():
+		return 0, nil, ctx.Err()
+	}
+}
+
+func (r *Router) finishTimestampLeader() {
+	r.tsMu.Lock()
+	batch := r.popNextTimestampBatchLocked()
+	if len(batch) == 0 {
+		r.tsInFlight = false
+		r.tsMu.Unlock()
+		return
+	}
+	r.tsMu.Unlock()
+	go r.drainTimestampBatches(batch)
+}
+
+func (r *Router) drainTimestampBatches(batch []*tsWaiter) {
+	for {
+		r.executeTimestampBatch(batch)
+		r.tsMu.Lock()
+		batch = r.popNextTimestampBatchLocked()
+		if len(batch) == 0 {
+			r.tsInFlight = false
+			r.tsMu.Unlock()
+			return
+		}
+		r.tsMu.Unlock()
+	}
+}
+
+func (r *Router) popNextTimestampBatchLocked() []*tsWaiter {
+	var batch []*tsWaiter
+	i := 0
+	for i < len(r.tsPending) && len(batch) < maxTimestampBatch {
+		w := r.tsPending[i]
+		r.tsPending[i] = nil
+		i++
+		if err := w.ctx.Err(); err != nil {
+			w.err = err
+			close(w.done)
+			continue
+		}
+		batch = append(batch, w)
+	}
+	if i == len(r.tsPending) {
+		r.tsPending = r.tsPending[:0]
+	} else if i > 0 {
+		r.tsPending = slices.Delete(r.tsPending, 0, i)
+	}
+	return batch
+}
+
+func batchTimestampContext(batch []*tsWaiter) (context.Context, context.CancelFunc) {
+	if len(batch) == 1 {
+		return batch[0].ctx, func() {}
+	}
+	allHaveDeadlines := true
+	var latestDeadline time.Time
+	for _, w := range batch {
+		d, ok := w.ctx.Deadline()
+		if !ok {
+			allHaveDeadlines = false
+			break
+		}
+		if latestDeadline.IsZero() || d.After(latestDeadline) {
+			latestDeadline = d
+		}
+	}
+	var batchCtx context.Context
+	var cancel context.CancelFunc
+	if allHaveDeadlines {
+		batchCtx, cancel = context.WithDeadline(context.Background(), latestDeadline)
+	} else {
+		batchCtx, cancel = context.WithCancel(context.Background())
+	}
+	var canceled atomic.Int32
+	stops := make([]func() bool, len(batch))
+	for i, w := range batch {
+		stops[i] = context.AfterFunc(w.ctx, func() {
+			if int(canceled.Add(1)) == len(batch) {
+				cancel()
+			}
+		})
+	}
+	return batchCtx, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
+}
+
+func (r *Router) executeTimestampBatch(batch []*tsWaiter) {
+	batchCtx, cancel := batchTimestampContext(batch)
+	defer cancel()
+
+	var maxMinAfter uint64
+	var commonExpected []byte
+	uniformExpected := true
+	for _, w := range batch {
+		if w.minAfterTs > maxMinAfter {
+			maxMinAfter = w.minAfterTs
+		}
+		if len(w.expectedIncarnation) != 0 {
+			if commonExpected == nil {
+				commonExpected = w.expectedIncarnation
+			} else if !bytes.Equal(commonExpected, w.expectedIncarnation) {
+				uniformExpected = false
+			}
+		}
+	}
+	if !uniformExpected {
+		commonExpected = nil
+	}
+	req := &cluster.AllocateTimestampRequest{MinAfterTs: maxMinAfter}
+	if len(batch) > 1 {
+		req.Count = uint32(len(batch))
+	}
+	wantCount := uint64(len(batch))
+
+	var first uint64
+	var receivedIncarnation []byte
+	err := r.callCatalog(batchCtx, "allocate_timestamp", func(attempt context.Context, client clusterv1connect.PlacementServiceClient) error {
+		reply, err := client.AllocateTimestamp(attempt, connect.NewRequest(req))
 		if err != nil {
 			return err
 		}
-		first, last := reply.Msg.GetFirstTimestamp(), reply.Msg.GetLastTimestamp()
-		if first == 0 || last != first || first == math.MaxUint64 {
+		gotFirst, gotLast := reply.Msg.GetFirstTimestamp(), reply.Msg.GetLastTimestamp()
+		if gotFirst == 0 || gotFirst <= maxMinAfter || gotLast < gotFirst || gotLast == math.MaxUint64 || gotLast-gotFirst != wantCount-1 {
 			return ErrInvalidRoute
 		}
-		if err := validateTimestampIncarnation(expectedIncarnation, reply.Msg.GetClusterIncarnation()); err != nil {
+		inc := reply.Msg.GetClusterIncarnation()
+		if err := validateTimestampIncarnation(commonExpected, inc); err != nil {
 			return err
 		}
-		value = first
+		first = gotFirst
+		receivedIncarnation = bytes.Clone(inc)
 		return nil
 	})
-	return value, err
+	for i, w := range batch {
+		if err != nil {
+			if wErr := w.ctx.Err(); wErr != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				w.err = wErr
+			} else {
+				w.err = err
+			}
+		} else if incErr := validateTimestampIncarnation(w.expectedIncarnation, receivedIncarnation); incErr != nil {
+			w.err = incErr
+		} else {
+			w.ts = first + uint64(i)
+			w.incarnation = receivedIncarnation
+		}
+		close(w.done)
+	}
 }
 
 func validateTimestampIncarnation(expected, received []byte) error {

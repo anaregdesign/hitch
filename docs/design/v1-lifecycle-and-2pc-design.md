@@ -1,18 +1,18 @@
 # v1 Lifecycle, Shard Scale, Shared Tarp Memory, and Zero-Tradeoff 2PC Design
 
-> **Status: Proposed & Formally Verified Target Design ([Issue #99](https://github.com/anaregdesign/hitch/issues/99)).**
-> This document specifies the forward `v1` architecture and its Lean 4 safety
-> proofs before Go and Protobuf runtime changes land. Shipped `v0.5.0` behavior
-> remains governed by the [Specification](../specification.md),
-> [Operations guide](../operations.md), [RPC contract](../rpc-contract.md),
-> [Adopting Hitch](../adopting.md), [Configuration](../configuration.md), and
-> [Release qualification](../release-qualification.md): in `v0.5.0`, cluster
-> backup uses a quiesced maintenance fence, upgrades replace the cluster
-> together, Raft snapshots are monolithic (`< 2 GiB`), topology transitions
-> split shards unidirectionally (`SplitShard`), each shard owns a private Tarp
-> cache budget, and cross-shard `2PC` coordinates caller-supplied `Apply`
-> preconditions without an `sdk.ReadSet` helper, batched timestamp blocks, or
-> Primary-pushed Secondary lock cleanup.
+> **Status: Implemented in `Hitch v0.6.0` ([Issue #99](https://github.com/anaregdesign/hitch/issues/99)).**
+> Pillars 1, 2, 3, and 5 (`pb@v0.7.0`, `sdk@v0.5.0`, online non-blocking
+> cluster backup at pinned `backup_ts`, `StoreCapabilities` + `active_protocol_version`
+> quorum gate, format-6 chunked checkpoints with `QuerySnapshotProgress` resume,
+> co-located split-child local storage seek, bidirectional `MergeShard` with `4x`
+> hysteresis, and `sdk.ReadSet` + batched `AllocateTimestamp` + Primary-pushed
+> batched `ResolveLocks`) are implemented across `pb/`, `store/`, `gateway/`, and
+> `sdk/` alongside their Lean 4 proofs (`formal/Hitch/`). Pillar 4 (`tarp.CachePool`
+> and `CreateSorted` bulk ingest) pairs with `anaregdesign/tarp` `v0.22.0`.
+> See the [Specification](../specification.md), [Operations guide](../operations.md),
+> [RPC contract](../rpc-contract.md), [Adopting Hitch](../adopting.md),
+> [Configuration](../configuration.md), and [Release qualification](../release-qualification.md)
+> for operational and API references.
 
 | Pillar | Scope | Audited Lean models |
 | --- | --- | --- |

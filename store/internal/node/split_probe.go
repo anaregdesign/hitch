@@ -64,11 +64,10 @@ func (n *Node) inspectSplitProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if n.splitSampler == nil || !n.splitProbeBusy.CompareAndSwap(false, true) {
+	if n.splitSampler == nil {
 		writeInspection(w, splitProbeResult{Reason: splitUnavailable})
 		return
 	}
-	defer n.splitProbeBusy.Store(false)
 	var input splitProbeInput
 	if !readSplitInspection(w, r, &input) {
 		return
@@ -85,12 +84,19 @@ func (n *Node) inspectSplitProbe(w http.ResponseWriter, r *http.Request) {
 		writeInspection(w, n.splitCatalogProbe(ctx, input))
 		return
 	}
-	writeInspection(w, splitProbeResult{Reason: n.splitStoreProbeContext(ctx, input)})
+	if !n.splitProbeBusy.CompareAndSwap(false, true) {
+		writeInspection(w, splitProbeResult{Reason: splitUnavailable})
+		return
+	}
+	defer n.splitProbeBusy.Store(false)
+	reason := n.splitStoreProbeContext(ctx, input)
+	n.splitProbeBusy.Store(false)
+	writeInspection(w, splitProbeResult{Reason: reason})
 }
 
 func (input splitProbeInput) valid() bool {
 	if input.Destination {
-		return input.Target == nil && input.LeaderRoute == nil && !input.Catalog && !input.Transfer && input.NeedBytes == 2*checkpoint.MaxBytes
+		return input.Target == nil && input.LeaderRoute == nil && !input.Catalog && !input.Transfer && input.NeedBytes == moveStagingBytes
 	}
 	if !validSplitProbeTarget(input.Target) {
 		return false
@@ -113,7 +119,7 @@ func (input splitProbeInput) budget() time.Duration {
 }
 
 func (n *Node) splitMaintenanceActive() bool {
-	return n.cfg.BackupCutID != "" || n.cfg.RestoreBackupDir != "" || n.inspection.Load() ||
+	return n.cfg.RestoreBackupDir != "" || n.inspection.Load() ||
 		(n.operations != nil && n.operations.sorting.Load())
 }
 
@@ -219,29 +225,50 @@ func splitLeaderHealthy(ctx context.Context, local *raftReplica, maxLag uint64, 
 		inspectionBarrier(ctx, local) != nil {
 		return false
 	}
-	status, err := local.raft.Status(ctx)
-	if err != nil || status.Lead != local.replicaID || status.LeadTransferee != 0 ||
-		len(status.Progress) < 3 || len(status.Progress) > maxSplitStoreCount ||
-		!withinSplitLag(status.GetCommit(), status.Applied, maxLag) {
-		return false
-	}
-	if route != nil {
-		if len(route.Replicas) != len(status.Progress) {
+	for attempt := range 5 {
+		status, err := local.raft.Status(ctx)
+		if err != nil || status.Lead != local.replicaID || status.LeadTransferee != 0 ||
+			len(status.Progress) < 3 || len(status.Progress) > maxSplitStoreCount ||
+			!withinSplitLag(status.GetCommit(), status.Applied, maxLag) {
 			return false
 		}
-		for _, replica := range route.Replicas {
-			if _, ok := status.Progress[replica.ReplicaId]; !ok || replica.Learner {
+		if route != nil {
+			if len(route.Replicas) != len(status.Progress) {
 				return false
 			}
+			for _, replica := range route.Replicas {
+				if _, ok := status.Progress[replica.ReplicaId]; !ok || replica.Learner {
+					return false
+				}
+			}
 		}
-	}
-	for id, progress := range status.Progress {
-		if progress.IsLearner || (id != local.replicaID && !progress.RecentActive) ||
-			!withinSplitLag(status.GetCommit(), progress.Match, maxLag) {
+		inactive := false
+		for id, progress := range status.Progress {
+			if progress.IsLearner || !withinSplitLag(status.GetCommit(), progress.Match, maxLag) {
+				return false
+			}
+			if id != local.replicaID && !progress.RecentActive {
+				inactive = true
+			}
+		}
+		if !inactive {
+			return true
+		}
+		if attempt == 4 {
 			return false
 		}
+		// QuorumReadBarrier returns once one follower replies; after a periodic
+		// CheckQuorum reset, let the remaining caught-up voter's in-flight
+		// heartbeat reply land before declaring the group unhealthy.
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
-	return true
+	return false
 }
 
 func (n *Node) splitPublishedRoute(ctx context.Context, target *cluster.ShardTarget, lag uint64) (*cluster.ShardRoute, splitReason) {

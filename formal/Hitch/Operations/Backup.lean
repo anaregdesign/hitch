@@ -1,21 +1,9 @@
 import Hitch.KV
 import Hitch.Topology
 
-/-! Maintenance admission, complete backup cuts, and isolated restore publication. -/
+/-! Restore manifest invariants and isolated restore publication. -/
 
 namespace Hitch.Operations.Backup
-
-inductive Phase where
-  | serving
-  | draining (cut : String)
-  | sealed (cut : String)
-  deriving DecidableEq
-
-structure Source where
-  phase : Phase
-  transactions : Nat
-  topologyChanges : Nat
-  deriving DecidableEq
 
 inductive Incoming where
   | client
@@ -24,91 +12,6 @@ inductive Incoming where
   | recovery
   | raft
   deriving DecidableEq
-
-def Source.admits (source : Source) (request : Incoming) : Bool :=
-  match request with
-  | .client | .topology => decide (source.phase = .serving)
-  | .lookup | .raft => true
-  | .recovery =>
-    match source.phase with
-    | .sealed _ => false
-    | _ => true
-
-inductive SourceEvent where
-  | begin (cut : String)
-  | admit (request : Incoming)
-  | finishTransaction
-  | finishTopologyChange
-  | seal (publishedMapStable : Bool)
-  | restart
-
-def Source.apply (source : Source) : SourceEvent → Source
-  | .begin cut =>
-    if source.phase = .serving then { source with phase := .draining cut } else source
-  | .admit .client =>
-    if source.admits .client then
-      { source with transactions := source.transactions + 1 }
-    else source
-  | .admit .topology =>
-    if source.admits .topology then
-      { source with topologyChanges := source.topologyChanges + 1 }
-    else source
-  | .admit _ => source
-  | .finishTransaction => { source with transactions := source.transactions - 1 }
-  | .finishTopologyChange => { source with topologyChanges := source.topologyChanges - 1 }
-  | .seal stable =>
-    match source.phase with
-    | .draining cut =>
-      if stable && (source.transactions == 0) && (source.topologyChanges == 0) then
-        { source with phase := .sealed cut }
-      else source
-    | _ => source
-  | .restart => source
-
-theorem backup_fences_both_entrypoints_while_recovery_drains (source : Source) (cut : String)
-    (serving : source.phase = .serving) :
-    let draining := source.apply (.begin cut)
-    draining.admits .client = false ∧ draining.admits .topology = false ∧
-      draining.admits .raft = true ∧ draining.admits .recovery = true := by
-  simp [Source.apply, Source.admits, serving]
-
-theorem maintenance_fence_survives_any_step (source : Source) (event : SourceEvent)
-    (fenced : source.phase ≠ .serving) : (source.apply event).phase ≠ .serving := by
-  cases event with
-  | begin _ => simp [Source.apply, fenced]
-  | admit request =>
-    cases request <;> simp [Source.apply, Source.admits, fenced]
-  | finishTransaction => exact fenced
-  | finishTopologyChange => exact fenced
-  | restart => exact fenced
-  | «seal» stable =>
-    cases phase : source.phase with
-    | serving => exact False.elim (fenced phase)
-    | draining =>
-      by_cases complete : (stable && (source.transactions == 0) && (source.topologyChanges == 0)) = true
-      · simp [Source.apply, phase, complete]
-      · simp [Source.apply, phase, complete]
-    | sealed => simp [Source.apply, phase]
-
-theorem maintenance_admissions_stay_closed_across_restarts_and_drain (source : Source)
-    (events : List SourceEvent) (fenced : source.phase ≠ .serving) :
-    let current := events.foldl Source.apply source
-    current.admits .client = false ∧ current.admits .topology = false := by
-  induction events generalizing source with
-  | nil => simp [Source.admits, fenced]
-  | cons event rest ih =>
-    exact ih (source.apply event) (maintenance_fence_survives_any_step source event fenced)
-
-theorem seal_requires_all_pending_work_drained (source : Source) (cut : String) (stable : Bool)
-    (draining : source.phase = .draining cut)
-    (sealed : (source.apply (.seal stable)).phase = .sealed cut) :
-    source.transactions = 0 ∧ source.topologyChanges = 0 ∧ stable = true := by
-  simp only [Source.apply, draining] at sealed
-  split at sealed
-  · rename_i drained
-    simp at drained
-    exact ⟨drained.1.2, drained.2, drained.1.1⟩
-  · simp [draining] at sealed
 
 structure Position where
   term : Nat
@@ -231,89 +134,15 @@ structure Manifest extends ManifestContents where
   sourceIncarnation : Incarnation
   deriving DecidableEq
 
-structure Report where
-  cut : String
-  sourceIncarnation : Incarnation
-  store : Nat
-  image : Image
-  durable : Bool
-
-structure CapturePlan where
-  cut : String
-  sourceIncarnation : Incarnation
-  groups : List GroupCut
-  timestampHighWater : Nat
-
-def matchingVoters (plan : CapturePlan) (image : Image) (reports : List Report) : List Nat :=
-  let matching := reports.filter fun report =>
-    report.durable && (report.cut == plan.cut) &&
-      (report.sourceIncarnation == plan.sourceIncarnation) && (report.image == image) &&
-      decide (report.store ∈ image.state.voters)
-  (matching.map (·.store)).eraseDups
-
-def hasDurableMajority (plan : CapturePlan) (image : Image) (reports : List Report) : Bool :=
-  decide (image.state.voters.Nodup ∧
-    image.state.voters.length / 2 < (matchingVoters plan image reports).length)
-
 def Image.boundedAt (image : Image) (floor : Nat) : Bool :=
   decide (image.maximumTimestamp ≤ floor) &&
   image.logicalRows.all (fun row => decide (row.versionTimestamp ≤ image.maximumTimestamp)) &&
   image.retainedFences.all (fun fence => decide (fence ≤ image.maximumTimestamp))
 
-def captureAllowed (source : Source) (plan : CapturePlan) (images : List Image)
-    (reports : List Report) (artifactsSynced : Bool) : Bool :=
-  decide (source.phase = .sealed plan.cut) &&
-  completeLayout plan.groups &&
-  decide (images.map (·.state) = plan.groups) &&
-  images.all (fun image => hasDurableMajority plan image reports && image.boundedAt plan.timestampHighWater) &&
-  artifactsSynced
-
 abbrev Digest := List KV.Byte → List UInt8
 
 def visibleRows (images : List Image) : List Row :=
   images.flatMap (·.logicalRows)
-
-def publishManifest (source : Source) (plan : CapturePlan) (images : List Image)
-    (reports : List Report) (artifactsSynced : Bool) (hash : Digest) : Option Manifest :=
-  if captureAllowed source plan images reports artifactsSynced then
-    some {
-      format := 2
-      cut := plan.cut
-      sourceIncarnation := plan.sourceIncarnation
-      timestampHighWater := plan.timestampHighWater
-      catalogAndShards := images
-      logicalDigest := hash (digestFrames (visibleRows images))
-    }
-  else none
-
-theorem manifest_publication_requires_full_sealed_durable_cut
-    (source : Source) (plan : CapturePlan) (images : List Image)
-    (reports : List Report) (artifactsSynced : Bool) (hash : Digest) (manifest : Manifest)
-    (published : publishManifest source plan images reports artifactsSynced hash = some manifest) :
-    source.phase = .sealed plan.cut ∧
-      completeLayout plan.groups = true ∧
-      images.map (·.state) = plan.groups ∧
-      (∀ image, image ∈ images → hasDurableMajority plan image reports = true ∧
-        image.boundedAt plan.timestampHighWater = true) ∧
-      artifactsSynced = true := by
-  unfold publishManifest at published
-  split at published
-  · rename_i permitted
-    simpa [captureAllowed, and_assoc, List.all_eq_true] using permitted
-  · simp at published
-
-theorem duplicate_report_does_not_create_a_durable_majority
-    (plan : CapturePlan) (image : Image) (report : Report)
-    (threeVoters : image.state.voters.length = 3) :
-    hasDurableMajority plan image [report, report] = false := by
-  unfold hasDurableMajority matchingVoters
-  simp only [threeVoters]
-  by_cases reportMatches :
-      (report.durable && (report.cut == plan.cut) &&
-      (report.sourceIncarnation == plan.sourceIncarnation) && (report.image == image) &&
-        decide (report.store ∈ image.state.voters)) = true
-  · simp [reportMatches, List.eraseDups_cons]
-  · simp [reportMatches]
 
 theorem restore_fences_source_incarnation (source : Incarnation) (manifest : ManifestContents)
     (input : String) (seeds : SeedPlan) :
@@ -352,11 +181,6 @@ def validRestoreImages (manifest : Manifest) (readImages : List Image) (hash : D
   (readImages == manifest.catalogAndShards) &&
   readImages.all (fun image => image.boundedAt manifest.timestampHighWater) &&
   (hash (digestFrames (visibleRows readImages)) == manifest.logicalDigest)
-
-theorem nativeRestoreRejectsFormatOne (manifest : Manifest)
-    (images : List Image) (hash : Digest) (legacy : manifest.format = 1) :
-    validRestoreImages manifest images hash = false := by
-  simp [validRestoreImages, legacy]
 
 def seedRestore (manifest : Manifest) (readImages : List Image)
     (input : String) (seeds : SeedPlan) (hash : Digest)

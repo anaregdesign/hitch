@@ -137,11 +137,11 @@ structure PublishedRun where
   compose : Bool
   kindStoreOnly : Bool
   kindGateway : Bool
-  migration : Bool
+  onlineBackupRestore : Bool
 
 def acceptsPublishedRun (expected : ReleasePins) (harnessRevision : String) (run : PublishedRun) : Bool :=
   (run.harnessRevision == harnessRevision) && (run.observed == expected) && run.publicPinsVerified &&
-    run.compose && run.kindStoreOnly && run.kindGateway && run.migration
+    run.compose && run.kindStoreOnly && run.kindGateway && run.onlineBackupRestore
 
 theorem publishedRunUsesAllExpectedPins {expected : ReleasePins} {harnessRevision : String}
     {run : PublishedRun} (passed : acceptsPublishedRun expected harnessRevision run = true) :
@@ -157,8 +157,8 @@ theorem wrongPlatformDigestCannotQualify (expected : ReleasePins) (harnessRevisi
   | true =>
     exact False.elim (mismatch (congrArg (·.store.arm64Digest) (publishedRunUsesAllExpectedPins passed).2))
 
-theorem failedMigrationCannotQualify (expected : ReleasePins) (harnessRevision : String)
-    (run : PublishedRun) (failed : run.migration = false) :
+theorem failedOnlineBackupRestoreCannotQualify (expected : ReleasePins) (harnessRevision : String)
+    (run : PublishedRun) (failed : run.onlineBackupRestore = false) :
     acceptsPublishedRun expected harnessRevision run = false := by
   simp [acceptsPublishedRun, failed]
 

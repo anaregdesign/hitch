@@ -123,7 +123,7 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	f := tier1StartWith(t, tier1SafetyOptions(tier1Core), "", nil, func(_ uint64, next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if sender, _ := identity.Peer(r.TLS); sender == identity.Store(1) &&
-				(r.URL.Path == clusterv1connect.TransactionServiceResolveLocksProcedure || r.URL.Path == batchResolvePath) {
+				r.URL.Path == clusterv1connect.TransactionServiceResolveLocksProcedure {
 				prevented.Add(1)
 				http.Error(w, "fixture holds background resolution", http.StatusServiceUnavailable)
 				return
@@ -168,9 +168,10 @@ func TestTier1SafetyPendingAndProtectedRead(t *testing.T) {
 	}
 	prewrite(primary, pTarget, pk, &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{pk, sk}})
 	prewrite(secondary, sReplica.shardState.Target(), sk, nil)
-	unauthorized := connect.NewClient[cluster.GetPrimaryStatusRequest, cluster.GetPrimaryStatusResponse](
-		f.client(primary, f.writer), primary.origin+terminalPrimaryPath)
-	probe, err := unauthorized.CallUnary(f.ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: pTarget, Transaction: ref}))
+	probe, err := tier1Txn(f, primary).GetTerminalPrimaryStatus(f.ctx, connect.NewRequest(&cluster.GetTerminalPrimaryStatusRequest{
+		Target:       pTarget,
+		Transactions: []*cluster.TxnRef{ref},
+	}))
 	wantCode := connect.CodeUnimplemented
 	if primary.cfg.ResolveTerminalIntentsOnRead || primary.cfg.BatchTerminalResolution {
 		wantCode = connect.CodePermissionDenied
@@ -329,4 +330,110 @@ func TestTier1SafetySplitWithSharedStoreJournal(t *testing.T) {
 		t.Fatalf("stale target served data or timed out rather than rejecting: %v, %v", oldRead, err)
 	}
 	t.Logf("tier1_fault split old=%d child=%d revision_preserved=1", old.ShardId, child.Target.ShardId)
+}
+
+func TestTier1SafetyReadSetCrossShardWriteSkewAndPushedResolve(t *testing.T) {
+	ensureTestPKI(t)
+	var primaryPulls atomic.Int64
+	opt := tier1SafetyOptions(tier1Core)
+	f := tier1StartWith(t, opt, "", nil, func(_ uint64, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case clusterv1connect.TransactionServiceGetPrimaryStatusProcedure,
+				clusterv1connect.TransactionServiceGetTerminalPrimaryStatusProcedure:
+				primaryPulls.Add(1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	tier1Must(t, tier1Align(f))
+	space := tier1Client(f, opt, nil)
+
+	// Keys "a/doctor" and "d/doctor" live on distinct shards in tier1Core.
+	docA := []byte("a/doctor")
+	docD := []byte("d/doctor")
+	_, err := space.Apply(f.ctx, &pb.ApplyRequest{Mutations: []*pb.Mutation{sdk.PutMutation(docA, []byte("on"))}})
+	tier1Must(t, err)
+	_, err = space.Apply(f.ctx, &pb.ApplyRequest{Mutations: []*pb.Mutation{sdk.PutMutation(docD, []byte("on"))}})
+	tier1Must(t, err)
+	initA, err := space.Get(f.ctx, &pb.GetRequest{Key: docA})
+	tier1Must(t, err)
+	initD, err := space.Get(f.ctx, &pb.GetRequest{Key: docD})
+	tier1Must(t, err)
+
+	primaryPulls.Store(0)
+	var wg sync.WaitGroup
+	var resA, resD *pb.ApplyResponse
+	var errA, errD error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rs := sdk.NewReadSet()
+		if bErr := rs.ObserveGet(docD, initD); bErr != nil {
+			errA = bErr
+			return
+		}
+		resA, errA = space.Apply(f.ctx, rs.ApplyRequest(sdk.PutMutation(docA, []byte("off"))))
+	}()
+	go func() {
+		defer wg.Done()
+		rs := sdk.NewReadSet()
+		if bErr := rs.ObserveGet(docA, initA); bErr != nil {
+			errD = bErr
+			return
+		}
+		resD, errD = space.Apply(f.ctx, rs.ApplyRequest(sdk.PutMutation(docD, []byte("off"))))
+	}()
+	wg.Wait()
+
+	committedA := errA == nil && resA.GetApplied() != nil
+	committedD := errD == nil && resD.GetApplied() != nil
+	if committedA && committedD {
+		t.Fatal("sdk.ReadSet failed to prevent concurrent cross-shard write skew")
+	}
+
+	getA, err := space.Get(f.ctx, &pb.GetRequest{Key: docA})
+	tier1Must(t, err)
+	getD, err := space.Get(f.ctx, &pb.GetRequest{Key: docD})
+	tier1Must(t, err)
+	if string(getA.GetRecord().GetValue()) != "on" && string(getD.GetRecord().GetValue()) != "on" {
+		t.Fatalf("both doctors off-call: a=%q d=%q", getA.GetRecord().GetValue(), getD.GetRecord().GetValue())
+	}
+
+	// Now perform a clean cross-shard 2PC commit via SDK and verify Primary-pushed ResolveLocks
+	// clears secondary intents with zero GetPrimaryStatus / GetTerminalPrimaryStatus pull RPCs.
+	f.wait("all intents drained before clean 2PC check", func() bool {
+		for _, p := range f.stores[1:4] {
+			for group := uint64(2); group <= 5; group++ {
+				if p.node.localReplica(group).shardState.AppliedIntents() != 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	primaryPulls.Store(0)
+	cleanRes, err := space.Apply(f.ctx, &pb.ApplyRequest{
+		Mutations: []*pb.Mutation{
+			sdk.PutMutation([]byte("a/pushed-1"), []byte("v1")),
+			sdk.PutMutation([]byte("d/pushed-2"), []byte("v2")),
+		},
+	})
+	tier1Must(t, err)
+	if cleanRes.GetApplied() == nil {
+		t.Fatalf("clean cross-shard 2PC did not apply: %v", cleanRes)
+	}
+	f.wait("secondary intents resolved via pushed status", func() bool {
+		for _, p := range f.stores[1:4] {
+			for group := uint64(2); group <= 5; group++ {
+				if p.node.localReplica(group).shardState.AppliedIntents() != 0 {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if pulls := primaryPulls.Load(); pulls != 0 {
+		t.Fatalf("clean SDK 2PC issued %d primary status pull RPCs during secondary resolution, want 0", pulls)
+	}
 }

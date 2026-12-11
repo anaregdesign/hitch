@@ -38,7 +38,7 @@ func (m *Machine) applyReadFloor(next *state, payload []byte) error {
 	if floor == 0 {
 		return ErrInvalid
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return err
 	}
 	next.readFloor = max(next.readFloor, floor)
@@ -163,7 +163,7 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 	if err := unmarshalCommand(header, target); err != nil {
 		return nil, err
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return nil, err
 	}
 	view, err := m.db.Snapshot()

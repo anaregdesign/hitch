@@ -1,3 +1,0 @@
-services:
-  restore-verify:
-    image: ${HITCH_RELEASE_STORE_IMAGE:?set the published destination Store digest}

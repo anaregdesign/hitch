@@ -140,7 +140,8 @@ func (m *Machine) AlreadyResolved(ctx context.Context, request *cluster.ResolveL
 		return false, err
 	}
 	defer snapshot.Close()
-	return alreadyResolved(ctx, snapshot, request.Transaction, request.Keys, commit)
+	entry := request.Entries[0]
+	return alreadyResolved(ctx, snapshot, entry.Transaction, entry.Keys, commit)
 }
 
 func alreadyResolved(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef, keys [][]byte, commit uint64) (bool, error) {

@@ -106,6 +106,8 @@ func storeOperation(request connect.AnyRequest) string {
 		}
 	case clusterv1connect.TransactionServiceGetPrimaryStatusProcedure:
 		return "get_primary_status"
+	case clusterv1connect.TransactionServiceResolveLocksProcedure:
+		return "resolve_locks"
 	}
 	return ""
 }

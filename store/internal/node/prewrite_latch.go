@@ -10,7 +10,6 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 )
 
 const (
@@ -225,7 +224,7 @@ func (n *Node) tryResolvePrewriteBlockingSecondaries(
 	defer cancel()
 	statuses, failures := n.lookupTerminalPrimaries(probeCtx, txns, resolveLocksOperation, target.GetShardId())
 
-	var batchItems []*terminalpb.SecondaryKeys
+	var batchEntries []*cluster.ResolveLocksEntry
 	resolvedAny := false
 	for i, group := range secondaryGroups {
 		if failures[i] != nil || statuses[i] == nil {
@@ -235,22 +234,19 @@ func (n *Node) tryResolvePrewriteBlockingSecondaries(
 			continue
 		}
 		if n.cfg.BatchTerminalResolution {
-			batchItems = append(batchItems, &terminalpb.SecondaryKeys{
-				Transaction: group.Transaction,
-				Keys:        group.Keys,
+			batchEntries = append(batchEntries, &cluster.ResolveLocksEntry{
+				Transaction:         group.Transaction,
+				Keys:                group.Keys,
+				PushedPrimaryStatus: statuses[i],
 			})
 			continue
 		}
-		if _, err := n.proposeResolution(probeCtx, current, &cluster.ResolveLocksRequest{
-			Target:      target,
-			Transaction: group.Transaction,
-			Keys:        group.Keys,
-		}, statuses[i]); err == nil {
+		if _, err := n.proposeResolution(probeCtx, current, mvcc.SingleResolveRequest(target, group.Transaction, group.Keys), statuses[i]); err == nil {
 			resolvedAny = true
 		}
 	}
-	if len(batchItems) != 0 {
-		if err := n.resolveTerminalItems(probeCtx, current, target, batchItems, resolveLocksOperation, false); err == nil {
+	if len(batchEntries) != 0 {
+		if err := n.resolveTerminalItems(probeCtx, current, target, batchEntries, resolveLocksOperation, false); err == nil {
 			resolvedAny = true
 		}
 	}
