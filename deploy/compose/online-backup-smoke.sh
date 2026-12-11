@@ -11,7 +11,7 @@ owned=false
 compose_source() { sh "$here/hitch-compose.sh" "$source_fixture" -f "$here/release.yaml" "$@"; }
 compose_restore() {
     HITCH_COMPOSE_RESTORE_VOLUME="$backup_volume" \
-        sh "$here/hitch-compose.sh" "$restore_fixture" -f "$here/release.yaml" -f "$here/restore.yaml" "$@"
+        sh "$here/hitch-compose.sh" "$restore_fixture" -f "$here/restore.yaml" -f "$here/release.yaml" "$@"
 }
 cleanup() {
     local status=$? cleanup_status=0
@@ -116,9 +116,9 @@ probe() {
 backup_volume="${source_project}_online-backup"
 owned=true
 docker volume create "$backup_volume" >/dev/null
-docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --network none --cap-drop ALL --cap-add CHOWN --security-opt no-new-privileges \
     --volume "$backup_volume:/backup" "$helper_image" \
-    sh -ceu 'chown 65532:65532 /backup && chmod 0700 /backup'
+    sh -ceu 'chmod 0700 /backup && chown 65532:65532 /backup'
 
 compose_source up -d --no-build store-1 store-2 store-3 gateway-1
 probe "${source_project}_default" "$source_pki_dir" coordinator write "" ""
@@ -127,7 +127,6 @@ docker run --rm --network "${source_project}_default" --read-only --cap-drop ALL
     --security-opt no-new-privileges --user 65532:65532 \
     --volume "$source_pki_dir/operator:/etc/hitch/pki:ro" \
     --volume "$backup_volume:/var/lib/hitch-backup" \
-    --env "HITCH_CLUSTER_INCARNATION=$source_incarnation" \
     --env "HITCH_STORE_SEEDS=1=https://store-1:8443,2=https://store-2:8443,3=https://store-3:8443" \
     --env "HITCH_BACKUP_OPERATOR_ID=test-operator" \
     --env "HITCH_BACKUP_CUT_ID=published-online-cut" \
