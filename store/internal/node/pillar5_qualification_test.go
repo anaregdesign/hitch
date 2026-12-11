@@ -18,6 +18,7 @@ import (
 func TestPillar5CrossShardCheckOnlyPrewritePreventsWriteSkewWithoutRevisionBump(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", false, "default:6d")
+	f.balanceLeaders()
 
 	keyA := []byte("a-doctor")
 	keyZ := []byte("z-doctor")
