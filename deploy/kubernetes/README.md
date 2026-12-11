@@ -1,15 +1,20 @@
 # Kubernetes reference deployment
 
-Choose `HITCH_KUBE_PROFILE=store-only` (the default) for trusted direct SDK
-workloads or `HITCH_KUBE_PROFILE=gateway` to add two public Gateway instances.
-Store-only renders no Gateway Service, Deployment, or credential references.
+| `HITCH_KUBE_PROFILE` | Use | Resources |
+| --- | --- | --- |
+| `store-only` (default) | Trusted Direct SDK workloads | Three Store voters with no Gateway Service, Deployment, or credential references. |
+| `gateway` | Public Gateway access | The same Store voters plus two Gateway Deployments with distinct TLS Secrets and a shared TCP Service. |
+
+Follow [Render the manifests](#render-the-manifests) to generate a deployment,
+or run the [isolated Kind smoke test](#run-the-isolated-kind-smoke-test) to
+exercise scheduling and failover in a disposable cluster.
+
 Each Store runs in its own StatefulSet with one Pod, a separate `ReadWriteOnce`
 PVC and a TLS Secret.
 A shared headless Service advertises Store DNS names for Raft transport before
-readiness so the catalog Raft group can form a quorum during startup. In the
-Gateway profile each Deployment mounts a distinct TLS Secret and
-provides a ready endpoint behind one shared TCP Service.
-Their certificates share the public Service DNS name and each carries a
+readiness so the catalog Raft group can form a quorum during startup. Each
+Gateway provides a ready endpoint behind the shared TCP Service.
+The Gateway certificates share the public Service DNS name and each carries a
 different Hitch Gateway URI SAN. Required anti-affinity separates the three
 Store voters and, separately, the two Gateway Pods by `kubernetes.io/hostname`.
 Plan for at least three eligible schedulable hosts with suitable storage and
@@ -116,3 +121,16 @@ one kind worker and verifies reads and writes through the surviving quorum.
 The [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
 runs both profiles on Linux with the published Store and Gateway digests and
 a probe built against the checksummed public SDK and PB modules.
+
+## Verification
+
+- `Hitch.Documentation.Deployment.kubernetes_anti_affinity_requires_three_hosts` requires at least three eligible hosts to separate the three Store voters.
+- `Hitch.Documentation.Deployment.kubernetes_profiles_can_share_three_eligible_hosts` gives a placement on three eligible hosts when Store and Gateway anti-affinity apply separately.
+- `Hitch.Operations.recovered_peer_reachable_before_quorum` allows authenticated, recovered peers to be reachable before the Catalog has a quorum.
+- `Hitch.Operations.failed_catalog_probe_withdraws_readiness` removes readiness after a failed probe and preserves the modeled Gateway process and listener state.
+- `Hitch.Operations.subsequent_success_restores_readiness` restores readiness for a running Gateway with a listener after a successful probe.
+
+Use [`verify.sh`](verify.sh) to inspect rendered objects and
+[`kind-smoke.sh`](kind-smoke.sh) to exercise scheduling, DNS, PVC, TLS, and
+readiness behavior. Confirm independent failure domains and durable storage
+on the intended deployment.

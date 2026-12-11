@@ -3,6 +3,15 @@
 Pass startup configuration through environment variables. Gateway and Store
 reject command-line arguments. The Go configuration applies the defaults below.
 
+| Component | Settings |
+| --- | --- |
+| Cluster members | [Store](#store) and [Gateway](#gateway) |
+| Offline backup and migration | [Cluster backup](#cluster-backup-command) and [numeric Keyspace migrator](#numeric-keyspace-backup-migrator) |
+| Post-restore verification | [Live restore verifier](#live-restore-verifier) |
+
+Use the [operations guide](operations.md) for topology changes, backup,
+credential rotation, and restore sequences.
+
 ## Store
 
 | Variable | Required or default | Format and purpose |
@@ -125,3 +134,18 @@ two-Gateway profile mounts the serving and coordinator key pairs and the CA in
 one read-only Secret per Gateway. Both profiles require at least three eligible
 node hosts for the Store voters and use one PVC and one advertised DNS name per
 Store. Use matching images; the tagged v0.2.0 deployment is a separate reference.
+
+## Verification
+
+- `Hitch.Operations.startup_rejects_all_arguments` rejects nonempty argument lists in the modeled environment-only startup.
+- `Hitch.Operations.invalid_explicit_value_never_uses_default` rejects an explicit invalid value before applying a default.
+- `Hitch.KeyspaceConfig.unsetBootstrapSplitsUseDefault` checks the `default:80` split when no split list is configured.
+- `Hitch.KeyspaceConfig.splitListRejectsMalformedBoundaries` covers malformed and out-of-order examples in the physical split list.
+- `Hitch.Documentation.Deployment.join_startup_excludes_bootstrap_inputs` requires a joining Store to omit the bootstrap incarnation, split list, and restore settings.
+- `Hitch.Documentation.Deployment.restore_startup_requires_seed_bootstrap_inputs` requires bootstrap with a seed, incarnation input, and no source backup cut ID or explicit split list.
+- `Hitch.Documentation.Deployment.configured_split_controller_requires_execute_and_both_paths` requires `execute` and two valid supplied paths for the optional controller credentials.
+
+The [Store configuration tests](../store/internal/config/config_test.go) exercise
+the Go parsers. Deployment qualification checks certificates, seed connectivity,
+startup defaults, and the operation of the backup, migration, and restore
+binaries.

@@ -1,5 +1,18 @@
 # Hitch workload benchmarks
 
+## Choose a benchmark
+
+| Question | Suite |
+| --- | --- |
+| How do point reads, batches, scans and transactions behave on this checkout? | Start with the [local fixture](#running-the-benchmarks) and its [baseline profiles](#baseline-profiles). |
+| What changed between revisions or between Direct and Gateway at the same load? | Use the [paced capacity comparison](#paced-capacity-comparison) with a fresh fixture for each run. |
+| How do throughput, latency and errors change under mixed load or overload? | Use the [CRUD suite](#basic-crud-benchmark-suite-hitch_workload_suitecrud) or an [extended suite](#extended-operational-suites-crud-mixed-crud-openloop--simulated-latency). |
+| How do split and relocation affect a common dataset? | Use a [same-data topology comparison](#same-data-topology-comparison) or the [scale-out and recovery campaigns](#scale-out-sustained-soak-and-recovery-rto-qualification-benchmarksrun-tier3sh). |
+| What can we claim about independent-host capacity and recovery? | Plan an [independently provisioned experiment](#independently-provisioned-test-cluster) against the [Tier 3 criteria](../docs/release-qualification.md#tier-3-independent-domain-production-capacity-and-execute). |
+
+Use [Recording benchmark results](#recording-benchmark-results) to track the
+question, review the comparison and retain its evidence.
+
 ## Recording benchmark results
 
 1. **Open or reuse a GitHub Issue.** Describe the question, the baseline and
@@ -55,13 +68,14 @@ Go test has a 15-minute overall timeout by default. Override it with
 default address pool is full, `HITCH_BENCHMARK_SUBNET` accepts an unused Docker
 network CIDR.
 
+### Baseline profiles
+
 The SDK seeds two key ranges with 16 tenants, document values, smaller
 summary values, ordered index entries and reservation stock. Workers use the
 public API over mTLS or reach the Stores directly over coordinator mTLS. Both
 drivers run on the same Compose network in a two-CPU, 2 GiB container.
-By default each idle worker immediately starts another operation. The
-run alternates
-the default profile order between repetitions.
+By default each idle worker immediately starts another operation. The run
+alternates the default profile order between repetitions.
 
 Set `HITCH_WORKLOAD_OFFER_RATE` to a positive integer to cap the number of
 logical operations offered per second across all workers. For example, compare
@@ -107,6 +121,8 @@ collector stops counting passive intent drain when these follow-up reads start.
 | `mixed-index-skew` | Sixteen workers interleaving two-page ordered index reads, point reads, batches and both commit paths on hot tenants. |
 | `mixed-index-overlap` | The same operation mix, with cross-shard reservations also updating the requested document and its index entry. |
 
+### Paced capacity comparison
+
 For capacity regression, select all eight profiles explicitly and use a
 fresh fixture for each client path:
 
@@ -144,6 +160,8 @@ a production-like envelope still requires a separately provisioned multi-host
 Linux cluster with durable storage and advertised origins reachable by the
 driver. The Go driver accepts `HITCH_WORKLOAD_STORE_ORIGINS` (three Catalog
 origins in ID order) and `HITCH_WORKLOAD_GATEWAY_ORIGINS` for such a fixture.
+
+### Independently provisioned test cluster
 
 For an independently provisioned experiment, do not use `run.sh`: it creates
 the local Compose cluster. Run only on a dedicated test cluster; the Go
@@ -211,6 +229,8 @@ from one settled [quiesced cut](../docs/operations.md#quiesced-backup-and-restor
    Record the cut, verified contents, actual leader placements and scrape
    inventory per arm. Start fresh arms for another comparison rather than
    treating the data left by a timed write window as the common baseline.
+
+### Capture and inspect results
 
 Run `HITCH_WORKLOAD_PROFILES=reservation-2pc,index-hydrate` to measure guarded
 reads after a transaction burst. The collector reports observed time from the
@@ -414,3 +434,15 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
 /
 sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
 ```
+
+## Verification
+
+- `Hitch.Documentation.Evidence.acknowledgedLeAttemptedLeOffered` bounds acknowledged operations by attempts and attempts by offers.
+- `Hitch.Documentation.Evidence.followUpPreservesTimedOutcomes` preserves the timed outcome stream when follow-up receipts are collected.
+- `Hitch.Documentation.Evidence.matchedRevisionComparisonUsesObservedCommonConditions` requires a shared fixture, data cut, clock domain and observed stable leader layout for matched revision comparisons.
+- `Hitch.Documentation.Evidence.missingInitialLeaderObservationCannotEstablishStability` requires an observed starting layout.
+- `Hitch.Documentation.Evidence.electionInvalidatesStableLayout` rules out comparison windows with an observed election.
+
+Use the workload logs, Prometheus captures, outcome accounting and actual
+leader placements to establish the conditions and metrics of a run. The
+runtime campaigns provide the timing, storage and host-failure evidence.

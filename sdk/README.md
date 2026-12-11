@@ -1,6 +1,10 @@
 # Hitch Go SDK
 
-The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch cluster over Connect and uses the tagged Protobuf Go module ([`github.com/anaregdesign/hitch/pb`](../pb/README.md)). For Hitch `v0.5.0`, install `sdk@v0.4.0` (which requires `pb@v0.6.0`):
+## Connect directly
+
+The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
+cluster over Connect. Hitch `v0.5.0` uses `sdk@v0.4.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.6.0`.
 
 ```sh
 go get github.com/anaregdesign/hitch/sdk@v0.4.0
@@ -37,15 +41,31 @@ if record.Record != nil {
 
 Import `github.com/anaregdesign/hitch/sdk` as `sdk` and `github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
 
-`sdk.ValidKeyspace(name)` checks whether `name` is a valid `1..64`-byte ASCII Keyspace identifier (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`), and `space.Name()` returns the handle's Keyspace name (`""` on a `nil` receiver). The Keyspace handle supplies `Keyspace` without mutating the caller's request struct; a request can also carry the same `Keyspace` explicitly (mismatched names are rejected). Reuse the original logical range and each returned scan continuation when scanning. An empty page can continue into a different shard. Use a returned read view to require the same observed state in a follow-up read within the same Keyspace and shard. See the [Hitch glossary](../docs/glossary.md#reads).
-
-Share one client across concurrent calls. The SDK caches routes, tries eligible replicas, and refreshes routes after placement changes. The earlier of the caller's deadline and `OperationTimeout` bounds the full operation. The default operation timeout is ten seconds. Call `Ping(ctx)` to check catalog connectivity and `UpdateCredentials` to replace the certificate and roots while keeping the same coordinator identity.
-
 Applications that use the optional [Gateway](../gateway/README.md) can connect with the generated `kvv1connect.KVServiceClient` and a `hitch://client/<id>` credential.
 
-Read the [adopter contract](../docs/adopting.md) for credential scope, read
-consistency, practical limits, and reservation and queue examples. Keyspaces
-are namespaces, not authorization boundaries.
+### Client lifetime and deadlines
+
+Share one client across concurrent calls. The SDK caches routes, tries
+eligible replicas, and refreshes routes after placement changes. The
+earlier of the caller's deadline and `OperationTimeout` bounds the full
+operation. The default operation timeout is ten seconds. Call `Ping(ctx)`
+to check Catalog connectivity and `UpdateCredentials` to replace the
+certificate and roots while keeping the same coordinator identity.
+
+## Keyspace handles and reads
+
+`sdk.ValidKeyspace(name)` validates the [Keyspace name grammar](../docs/specification.md#keyspaces).
+`space.Name()` returns the handle's name, or `""` on a `nil` receiver. A
+Keyspace handle supplies the selector while leaving the caller's request
+struct intact. A request may supply the same selector explicitly. The
+handle rejects a different selector.
+
+Reuse the original logical range and each returned continuation when
+scanning. An empty page can continue into a different shard. A returned read
+view guards the observed state of a follow-up read in the same Keyspace and
+shard. See the [read glossary](../docs/glossary.md#reads) and the
+[adopter contract](../docs/adopting.md) for read scope, practical limits and
+application authorization.
 
 ## Apply outcomes
 
@@ -78,4 +98,21 @@ When an application wants multi-key reads across shard splits or `1PC` writes wi
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
 - `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
+
+## Verification
+
+- `Hitch.Documentation.Client.direct_store_kv_requires_authenticated_coordinator` Models the SDK credential required for Store KV operations.
+- `Hitch.KV.bound_sdk_selector_cannot_cross_namespace` Rejects a request whose selector differs from its Keyspace handle.
+- `Hitch.KV.batch_read_one_applied_prefix` Models one per-shard read point for a BatchGet and preserves key order.
+- `Hitch.KV.scan_token_cannot_cross_context` Binds a continuation to the exact incarnation, Keyspace and range.
+- `Hitch.KV.ambiguous_apply_only_retries_after_durable_no_effect` Requires verified durable no-effect evidence before retrying an ambiguous dispatch as a fresh attempt.
+- `Hitch.KV.absent_guard_prevents_replay` Models how an absence guard protects a retained receipt.
+- `Hitch.Documentation.Client.cas_never_exceeds_its_submission_budget` Bounds RetryCAS submissions, including the first attempt.
+- `Hitch.Documentation.Client.cas_second_submission_requires_a_failed_condition` Requires a definite failed condition before another submission.
+- `Hitch.Documentation.Client.cas_unknown_commit_stops_without_replay` Preserves uncertainty and stops submitting after an unknown commit.
+- `Hitch.Documentation.Client.cas_exhaustion_preserves_the_last_failed_check` Retains the final failed check when RetryCAS exhausts its attempt budget.
+
+The SDK Go and integration tests exercise TLS and host verification, Go
+examples, payload encoding, batch regrouping and result reassembly, and
+deadline and backoff behavior.
 

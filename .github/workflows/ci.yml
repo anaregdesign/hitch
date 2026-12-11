@@ -93,3 +93,5 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
       - name: Verify specification proofs
         run: lake build
+      - name: Verify documentation coverage
+        run: lake env lean VerifyDocumentation.lean

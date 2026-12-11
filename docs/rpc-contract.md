@@ -101,7 +101,15 @@ If an ordered command's timestamp falls behind a fence or a prior commit, the co
 
 The leader of the primary shard's Raft group controls expiry. For a transaction without a terminal decision, it uses its monotonic clock to wait a full transaction timeout from its first expiry observation under the current leadership. A successor or the leader of the new primary shard after a split starts a fresh wait before making its own proposal. Retries under one leader preserve the existing deadline. At application, check identity and ownership, and validate the proposing term against the expiry entry's term. An entry the old leader legitimately proposed can still apply after election. Followers never compare local clocks to an expiry deadline. After the full wait, the decision can fence a missing primary so that secondary intents from an overlapped prepare can be rolled back. An unreachable primary, missing status, or caller timeout cannot certify rollback. When expiry races commit, the first ordered terminal decision wins and both calls return it.
 
-Advance the catalog's durable timestamp high-water mark through Raft before serving timestamps from a reserved window (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW`). `AllocateTimestamp` allocates `count >= 1` contiguous timestamps strictly greater than an optional `min_after_ts` floor under a quorum-confirmed Catalog leader term. Two-phase transactions continue to allocate `start_ts` and `commit_ts` via `AllocateTimestamp`. After restore, use a new incarnation and resume allocation above all retained timestamps and fences. [Percolator paper](https://research.google/pubs/large-scale-incremental-processing-using-distributed-transactions-and-notifications/) · [TiKV timestamp oracle](https://tikv.org/deep-dive/distributed-transaction/timestamp-oracle/)
+Advance the catalog's durable timestamp high-water mark through Raft before
+serving timestamps from a reserved window
+(`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW`). In `AllocateTimestamp`, zero
+`count` defaults to one. The response contains that many contiguous
+timestamps, each strictly greater than the optional `min_after_ts` floor,
+under a quorum-confirmed Catalog leader term. Two-phase transactions allocate
+`start_ts` and `commit_ts` this way. After restore, use a new incarnation and
+resume allocation above all retained timestamps and fences.
+[Percolator paper](https://research.google/pubs/large-scale-incremental-processing-using-distributed-transactions-and-notifications/) · [TiKV timestamp oracle](https://tikv.org/deep-dive/distributed-transaction/timestamp-oracle/)
 
 A definitive internal routing rejection proves only that the rejected dispatch had no effects. It cannot settle an earlier dispatch whose response was lost. The SDK may refresh the route and retry a phase with its original transaction identity. Return a normal Apply result as-is. An Apply timeout or disconnect after dispatch can leave the public result unknown, including when error details are lost. The SDK disables HTTP redirects and middleware replay for Apply and surfaces uncertainty. A caller can add a unique receipt key guarded by absence in the same Keyspace and Apply. A matching receipt proves commitment and protects a deliberate replay of the same operation while the receipt is retained. Absence alone cannot settle an in-flight transaction. [Go HTTP client redirect behavior](https://pkg.go.dev/net/http#Client.Do)
 
@@ -137,7 +145,26 @@ Flashlight can spread one issuer's write workload across independent key ranges 
 
 ## Internal RPCs
 
-Authorize the authenticated role per procedure. Clients use the Gateway's `KVService`. SDK coordinators use `StoreKVService`, placement lookup, and coordinator phases. Stores use `RaftTransportService`, transaction recovery and placement reconciliation. Coordinators and Stores may allocate scalar timestamps. Operators may look up routes and submit and inspect topology changes. Credential rotation targets one instance directly. A shard route contains a key range, shard identity, versioned ownership and membership, the Store endpoints for its replicas, and an optional leader hint. A hint guides routing and carries no ownership authority.
+### Procedure authorization
+
+| Procedure | Authenticated caller role |
+| --- | --- |
+| Gateway `KVService` | Client |
+| `StoreKVService`, transaction `Prewrite`, and coordinator `FinishPrimary` | Coordinator |
+| `LookupShard` | Coordinator, Store, Operator |
+| `AllocateTimestamp`, `GetPrimaryStatus`, and `ResolveLocks` | Coordinator, Store |
+| `ReconcileStore`, `RaftTransportService`, and expiry `FinishPrimary` | Store |
+| Submit or inspect topology changes and rotate credentials | Operator |
+
+Credential rotation targets one instance directly. The receiving service also
+validates the asserted identity, target or transaction as required by the
+procedure.
+
+### Store routing and reads
+
+A shard route contains a key range, shard identity, versioned ownership and
+membership, replica Store endpoints, and an optional leader hint. A hint
+helps select a replica. The receiving Store checks applied ownership.
 
 Reject a target for a different cluster incarnation with `FailedPrecondition`. For a transaction, its reference and target must both match the serving incarnation. On restore, discard cached routes and obtain the current incarnation for new work. Keep the original identity on any outstanding phase. A rejection from the restored cluster cannot settle the outcome of a write in its predecessor.
 
@@ -154,6 +181,8 @@ in the selected Keyspace, an end in that Keyspace or its exclusive sentinel,
 and `start < end` within the shard range. The Store returns logical record keys.
 
 To continue after a delivered record, pass its physical key in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
+
+### Raft transport
 
 Raft transport authenticates the Store identities against the sender and recipient replicas. Check the persisted cluster incarnation on every shard target, Raft batch, and snapshot header, including after restore when numeric IDs can match their former values. Within an incarnation, allocate fresh replica IDs for replacement peers and persist their retirement so a delayed message cannot resurrect one. The payload uses the Raft implementation selected for all Stores in the deployment. A Raft message batch has at most 128 messages. Store KV messages and Raft message batches have separate 8 MiB encoded limits to leave space for routing metadata and Raft framing. RPC transport success reports delivery to the local Raft input path. Raft messages and persistent state establish votes, append acknowledgements, and commits. Catch-up and membership changes use the actual Raft replica state so an out-of-date routing cache does not fence a legitimate learner.
 
@@ -179,6 +208,8 @@ An incoming Raft snapshot stream starts with one header followed by nonempty chu
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
 
+### Split admission and retry
+
 An accepted split may defer new parent proposals during its bounded admission
 window. This does not change KV outcome, revision, or continuation semantics.
 Only a durable parent decision can fail an admitted split before fencing:
@@ -189,7 +220,24 @@ The Catalog operation detail can report a transient deferral, an unresolved
 fence, or a voter still bootstrapping after publication; it is not proof of
 ownership. Resume by the original topology operation ID.
 
-Store KV Apply is the 1PC path. The transaction reference carries `string keyspace` at field 1, cluster incarnation, logical primary key and stable coordinator identity. A 1PC reference carries an attempt ID, and a 2PC reference carries its start timestamp. Write sets, manifests and resolution lists carry raw logical keys in that Keyspace. Use the original Keyspace name and logical primary key for every status lookup, including after split or relocation. The primary verifies coordinator operations against mTLS. Prewrite carries the original indexes of local checks. FinishPrimary serializes decisions on the primary owner. Only the recorded coordinator may commit a pending transaction or request coordinator rollback. A matching authenticated coordinator may fence a missing transaction with a durable rollback before a delayed 1PC or primary prewrite arrives. Store recovery uses the explicit expiry mode. Reject missing or unknown rollback modes. GetPrimaryStatus reads the primary at a linearizable point. ResolveLocks consults its decision before updating local keys.
+### Transaction phases and recovery
+
+Store KV Apply is the 1PC path. The transaction reference carries
+`string keyspace` at field 1, cluster incarnation, logical primary key
+and stable coordinator identity. A 1PC reference carries an attempt ID,
+and a 2PC reference carries its start timestamp. Write sets, manifests and
+resolution lists carry raw logical keys in that Keyspace. Use the original
+Keyspace name and logical primary key for every status lookup, including
+after split or relocation.
+
+The primary verifies coordinator operations against mTLS. Prewrite carries
+the original indexes of local checks. FinishPrimary serializes decisions
+on the primary owner. Only the recorded coordinator may commit a pending
+transaction or request coordinator rollback. A matching authenticated
+coordinator may fence a missing transaction with a durable rollback before
+a delayed 1PC or primary prewrite arrives. Store recovery uses the explicit
+expiry mode. Reject missing or unknown rollback modes. ResolveLocks
+consults the primary decision before updating local keys.
 
 For an authenticated Store, the primary can return a durable terminal
 decision directly after matching the original transaction and current shard
@@ -313,3 +361,29 @@ go test ./...
 ```
 
 The Go module pins both generators. Regeneration must reproduce the committed generated files. After the contract lands, release the module independently with a `pb/vX.Y.Z` tag, then verify the exact version from a separate Go module with the development workspace disabled before updating consumers.
+
+## Verification
+
+- `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Limits client credentials to the modeled public KV procedure group.
+- `Hitch.Documentation.Client.timestamp_allocation_admits_only_coordinators_and_stores` Defines the modeled role check for timestamp allocation.
+- `Hitch.Documentation.Client.timestamp_allocation_uses_wire_count_default` Checks the returned count for a successful reservation, with wire zero defaulting to one.
+- `Hitch.KV.allocation_strictly_above_floor` Keeps every timestamp in an allocated block above the high-water mark and requested floor.
+- `Hitch.KV.admitted_apply_satisfies_contract` Checks the modeled operation and message budgets for admitted Apply.
+- `Hitch.KV.batch_read_one_applied_prefix` Preserves ordered BatchGet results from one applied shard prefix.
+- `Hitch.KV.v2_scan_cursor_requires_exact_scope` Requires the decoded version 2 cursor name and the token scope to match the request Keyspace.
+- `Hitch.KV.scan_token_cannot_cross_context` Binds a resumed cursor to the original incarnation, Keyspace and range.
+- `Hitch.KV.unresolved_intent_prevents_certification` Prevents read-view certification while the modeled shard has unresolved intents.
+- `Hitch.KV.one_phase_duplicate_returns_exact_receipt` Returns the original modeled receipt for a duplicate 1PC attempt.
+- `Hitch.KV.phase_commit_requires_every_participant` Requires the trusted SDK coordinator to cover all durable prepares before requesting commit.
+- `Hitch.KV.ambiguous_apply_only_retries_after_durable_no_effect` Prevents fresh attempts when an earlier ambiguous dispatch may still take effect.
+- `Hitch.Operations.coordinator_retry_cannot_change_identity` Requires retries to preserve the authenticated coordinator identity.
+- `Hitch.Operations.raft_transport_binds_role_store_and_membership` Requires the Store role, matching identity, and current membership for modeled Raft transport.
+- `Hitch.Topology.stale_or_outside_route_rejects` Rejects stale or out-of-range requests based on applied ownership.
+- `Hitch.Storage.snapshotCannotRewind` Prevents modeled snapshot replay from moving application state backward.
+- `Hitch.Operations.failed_rotation_keeps_and_reports_active_set` Preserves and reports the active credential set on failed rotation.
+- `Hitch.Qualification.protobufFieldsAreConsecutive` Establishes the modeled Protobuf field numbering policy.
+
+Buf and the Go suites verify actual schema numbering, encoding and generated
+bindings. Integration and release checks exercise Connect status encoding,
+real mTLS, Raft delivery, snapshots, persistence and credential rotation
+against running components.

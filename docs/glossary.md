@@ -2,6 +2,9 @@
 
 Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, Store, Keyspace, and Raft in prose. Use the exact spelling of Protobuf names, configuration keys, metric labels, and persisted fields when referring to those contracts.
 
+For API terms in context, see the [RPC contract](rpc-contract.md). For routing,
+storage, and recovery invariants, see the [specification](specification.md).
+
 ## Components and placement
 
 | Term | Meaning |
@@ -11,7 +14,7 @@ Use these terms in Hitch code, comments, and documentation. Capitalize Gateway, 
 | Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
 | Seed Store | A bootstrap Store whose configured endpoint gives other Stores and SDK clients access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
 | Keyspace | The public logical namespace selected by a `1..64`-byte ASCII name (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `"default"`). A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
-| Logical key | The caller's key bytes (`0..16384` bytes) within a Keyspace. |
+| Logical key | The caller's nonempty key bytes (`1..16384` bytes) within a Keyspace. A bare Keyspace start is an internal boundary with an empty suffix. |
 | Physical key | The Keyspace ASCII bytes followed by a `0x00` delimiter byte and the logical key (`<keyspace>\x00<logical_key>`). Hitch uses this encoding for routing and ownership checks. |
 | Physical position | A boundary or lookup position in physical key order. It can be a physical key (`<keyspace>\x00<logical_key>`) or a bare Keyspace start (`<keyspace>\x00`), starting at `0\x00` (`0x30 0x00`). |
 | Shard | A contiguous, half-open range in physical key order, served by its own Raft group. A split keeps the parent shard ID for the lower range and assigns a new shard ID to the upper range. |
@@ -85,4 +88,11 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 | Replica move | Replacing one replica of a shard Raft group with a replica on a different Store. The incoming replica first joins as a learner. |
 | Cluster backup cut | A coordinated, durable recovery point across the catalog and shard Raft groups. A *restore seed* initializes fresh replica state from the verified backup. |
 
-See the [specification](specification.md) for architecture and the [RPC contract](rpc-contract.md) for behavior and wire names.
+## Verification
+
+- `Hitch.KV.split_namespace_roundtrip` proves that the modeled physical framing recovers the exact Keyspace and suffix.
+- `Hitch.KV.successful_apply_has_one_revision` covers the meaning of a shared revision for puts in one Apply.
+- `Hitch.Topology.split_boundary_goes_to_child` covers ownership of the split point in half-open physical order.
+
+Use the Protobuf contract, implementation, and runtime suites to check deployed
+service names, metric labels, persisted fields, and observed behavior.

@@ -1,5 +1,12 @@
 # Hitch release qualification
 
+| Decision | Evidence to review |
+| --- | --- |
+| Evaluate a change to the shipping defaults | [Tier 1 integration and controlled comparisons](#tier-1-main-integration-and-causal-performance), followed by the Tier 2 safety checks. |
+| Qualify a service release | [Tier 2 safety and resilience](#tier-2-distributed-kvs-safety-and-v050-release) and the [published-artifact gate](#published-artifact-gate) for the exact release pins. |
+| Claim physical-host HA, production capacity or automatic `execute` support | [Tier 3 independent-host qualification](#tier-3-independent-domain-production-capacity-and-execute). |
+| Look up a prior release | [Hosted v0.3.0 evidence](#hosted-evidence), [v0.4.0 qualification](#hitch-v040-qualification), or [v0.1.0 qualification](#hitch-v010-qualification). |
+
 ## Qualification tiers
 
 Every tier preserves the same safety contract: **zero lost acknowledged
@@ -128,6 +135,27 @@ Record the physical-host qualification verdict separately.
 
 ## Published-artifact gate
 
+### Prepare the release record
+
+Once the matching artifacts are staged, but **before** the GitHub Release
+announcement, add a reviewed record named for the exact service tag with
+its tag revision, actual Store/Gateway index and platform
+digests, and actual SDK/PB versions, revisions and checksums. Set
+`"migration": {"tag": "v0.4.0"}` for `v0.5.0` (which selects the existing
+`v0.4.0` record's service revision and image pins; `v0.4.0` used
+`"migration": {"tag": "v0.3.0"}`). Inline overrides, older source versions and
+self-migrations are rejected. Require fresh public cache verification of the
+SDK and PB archives and `go.mod` files, and exact revision and digest matches
+for both Linux platforms. The workflow binds the fixture to those verified
+pins. Do not edit historical release records or add a placeholder target
+record.
+
+See the checked-in records for [v0.5.0](../.github/qualification/releases/v0.5.0.json),
+[v0.4.0](../.github/qualification/releases/v0.4.0.json), and
+[v0.3.0](../.github/qualification/releases/v0.3.0.json).
+
+### Run the gate
+
 Before announcing qualification for a published service release, run
 [Qualify published artifacts](../.github/workflows/qualify-published-artifacts.yml)
 on the reviewed harness revision with its `release` input set to the service
@@ -146,10 +174,8 @@ the recorded commit and digests before marking the release qualified. A
 failed step identifies the gate that failed; an artifact that no longer
 resolves or matches is a failure, not a reason to build or pull a substitute.
 
-The checked-in [v0.3.0](../.github/qualification/releases/v0.3.0.json) and
-[v0.4.0](../.github/qualification/releases/v0.4.0.json) records pin the
-service and module tag revisions, SDK and PB archive and `go.mod` checksums,
-and the Store and Gateway OCI indexes and Linux `amd64` and `arm64` manifests.
+### Review the fixture evidence
+
 The verifier hashes the raw index, manifest and config bytes from public GHCR
 and checks each platform's service revision. It builds the shared client probe
 with `GOWORK=off` and fresh public Go module and build caches, with no
@@ -171,19 +197,6 @@ needs Docker Compose with `!reset` and `!override` support, free fixture ports,
 and at least 8 GiB of free space on the runner and Docker filesystems. This is
 a fixture requirement, not a production PVC or availability target.
 
-Once the matching artifacts are staged, but **before** the GitHub Release
-announcement, add a reviewed record named for the exact service tag with
-its tag revision, actual Store/Gateway index and platform
-digests, and actual SDK/PB versions, revisions and checksums. Set
-`"migration": {"tag": "v0.4.0"}` for `v0.5.0` (which selects the existing
-`v0.4.0` record's service revision and image pins; `v0.4.0` used
-`"migration": {"tag": "v0.3.0"}`). Inline overrides, older source versions and
-self-migrations are rejected. Require fresh public cache verification of the
-SDK and PB archives and `go.mod` files, and exact revision and digest matches
-for both Linux platforms. The workflow binds the fixture to those verified
-pins. Do not edit historical release records or add a placeholder target
-record.
-
 Each source uses the Compose layout and PKI generator archived from its exact
 revision. The legacy v0.2.0 Store accepts the Gateway identity for coordinator
 RPCs; v0.3.0 uses the separate coordinator identity. The old Store tool produces
@@ -192,6 +205,8 @@ incarnation; neither volume reuse nor a mixed-version rolling upgrade is
 qualified. A source-built destination can test compatibility but does not pass
 the published gate. These jobs do not qualify physical-host HA or production
 capacity.
+
+### Verify pins without Docker
 
 To check the registry and Go pins without touching Docker, use installed Go,
 Git, `jq`, `curl` and OpenSSL and provide a new private scratch directory.
@@ -203,6 +218,8 @@ bash .github/qualification/verify-published.sh \
   .github/qualification/releases/v0.3.0.json /path/to/new-private-scratch
 ```
 
+### Hosted evidence
+
 The [hosted v0.3.0 run](https://github.com/anaregdesign/hitch/actions/runs/47146359920)
 passed the full gate on Linux `amd64` at harness wrapper revision
 `19408f8974038c622130be7184a9f4ca45832793`. See the
@@ -211,6 +228,21 @@ for the exact pins and results, including the three live migration digests.
 This is evidence for that revision and release pair, not a rerun of later
 harness changes. The earlier [verification-only run](https://github.com/anaregdesign/hitch/actions/runs/47066511461)
 at `81cf4d1ea8143a5d5b2cb99c3cc337981be32b20` remains separate evidence.
+
+## Verification
+
+- `Hitch.Qualification.qualificationRequiresMatchedEvidence` requires a matching report for each planned run and the expected artifacts.
+- `Hitch.Qualification.reportChecksEveryAcknowledgedPart` requires every reported part of an acknowledged operation to survive validation.
+- `Hitch.Qualification.validCheckHasNoPartialCommit` permits only all-present or all-absent recovered effects in a valid check.
+- `Hitch.Qualification.productionSplitRequiresIndependentHosts` requires independent-host evidence for production split qualification.
+- `Hitch.Documentation.Evidence.publishedRunUsesAllExpectedPins` binds a passing published run to the reviewed harness and the exact service, image and module pins.
+- `Hitch.Documentation.Evidence.wrongPlatformDigestCannotQualify` rejects a run with a different Store `arm64` digest.
+- `Hitch.Documentation.Evidence.failedMigrationCannotQualify` rejects a published run with a failed migration.
+
+The gates need real histories, exact receipts, durable state readback, public
+registry and Go module verification, and the recorded Compose, Kind and
+migration results. Production capacity and recovery require independent-host
+runs and measured recovery times.
 
 ## Hitch v0.4.0 qualification
 

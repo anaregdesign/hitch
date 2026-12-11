@@ -1,6 +1,17 @@
 # Hitch Store (`store`)
 
-`github.com/anaregdesign/hitch/store` implements Hitch's stateful Multi-Raft storage node and its offline backup and live restore-verification CLIs. Each Store hosts voting or learner Raft replicas for the cluster `Catalog` (`group_id = 1`) and horizontal physical-key `Shard`s (`group_id >= 2`), persisting Raft logs and ordered MVCC key-value state through [`Tarp`](https://github.com/anaregdesign/tarp).
+`github.com/anaregdesign/hitch/store` implements the stateful Multi-Raft storage
+node and its offline backup and live restore-verification CLIs. Each Store hosts
+voting or learner replicas for the cluster `Catalog` (`group_id = 1`) and
+physical-key Shards (`group_id >= 2`). It persists Raft logs and ordered MVCC
+state through [`Tarp`](https://github.com/anaregdesign/tarp).
+
+- Provision a Store with the [configuration reference](../docs/configuration.md#store)
+  and the [Compose](../deploy/compose/README.md) or [Kubernetes](../deploy/kubernetes/README.md)
+  fixture.
+- Operate a cluster with the [topology, capacity, and recovery runbooks](../docs/operations.md).
+- Work on the module with [Build and test](#build-and-test) and the
+  [package map](#internal-package-layout).
 
 ## Binaries
 
@@ -81,3 +92,16 @@ docker build -t hitch-store:dev ./store
 ```
 
 `store/integration` tests skip automatically unless their disposable Docker Compose fixture environment variables (`HITCH_COMPOSE_FIXTURE_ENV`, `HITCH_COMPOSE_TOPOLOGY_ENV`, `HITCH_COMPOSE_TXN_ENV`, `HITCH_COMPOSE_OPS_ENV`, `HITCH_COMPOSE_BACKUP_SOURCE_ENV`, etc.) are set. Follow [`deploy/compose/README.md`](../deploy/compose/README.md) to run them against an isolated local cluster.
+
+## Verification
+
+- `Hitch.Storage.replayAfterUncertainApply` makes replay after uncertain batch durability equivalent to applying the entry once.
+- `Hitch.Operations.raft_transport_binds_role_store_and_membership` requires the modeled transport peer to have the Store role, the claimed Store ID, and replica membership.
+- `Hitch.Operations.Backup.backup_fences_both_entrypoints_while_recovery_drains` closes client and topology admission while modeled Raft and recovery work can drain.
+- `Hitch.Migration.published_cut_keeps_translated_payloads_and_repartitions_every_occurrence` preserves translated rows across a completed, published migration.
+- `Hitch.Documentation.Deployment.default_split_mode_disables_the_controller` makes the unset mode unable to activate split-controller credentials.
+
+The [module test suites](#build-and-test) exercise the Go binaries, Raft, TLS,
+filesystem persistence, and recovery. Backup and migration qualification also
+uses the stopped-volume rehearsal and live readback in the
+[release gate](../docs/release-qualification.md#published-artifact-gate).

@@ -6,6 +6,13 @@ See the [glossary](glossary.md) for the terms used in this specification and in 
 
 This specification includes the string Keyspace contract in [#88](https://github.com/anaregdesign/hitch/issues/88) for service `v0.5.0`. Releases through `v0.4.0` use numeric Keyspaces. See the migration procedure for moving a stopped backup cut between those versions.
 
+| Question | Read |
+| --- | --- |
+| How does an application connect, route keys, and commit? | [Client paths](#direct-go-sdk-and-optional-gateway), [Keyspaces](#keyspaces), and [operations](#operations) |
+| What preserves ordering, ownership, and durability? | [Storage and routing](#storage-and-routing), [topology changes](#bootstrap-placement-and-scale-out), [timestamp ordering](#timestamp-ordering), and [storage engine boundary](#storage-engine-boundary) |
+| What does a deployment need to serve and recover? | [Availability](#minimum-deployments-and-availability), [startup](#startup-configuration), [identity](#transport-and-identity), and [backup and restore](#cluster-backup-and-restore) |
+| How are changes verified? | [Verification](#verification), [release qualification](#release-qualification), and the [fault histories](#v01-implementation-checks) |
+
 ## First integration
 
 The first planned integration is Flashlight, the document database used by Flint. Flashlight currently runs as a single-node service backed directly by Tarp. The planned Flashlight query engine will use Hitch through its Go SDK. Flint will continue to use the Flashlight service and SDK. [Flashlight](https://github.com/anaregdesign/flashlight) · [Flint backend contract](https://github.com/anaregdesign/flint/issues/1)
@@ -415,3 +422,19 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 | #10 | Begin backup with an in-flight transaction and a topology operation. Restart one Store during maintenance and restore a completed cut elsewhere. | No new client work crosses the cut. The restored logical digest matches and RPCs from the previous incarnation are fenced. |
 
 The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. Two capabilities need additional protocol work if they enter scope. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
+
+## Verification
+
+- `Hitch.KV.failed_condition_changes_nothing` proves that a failed modeled Apply condition leaves the database unchanged.
+- `Hitch.KV.one_phase_stale_command_has_no_effect` covers an unrecorded attempt whose proposed commit timestamp is at or below the applied read fence.
+- `Hitch.KV.committed_transaction_reads_as_atomic_write_set` covers the visibility of a committed modeled 2PC write set.
+- `Hitch.Namespace.splitPreservesNamespaceScan` shows that a split preserves the results of a Keyspace-scoped scan in the routing model.
+- `Hitch.Topology.split_catalog_publication_preserves_partition` covers routing ownership after an accepted split.
+- `Hitch.Storage.snapshotCannotRewind` covers monotone installation of a modeled snapshot.
+- `Hitch.Operations.Backup.verified_restore_recovers_exact_logical_rows_and_preserves_source` covers the logical data of a verified cut and preservation of the source.
+
+The [requirements map](../formal/README.md#requirements) covers the other
+sections, and the [fault histories](../formal/README.md#fault-histories) tie
+specific interleavings to their proofs. The implementation suites check real
+RPCs, Raft and Tarp persistence, and live backup verification. The release
+procedure supplies evidence for measured capacity, availability, and recovery.

@@ -2,7 +2,7 @@
 
 `github.com/anaregdesign/hitch/pb` defines Hitch's wire-level Protocol Buffers schemas and generated Go + [Connect](https://connectrpc.com/) bindings. Both the public client surface and internal cluster protocols are versioned in this standalone Go module so `sdk`, `gateway`, and `store` share exact, checksummed message definitions without circular dependencies.
 
-Current published module version for Hitch `v0.5.0`: **`v0.6.0`**.
+Hitch `v0.5.0` uses Protobuf module `v0.6.0`.
 
 ## Schema packages
 
@@ -20,7 +20,9 @@ See [`docs/rpc-contract.md`](../docs/rpc-contract.md) for behavioral invariants,
 
 `pb` has no local `replace` directives and builds standalone with `GOWORK=off` and Go `1.26.11`.
 
-Run standalone Go module and contract tests from the repository root:
+### Verify the Go module
+
+From the repository root:
 
 ```sh
 GOWORK=off go -C pb mod tidy -diff
@@ -29,7 +31,10 @@ GOWORK=off go -C pb vet ./...
 GOWORK=off go -C pb build ./...
 ```
 
-With [Buf](https://buf.build/) (`v1.72.0` in CI) installed, lint, format-check, and regenerate bindings from `pb/`:
+### Regenerate bindings
+
+With [Buf](https://buf.build/) (`v1.72.0` in CI) installed, lint,
+format-check, and regenerate bindings from `pb/`:
 
 ```sh
 cd pb
@@ -45,3 +50,12 @@ buf generate
 - Submodule tags use the `pb/v0.MINOR.PATCH` prefix (for example `pb/v0.6.0`) on `main`.
 - While Hitch is pre-`1.0`, wire definitions and persisted formats can evolve across `v0` minor releases. Never move or delete an already published `pb/v0.x.y` tag; once pushed, `proxy.golang.org` and `sum.golang.org` record its immutable checksums.
 - Cut and verify a new `pb/v0.x.y` tag on `main` **before** updating `store/go.mod`, `gateway/go.mod`, and `sdk/go.mod` to require it, so every module builds cleanly with `GOWORK=off` and no `replace` directives for `pb`.
+
+## Verification
+
+- `Hitch.Qualification.protobufFieldsAreConsecutive` Establishes the field numbering rule in the schema model.
+- `Hitch.Qualification.dependenciesAreAcyclic` Establishes the modeled dependency order from the consuming modules to Protobuf.
+- `Hitch.KV.oversized_apply_rejected_at_both_entry_points` Applies the same modeled public message cap to Direct and Gateway Apply.
+
+Buf and the Go checks verify the actual schema files and generated bindings.
+Release qualification verifies the published module version and checksums.

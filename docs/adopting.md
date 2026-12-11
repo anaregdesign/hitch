@@ -12,8 +12,12 @@ the Stores. Never give untrusted apps coordinator credentials.
 
 | Path | Best fit | Operational and runtime trade-offs |
 | --- | --- | --- |
-| Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Single-hop mTLS to data shard leaders, delivering ~1.39x–1.51x higher linearizable read throughput (~0.2–0.3 ms lower median point/batch/scan read latency) than Gateway while Raft-bound 1PC/2PC writes remain within ~1.0x–1.1x; requires network reachability to all Store origins and coordinator certificate lifecycle management. |
-| Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Isolates coordinator credentials inside Gateway pods, aggregates Store HTTP/2 connections, and forwards binary Protobuf `Get`/`BatchGet`/`Scan` responses without inner `Record` re-marshaling; adds one extra TLS/HTTP/2 proxy hop (~28%–34% lower read throughput vs Direct, near-identical durable write throughput). |
+| Direct Go SDK (`hitch://coordinator/<id>`) | Latency-sensitive or high-throughput internal services inside the cluster trust boundary | Connects directly to data shard leaders. The caller manages coordinator credentials and needs reachability to every Store origin. |
+| Gateway (`hitch://client/<id>`) | Edge, multi-language, short-lived, or privilege-separated clients | Keeps coordinator credentials on the Gateway and pools Store HTTP/2 connections. Adds a proxy hop and forwards binary Protobuf read results without re-marshaling inner `Record` values. |
+
+Choose a path based on credentials and network reachability. For performance
+planning, see the [recorded comparisons and their fixtures](https://github.com/anaregdesign/hitch/issues/95)
+and measure the intended workload on the deployment you will operate.
 
 A **Keyspace** (`1..64` ASCII bytes matching `^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `sdk.DefaultKeyspace` = `"default"`) **is an implicit prefix, not an ACL or tenant security
 boundary**. It separates keys with identical bytes; it does not restrict which
@@ -122,3 +126,18 @@ on one host do not protect against host loss. Take a quiesced backup and verify
 the restored live state before reopening either client path. Start with the
 [operations guide](operations.md) and [measured qualification](release-qualification.md)
 for the release in use. Local drills are not a production capacity or SLO claim.
+
+## Verification
+
+- `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Separates the public client credential from the modeled Store and administrative procedures.
+- `Hitch.KV.namespace_isolation` Preserves records in other Keyspaces when applying a scoped request.
+- `Hitch.KV.batch_read_cross_shard_rejected` Rejects a single BatchGet that crosses a shard boundary.
+- `Hitch.KV.scan_returns_ascending_keys` Preserves ascending keys in a Scan page.
+- `Hitch.KV.failed_condition_changes_nothing` Prevents publication when a modeled revision or existence check fails.
+- `Hitch.KV.absent_guard_prevents_replay` Models replay protection from a retained receipt and its absence check.
+- `Hitch.KV.committed_transaction_reads_as_atomic_write_set` Models a committed cross-shard transaction as one visible write set.
+- `Hitch.Qualification.productionSplitRequiresIndependentHosts` Requires independent hosts in the modeled production split qualification.
+
+The SDK integration suites exercise these patterns with real workloads and
+fixtures. Deployments need separate evidence for latency, availability,
+application authorization, and recovery.

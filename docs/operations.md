@@ -3,6 +3,14 @@
 See [Adopting Hitch](adopting.md) for client credential scope, consistency and
 capacity assumptions that operators and application owners share.
 
+| Task | Procedure |
+| --- | --- |
+| Split a Shard, relocate a voter, or rebalance leaders | [Online shard placement](#online-shard-placement) |
+| Evaluate traffic-aware split policy or enable the controller | [Recommendations](#traffic-based-split-recommendations) and [automatic execution and placement](#automatic-split-execution-and-placement) |
+| Diagnose readiness, transactions, or storage pressure | [Gateway readiness](#gateway-readiness), [transaction recovery](#transaction-recovery), [metrics](#metrics-and-physical-ordering), and [capacity preflight](#store-capacity-preflight) |
+| Rotate certificates | [Credential rotation](#credential-rotation) |
+| Take a cut, restore, or migrate a cluster | [Quiesced backup and restore](#quiesced-backup-and-restore) and [v0.4.0 to v0.5.0 migration](#move-from-v040-to-v050) |
+
 ## Online shard placement
 
 Connect with an operator certificate to any of the three seed Store endpoints.
@@ -895,3 +903,21 @@ input. Keep the original directories available until the restored cluster has
 passed read and write verification. The new Store refuses to open an initialized
 bootstrap directory without its layout marker. Keep all seed binaries on the
 same startup format through bootstrap and restore.
+
+## Verification
+
+- `Hitch.Topology.split_never_publishes_without_quorum_and_retains_seed_for_missing_voter` gates modeled Split publication on a quorum and preserves a seed for a missing voter.
+- `Hitch.Topology.move_cannot_retire_before_caught_up_promotion_or_current_transfer` gates retirement on promotion, an eligible current leader, and an applied incoming no-op proof.
+- `Hitch.Topology.recommend_mode_never_creates_topology` keeps recommendations from starting a modeled topology change.
+- `Hitch.Operations.failed_catalog_probe_withdraws_readiness` withdraws Gateway readiness on a failed Catalog probe.
+- `Hitch.Storage.maintenanceYieldsToForeground` blocks modeled physical sorting under foreground pressure.
+- `Hitch.Operations.installed_rotation_is_atomic_for_new_work` installs one active credential set for new authenticated work.
+- `Hitch.Operations.Backup.live_verification_checks_all_shards_routes_and_quorums` checks each modeled shard's routes and quorum during restore verification.
+- `Hitch.Operations.Backup.restart_must_precede_opening_ingress` requires a normal restart before opening ingress in the modeled restore.
+- `Hitch.Migration.published_cut_keeps_translated_payloads_and_repartitions_every_occurrence` preserves translated rows in the new backup cut.
+
+Run the [Compose topology and recovery drills](../deploy/compose/README.md)
+and [release qualification](release-qualification.md) for live RPCs, process
+restarts, credential handshakes, filesystem and digest checks, and measured
+capacity and recovery. Assess power, network, and storage failure domains on
+the target deployment.
