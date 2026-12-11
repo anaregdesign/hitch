@@ -79,6 +79,7 @@ func TestCheckpointWireRejectionAndLostAcknowledgement(t *testing.T) {
 			Target: &cluster.RaftPeer{StoreId: recipient.ID, ReplicaId: r.replicaID}, Shard: target,
 			LastIncludedIndex: index, LastIncludedTerm: state.GetTerm(), RaftMessage: wire,
 			SizeBytes: uint64(len(image)), PayloadSha256: sum[:], FormatVersion: snapshotFormat,
+			TotalChunks: (uint64(len(image)) + snapshotChunk - 1) / snapshotChunk,
 		}, image
 	}
 	header, image := makeSnapshot()
@@ -115,12 +116,30 @@ func TestCheckpointWireRejectionAndLostAcknowledgement(t *testing.T) {
 		if drop {
 			client.Transport = lostCheckpointReply{transport}
 		}
+		head = proto.CloneOf(head)
+		if len(payload) == 0 {
+			head.TotalChunks = 0
+		} else {
+			head.TotalChunks = (uint64(len(payload)) + snapshotChunk - 1) / snapshotChunk
+		}
 		wire := clusterv1connect.NewRaftTransportServiceClient(client, recipient.origin)
 		stream := wire.InstallSnapshot(f.ctx)
 		err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: head}})
+		var chunkIndex, offset uint64
 		for len(payload) != 0 && err == nil {
 			frame := payload[:min(len(payload), snapshotChunk)]
-			err = stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Data{Data: frame}})
+			chunkSum := sha256.Sum256(frame)
+			err = stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Chunk{
+				Chunk: &cluster.SnapshotChunk{
+					ChunkIndex:  chunkIndex,
+					OffsetBytes: offset,
+					Kind:        cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_METADATA,
+					ChunkSha256: chunkSum[:],
+					Data:        frame,
+				},
+			}})
+			chunkIndex++
+			offset += uint64(len(frame))
 			payload = payload[len(frame):]
 		}
 		if err != nil && !errors.Is(err, io.EOF) {

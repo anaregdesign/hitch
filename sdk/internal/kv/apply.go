@@ -145,8 +145,8 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 			}
 			if failure := routeFailure(err); failure != nil {
 				h.routes.ObserveRouteHint(failure.RouteHint)
+				sawTransient = true
 				if failure.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
-					sawTransient = true
 					continue
 				}
 				break
@@ -343,10 +343,10 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 				if err != nil {
 					if rejection := routeFailure(err); rejection != nil {
 						h.routes.ObserveRouteHint(rejection.RouteHint)
+						sawTransient = true
 						if rejection.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 							break
 						}
-						sawTransient = true
 					} else {
 						sawTransient = true
 						if cached {
@@ -367,13 +367,13 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 					})
 					cancel()
 					if err != nil {
+						sawTransient = true
 						if rejection := routeFailure(err); rejection != nil {
 							h.routes.ObserveRouteHint(rejection.RouteHint)
 							if rejection.Reason != cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 								break
 							}
 						}
-						sawTransient = true
 						if cached {
 							chargeAttempt = true
 						}

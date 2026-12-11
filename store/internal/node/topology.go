@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/url"
@@ -15,7 +14,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
-	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
@@ -32,7 +30,9 @@ func topologyError(err error) error {
 		return connect.NewError(connect.CodeNotFound, err)
 	case errors.Is(err, catalog.ErrStoreNotRegistered), errors.Is(err, catalog.ErrUnauthorized):
 		return connect.NewError(connect.CodePermissionDenied, err)
-	case errors.Is(err, catalog.ErrIncarnation), errors.Is(err, catalog.ErrBusy), errors.Is(err, catalog.ErrStale):
+	case errors.Is(err, catalog.ErrIncarnation), errors.Is(err, catalog.ErrBusy), errors.Is(err, catalog.ErrStale),
+		errors.Is(err, catalog.ErrProtocolUnsupported), errors.Is(err, catalog.ErrProtocolDowngrade),
+		errors.Is(err, catalog.ErrBackupPinExpired):
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, catalog.ErrAutomaticBudget):
 		return connect.NewError(connect.CodeResourceExhausted, err)
@@ -58,7 +58,12 @@ func (n *Node) LookupShard(ctx context.Context, req *connect.Request[cluster.Loo
 	if local := n.localReplica(route.Target.ShardId); local != nil {
 		route.LeaderReplicaId = local.raft.Leader()
 	}
-	return connect.NewResponse(&cluster.LookupShardResponse{Route: route}), nil
+	activeVer := n.catalog.ActiveProtocolVersion()
+	n.observeActiveProtocol(activeVer)
+	return connect.NewResponse(&cluster.LookupShardResponse{
+		Route:                 route,
+		ActiveProtocolVersion: activeVer,
+	}), nil
 }
 
 func (n *Node) catalogBarrier(ctx context.Context) error {
@@ -150,15 +155,39 @@ func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.
 	if local == nil || !local.raft.IsLeader() {
 		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")
 	}
+	nowUnixMs := uint64(time.Now().UnixMilli())
 	if req.Msg.Completed == nil {
 		if err := n.catalogBarrier(ctx); err != nil {
 			return nil, err
 		}
-		step, err := n.catalog.Assigned(req.Msg.StoreId)
+		if n.catalog.HasExpiredBackupPins(nowUnixMs) {
+			if reclaimCmd, cmdErr := catalog.ReclaimExpiredBackupsCommand(n.cfg.Incarnation, nowUnixMs); cmdErr == nil {
+				if applied, propErr := local.raft.Propose(ctx, reclaimCmd); propErr == nil {
+					_ = catalog.DecodeReclaimExpiredBackups(applied)
+				}
+			}
+		}
+		step, activeVer, needsPersist, err := n.catalog.ReconcileState(req.Msg.StoreId, req.Msg.Capabilities)
 		if err != nil {
 			return nil, topologyError(err)
 		}
-		return connect.NewResponse(&cluster.ReconcileStoreResponse{Step: step}), nil
+		needsPersist = needsPersist || n.catalog.AppliedBackupHoldChanged(req.Msg.StoreId, req.Msg.AppliedBackupHoldTs)
+		if !needsPersist {
+			minBackupTs := n.catalog.MinActiveBackupTs(nowUnixMs)
+			n.recordStoreContact(req.Msg.StoreId, time.Now())
+			n.observeActiveProtocol(activeVer)
+			return connect.NewResponse(&cluster.ReconcileStoreResponse{
+				Step:                  step,
+				ActiveProtocolVersion: activeVer,
+				MinActiveBackupTs:     minBackupTs,
+			}), nil
+		}
+	} else if n.catalog.HasExpiredBackupPins(nowUnixMs) {
+		if reclaimCmd, cmdErr := catalog.ReclaimExpiredBackupsCommand(n.cfg.Incarnation, nowUnixMs); cmdErr == nil {
+			if applied, propErr := local.raft.Propose(ctx, reclaimCmd); propErr == nil {
+				_ = catalog.DecodeReclaimExpiredBackups(applied)
+			}
+		}
 	}
 	command, err := catalog.ReconcileCommand(req.Msg)
 	if err != nil {
@@ -172,6 +201,8 @@ func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.
 	if err != nil {
 		return nil, topologyError(err)
 	}
+	n.recordStoreContact(req.Msg.StoreId, time.Now())
+	n.observeActiveProtocol(output.ActiveProtocolVersion)
 	return connect.NewResponse(output), nil
 }
 
@@ -197,6 +228,8 @@ func (n *Node) startTopology() {
 					completed = n.executeTopology(ctx, step)
 					if catalog.IsSplitDeferral(completed.GetKind()) {
 						retry, retryAt = step.Id, time.Now().Add(splitRetryDelay)
+					} else if catalog.IsMergeDeferral(completed.GetKind()) {
+						retry, retryAt = step.Id, time.Now().Add(mergeQuiesceRetryDelay)
 					}
 				}
 			} else if connect.CodeOf(err) == connect.CodeFailedPrecondition ||
@@ -213,15 +246,37 @@ func (n *Node) startTopology() {
 }
 
 func (n *Node) pollTopology(ctx context.Context, completed *cluster.TopologyStepId) (*cluster.TopologyStep, error) {
+	resp, err := n.reconcileWithCatalog(ctx, completed)
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetStep(), nil
+}
+
+func (n *Node) refreshBackupHold(ctx context.Context) (uint64, error) {
+	resp, err := n.reconcileWithCatalog(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	return resp.GetMinActiveBackupTs(), nil
+}
+
+func (n *Node) reconcileWithCatalog(ctx context.Context, completed *cluster.TopologyStepId) (*cluster.ReconcileStoreResponse, error) {
 	request := &cluster.ReconcileStoreRequest{
-		StoreId: n.cfg.StoreID, ClusterIncarnation: n.cfg.Incarnation, Completed: completed,
+		StoreId:             n.cfg.StoreID,
+		ClusterIncarnation:  n.cfg.Incarnation,
+		Completed:           completed,
+		Capabilities:        n.storeCapabilities(),
+		AppliedBackupHoldTs: n.appliedBackupHoldTs.Load(),
 	}
 	if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
 		response, err := n.ReconcileStore(context.WithValue(ctx, callerIdentityKey{}, identity.Store(n.cfg.StoreID)), connect.NewRequest(request))
 		if err != nil {
 			return nil, err
 		}
-		return response.Msg.Step, nil
+		n.observeActiveProtocol(response.Msg.GetActiveProtocolVersion())
+		n.appliedBackupHoldTs.Store(response.Msg.GetMinActiveBackupTs())
+		return response.Msg, nil
 	}
 	var failure error
 	for _, peer := range n.catalogSeedStores() {
@@ -229,7 +284,9 @@ func (n *Node) pollTopology(ctx context.Context, completed *cluster.TopologyStep
 		response, err := peer.placement.ReconcileStore(hop, connect.NewRequest(request))
 		cancel()
 		if err == nil {
-			return response.Msg.Step, nil
+			n.observeActiveProtocol(response.Msg.GetActiveProtocolVersion())
+			n.appliedBackupHoldTs.Store(response.Msg.GetMinActiveBackupTs())
+			return response.Msg, nil
 		}
 		failure = errors.Join(failure, err)
 	}
@@ -240,6 +297,9 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 	if step.GetId() == nil || step.GetSource().GetTarget() == nil {
 		return nil
 	}
+	if step.Id.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_RETIRE_MERGE_SOURCE {
+		return n.retireMergeSource(step)
+	}
 	if err := n.ObserveRoute(step.Source); err != nil {
 		return nil
 	}
@@ -249,7 +309,11 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		if parent == nil || !parent.raft.IsLeader() {
 			return nil
 		}
-		return n.splitFence(parent, step)
+		out := n.splitFence(parent, step)
+		if out != nil && out.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT {
+			n.markShardTransition(step.Source.Target.ShardId, time.Now())
+		}
+		return out
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD:
 		childRoute := step.GetChild()
 		if parent == nil || childRoute == nil {
@@ -264,6 +328,7 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 				report.Kind = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP
 				return report
 			}
+			n.markShardTransition(childRoute.Target.ShardId, time.Now())
 		}
 		call, cancel := context.WithTimeout(n.ctx, 4*time.Second)
 		err := child.raft.QuorumReadBarrier(call)
@@ -271,6 +336,16 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		if err == nil {
 			return step.Id
 		}
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE:
+		if parent == nil || !parent.raft.IsLeader() {
+			return nil
+		}
+		return n.mergeFence(parent, step)
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE:
+		if parent == nil || !parent.raft.IsLeader() {
+			return nil
+		}
+		return n.absorbMergeSource(ctx, parent, step)
 	default:
 		if n.moveReplica(ctx, step, parent) {
 			return step.Id
@@ -293,19 +368,19 @@ func (n *Node) installSplitSeed(parent *raftReplica, route *cluster.ShardRoute) 
 			log.Printf("Store %d could not stage split seed: %v", n.cfg.StoreID, err)
 		}
 	}()
-	// Export can outlast a topology poll, but not the owning Store.
-	seed, err := checkpoint.Stage(n.ctx, n.snapshotStaging, mvcc.MaxSplitSeedBytes, func(w io.Writer) error {
-		return parent.shardState.WriteSplitSeed(n.ctx, route, n.paceWriter(n.ctx, w))
-	})
+	if err := n.checkSplitSpace(0); err != nil {
+		return nil, err
+	}
+	// Co-located child bootstrap seeks directly inside the local fenced parent's
+	// Tarp storage range without flat-file staging or loopback RPC transfer.
+	child, seedBytes, err := n.assignShardReplicaSeeded(parent, route)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, seed.Close()) }()
-	if err := n.checkSplitSpace(seed.Size); err != nil {
-		return nil, err
+	if seedBytes > 0 {
+		n.raftCheckpoint.size(raftShard, consensus.CheckpointSeed, seedBytes)
 	}
-	n.raftCheckpoint.size(raftShard, consensus.CheckpointSeed, seed.Size)
-	return n.assignShardReplica(route, seed, false)
+	return child, nil
 }
 
 func proposeTopology(ctx context.Context, replica *raftReplica, command []byte) bool {

@@ -445,24 +445,10 @@ def cmd_backup_restore_rto(args: argparse.Namespace) -> int:
         cut_env = dict(bench_env)
         cut_env["HITCH_COMPOSE_BACKUP_CUT_ID"] = cut_id
 
-        # Phase 1: Quiesce & seal Stores with HITCH_STORE_BACKUP_CUT_ID, then stop cleanly.
-        t_quiesce0 = time.monotonic()
-        run_compose(
-            source_fixture,
-            prod_overlays + ["deploy/compose/backup.yaml"],
-            ["up", "-d", "--no-build", "store-1", "store-2", "store-3"],
-            cut_env,
-        )
-        wait_stores_ready(src_op_ctx, ports)
-        run_compose(
-            source_fixture,
-            prod_overlays + ["deploy/compose/backup.yaml"],
-            ["stop", "gateway-1", "gateway-2", "store-1", "store-2", "store-3"],
-            cut_env,
-        )
-        quiesce_and_stop_ms = round((time.monotonic() - t_quiesce0) * 1000.0, 1)
+        # Phase 1: Online backup runs directly against live Stores (zero quiescence downtime).
+        quiesce_and_stop_ms = 0.0
 
-        # Phase 2: Offline quorum-verified backup cut creation (hitch-cluster-backup).
+        # Phase 2: Online consistent backup cut creation (hitch-cluster-backup).
         t_backup0 = time.monotonic()
         backup_proc = run_compose(
             source_fixture,

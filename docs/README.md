@@ -7,20 +7,20 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 | Task | Start with | Contents |
 | --- | --- | --- |
-| Use Hitch in an application | [Adopting Hitch](adopting.md) | Choose the Direct Go SDK or Gateway. Read the Keyspace, consistency, receipt reconciliation, `RetryCAS`, and queue contracts. |
+| Use Hitch in an application | [Adopting Hitch](adopting.md) | Choose the Direct Go SDK or Gateway. Read the Keyspace, consistency, `ReadSet`, receipt reconciliation, `RetryCAS`, and queue contracts. |
 | Deploy Hitch | [Deployment profiles](../deploy/README.md) and [configuration](configuration.md) | Select Compose or Kubernetes, set identities and endpoints, and choose configuration for the Store and Gateway. |
-| Operate a cluster | [Operations](operations.md) | Change placement, balance leaders, interpret metrics, rotate credentials, back up, restore, and migrate. |
+| Operate a cluster | [Operations](operations.md) | Split or merge shards, relocate voters, upgrade cluster protocol versions, balance leaders, interpret metrics, rotate credentials, back up online, and restore. |
 | Implement or change behavior | [Specification](specification.md) and [RPC contract](rpc-contract.md) | Find architecture and invariants, then look up wire behavior, limits, scopes, and retries. |
 | Qualify a release | [Release qualification](release-qualification.md) | Follow the source, safety, independent-host, and published-artifact gates. |
 | Look up a term | [Glossary](glossary.md) | Find the exact names used for placement, transactions, reads, and storage. |
 
-## Proposed target designs
+## Architecture designs
 
-Core guides above describe shipped `v0.5.0` behavior. Forward specifications under `docs/design/` define and formally verify upcoming contracts before Go and Protobuf runtime changes land:
+Core guides above describe `v0.6.0` behavior (`pb@v0.7.0`, `sdk@v0.5.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
 
 | Issue | Design specification | Scope |
 | --- | --- | --- |
-| [#99](https://github.com/anaregdesign/hitch/issues/99) | [v1 lifecycle, shard scale, shared Tarp memory, and zero-tradeoff 2PC design](design/v1-lifecycle-and-2pc-design.md) | Online non-quiesced cluster backup at pinned `backup_ts`, rolling upgrades via `active_protocol_version`, `>2 GiB` chunked checkpoints with `MergeShard` and hysteresis, node-shared `tarp.CachePool`, and `sdk.ReadSet` / batched timestamps / Primary-pushed `BatchResolveLocks`. |
+| [#99](https://github.com/anaregdesign/hitch/issues/99) | [v1 lifecycle, shard scale, shared Tarp memory, and zero-tradeoff 2PC design](design/v1-lifecycle-and-2pc-design.md) | Online non-quiesced cluster backup at pinned `backup_ts`, rolling upgrades via `active_protocol_version`, chunked checkpoints with `MergeShard` and hysteresis, node-shared `tarp.CachePool`, and `sdk.ReadSet` / batched timestamps / Primary-pushed `ResolveLocks`. |
 
 ## Benchmarks
 

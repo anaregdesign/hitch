@@ -139,25 +139,28 @@ const (
 	AdmitAutomaticMove
 	NoteAutomaticPlacement
 	SettleAutomaticSplit
+	AdmitAutomaticMerge
 )
 
 type AutomaticCommandInput struct {
-	Action    AutomaticAction
-	Now       int64 // Unix seconds sampled by the Catalog leader, not by followers at apply.
-	Revision  uint64
-	Policy    *AutomaticPolicy // nil on ConfigureAutomatic is an emergency stop.
-	ID        [16]byte
-	Target    *cluster.ShardTarget
-	Boundary  []byte
-	FromStore uint64
-	ToStore   uint64
-	Note      PlacementNote
+	Action      AutomaticAction
+	Now         int64 // Unix seconds sampled by the Catalog leader, not by followers at apply.
+	Revision    uint64
+	Policy      *AutomaticPolicy // nil on ConfigureAutomatic is an emergency stop.
+	ID          [16]byte
+	Target      *cluster.ShardTarget
+	RightTarget *cluster.ShardTarget
+	Boundary    []byte
+	FromStore   uint64
+	ToStore     uint64
+	Note        PlacementNote
 }
 
 type AutomaticStatus struct {
 	Decision       *cluster.TopologyChange `json:"decision"`
 	Source         *cluster.ShardTarget    `json:"source_target"`
 	Child          *cluster.ShardTarget    `json:"child_target"`
+	Merged         *cluster.ShardTarget    `json:"merged_target,omitempty"`
 	Progress       string                  `json:"progress,omitempty"`
 	FenceUntil     int64                   `json:"pre_fence_deadline_unix"`
 	CoolUntil      int64                   `json:"cooldown_until_unix,omitempty"`
@@ -199,6 +202,19 @@ func AutomaticSplitID(target *cluster.ShardTarget, revision uint64) [16]byte {
 	return [16]byte(digest[:16])
 }
 
+func AutomaticMergeID(left, right *cluster.ShardTarget, revision uint64) [16]byte {
+	raw := append([]byte("hitch automatic merge v1\x00"), left.GetClusterIncarnation()...)
+	for _, n := range []uint64{
+		left.GetShardId(), left.GetRangeEpoch(), left.GetMembershipVersion(),
+		right.GetShardId(), right.GetRangeEpoch(), right.GetMembershipVersion(),
+		revision,
+	} {
+		raw = binary.BigEndian.AppendUint64(raw, n)
+	}
+	digest := sha256.Sum256(raw)
+	return [16]byte(digest[:16])
+}
+
 func automaticMoveID(split [16]byte) [16]byte {
 	digest := sha256.Sum256(append([]byte("hitch automatic split placement v1\x00"), split[:]...))
 	return [16]byte(digest[:16])
@@ -219,9 +235,16 @@ func automaticDecision(op *operation) *cluster.TopologyChange {
 func (t *topology) automaticStatus(op *operation) AutomaticStatus {
 	a := op.automatic
 	status := AutomaticStatus{
-		Decision: automaticDecision(op), Source: proto.CloneOf(op.intent.GetSplitShard().GetTarget()),
-		Child: proto.CloneOf(op.step.GetChild().GetTarget()), FenceUntil: a.FenceUntil, CoolUntil: a.CoolUntil,
+		Decision: automaticDecision(op), FenceUntil: a.FenceUntil, CoolUntil: a.CoolUntil,
 		PlacementState: "not_planned",
+	}
+	if merge := op.intent.GetMergeShard(); merge != nil {
+		status.Source = proto.CloneOf(merge.GetRightTarget())
+		status.Child = proto.CloneOf(merge.GetLeftTarget())
+		status.Merged = proto.CloneOf(op.step.GetMerge().GetMergedRoute().GetTarget())
+	} else {
+		status.Source = proto.CloneOf(op.intent.GetSplitShard().GetTarget())
+		status.Child = proto.CloneOf(op.step.GetChild().GetTarget())
 	}
 	if op.status.State != failed {
 		status.Progress = op.status.Detail
@@ -331,7 +354,7 @@ func (c *Machine) AutomaticWork() []AutomaticWork {
 	for id, op := range t.operations {
 		a := op.automatic
 		if a == nil || op.status.State == inProgress ||
-			(op.status.State == succeeded && op.outstanding()) {
+			(op.status.State == succeeded && (op.outstanding() || op.retireOutstanding())) {
 			continue
 		}
 		entry := AutomaticWork{ID: id, Settle: a.CoolUntil == 0, Note: a.Note}
@@ -369,7 +392,8 @@ func (c *Machine) AutomaticFence(store uint64, id *cluster.TopologyStepId, targe
 		return AutomaticFence{}, err
 	}
 	if op.status.State != inProgress || !proto.Equal(op.step.GetId(), id) ||
-		id.GetKind() != fenceParent || !proto.Equal(op.step.GetSource().GetTarget(), target) {
+		(id.GetKind() != fenceParent && id.GetKind() != fenceMergeSource) ||
+		!proto.Equal(op.step.GetSource().GetTarget(), target) {
 		return AutomaticFence{}, ErrStale
 	}
 	if !op.mayReport(store) {
@@ -402,6 +426,78 @@ func (c *Machine) CheckAutomaticSplitPrecheck(target *cluster.ShardTarget, revis
 	return c.topology.precheckAutomaticSplit(target, revision, now)
 }
 
+func (c *Machine) CheckAutomaticMergePrecheck(left, right *cluster.ShardTarget, revision uint64, now int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.topology == nil {
+		return ErrAutomaticDisabled
+	}
+	return c.topology.precheckAutomaticMerge(left, right, revision, now)
+}
+
+func (op *operation) affectsShard(shardID uint64) bool {
+	if merge := op.step.GetMerge(); merge != nil {
+		return shardID == merge.GetLeftTarget().GetTarget().GetShardId() ||
+			shardID == merge.GetRightSource().GetTarget().GetShardId()
+	}
+	return shardID == op.step.GetSource().GetTarget().GetShardId() ||
+		shardID == op.step.GetChild().GetTarget().GetShardId()
+}
+
+func (op *operation) affectedRange() *cluster.PhysicalKeyRange {
+	if merge := op.step.GetMerge(); merge != nil {
+		return merge.GetMergedRoute().GetRange()
+	}
+	return op.step.GetSource().GetRange()
+}
+
+func keyspaceBounds(r *cluster.PhysicalKeyRange) (minKS []byte, hasMin bool, maxKS []byte, maxInclusive bool, hasMax bool) {
+	if r == nil {
+		return nil, false, nil, false, false
+	}
+	if start := r.GetStart(); len(start) > 0 {
+		if idx := bytes.IndexByte(start, 0); idx > 0 {
+			minKS, hasMin = start[:idx], true
+		}
+	}
+	if end := r.GetEnd(); len(end) > 0 {
+		if idx := bytes.IndexByte(end, 0); idx > 0 {
+			maxKS, hasMax = end[:idx], true
+			maxInclusive = idx < len(end)-1
+		}
+	}
+	return minKS, hasMin, maxKS, maxInclusive, hasMax
+}
+
+func rangesShareKeyspace(a, b *cluster.PhysicalKeyRange) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	aMin, aHasMin, aMax, aInc, aHasMax := keyspaceBounds(a)
+	bMin, bHasMin, bMax, bInc, bHasMax := keyspaceBounds(b)
+	if aHasMax && bHasMin {
+		cmp := bytes.Compare(aMax, bMin)
+		if cmp < 0 || (cmp == 0 && !aInc) {
+			return false
+		}
+	}
+	if bHasMax && aHasMin {
+		cmp := bytes.Compare(bMax, aMin)
+		if cmp < 0 || (cmp == 0 && !bInc) {
+			return false
+		}
+	}
+	return true
+}
+
+func (op *operation) inCooldownFor(route *cluster.ShardRoute, now int64) bool {
+	if op.automatic == nil || (op.automatic.CoolUntil != 0 && now >= op.automatic.CoolUntil) {
+		return false
+	}
+	return op.affectsShard(route.GetTarget().GetShardId()) ||
+		rangesShareKeyspace(op.affectedRange(), route.GetRange())
+}
+
 func (t *topology) precheckAutomaticSplit(target *cluster.ShardTarget, revision uint64, now int64) error {
 	p, err := t.checkAutomaticPolicy(revision)
 	if err != nil {
@@ -426,9 +522,7 @@ func (t *topology) precheckAutomaticSplit(target *cluster.ShardTarget, revision 
 			proto.Equal(op.intent.GetSplitShard().GetTarget(), target) {
 			return ErrAutomaticCooldown
 		}
-		if op.automatic != nil && (target.ShardId == op.step.Source.Target.ShardId ||
-			target.ShardId == op.step.GetChild().GetTarget().GetShardId()) &&
-			(op.automatic.CoolUntil == 0 || now < op.automatic.CoolUntil) {
+		if op.inCooldownFor(route, now) {
 			return ErrAutomaticCooldown
 		}
 	}
@@ -436,6 +530,41 @@ func (t *topology) precheckAutomaticSplit(target *cluster.ShardTarget, revision 
 		return ErrAutomaticBudget
 	}
 	if err := t.checkActiveBudget(route, nil); err != nil {
+		return err
+	}
+	return t.checkAutomaticHeadroom(1, 0)
+}
+
+func (t *topology) precheckAutomaticMerge(left, right *cluster.ShardTarget, revision uint64, now int64) error {
+	p, err := t.checkAutomaticPolicy(revision)
+	if err != nil {
+		return err
+	}
+	leftRoute, err := t.checkedRoute(left)
+	if err != nil {
+		return err
+	}
+	rightRoute, err := t.checkedRoute(right)
+	if err != nil {
+		return err
+	}
+	if len(p.Evidence) > 0 && (p.Measurement(left) == nil || p.Measurement(right) == nil) {
+		return ErrStale
+	}
+	if leftRoute.Target.ShardId == rightRoute.Target.ShardId ||
+		len(leftRoute.Range.End) == 0 || !bytes.Equal(leftRoute.Range.End, rightRoute.Range.Start) ||
+		!sameVoterStores(leftRoute, rightRoute) {
+		return ErrInvalid
+	}
+	if hasLearner(leftRoute) || hasLearner(rightRoute) || t.conflictingTopology(leftRoute, nil, nil) {
+		return ErrBusy
+	}
+	for _, op := range t.operations {
+		if op.inCooldownFor(leftRoute, now) || op.inCooldownFor(rightRoute, now) {
+			return ErrAutomaticCooldown
+		}
+	}
+	if err := t.checkActiveBudget(leftRoute, nil); err != nil {
 		return err
 	}
 	return t.checkAutomaticHeadroom(1, 0)
@@ -487,6 +616,8 @@ func (t *topology) applyAutomatic(input AutomaticCommandInput) (*topology, Autom
 	switch input.Action {
 	case AdmitAutomaticSplit:
 		err = next.admitAutomaticSplit(input)
+	case AdmitAutomaticMerge:
+		err = next.admitAutomaticMerge(input)
 	case AdmitAutomaticMove:
 		err = next.admitAutomaticMove(input)
 	case NoteAutomaticPlacement, SettleAutomaticSplit:
@@ -582,9 +713,7 @@ func (t *topology) admitAutomaticSplit(input AutomaticCommandInput) error {
 			proto.Equal(op.intent.GetSplitShard().GetTarget(), input.Target) {
 			return ErrAutomaticCooldown
 		}
-		if op.automatic != nil && (input.Target.ShardId == op.step.Source.Target.ShardId ||
-			input.Target.ShardId == op.step.GetChild().GetTarget().GetShardId()) &&
-			(op.automatic.CoolUntil == 0 || input.Now < op.automatic.CoolUntil) {
+		if op.inCooldownFor(route, input.Now) {
 			return ErrAutomaticCooldown
 		}
 	}
@@ -611,6 +740,62 @@ func (t *topology) admitAutomaticSplit(input AutomaticCommandInput) error {
 		return err
 	}
 	t.operations[input.ID].automatic = a
+	return t.checkAutomaticBytes(true)
+}
+
+func (t *topology) admitAutomaticMerge(input AutomaticCommandInput) error {
+	if input.Target == nil || input.RightTarget == nil ||
+		input.ID != AutomaticMergeID(input.Target, input.RightTarget, input.Revision) ||
+		input.FromStore != 0 || input.ToStore != 0 || len(input.Boundary) != 0 {
+		return ErrInvalid
+	}
+	request := &cluster.SubmitTopologyChangeRequest{
+		Id: t.autoChangeID(input.ID),
+		Change: &cluster.SubmitTopologyChangeRequest_MergeShard{MergeShard: &cluster.MergeShard{
+			LeftTarget:  input.Target,
+			RightTarget: input.RightTarget,
+		}},
+	}
+	if previous := t.operations[input.ID]; previous != nil {
+		if previous.automatic == nil || !proto.Equal(previous.intent, request) {
+			return ErrAlreadyExists
+		}
+		return nil
+	}
+	p, err := t.checkAutomaticPolicy(input.Revision)
+	if err != nil {
+		return err
+	}
+	leftRoute, err := t.checkedRoute(input.Target)
+	if err != nil {
+		return err
+	}
+	rightRoute, err := t.checkedRoute(input.RightTarget)
+	if err != nil {
+		return err
+	}
+	if len(p.Evidence) > 0 && (p.Measurement(input.Target) == nil || p.Measurement(input.RightTarget) == nil) {
+		return ErrStale
+	}
+	if t.conflictingTopology(leftRoute, nil, nil) {
+		return ErrBusy
+	}
+	for _, op := range t.operations {
+		if op.inCooldownFor(leftRoute, input.Now) || op.inCooldownFor(rightRoute, input.Now) {
+			return ErrAutomaticCooldown
+		}
+	}
+	if err := t.checkActiveBudget(leftRoute, nil); err != nil {
+		return err
+	}
+	if _, err := t.submit(request); err != nil {
+		return err
+	}
+	t.operations[input.ID].automatic = &automaticSplit{
+		Revision:     p.Revision,
+		FenceUntil:   input.Now + p.Limits.FenceSecs,
+		CooldownSecs: p.Limits.CooldownSecs,
+	}
 	return t.checkAutomaticBytes(true)
 }
 
@@ -682,7 +867,7 @@ func (t *topology) updateAutomaticSplit(input AutomaticCommandInput) error {
 	if op == nil || op.automatic == nil {
 		return ErrNotFound
 	}
-	if op.status.State == inProgress || (op.status.State == succeeded && op.outstanding()) {
+	if op.status.State == inProgress || (op.status.State == succeeded && (op.outstanding() || op.retireOutstanding())) {
 		return ErrBusy
 	}
 	a := *op.automatic
@@ -746,7 +931,8 @@ func (t *topology) voterCount(store uint64) int {
 }
 
 func (op *operation) topologyActive() bool {
-	return op.step != nil && (op.status.State == inProgress || (op.status.State == succeeded && op.outstanding()))
+	return op.step != nil &&
+		(op.status.State == inProgress || (op.status.State == succeeded && (op.outstanding() || op.retireOutstanding())))
 }
 
 func topologyStores(route *cluster.ShardRoute, extras []uint64) []uint64 {
@@ -865,6 +1051,8 @@ func (t *topology) checkAutomaticBytesDelta(applyLimits bool, extraOps int, extr
 		if op.topologyActive() {
 			if child := op.step.GetChild(); op.status.State == inProgress && child != nil {
 				total += uint64(128 + proto.Size(child) + proto.Size(publishedParent(op.step)))
+			} else if merge := op.step.GetMerge(); op.status.State == inProgress && merge != nil {
+				total += uint64(128 + proto.Size(merge.GetMergedRoute()))
 			} else if incoming := op.step.GetReplacement().GetIncoming(); incoming != nil {
 				total += uint64(32 + proto.Size(incoming))
 			}
@@ -894,6 +1082,13 @@ func automaticRowBytes(op *operation) (uint64, error) {
 		charged.step = proto.CloneOf(op.step)
 		charged.step.Id.Kind = bootstrapChild
 		charged.completed = topologyStores(child, nil)
+	} else if merge := op.step.GetMerge(); merge != nil {
+		charged.status = proto.CloneOf(op.status)
+		charged.status.Detail = automaticDetailReserve
+		charged.step = proto.CloneOf(op.step)
+		charged.step.Id.Kind = retireMergeSource
+		charged.step.Source = proto.CloneOf(merge.GetRightSource())
+		charged.completed = topologyStores(merge.GetRightSource(), nil)
 	} else if move := op.step.GetReplacement(); move != nil && op.topologyActive() {
 		charged.step = proto.CloneOf(op.step)
 		charged.step.Source.Target.MembershipVersion = math.MaxUint64
@@ -913,8 +1108,12 @@ func (t *topology) validateAutomatic() error {
 	}
 	for key, op := range t.operations {
 		if a := op.automatic; a != nil {
-			if t.automatic == nil || op.intent.GetSplitShard() == nil || a.FenceUntil <= 0 || a.Revision == 0 ||
-				a.Revision > t.automatic.Revision || key != AutomaticSplitID(op.intent.GetSplitShard().GetTarget(), a.Revision) ||
+			split := op.intent.GetSplitShard()
+			merge := op.intent.GetMergeShard()
+			validIdentity := (split != nil && key == AutomaticSplitID(split.GetTarget(), a.Revision)) ||
+				(merge != nil && a.Move == nil && key == AutomaticMergeID(merge.GetLeftTarget(), merge.GetRightTarget(), a.Revision))
+			if t.automatic == nil || !validIdentity || a.FenceUntil <= 0 || a.Revision == 0 ||
+				a.Revision > t.automatic.Revision ||
 				a.CooldownSecs <= 0 || a.CooldownSecs > math.MaxInt32 || a.CoolUntil < 0 ||
 				!a.Note.valid() || len(op.status.Detail) > len(automaticDetailReserve) || op.moveOf != nil {
 				return errors.New("invalid durable automatic split record")

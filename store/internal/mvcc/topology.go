@@ -6,11 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -18,7 +18,7 @@ import (
 var seedKey = []byte{0, 6}
 
 const (
-	MaxSplitSeedBytes = checkpoint.MaxBytes
+	MaxSplitSeedBytes = 2 << 30
 	splitProofBytes   = 8 + 8 + 1
 	stepMarkerBytes   = sha256.Size + 8
 )
@@ -38,10 +38,24 @@ func sameGroup(left, right *cluster.ShardTarget) bool {
 }
 
 func validStep(id *cluster.TopologyStepId, target *cluster.ShardTarget) bool {
-	return id.GetKind() > cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_UNSPECIFIED &&
-		id.GetKind() <= cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER &&
-		len(id.GetChange().GetRequestId()) == 16 &&
-		bytes.Equal(id.GetChange().GetClusterIncarnation(), target.GetClusterIncarnation())
+	if len(id.GetChange().GetRequestId()) != 16 ||
+		!bytes.Equal(id.GetChange().GetClusterIncarnation(), target.GetClusterIncarnation()) {
+		return false
+	}
+	switch id.GetKind() {
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE,
+		cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_RETIRE_MERGE_SOURCE:
+		return true
+	default:
+		return false
+	}
 }
 
 func topologyKey(id *cluster.TopologyStepId) []byte {
@@ -142,7 +156,7 @@ func (m *Machine) SplitOutcome(step *cluster.TopologyStep) (bool, error) {
 	return m.stepDecision(topologyKey(step.Id), sha256.Sum256(raw[2+splitProofBytes:]))
 }
 
-func (m *Machine) proveSplit(ctx context.Context, step *cluster.TopologyStep, limit int) (SplitProof, error) {
+func (m *Machine) proveSplit(ctx context.Context, step *cluster.TopologyStep, limit uint64) (SplitProof, error) {
 	raw, err := splitProofCommand(step)
 	if err != nil {
 		return SplitProof{}, err
@@ -191,7 +205,7 @@ func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, 
 		}
 		return nil, 0, err
 	}
-	if err := checkTarget(work.Source.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(work.Source.Target); err != nil {
 		return nil, 0, err
 	}
 	if !proto.Equal(work.Source.Range, m.bounds) {
@@ -245,6 +259,161 @@ func (m *Machine) WriteSplitSeed(ctx context.Context, child *cluster.ShardRoute,
 	}
 	_, err = seed.encode(ctx, &seedSink{dst: w, remaining: MaxSplitSeedBytes})
 	return err
+}
+
+// HasSeedDigest reports whether m's active generation was initialized from the
+// exact canonical split-seed SHA-256 digest.
+func (m *Machine) HasSeedDigest(digest [sha256.Size]byte) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return false, tarp.ErrClosed
+	}
+	previous, err := m.db.Get(seedKey)
+	if errors.Is(err, tarp.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(previous, digest[:]), nil
+}
+
+// SeedSplitChild initializes dst directly from a local Tarp range seek over
+// m's fenced upper-half split image without staging an intermediate flat
+// snapshot file or sending loopback RPC traffic.
+func (m *Machine) SeedSplitChild(
+	ctx context.Context,
+	child *cluster.ShardRoute,
+	dst *Machine,
+	pace func(io.Writer) io.Writer,
+) (digest [sha256.Size]byte, seedBytes uint64, err error) {
+	if dst == nil {
+		return digest, 0, ErrInvalid
+	}
+	seed, err := m.captureSplitSeed(ctx, child)
+	if err != nil {
+		return digest, 0, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, seed.snapshot.Close())
+		}
+	}()
+
+	dst.mu.Lock()
+	if dst.db == nil {
+		dst.mu.Unlock()
+		return digest, 0, tarp.ErrClosed
+	}
+	existingSeed, getErr := dst.db.Get(seedKey)
+	dst.mu.Unlock()
+	if getErr != nil && !errors.Is(getErr, tarp.ErrNotFound) {
+		return digest, 0, getErr
+	}
+	if getErr == nil {
+		hasher := sha256.New()
+		var out io.Writer = hasher
+		if pace != nil {
+			out = pace(hasher)
+		}
+		sink := &seedSink{dst: out, remaining: MaxSplitSeedBytes}
+		closed = true
+		if _, err := seed.encode(ctx, sink); err != nil {
+			return digest, 0, err
+		}
+		digest = [sha256.Size]byte(hasher.Sum(nil))
+		if !bytes.Equal(existingSeed, digest[:]) {
+			return digest, 0, fmt.Errorf("%w: child was initialized from another split state", errCorrupt)
+		}
+		return digest, MaxSplitSeedBytes - sink.remaining, nil
+	}
+
+	staged := &PreparedRestore{machine: dst, route: proto.CloneOf(seed.route), index: 0}
+	dst.mu.Lock()
+	_, checkErr := staged.checkLocked()
+	dst.mu.Unlock()
+	if checkErr != nil {
+		return digest, 0, checkErr
+	}
+
+	err = staged.stage(ctx, storageOptions(), func(db *tarp.DB, dir string) (state, error) {
+		targetBytes, err := deterministic.Marshal(seed.route.Target)
+		if err != nil {
+			return state{}, err
+		}
+		rangeBytes, err := deterministic.Marshal(seed.route.Range)
+		if err != nil {
+			return state{}, err
+		}
+		hasher := sha256.New()
+		var out io.Writer = hasher
+		if pace != nil {
+			out = pace(hasher)
+		}
+		sink := &seedSink{dst: out, remaining: MaxSplitSeedBytes}
+		if _, err := sink.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)); err != nil {
+			return state{}, err
+		}
+		batch := restoreBatch{db: db, dir: dir}
+		var previous []byte
+		emitRow := func(key, value []byte) error {
+			if bytes.Compare(previous, key) >= 0 {
+				return fmt.Errorf("%w: invalid snapshot key order", errCorrupt)
+			}
+			previous = bytes.Clone(key)
+			if err := writeSnapshotRecord(sink, key, value); err != nil {
+				return err
+			}
+			return batch.put(key, value)
+		}
+		for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, seed.state}} {
+			if err := emitRow(row[0], row[1]); err != nil {
+				return state{}, err
+			}
+		}
+		for _, family := range [...]byte{decidedFamily, indexFamily, intentFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
+			lower := splitSeedBound(family, family, seed.route.Range.Start)
+			upper := splitSeedBound(family, family+1, seed.route.Range.End)
+			for entry, err := range seed.snapshot.ScanRange(ctx, lower, upper) {
+				if err != nil {
+					return state{}, err
+				}
+				key, err := physicalRecordKey(entry.Key)
+				if err != nil || !Contains(seed.route.Range, key) {
+					return state{}, errCorrupt
+				}
+				if err := emitRow(entry.Key, entry.Value); err != nil {
+					return state{}, err
+				}
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return state{}, err
+		}
+		if err := batch.flush(); err != nil {
+			return state{}, err
+		}
+		next, err := decodeState(seed.state)
+		if err != nil {
+			return state{}, err
+		}
+		if next.applied != 0 {
+			return state{}, fmt.Errorf("%w: split seed state must start at index 0", errCorrupt)
+		}
+		digest = [sha256.Size]byte(hasher.Sum(nil))
+		seedBytes = MaxSplitSeedBytes - sink.remaining
+		staged.digest = digest
+		return next, nil
+	})
+	if err != nil {
+		return digest, 0, err
+	}
+	if err := errors.Join(staged.Publish(), staged.Close()); err != nil {
+		return digest, 0, err
+	}
+	return digest, seedBytes, nil
 }
 
 type splitSeed struct {
@@ -301,14 +470,14 @@ func (s *splitSeed) export(ctx context.Context) ([]byte, error) {
 
 type seedSink struct {
 	dst       io.Writer
-	remaining int
+	remaining uint64
 }
 
 func (s *seedSink) Write(raw []byte) (int, error) {
-	if len(raw) > s.remaining {
+	if uint64(len(raw)) > s.remaining {
 		return 0, ErrSplitSeedTooLarge
 	}
-	s.remaining -= len(raw)
+	s.remaining -= uint64(len(raw))
 	if s.dst == nil {
 		return len(raw), nil
 	}
@@ -448,7 +617,10 @@ func SetTargetCommand(expected, target *cluster.ShardTarget, id *cluster.Topolog
 }
 
 func verifyTargetChange(id *cluster.TopologyStepId, expected, target *cluster.ShardTarget) error {
-	if !validStep(id, expected) || validateTarget(expected) != nil || validateTarget(target) != nil ||
+	if !validStep(id, expected) ||
+		id.GetKind() < cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER ||
+		id.GetKind() > cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER ||
+		validateTarget(expected) != nil || validateTarget(target) != nil ||
 		!sameGroup(expected, target) || expected.RangeEpoch != target.RangeEpoch ||
 		target.MembershipVersion <= expected.MembershipVersion {
 		return ErrInvalid
@@ -457,6 +629,10 @@ func verifyTargetChange(id *cluster.TopologyStepId, expected, target *cluster.Sh
 }
 
 func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, raw []byte) (*cluster.ShardRoute, error) {
+	switch kind {
+	case provedFenceMerge, stageMergeChunk, commitMergeAbsorb:
+		return m.applyMergeTopology(batch, next, kind, raw)
+	}
 	var id *cluster.TopologyStepId
 	var expected, change *cluster.ShardRoute
 	var child *cluster.ShardRoute
@@ -504,7 +680,7 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 	if found, err := m.stepDecision(markerKey, hash); found || err != nil {
 		return nil, err
 	}
-	if err := checkTarget(expected.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(expected.Target); err != nil {
 		return nil, err
 	}
 	if !proto.Equal(expected.Range, m.bounds) || (kind == provedFenceSplit && generation != m.state.applied) {
@@ -541,6 +717,8 @@ func splitRejection(reason byte) error {
 		return ErrSplitSeedTooLarge
 	case 2:
 		return ErrSplitExpired
+	case 3:
+		return ErrMergeQuiesceExpired
 	default:
 		return nil
 	}

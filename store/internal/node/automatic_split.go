@@ -15,7 +15,6 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
-	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
@@ -29,7 +28,7 @@ const (
 	automaticFencePath      = "/internal/topology/automatic-split/fence"
 	automaticTickInterval   = 3 * time.Second
 	automaticTickBudget     = 9 * time.Second
-	moveStagingBytes        = 2 * checkpoint.MaxBytes
+	moveStagingBytes        = 2 * mvcc.MaxSplitSeedBytes
 )
 
 type automaticPolicyUpdate struct {
@@ -367,6 +366,9 @@ func (n *Node) automaticTick(ctx context.Context, term uint64) (string, error) {
 	}
 	if !enabled {
 		return "off_or_maintenance", nil
+	}
+	if reason, acted, err := n.planAutomaticMergeTick(ctx, term, policy); acted || err != nil {
+		return reason, err
 	}
 	if len(policy.Evidence) == 0 {
 		return "missing_evidence", nil

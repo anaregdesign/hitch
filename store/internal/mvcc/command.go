@@ -30,27 +30,34 @@ const (
 	pruneTerminal
 	batchResolve
 	batchRecoveryComplete
+	provedFenceMerge
+	stageMergeChunk
+	commitMergeAbsorb
+	fenceBackup
 )
 
 const MaxCommandBytes = 7 << 20
 
 var (
-	ErrInvalid           = errors.New("invalid request")
-	ErrTooLarge          = errors.New("request or response exceeds its limit")
-	ErrWrongShard        = errors.New("address is outside the shard range")
-	ErrStaleTarget       = errors.New("shard target is stale")
-	ErrIncarnation       = errors.New("cluster incarnation does not match")
-	ErrTxnConflict       = errors.New("transaction conflict")
-	ErrReadView          = errors.New("read view changed")
-	ErrPending           = errors.New("pending intent affects the read")
-	ErrSplitSeedTooLarge = errors.New("encoded split seed exceeds its limit")
+	ErrInvalid               = errors.New("invalid request")
+	ErrTooLarge              = errors.New("request or response exceeds its limit")
+	ErrWrongShard            = errors.New("address is outside the shard range")
+	ErrStaleTarget           = errors.New("shard target is stale")
+	ErrIncarnation           = errors.New("cluster incarnation does not match")
+	ErrTxnConflict           = errors.New("transaction conflict")
+	ErrReadView              = errors.New("read view changed")
+	ErrPending               = errors.New("pending intent affects the read")
+	ErrSplitSeedTooLarge     = errors.New("encoded split seed exceeds its limit")
 	ErrReadTooOld            = errors.New("read timestamp precedes the retained MVCC history")
 	ErrPhaseSealed           = errors.New("transaction start precedes the admission floor")
 	ErrSplitExpired          = errors.New("automatic pre-fence admission expired")
 	ErrStaleOnePhaseCommitTs = errors.New("one-phase commit timestamp lost local fence race")
+	ErrMergeNotQuiesced      = errors.New("merge source has open intents or pending recovery work")
+	ErrMergeQuiesceExpired   = errors.New("merge quiesce window expired before fencing")
+	ErrMergeMismatch         = errors.New("merge chunk or digest does not match staged state")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.
@@ -134,10 +141,20 @@ func ReadFenceCommand(ts uint64, request proto.Message) ([]byte, error) {
 		kind = fenceScan
 	case *cluster.GetPrimaryStatusRequest:
 		kind = fencePrimary
+	case *cluster.ExportBackupRangeRequest:
+		kind = fenceBackup
 	default:
 		return nil, ErrInvalid
 	}
 	return command(kind, binary.BigEndian.AppendUint64(nil, ts), request)
+}
+
+// BackupReadFenceCommand encodes a non-blocking read fence at request.BackupTs for online range export.
+func BackupReadFenceCommand(request *cluster.ExportBackupRangeRequest) ([]byte, error) {
+	if err := validateBackupExportRequest(request); err != nil {
+		return nil, err
+	}
+	return ReadFenceCommand(request.BackupTs, request)
 }
 
 func ApplyCommand(request *cluster.ApplyRequest, commitTs uint64) ([]byte, error) {
@@ -186,16 +203,24 @@ func ResolveCommand(request *cluster.ResolveLocksRequest, status *cluster.Primar
 	if err := validateResolve(request); err != nil {
 		return nil, err
 	}
+	entry := request.GetEntries()[0]
 	var outcome []byte
 	switch {
 	case status.GetRolledBack() != nil:
 		outcome = []byte{1}
-	case status.GetCommitted().GetCommitTs() > request.GetTransaction().GetStartTs():
+	case status.GetCommitted().GetCommitTs() > entry.GetTransaction().GetStartTs():
 		outcome = binary.BigEndian.AppendUint64([]byte{2}, status.GetCommitted().GetCommitTs())
 	default:
 		return nil, ErrPending
 	}
-	return command(resolve, outcome, request)
+	canonical := &cluster.ResolveLocksRequest{
+		Target: request.GetTarget(),
+		Entries: []*cluster.ResolveLocksEntry{{
+			Transaction: entry.GetTransaction(),
+			Keys:        entry.GetKeys(),
+		}},
+	}
+	return command(resolve, outcome, canonical)
 }
 
 func DecodeResolve(outcome []byte) (*cluster.ResolveLocksResponse, error) {

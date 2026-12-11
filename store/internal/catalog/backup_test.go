@@ -1,0 +1,204 @@
+package catalog
+
+import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
+)
+
+func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
+	f := openTestCatalog(t)
+
+	// Advance timestamp high water so BeginOnlineBackup must allocate strictly above it.
+	for range 5 {
+		if _, err := Timestamp(f.apply([]byte{AllocateCommand})); err != nil {
+			t.Fatalf("allocate timestamp: %v", err)
+		}
+	}
+
+	id1 := bytes.Repeat([]byte{0x11}, BackupIDBytes)
+	id2 := bytes.Repeat([]byte{0x22}, BackupIDBytes)
+
+	begin := func(incarnation, backupID []byte, ttlMs, nowMs uint64) (*cluster.BeginOnlineBackupResponse, error) {
+		cmd, err := BeginOnlineBackupCommand(&cluster.BeginOnlineBackupRequest{
+			ClusterIncarnation: incarnation,
+			BackupId:           backupID,
+			TtlMs:              ttlMs,
+		}, nowMs)
+		if err != nil {
+			return nil, err
+		}
+		return DecodeBeginOnlineBackup(f.apply(cmd))
+	}
+	renew := func(backupID []byte, ttlMs, nowMs uint64) (*cluster.RenewOnlineBackupResponse, error) {
+		cmd, err := RenewOnlineBackupCommand(&cluster.RenewOnlineBackupRequest{
+			ClusterIncarnation: testIncarnation,
+			BackupId:           backupID,
+			TtlMs:              ttlMs,
+		}, nowMs)
+		if err != nil {
+			return nil, err
+		}
+		return DecodeRenewOnlineBackup(f.apply(cmd))
+	}
+	release := func(backupID []byte, nowMs uint64) error {
+		cmd, err := ReleaseOnlineBackupCommand(&cluster.ReleaseOnlineBackupRequest{
+			ClusterIncarnation: testIncarnation,
+			BackupId:           backupID,
+		}, nowMs)
+		if err != nil {
+			return err
+		}
+		_, err = DecodeReleaseOnlineBackup(f.apply(cmd))
+		return err
+	}
+
+	// Reject wrong incarnation and malformed backup IDs / zero TTL.
+	if _, err := begin([]byte("wrong-incarnat!!"), id1, 10_000, 1_000); !errors.Is(err, ErrIncarnation) {
+		t.Fatalf("wrong incarnation error = %v, want ErrIncarnation", err)
+	}
+	if _, err := begin(testIncarnation, []byte("short"), 10_000, 1_000); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("short backup_id error = %v, want ErrInvalid", err)
+	}
+	if _, err := begin(testIncarnation, id1, 0, 1_000); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero ttl_ms error = %v, want ErrInvalid", err)
+	}
+
+	// Begin first backup pin: allocates backup_ts = 6 (> highWater = 5).
+	r1, err := begin(testIncarnation, id1, 10_000, 1_000)
+	if err != nil {
+		t.Fatalf("begin id1: %v", err)
+	}
+	if got := r1.GetPin(); got.GetBackupTs() != 6 || got.GetExpiresUnixMs() != 11_000 || got.GetLeaseRemainingMs() != 10_000 {
+		t.Fatalf("pin1 = %+v, want backup_ts=6 expires=11000 remaining=10000", got)
+	}
+
+	// Idempotent retry of id1 at now=2500 returns the exact same backup_ts without advancing highWater.
+	r1Retry, err := begin(testIncarnation, id1, 10_000, 2_500)
+	if err != nil {
+		t.Fatalf("begin id1 retry: %v", err)
+	}
+	if got := r1Retry.GetPin(); got.GetBackupTs() != 6 || got.GetExpiresUnixMs() != 11_000 || got.GetLeaseRemainingMs() != 8_500 {
+		t.Fatalf("pin1 retry = %+v, want backup_ts=6 expires=11000 remaining=8500", got)
+	}
+
+	// Subsequent timestamp allocation advances strictly past backup_ts=6 to 7, then second pin gets 8.
+	ts, err := Timestamp(f.apply([]byte{AllocateCommand}))
+	if err != nil || ts != 7 {
+		t.Fatalf("post-pin allocate = (%d, %v), want (7, nil)", ts, err)
+	}
+	r2, err := begin(testIncarnation, id2, 30_000, 3_000)
+	if err != nil {
+		t.Fatalf("begin id2: %v", err)
+	}
+	if r2.GetPin().GetBackupTs() != 8 {
+		t.Fatalf("pin2 backup_ts = %d, want 8", r2.GetPin().GetBackupTs())
+	}
+
+	// MinActiveBackupTs tracks the minimum across active pins (min(6, 8) = 6) and ReconcileStore propagates it.
+	if got := f.machine.MinActiveBackupTs(3_000); got != 6 {
+		t.Fatalf("MinActiveBackupTs = %d, want 6", got)
+	}
+	recCmd, err := ReconcileCommand(&cluster.ReconcileStoreRequest{
+		StoreId:             1,
+		ClusterIncarnation:  testIncarnation,
+		AppliedBackupHoldTs: 6,
+	})
+	if err != nil {
+		t.Fatalf("ReconcileCommand: %v", err)
+	}
+	recResp, err := DecodeReconcile(f.apply(recCmd))
+	if err != nil || recResp.GetMinActiveBackupTs() != 6 {
+		t.Fatalf("ReconcileStore = (%+v, %v), want MinActiveBackupTs=6", recResp, err)
+	}
+	if f.machine.AppliedBackupHoldChanged(1, 6) {
+		t.Fatalf("AppliedBackupHoldChanged(1, 6) = true after recording hold=6")
+	}
+
+	// Renew id1 before expiry extends its lease.
+	renewed, err := renew(id1, 10_000, 5_000)
+	if err != nil || renewed.GetPin().GetExpiresUnixMs() != 15_000 {
+		t.Fatalf("renew id1 = (%+v, %v), want expires=15000", renewed, err)
+	}
+
+	// Snapshot + reopen preserves active backup pins and applied holds.
+	appliedIdx, err := f.machine.Applied()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := f.machine.Snapshot(appliedIdx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	restoredDir := filepath.Join(t.TempDir(), "restored")
+	restored, err := Open(restoredDir, []byte("catalog-test"), false, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatalf("Open restored: %v", err)
+	}
+	defer restored.Close()
+	if err := restored.Restore(appliedIdx, snap); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	status, err := restored.OnlineBackupStatus(testIncarnation, nil, 5_000)
+	if err != nil || status.GetMinActiveBackupTs() != 6 || len(status.GetActivePins()) != 2 {
+		t.Fatalf("restored status = (%+v, %v), want floor=6 and 2 active pins", status, err)
+	}
+
+	// At now=15_000, id1 expires! Renewing id1 deterministically fails with ErrBackupPinExpired and reclaims id1,
+	// advancing min_active_backup_ts from 6 to 8 (id2).
+	if !f.machine.HasExpiredBackupPins(15_000) {
+		t.Fatalf("HasExpiredBackupPins(15_000) = false, want true")
+	}
+	if _, err := renew(id1, 10_000, 15_000); !errors.Is(err, ErrBackupPinExpired) {
+		t.Fatalf("expired renew error = %v, want ErrBackupPinExpired", err)
+	}
+	if got := f.machine.MinActiveBackupTs(15_000); got != 8 {
+		t.Fatalf("MinActiveBackupTs after id1 expiry = %d, want 8", got)
+	}
+
+	// Releasing id2 clears the last pin; repeating ReleaseOnlineBackup is idempotent.
+	if err := release(id2, 16_000); err != nil {
+		t.Fatalf("release id2: %v", err)
+	}
+	if err := release(id2, 16_001); err != nil {
+		t.Fatalf("idempotent second release id2: %v", err)
+	}
+	if got := f.machine.MinActiveBackupTs(16_001); got != 0 {
+		t.Fatalf("MinActiveBackupTs after releasing all pins = %d, want 0", got)
+	}
+}
+
+func TestOnlineBackupBackgroundReclaimWithoutCoordinatorContact(t *testing.T) {
+	f := openTestCatalog(t)
+	id := bytes.Repeat([]byte{0xAB}, BackupIDBytes)
+	cmd, err := BeginOnlineBackupCommand(&cluster.BeginOnlineBackupRequest{
+		ClusterIncarnation: testIncarnation,
+		BackupId:           id,
+		TtlMs:              5_000,
+	}, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeBeginOnlineBackup(f.apply(cmd)); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.machine.MinActiveBackupTs(12_000); got != 1 {
+		t.Fatalf("active MinActiveBackupTs = %d, want 1", got)
+	}
+
+	// Simulate crashed backup coordinator: only Store background ReclaimExpiredBackups runs at t=15_000.
+	reclaimCmd, err := ReclaimExpiredBackupsCommand(testIncarnation, 15_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := DecodeReclaimExpiredBackups(f.apply(reclaimCmd)); err != nil {
+		t.Fatalf("DecodeReclaimExpiredBackups: %v", err)
+	}
+	if f.machine.HasExpiredBackupPins(15_000) || f.machine.MinActiveBackupTs(0) != 0 {
+		t.Fatalf("persisted pin remained after background reclaim: floor=%d", f.machine.MinActiveBackupTs(0))
+	}
+}

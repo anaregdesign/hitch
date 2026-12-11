@@ -9,7 +9,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -262,8 +261,8 @@ func proposeRecoveryComplete(ctx context.Context, current *raftReplica, target *
 }
 
 type recoverySecondaryPart struct {
-	item *terminalpb.SecondaryKeys
-	err  error
+	entry *cluster.ResolveLocksEntry
+	err   error
 }
 
 type recoveryDestination struct {
@@ -293,12 +292,12 @@ func (n *Node) planSecondaryResolution(ctx context.Context, keyspace string, key
 	return secondaryResolutionBatch{keys: batch, route: first}
 }
 
-func (n *Node) resolveSecondarySlice(ctx context.Context, txn *cluster.TxnRef, batch secondaryResolutionBatch) error {
+func (n *Node) resolveSecondarySlice(ctx context.Context, txn *cluster.TxnRef, status *cluster.PrimaryStatus, batch secondaryResolutionBatch) error {
 	for len(batch.keys) != 0 {
 		if err := ctx.Err(); err != nil {
 			return proposalError(err)
 		}
-		count, err := n.resolveSecondaryBatchVia(ctx, txn, batch.keys, batch.route)
+		count, err := n.resolveSecondaryBatchVia(ctx, txn, batch.keys, status, batch.route)
 		if err != nil {
 			return err
 		}
@@ -320,7 +319,11 @@ func (n *Node) resolveRecoveryBatch(ctx context.Context, tasks []recoveryTask, i
 		txn := tasks[i].txn
 		for keys := item.Keys[tasks[i].progress.resolved:]; len(keys) != 0; {
 			planned := n.planSecondaryResolution(ctx, txn.Keyspace, keys)
-			part := &recoverySecondaryPart{item: &terminalpb.SecondaryKeys{Transaction: txn, Keys: planned.keys}}
+			part := &recoverySecondaryPart{entry: &cluster.ResolveLocksEntry{
+				Transaction:         txn,
+				Keys:                planned.keys,
+				PushedPrimaryStatus: item.Status,
+			}}
 			parts[i] = append(parts[i], part)
 			j := slices.IndexFunc(destinations, func(destination recoveryDestination) bool {
 				return planned.route.route != nil && proto.Equal(destination.route.route.GetTarget(), planned.route.route.GetTarget())
@@ -356,7 +359,7 @@ func (n *Node) resolveRecoveryBatch(ctx context.Context, tasks []recoveryTask, i
 				results[i] = recoveryBatchResult{tasks[i].progress.resolved != 0, part.err}
 				break
 			}
-			tasks[i].progress.resolved += len(part.item.Keys)
+			tasks[i].progress.resolved += len(part.entry.Keys)
 		}
 	}
 }
@@ -371,33 +374,33 @@ func (n *Node) resolveRecoveryDestination(ctx context.Context, destination recov
 		}
 		if destination.route.route == nil || len(parts) == 1 {
 			part := parts[0]
-			part.err = n.resolveSecondarySlice(ctx, part.item.Transaction, secondaryResolutionBatch{part.item.Keys, destination.route})
+			part.err = n.resolveSecondarySlice(ctx, part.entry.Transaction, part.entry.PushedPrimaryStatus, secondaryResolutionBatch{part.entry.Keys, destination.route})
 			parts = parts[1:]
 			continue
 		}
-		msg := &terminalpb.BatchResolveLocksRequest{Target: destination.route.route.Target}
+		msg := &cluster.ResolveLocksRequest{Target: destination.route.route.Target}
 		var keys int
 		for _, part := range parts[:min(len(parts), mvcc.MaxTerminalBatch)] {
-			keys += len(part.item.Keys)
-			if keys > mvcc.MaxOperations || slices.ContainsFunc(msg.Items, func(item *terminalpb.SecondaryKeys) bool {
-				return proto.Equal(item.Transaction, part.item.Transaction)
+			keys += len(part.entry.Keys)
+			if keys > mvcc.MaxOperations || slices.ContainsFunc(msg.Entries, func(entry *cluster.ResolveLocksEntry) bool {
+				return proto.Equal(entry.Transaction, part.entry.Transaction)
 			}) {
 				break
 			}
-			msg.Items = append(msg.Items, part.item)
+			msg.Entries = append(msg.Entries, part.entry)
 			if proto.Size(msg) > mvcc.MaxCommandBytes {
-				msg.Items = msg.Items[:len(msg.Items)-1]
+				msg.Entries = msg.Entries[:len(msg.Entries)-1]
 				break
 			}
 		}
-		count := len(msg.Items)
+		count := len(msg.Entries)
 		if count <= 1 {
 			part := parts[0]
-			part.err = n.resolveSecondarySlice(ctx, part.item.Transaction, secondaryResolutionBatch{part.item.Keys, destination.route})
+			part.err = n.resolveSecondarySlice(ctx, part.entry.Transaction, part.entry.PushedPrimaryStatus, secondaryResolutionBatch{part.entry.Keys, destination.route})
 			parts = parts[1:]
 			continue
 		}
-		err := n.resolveRecoveryRPC(ctx, destination.route, msg.Items)
+		err := n.resolveRecoveryRPC(ctx, destination.route, msg.Entries)
 		for _, part := range parts[:count] {
 			part.err = err
 			switch connect.CodeOf(err) {
@@ -405,34 +408,32 @@ func (n *Node) resolveRecoveryDestination(ctx context.Context, destination recov
 				// Replan exact suffixes when a refresh divides this group
 				// or the destination rejects a batch. Lost replies use the
 				// existing bounded retry/scan policy instead.
-				part.err = n.resolveSecondarySlice(ctx, part.item.Transaction, secondaryResolutionBatch{keys: part.item.Keys})
+				part.err = n.resolveSecondarySlice(ctx, part.entry.Transaction, part.entry.PushedPrimaryStatus, secondaryResolutionBatch{keys: part.entry.Keys})
 			}
 		}
 		parts = parts[count:]
 	}
 }
 
-func (n *Node) resolveRecoveryRPC(ctx context.Context, first txnOwnerRoute, items []*terminalpb.SecondaryKeys) (err error) {
-	txn := items[0].Transaction
+func (n *Node) resolveRecoveryRPC(ctx context.Context, first txnOwnerRoute, entries []*cluster.ResolveLocksEntry) (err error) {
+	txn := entries[0].Transaction
 	start := n.terminalTrialStart()
 	defer func() {
-		n.traceTerminalRead(start, batchResolveOperation, "batch_resolve_turn", "", first.route.Target.ShardId, txn, len(items), err)
+		n.traceTerminalRead(start, batchResolveOperation, "batch_resolve_turn", "", first.route.Target.ShardId, txn, len(entries), err)
 	}()
-	_, err = callTxnOwner(ctx, n, txnResolveLocks, txn.Keyspace, items[0].Keys[0], first,
+	_, err = callTxnOwner(ctx, n, txnResolveLocks, txn.Keyspace, entries[0].Keys[0], first,
 		func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (struct{}, error) {
-			for _, item := range items {
-				if owned, remaining := recoveryRangeKeys(item.Transaction.Keyspace, route.Range, item.Keys); len(owned) == 0 || len(remaining) != 0 {
+			for _, entry := range entries {
+				if owned, remaining := recoveryRangeKeys(entry.Transaction.Keyspace, route.Range, entry.Keys); len(owned) == 0 || len(remaining) != 0 {
 					return struct{}{}, rpcError(connect.CodeAborted, "secondary batch crossed a refreshed range boundary")
 				}
 			}
-			request := connect.NewRequest(&terminalpb.BatchResolveLocksRequest{Target: route.Target, Items: items})
+			request := connect.NewRequest(&cluster.ResolveLocksRequest{Target: route.Target, Entries: entries})
 			var err error
 			if remote == nil {
-				_, err = n.batchResolveLocks(n.storeCaller(ctx), request)
-			} else if remote.batchResolve != nil {
-				_, err = remote.batchResolve.CallUnary(ctx, request)
+				_, err = n.ResolveLocks(n.storeCaller(ctx), request)
 			} else {
-				err = rpcError(connect.CodeUnimplemented, "batched secondary resolution is unavailable")
+				_, err = remote.txn.ResolveLocks(ctx, request)
 			}
 			return struct{}{}, err
 		})

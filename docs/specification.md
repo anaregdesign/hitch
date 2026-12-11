@@ -4,7 +4,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract in [#88](https://github.com/anaregdesign/hitch/issues/88) for service `v0.5.0`. Releases through `v0.4.0` use numeric Keyspaces. See the migration procedure for moving a stopped backup cut between those versions.
+This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`.
 
 | Question | Read |
 | --- | --- |
@@ -120,8 +120,10 @@ The catalog publishes a nonoverlapping partition of the physical key domain. Bef
 
 The operator can submit and inspect a split or replica move through the catalog. Repeating an operation with its original identity after a timeout returns the recorded operation. The catalog persists progress across elections.
 
-- To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Initialize the child from that seed. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
-- To move a replica, register the destination Store, catch up a learner and promote it through Raft. Transfer leadership to the incoming voter and advance its applied log before it retires the source through a committed membership change. Preserve distinct voters on separate Stores. The v0.1 operator chooses the boundary and destination using size and load measurements.
+- To split `[a,z)` at `m`, commit a split fence on the parent, keep `[a,m)` there, and build the split seed for `[m,z)` from that checkpoint, including intents, primary records and read fences. Co-located child voters initialize directly from the fenced parent's local Tarp snapshot without loopback network transfer. Publish both ranges together after the child has a serving quorum. Keep the split seed recoverable through the parent, and keep serving the bootstrap assignment to any outstanding child voter after publication. A voter that missed the split can recover the split seed even when the child has lost quorum. See the [split and reconciliation contract](rpc-contract.md#placement-and-topology).
+- To merge adjacent shards `[a,m)` and `[m,z)` into `[a,z)`, verify matching voter Stores and wait for open intents and recovery work on `[m,z)` to drain (`DEFER_MERGE_QUIESCE`), commit an irreversible `FENCE_MERGE_SOURCE` on `[m,z)`, export and absorb all retained MVCC versions, `1PC` and `2PC` terminal receipts, and monotonic watermarks (`highWater`, `readFence`, `phaseFloor`, `readFloor`) onto `[a,m)` via `ABSORB_MERGE_SOURCE`, publish `[a,z)` atomically in the Catalog, and retire the merged source replicas (`RETIRE_MERGE_SOURCE`).
+- To move a replica, register the destination Store, catch up a learner and promote it through Raft. Transfer leadership to the incoming voter and advance its applied log before it retires the source through a committed membership change. Preserve distinct voters on separate Stores.
+- Gate cluster protocol upgrades via `StoreCapabilities` and `Catalog`'s monotonic `active_protocol_version` (`GetClusterProtocol` / `UpgradeClusterProtocol`), requiring every registered voter and active shard to support the target protocol before activation.
 
 ### Traffic-aware shard splitting
 
@@ -330,47 +332,13 @@ For v0.1, report healthy throughput and p50/p95/p99 latency separately for reads
 
 ## Cluster backup and restore
 
-v0.1 uses an operator-controlled maintenance procedure for a quiesced backup. Use deployment controls to withdraw client ingress and block new client and topology admission at every Gateway and Store, including traffic on existing connections. Keep Raft and recovery available while draining. Resolve outstanding transactions and finish topology work at a stable, published shard map. Then seal the timestamp allocator and each group at its applied cut. Check the same backup identifier and the exact applied position in every captured image. Keep maintenance admission in force across process restarts until capture completes. Abandon the cut if a group or transaction cannot be accounted for. The initial procedure can use maintenance-mode configuration and local operator tools.
+Hitch `v0.6.0` captures online, snapshot-consistent cluster backups at a pinned `backup_ts` without fencing foreground client writes or topology changes (`BackupAdminService` + `StoreBackupService`). `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s `TimestampHighWater` under a bounded-TTL `BackupPin` lease (`expires_unix_ms`) and propagates `min_active_backup_ts` via `ReconcileStore` so every shard holds its MVCC `readFloor <= min_active_backup_ts` while active pins exist, deterministically reclaiming expired leases if a backup coordinator crashes. Each shard exports its clipped physical range `[start, end)` at `backup_ts` after applying a non-blocking `ReadFence(backup_ts)` barrier (`t > backup_ts` `1PC` and `2PC` commits proceed unblocked), resolving only pre-existing intents with `start_ts <= backup_ts` and `lowerBound <= backup_ts`. The backup coordinator renews its lease in the background and advances a physical `[cursor, end)` cursor across `covered_end` boundaries so concurrent `SplitShard` and `MergeShard` transitions produce an exact, duplicate-free, gap-free ordered format-2 cut, releasing the pin via `ReleaseOnlineBackup` once `manifest.json` is durably published.
 
-Publish a versioned manifest last. Include the source incarnation, catalog state, timestamp high-water mark, full set of active shard ranges and replica configurations, each group's applied index and term, and the size and digest of each immutable image. Publish the manifest only after a matching durable majority confirms the cut for the catalog and every active shard and all image files and directory entries are durable. A cut with its published manifest remains identifiable after an interruption. A collection of independently timed live Store backups cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
+Publish a versioned format-2 manifest last, after all range images and directory entries are verified and durable. Include the source incarnation, catalog state, pinned `backup_ts` / timestamp high-water mark, full contiguous set of exported physical ranges, and the size and SHA-256 digest of each immutable image. A cut with its published manifest remains identifiable after an interruption. A collection of uncoordinated local Store snapshots without a Catalog-pinned `backup_ts` cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
 
-Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Treat the old terms, votes and log indexes as evidence of the source backup cut. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Keep the destination isolated from ordinary SDK and Gateway traffic, including existing connections and cached Store origins, throughout verification. Compare the live incarnation, ordered shard map, and each shard’s count and digest against the backup cut, with a Catalog recheck before reporting success. Digest input uses ordered (Keyspace name, logical key, value) tuples and length-delimited byte fields. Run an isolated revision-guarded write, then restart from the restored directories and read it through both client paths before opening ingress. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
+Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Keep the destination isolated from ordinary SDK and Gateway traffic, including existing connections and cached Store origins, throughout verification. Compare the live incarnation, ordered shard map, and each shard’s count and digest against the backup cut (`hitch-verify-restore`), with a Catalog recheck before reporting success. Digest input uses ordered (Keyspace name, logical key, value) tuples and length-delimited byte fields. Run an isolated revision-guarded write, then restart from the restored directories without the cut mounted and read it through both client paths before opening ingress. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 
 Bind the effective restore incarnation to the verified backup manifest, the operator's new incarnation input, and the new bootstrap voter origins and range layout. A Store initialized from a different cut, configuration, or ordinary bootstrap cannot participate in the restored quorum. Persist the effective incarnation so the restored Store can reopen without the backup directory.
-
-### Numeric Keyspace backup migration
-
-The string Keyspace release uses `pb/v0.6.0`, `sdk/v0.4.0`, and service
-`v0.5.0`. Increment Store compatibility from 4 to 5 for bootstrap, assignment
-and snapshot formats. Increment cluster backup format from 1 to 2 and logical
-shard magic from `hitch-logical-shard\x02` to `hitch-logical-shard\x03`.
-Use the live string contract throughout the Store, SDK and Gateway. Handle the
-old wire types and formats in the offline `hitch-migrate-backup` tool shipped
-in the Store image.
-
-1. Verify the stopped `v0.4.0` format-1 backup before emitting output. Check the
-   manifest, Catalog and shard image SHA-256 digests, logical and terminal-decision
-   hashes, timestamp floor and contiguous source range coverage.
-2. Map every source ID in records, decisions and boundary metadata to a valid
-   name. Use comma-separated `<id>=<name>` entries in `HITCH_MIGRATE_KEYSPACE_MAP`.
-   For remaining IDs, permit decimal ASCII names when
-   `HITCH_MIGRATE_UNMAPPED_KEYSPACES=decimal`. Reject missing mappings or
-   collisions, including collisions between explicit names and fallback names.
-3. Translate visible records and settled primary decisions, including the
-   original `TxnRef` and primary key, into bounded Tarp staging with 16 MiB
-   index and 16 MiB value cache budgets. Rewrite embedded numeric transaction
-   references. Iterate the translated cut in global physical key order and
-   repartition it across `HITCH_MIGRATE_SPLITS` using the bootstrap split syntax
-   and ordering rules. When the setting is unset, sort and deduplicate the
-   translated source boundaries above the minimum position. Numeric
-   order `1, 2, 17` becomes byte order `"1", "17", "2"` under decimal naming.
-   Publish the format-2 manifest after verifying the new images and digests.
-   Leave the source cut usable.
-4. Restore with `HITCH_STORE_RESTORE_BACKUP_DIR` and a new
-   `HITCH_CLUSTER_INCARNATION`. Verify the live restored state and run the
-   isolated restart checks before opening ingress. Rehearse the migration
-   against published artifacts and check out-of-order mappings, prefix-adjacent
-   names, binary keys, bare boundaries and interior splits.
 
 ## Repository structure and dependencies
 

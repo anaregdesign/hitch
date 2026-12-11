@@ -338,7 +338,7 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			parent, work := fixture(t, dir)
-			admission, err := parent.proveSplit(t.Context(), work, len(expected)+tc.extra)
+			admission, err := parent.proveSplit(t.Context(), work, uint64(len(expected)+tc.extra))
 			requireNoError(t, err)
 			outcome, err := parent.Apply(6, admission.Command)
 			requireNoError(t, err)

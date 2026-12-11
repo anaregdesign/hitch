@@ -260,7 +260,12 @@ func TestSustainedChurnForegroundPacedGCAndSpaceBounds(t *testing.T) {
 			actualCommit := fin.Msg.GetStatus().GetCommitted().GetCommitTs()
 			if !abandonSecondaryResolve {
 				_, _ = sRPC.ResolveLocks(f.ctx, connect.NewRequest(&cluster.ResolveLocksRequest{
-					Target: sRoute.Target, Transaction: txn, Keys: [][]byte{sk},
+					Target: sRoute.Target,
+					Entries: []*cluster.ResolveLocksEntry{{
+						Transaction:         txn,
+						Keys:                [][]byte{sk},
+						PushedPrimaryStatus: fin.Msg.GetStatus(),
+					}},
 				}))
 			}
 			rev := mvcc.Revision(txn.ClusterIncarnation, actualCommit)

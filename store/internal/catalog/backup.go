@@ -3,50 +3,448 @@ package catalog
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
+	"math"
+	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
 
-// BackupState reports the applied topology and oracle state at a stopped Store.
-type BackupState struct {
-	Index       uint64
-	Timestamp   uint64
-	Incarnation []byte
-	Routes      []*cluster.ShardRoute
-	Snapshot    []byte
+const (
+	BackupIDBytes                = 16
+	MaxBackupTTLMs        uint64 = 24 * 60 * 60 * 1000
+	MaxActiveBackupPins          = 64
+	backupKindBegin              = "begin"
+	backupKindRenew              = "renew"
+	backupKindRelease            = "release"
+	backupKindReclaim            = "reclaim"
+)
+
+var ErrBackupPinExpired = errors.New("online backup pin has expired or is not active")
+
+type backupPin struct {
+	BackupID      []byte `json:"backup_id"`
+	BackupTs      uint64 `json:"backup_ts"`
+	TTLMs         uint64 `json:"ttl_ms"`
+	ExpiresUnixMs uint64 `json:"expires_unix_ms"`
 }
 
-func ReadBackup(ctx context.Context, directory string) (_ BackupState, err error) {
-	db, err := tarp.OpenExisting(ctx, directory, tarp.Options{})
+type backupState struct {
+	Pins         []*backupPin      `json:"pins,omitempty"`
+	AppliedHolds map[uint64]uint64 `json:"applied_holds,omitempty"`
+}
+
+type backupCommandInput struct {
+	Kind               string `json:"kind"`
+	NowUnixMs          uint64 `json:"now_unix_ms"`
+	ClusterIncarnation []byte `json:"cluster_incarnation"`
+	BackupID           []byte `json:"backup_id,omitempty"`
+	TTLMs              uint64 `json:"ttl_ms,omitempty"`
+}
+
+func (b *backupState) clone() *backupState {
+	next := &backupState{
+		AppliedHolds: make(map[uint64]uint64),
+	}
+	if b == nil {
+		return next
+	}
+	if len(b.Pins) > 0 {
+		next.Pins = make([]*backupPin, len(b.Pins))
+		for i, pin := range b.Pins {
+			cp := *pin
+			cp.BackupID = bytes.Clone(pin.BackupID)
+			next.Pins[i] = &cp
+		}
+	}
+	maps.Copy(next.AppliedHolds, b.AppliedHolds)
+	return next
+}
+
+func marshalBackupState(b *backupState) ([]byte, error) {
+	if b == nil {
+		return json.Marshal(backupState{})
+	}
+	return json.Marshal(b)
+}
+
+func unmarshalBackupState(data []byte) (*backupState, error) {
+	var rec backupState
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, err
+	}
+	seen := make(map[[BackupIDBytes]byte]bool, len(rec.Pins))
+	for _, pin := range rec.Pins {
+		if pin == nil || len(pin.BackupID) != BackupIDBytes || pin.BackupTs == 0 || pin.TTLMs == 0 || pin.TTLMs > MaxBackupTTLMs || pin.ExpiresUnixMs == 0 {
+			return nil, ErrInvalid
+		}
+		var id [BackupIDBytes]byte
+		copy(id[:], pin.BackupID)
+		if seen[id] {
+			return nil, ErrInvalid
+		}
+		seen[id] = true
+	}
+	if rec.AppliedHolds == nil {
+		rec.AppliedHolds = make(map[uint64]uint64)
+	}
+	return &rec, nil
+}
+
+func (t *topology) validateBackup(highWater uint64) error {
+	if t == nil || t.backup == nil {
+		return nil
+	}
+	seen := make(map[[BackupIDBytes]byte]bool, len(t.backup.Pins))
+	for _, pin := range t.backup.Pins {
+		if pin == nil || len(pin.BackupID) != BackupIDBytes || pin.BackupTs == 0 || pin.BackupTs > highWater ||
+			pin.TTLMs == 0 || pin.TTLMs > MaxBackupTTLMs || pin.ExpiresUnixMs == 0 {
+			return errors.New("invalid persisted online backup pin")
+		}
+		var id [BackupIDBytes]byte
+		copy(id[:], pin.BackupID)
+		if seen[id] {
+			return errors.New("duplicate persisted online backup pin")
+		}
+		seen[id] = true
+	}
+	for storeID := range t.backup.AppliedHolds {
+		if t.stores[storeID] == nil {
+			return errors.New("online backup hold references unknown Store")
+		}
+	}
+	return nil
+}
+
+func (t *topology) hasExpiredBackupPins(nowUnixMs uint64) bool {
+	if t == nil || t.backup == nil || nowUnixMs == 0 {
+		return false
+	}
+	for _, pin := range t.backup.Pins {
+		if pin.ExpiresUnixMs <= nowUnixMs {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *topology) minActiveBackupTs(nowUnixMs uint64) uint64 {
+	if t == nil || t.backup == nil || len(t.backup.Pins) == 0 {
+		return 0
+	}
+	var floor uint64
+	for _, pin := range t.backup.Pins {
+		if nowUnixMs > 0 && pin.ExpiresUnixMs <= nowUnixMs {
+			continue
+		}
+		if floor == 0 || pin.BackupTs < floor {
+			floor = pin.BackupTs
+		}
+	}
+	return floor
+}
+
+func (t *topology) appliedBackupHold(storeID uint64) uint64 {
+	if t == nil || t.backup == nil {
+		return 0
+	}
+	return t.backup.AppliedHolds[storeID]
+}
+
+func (t *topology) recordAppliedBackupHold(storeID, holdTs uint64) {
+	if t.appliedBackupHold(storeID) == holdTs {
+		return
+	}
+	next := t.backup.clone()
+	if holdTs == 0 {
+		delete(next.AppliedHolds, storeID)
+	} else {
+		next.AppliedHolds[storeID] = holdTs
+	}
+	t.backup = next
+}
+
+func pinProto(incarnation []byte, pin *backupPin, nowUnixMs uint64) *cluster.OnlineBackupPin {
+	var remaining uint64
+	if pin.ExpiresUnixMs > nowUnixMs {
+		remaining = pin.ExpiresUnixMs - nowUnixMs
+	}
+	return &cluster.OnlineBackupPin{
+		BackupId:           bytes.Clone(pin.BackupID),
+		BackupTs:           pin.BackupTs,
+		TtlMs:              pin.TTLMs,
+		ExpiresUnixMs:      pin.ExpiresUnixMs,
+		LeaseRemainingMs:   remaining,
+		ClusterIncarnation: bytes.Clone(incarnation),
+	}
+}
+
+func reclaimExpiredSlice(pins []*backupPin, nowUnixMs uint64) ([]*backupPin, bool) {
+	if nowUnixMs == 0 || len(pins) == 0 {
+		return pins, false
+	}
+	var kept []*backupPin
+	changed := false
+	for _, pin := range pins {
+		if pin.ExpiresUnixMs <= nowUnixMs {
+			changed = true
+			continue
+		}
+		kept = append(kept, pin)
+	}
+	return kept, changed
+}
+
+func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*topology, uint64, []byte, error) {
+	if len(input.ClusterIncarnation) == 0 {
+		out, err := topologyOutcome(nil, ErrInvalid)
+		return t, highWater, out, err
+	}
+	if !bytes.Equal(t.incarnation, input.ClusterIncarnation) {
+		out, err := topologyOutcome(nil, ErrIncarnation)
+		return t, highWater, out, err
+	}
+
+	next := t.edit()
+	state := next.backup.clone()
+	var reclaimed bool
+	state.Pins, reclaimed = reclaimExpiredSlice(state.Pins, input.NowUnixMs)
+	next.backup = state
+
+	var response proto.Message
+	var logicErr error
+	nextHighWater := highWater
+
+	switch input.Kind {
+	case backupKindBegin:
+		if len(input.BackupID) != BackupIDBytes || input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs ||
+			input.NowUnixMs == 0 || input.NowUnixMs > math.MaxUint64-input.TTLMs {
+			logicErr = ErrInvalid
+			break
+		}
+		var existing *backupPin
+		for _, pin := range state.Pins {
+			if bytes.Equal(pin.BackupID, input.BackupID) {
+				existing = pin
+				break
+			}
+		}
+		if existing != nil {
+			response = &cluster.BeginOnlineBackupResponse{
+				Pin: pinProto(t.incarnation, existing, input.NowUnixMs),
+			}
+			if !reclaimed {
+				next = t
+			}
+			break
+		}
+		if len(state.Pins) >= MaxActiveBackupPins {
+			logicErr = ErrBusy
+			break
+		}
+		if highWater >= math.MaxUint64-1 {
+			logicErr = ErrExhausted
+			break
+		}
+		backupTs := highWater + 1
+		nextHighWater = backupTs
+		created := &backupPin{
+			BackupID:      bytes.Clone(input.BackupID),
+			BackupTs:      backupTs,
+			TTLMs:         input.TTLMs,
+			ExpiresUnixMs: input.NowUnixMs + input.TTLMs,
+		}
+		state.Pins = append(state.Pins, created)
+		slices.SortFunc(state.Pins, func(a, b *backupPin) int { return bytes.Compare(a.BackupID, b.BackupID) })
+		response = &cluster.BeginOnlineBackupResponse{
+			Pin: pinProto(t.incarnation, created, input.NowUnixMs),
+		}
+
+	case backupKindRenew:
+		if len(input.BackupID) != BackupIDBytes || input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs ||
+			input.NowUnixMs == 0 || input.NowUnixMs > math.MaxUint64-input.TTLMs {
+			logicErr = ErrInvalid
+			break
+		}
+		var target *backupPin
+		for _, pin := range state.Pins {
+			if bytes.Equal(pin.BackupID, input.BackupID) {
+				target = pin
+				break
+			}
+		}
+		if target == nil {
+			logicErr = ErrBackupPinExpired
+			break
+		}
+		target.TTLMs = input.TTLMs
+		target.ExpiresUnixMs = max(target.ExpiresUnixMs, input.NowUnixMs+input.TTLMs)
+		response = &cluster.RenewOnlineBackupResponse{
+			Pin: pinProto(t.incarnation, target, input.NowUnixMs),
+		}
+
+	case backupKindRelease:
+		if len(input.BackupID) != BackupIDBytes {
+			logicErr = ErrInvalid
+			break
+		}
+		before := len(state.Pins)
+		state.Pins = slices.DeleteFunc(state.Pins, func(pin *backupPin) bool {
+			return bytes.Equal(pin.BackupID, input.BackupID)
+		})
+		if !reclaimed && len(state.Pins) == before {
+			next = t
+		}
+		response = new(cluster.ReleaseOnlineBackupResponse)
+
+	case backupKindReclaim:
+		if input.NowUnixMs == 0 {
+			logicErr = ErrInvalid
+			break
+		}
+		if !reclaimed {
+			next = t
+		}
+		response = new(cluster.ReleaseOnlineBackupResponse)
+
+	default:
+		return nil, 0, nil, errors.New("unsupported catalog backup command kind")
+	}
+
+	if logicErr != nil {
+		if logicErr != ErrBackupPinExpired || !reclaimed {
+			next = t
+		}
+		nextHighWater = highWater
+	}
+	outcome, err := topologyOutcome(response, logicErr)
+	return next, nextHighWater, outcome, err
+}
+
+func makeBackupCommand(input backupCommandInput) ([]byte, error) {
+	raw, err := json.Marshal(input)
 	if err != nil {
-		return BackupState{}, err
+		return nil, err
 	}
-	defer func() { err = errors.Join(err, db.Close()) }()
-	raw, err := db.Get(formatKey)
-	if err != nil {
-		return BackupState{}, err
+	if len(raw)+1 >= maxTopologyCommand {
+		return nil, ErrInvalid
 	}
-	if !bytes.HasPrefix(raw, format) {
-		return BackupState{}, errors.New("unsupported catalog format at backup cut")
+	return append([]byte{backupCommand}, raw...), nil
+}
+
+func BeginOnlineBackupCommand(req *cluster.BeginOnlineBackupRequest, nowUnixMs uint64) ([]byte, error) {
+	if req == nil {
+		return nil, ErrInvalid
 	}
-	machine := &Machine{db: db}
-	if err := machine.load(raw[len(format):], true); err != nil {
-		return BackupState{}, err
+	return makeBackupCommand(backupCommandInput{
+		Kind:               backupKindBegin,
+		NowUnixMs:          nowUnixMs,
+		ClusterIncarnation: req.ClusterIncarnation,
+		BackupID:           req.BackupId,
+		TTLMs:              req.TtlMs,
+	})
+}
+
+func DecodeBeginOnlineBackup(raw []byte) (*cluster.BeginOnlineBackupResponse, error) {
+	return decodeTopologyOutcome(raw, new(cluster.BeginOnlineBackupResponse))
+}
+
+func RenewOnlineBackupCommand(req *cluster.RenewOnlineBackupRequest, nowUnixMs uint64) ([]byte, error) {
+	if req == nil {
+		return nil, ErrInvalid
 	}
-	if err := settledTopology(ctx, machine.topology, machine.applied); err != nil {
-		return BackupState{}, err
+	return makeBackupCommand(backupCommandInput{
+		Kind:               backupKindRenew,
+		NowUnixMs:          nowUnixMs,
+		ClusterIncarnation: req.ClusterIncarnation,
+		BackupID:           req.BackupId,
+		TTLMs:              req.TtlMs,
+	})
+}
+
+func DecodeRenewOnlineBackup(raw []byte) (*cluster.RenewOnlineBackupResponse, error) {
+	return decodeTopologyOutcome(raw, new(cluster.RenewOnlineBackupResponse))
+}
+
+func ReleaseOnlineBackupCommand(req *cluster.ReleaseOnlineBackupRequest, nowUnixMs uint64) ([]byte, error) {
+	if req == nil {
+		return nil, ErrInvalid
 	}
-	state := BackupState{
-		Index: machine.applied, Timestamp: machine.timestampHighWater, Incarnation: bytes.Clone(machine.topology.incarnation),
+	return makeBackupCommand(backupCommandInput{
+		Kind:               backupKindRelease,
+		NowUnixMs:          nowUnixMs,
+		ClusterIncarnation: req.ClusterIncarnation,
+		BackupID:           req.BackupId,
+	})
+}
+
+func DecodeReleaseOnlineBackup(raw []byte) (*cluster.ReleaseOnlineBackupResponse, error) {
+	return decodeTopologyOutcome(raw, new(cluster.ReleaseOnlineBackupResponse))
+}
+
+func ReclaimExpiredBackupsCommand(incarnation []byte, nowUnixMs uint64) ([]byte, error) {
+	return makeBackupCommand(backupCommandInput{
+		Kind:               backupKindReclaim,
+		NowUnixMs:          nowUnixMs,
+		ClusterIncarnation: incarnation,
+	})
+}
+
+func DecodeReclaimExpiredBackups(raw []byte) error {
+	_, err := decodeTopologyOutcome(raw, new(cluster.ReleaseOnlineBackupResponse))
+	return err
+}
+
+func (c *Machine) HasExpiredBackupPins(nowUnixMs uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.topology.hasExpiredBackupPins(nowUnixMs)
+}
+
+func (c *Machine) MinActiveBackupTs(nowUnixMs uint64) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.topology.minActiveBackupTs(nowUnixMs)
+}
+
+func (c *Machine) AppliedBackupHoldChanged(storeID, holdTs uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.topology.appliedBackupHold(storeID) != holdTs
+}
+
+func (c *Machine) OnlineBackupStatus(incarnation, backupID []byte, nowUnixMs uint64) (*cluster.GetOnlineBackupResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.topology == nil {
+		return nil, ErrInvalid
 	}
-	for _, route := range machine.topology.ordered {
-		state.Routes = append(state.Routes, proto.CloneOf(route))
+	if len(backupID) != 0 && len(backupID) != BackupIDBytes {
+		return nil, ErrInvalid
 	}
-	state.Snapshot, err = machine.Snapshot(machine.applied)
-	return state, err
+	if len(incarnation) != 0 && !bytes.Equal(c.topology.incarnation, incarnation) {
+		return nil, ErrIncarnation
+	}
+	resp := &cluster.GetOnlineBackupResponse{
+		ClusterIncarnation: bytes.Clone(c.topology.incarnation),
+		MinActiveBackupTs:  c.topology.minActiveBackupTs(nowUnixMs),
+	}
+	if c.topology.backup == nil {
+		return resp, nil
+	}
+	for _, pin := range c.topology.backup.Pins {
+		if nowUnixMs > 0 && pin.ExpiresUnixMs <= nowUnixMs {
+			continue
+		}
+		if len(backupID) != 0 && !bytes.Equal(pin.BackupID, backupID) {
+			continue
+		}
+		resp.ActivePins = append(resp.ActivePins, pinProto(c.topology.incarnation, pin, nowUnixMs))
+	}
+	return resp, nil
 }
 
 func settledTopology(ctx context.Context, topology *topology, applied uint64) error {

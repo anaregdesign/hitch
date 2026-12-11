@@ -101,6 +101,7 @@ func (t storeTransport) RoundTrip(request *http.Request) (*http.Response, error)
 	case clusterv1connect.StoreKVServiceApplyProcedure,
 		clusterv1connect.TransactionServicePrewriteProcedure,
 		clusterv1connect.TransactionServiceFinishPrimaryProcedure,
+		clusterv1connect.TransactionServiceResolveLocksProcedure,
 		clusterv1connect.PlacementServiceAllocateTimestampProcedure:
 		// The coordinator retries phases that may already have taken effect.
 		request = request.Clone(request.Context())

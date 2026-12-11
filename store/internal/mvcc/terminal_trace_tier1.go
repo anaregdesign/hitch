@@ -4,7 +4,6 @@ package mvcc
 
 import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 )
 
 // TrialAppliedCommand counts physical proposals on the serving replica, not
@@ -43,11 +42,11 @@ func TrialAppliedCommand(raw []byte) (kind string, count int, err error) {
 	case recoveryComplete:
 		return "recovery_complete", 1, nil
 	case batchResolve:
-		req := new(terminalpb.ApplyTerminalResolutions)
+		req := new(cluster.ResolveLocksRequest)
 		err := unmarshalCommand(raw[2:], req)
-		return "batch_resolve", len(req.Items), err
+		return "batch_resolve", len(req.Entries), err
 	case batchRecoveryComplete:
-		req := new(terminalpb.PrimaryTransactions)
+		req := new(cluster.GetTerminalPrimaryStatusRequest)
 		err := unmarshalCommand(raw[2:], req)
 		return "batch_recovery_complete", len(req.Transactions), err
 	default:

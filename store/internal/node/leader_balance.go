@@ -419,7 +419,7 @@ func sortedUniqueIDs(values []uint64) []uint64 {
 }
 
 func (n *Node) leaderTransferFenced() bool {
-	return n.isShuttingDown() || n.cfg.BackupCutID != "" || n.cfg.RestoreBackupDir != "" || n.inspection.Load()
+	return n.isShuttingDown() || n.cfg.RestoreBackupDir != "" || n.inspection.Load()
 }
 
 func (n *Node) localCatalogSnapshot(ctx context.Context) (internalCatalogSnapshot, bool) {

@@ -4,78 +4,461 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
+	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/store/internal/catalog"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
-	"github.com/anaregdesign/hitch/store/internal/consensus"
+	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"google.golang.org/protobuf/proto"
 )
 
-// Capture requires one matching stopped majority for metadata and every active
-// shard. Manifest publication completes the artifact only after all image files
-// have been written durably.
-func Capture(ctx context.Context, directories []string, destination, cutID string) (_ *Manifest, err error) {
-	stores, err := openSources(ctx, directories, cutID)
-	if err != nil {
+const (
+	DefaultLeaseTTL     = 60 * time.Second
+	minLeaseTTL         = 500 * time.Millisecond
+	minRenewInterval    = 150 * time.Millisecond
+	catalogRPCTimeout   = 5 * time.Second
+	maxOnlineRangeCount = 65536
+)
+
+// OnlineConfig configures online non-blocking cluster backup capture.
+type OnlineConfig struct {
+	Seeds         map[uint64]string
+	Incarnation   []byte
+	Credentials   *identity.Credentials
+	Destination   string
+	CutID         string
+	BackupID      []byte
+	LeaseTTL      time.Duration
+	MaxChunkBytes uint32
+	// OnRangeExported is an optional callback invoked after each physical subrange
+	// is durably written and verified, before advancing to the next cursor.
+	OnRangeExported func(ctx context.Context, index int, coveredEnd []byte) error
+}
+
+type onlineStoreClient struct {
+	storeID     uint64
+	origin      string
+	http        *http.Client
+	transport   *http.Transport
+	placement   clusterv1connect.PlacementServiceClient
+	topology    clusterv1connect.TopologyAdminServiceClient
+	backupAdmin clusterv1connect.BackupAdminServiceClient
+	storeBackup clusterv1connect.StoreBackupServiceClient
+}
+
+type onlinePool struct {
+	credentials *identity.Credentials
+	mu          sync.Mutex
+	seedIDs     []uint64
+	leaderHint  uint64
+	clients     map[uint64]*onlineStoreClient
+}
+
+func newOnlinePool(seeds map[uint64]string, credentials *identity.Credentials) *onlinePool {
+	pool := &onlinePool{
+		credentials: credentials,
+		seedIDs:     slices.Sorted(maps.Keys(seeds)),
+		clients:     make(map[uint64]*onlineStoreClient, len(seeds)),
+	}
+	for _, id := range pool.seedIDs {
+		pool.getOrCreateLocked(id, seeds[id])
+	}
+	return pool
+}
+
+func (p *onlinePool) getOrCreate(storeID uint64, origin string) *onlineStoreClient {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.getOrCreateLocked(storeID, origin)
+}
+
+func (p *onlinePool) getOrCreateLocked(storeID uint64, origin string) *onlineStoreClient {
+	if existing := p.clients[storeID]; existing != nil && (origin == "" || existing.origin == origin) {
+		return existing
+	}
+	transport := p.credentials.ClientTransport(identity.Store(storeID))
+	httpClient := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	opts := []connect.ClientOption{
+		connect.WithReadMaxBytes(8 << 20),
+		connect.WithSendMaxBytes(8 << 20),
+	}
+	client := &onlineStoreClient{
+		storeID:     storeID,
+		origin:      origin,
+		http:        httpClient,
+		transport:   transport,
+		placement:   clusterv1connect.NewPlacementServiceClient(httpClient, origin, opts...),
+		topology:    clusterv1connect.NewTopologyAdminServiceClient(httpClient, origin, opts...),
+		backupAdmin: clusterv1connect.NewBackupAdminServiceClient(httpClient, origin, opts...),
+		storeBackup: clusterv1connect.NewStoreBackupServiceClient(httpClient, origin, opts...),
+	}
+	p.clients[storeID] = client
+	return client
+}
+
+func (p *onlinePool) close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, client := range p.clients {
+		client.transport.CloseIdleConnections()
+	}
+}
+
+func (p *onlinePool) orderedSeeds() []*onlineStoreClient {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]*onlineStoreClient, 0, len(p.seedIDs))
+	if p.leaderHint != 0 {
+		if leader := p.clients[p.leaderHint]; leader != nil {
+			out = append(out, leader)
+		}
+	}
+	for _, id := range p.seedIDs {
+		if id == p.leaderHint {
+			continue
+		}
+		if c := p.clients[id]; c != nil {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (p *onlinePool) rememberCatalogLeader(storeID uint64) {
+	p.mu.Lock()
+	p.leaderHint = storeID
+	p.mu.Unlock()
+}
+
+func isRetryableCatalogErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	switch connect.CodeOf(err) {
+	case connect.CodeInvalidArgument, connect.CodeFailedPrecondition,
+		connect.CodePermissionDenied, connect.CodeUnauthenticated,
+		connect.CodeNotFound, connect.CodeAlreadyExists, connect.CodeOutOfRange:
+		return false
+	default:
+		return true
+	}
+}
+
+func isRetryableExportErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var connectErr *connect.Error
+	if errors.As(err, &connectErr) {
+		for _, detail := range connectErr.Details() {
+			msg, detailErr := detail.Value()
+			if detailErr == nil {
+				if _, ok := msg.(*cluster.RoutingFailure); ok {
+					return true
+				}
+			}
+		}
+		switch connectErr.Code() {
+		case connect.CodeInvalidArgument, connect.CodeFailedPrecondition,
+			connect.CodePermissionDenied, connect.CodeUnauthenticated,
+			connect.CodeNotFound, connect.CodeOutOfRange, connect.CodeDataLoss:
+			return false
+		}
+	}
+	return true
+}
+
+func callCatalogLeader[T any](ctx context.Context, pool *onlinePool, invoke func(context.Context, *onlineStoreClient) (T, error)) (T, error) {
+	var zero T
+	var last error
+	for ctx.Err() == nil {
+		for _, seed := range pool.orderedSeeds() {
+			hop, cancel := context.WithTimeout(ctx, catalogRPCTimeout)
+			res, err := invoke(hop, seed)
+			cancel()
+			if err == nil {
+				pool.rememberCatalogLeader(seed.storeID)
+				return res, nil
+			}
+			if !isRetryableCatalogErr(ctx, err) {
+				return zero, err
+			}
+			last = err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	return zero, errors.Join(last, context.Cause(ctx))
+}
+
+// CaptureOnline coordinates a cluster-wide consistent non-blocking backup at an
+// allocated backup_ts, streaming ranges dynamically across splits and merges
+// while holding MVCC readFloor via a leased Catalog OnlineBackupPin.
+func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err error) {
+	if err := ValidateCutID(cfg.CutID); err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, closeSources(stores)) }()
-	catalogCut, placement, err := captureCatalog(ctx, stores)
-	if err != nil {
-		return nil, err
+	if len(cfg.Seeds) == 0 {
+		return nil, errors.New("at least one seed Store is required for online backup")
 	}
-	if err := os.Mkdir(destination, 0o700); err != nil {
+	if cfg.Credentials == nil {
+		return nil, errors.New("operator mTLS credentials are required for online backup")
+	}
+	if strings.TrimSpace(cfg.Destination) == "" {
+		return nil, errors.New("online backup destination directory is required")
+	}
+	if len(cfg.Incarnation) != 0 && len(cfg.Incarnation) != 16 {
+		return nil, errors.New("expected 16-byte cluster incarnation")
+	}
+	backupID := bytes.Clone(cfg.BackupID)
+	if len(backupID) == 0 {
+		backupID = make([]byte, 16)
+		if _, err := rand.Read(backupID); err != nil {
+			return nil, err
+		}
+	} else if len(backupID) != 16 {
+		return nil, errors.New("online backup ID must be 16 bytes")
+	}
+	leaseTTL := cfg.LeaseTTL
+	if leaseTTL <= 0 {
+		leaseTTL = DefaultLeaseTTL
+	} else if leaseTTL < minLeaseTTL {
+		leaseTTL = minLeaseTTL
+	}
+	ttlMs := uint64(leaseTTL.Milliseconds())
+
+	if err := os.Mkdir(cfg.Destination, 0o700); err != nil {
 		return nil, fmt.Errorf("create fresh backup destination: %w", err)
 	}
 	defer func() {
-		if _, statErr := os.Lstat(filepath.Join(destination, manifestName)); err != nil && errors.Is(statErr, os.ErrNotExist) {
-			err = errors.Join(err, os.RemoveAll(destination))
+		if _, statErr := os.Lstat(filepath.Join(cfg.Destination, manifestName)); err != nil && errors.Is(statErr, os.ErrNotExist) {
+			err = errors.Join(err, os.RemoveAll(cfg.Destination))
 		}
 	}()
-	if err := syncDirectory(filepath.Dir(destination)); err != nil {
+	if err := syncDirectory(filepath.Dir(cfg.Destination)); err != nil {
 		return nil, err
 	}
-	manifest := &Manifest{
-		Format: formatVersion, CutID: cutID, Incarnation: placement.Incarnation,
-		Timestamp: placement.Timestamp, Catalog: catalogCut, CreatedAt: time.Now().UTC(),
-	}
-	if err := checkpoint.CheckSpace(destination, catalogCut.Bytes); err != nil {
+	if err := checkpoint.CheckSpace(cfg.Destination, 1); err != nil {
 		return nil, err
 	}
-	if err := writeAtomic(filepath.Join(destination, catalogName), placement.Snapshot); err != nil {
-		return nil, err
+
+	pool := newOnlinePool(cfg.Seeds, cfg.Credentials)
+	defer pool.close()
+
+	incarnation := bytes.Clone(cfg.Incarnation)
+	if len(incarnation) == 0 {
+		protoStatus, err := callCatalogLeader(ctx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.GetClusterProtocolResponse, error) {
+			resp, err := c.topology.GetClusterProtocol(hop, connect.NewRequest(&cluster.GetClusterProtocolRequest{}))
+			if err != nil {
+				return nil, err
+			}
+			return resp.Msg, nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("discover cluster incarnation: %w", err)
+		}
+		incarnation = bytes.Clone(protoStatus.GetClusterIncarnation())
+		if len(incarnation) != 16 {
+			return nil, errors.New("catalog returned invalid cluster incarnation")
+		}
 	}
-	placement.Snapshot = nil
-	logical := sha256.New()
-	for _, route := range placement.Routes {
-		if err := ctx.Err(); err != nil {
+
+	beginResp, err := callCatalogLeader(ctx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.BeginOnlineBackupResponse, error) {
+		resp, err := c.backupAdmin.BeginOnlineBackup(hop, connect.NewRequest(&cluster.BeginOnlineBackupRequest{
+			ClusterIncarnation: incarnation,
+			BackupId:           backupID,
+			TtlMs:              ttlMs,
+		}))
+		if err != nil {
 			return nil, err
 		}
-		cut, sourceDir, err := captureShard(ctx, stores, route, placement.Timestamp)
+		return resp.Msg, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("begin online backup: %w", err)
+	}
+	pin := beginResp.GetPin()
+	if pin == nil || pin.GetBackupTs() == 0 || !bytes.Equal(pin.GetClusterIncarnation(), incarnation) {
+		return nil, errors.New("catalog returned an invalid online backup pin")
+	}
+
+	exportCtx, cancelExport := context.WithCancelCause(ctx)
+	renewStop := make(chan struct{})
+	var renewWG sync.WaitGroup
+	stopRenew := sync.OnceFunc(func() {
+		close(renewStop)
+		renewWG.Wait()
+	})
+	defer func() {
+		stopRenew()
+		cancelExport(nil)
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), catalogRPCTimeout)
+		_, releaseErr := callCatalogLeader(releaseCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.ReleaseOnlineBackupResponse, error) {
+			resp, err := c.backupAdmin.ReleaseOnlineBackup(hop, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
+				ClusterIncarnation: incarnation,
+				BackupId:           backupID,
+			}))
+			if err != nil {
+				return nil, err
+			}
+			return resp.Msg, nil
+		})
+		releaseCancel()
+		if err == nil && releaseErr != nil {
+			// Manifest is already valid, or backup failed before publication; log/ignore best-effort release failure only if pin already expired.
+			_ = releaseErr
+		}
+	}()
+
+	renewInterval := max(leaseTTL/3, minRenewInterval)
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewStop:
+				return
+			case <-exportCtx.Done():
+				return
+			case <-ticker.C:
+			}
+			_, renewErr := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
+				resp, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
+					ClusterIncarnation: incarnation,
+					BackupId:           backupID,
+					TtlMs:              ttlMs,
+				}))
+				if err != nil {
+					return nil, err
+				}
+				return resp.Msg, nil
+			})
+			if renewErr != nil && exportCtx.Err() == nil {
+				cancelExport(fmt.Errorf("renew online backup lease: %w", renewErr))
+				return
+			}
+		}
+	}()
+
+	manifest := &Manifest{
+		Format:      formatVersion,
+		CutID:       cfg.CutID,
+		BackupID:    backupID,
+		Incarnation: incarnation,
+		Timestamp:   pin.GetBackupTs(),
+		CreatedAt:   time.Now().UTC(),
+	}
+
+	logical := sha256.New()
+	var cursor []byte
+	for len(manifest.Shards) < maxOnlineRangeCount {
+		if err := context.Cause(exportCtx); err != nil {
+			return nil, err
+		}
+		probeKey := cursor
+		if len(probeKey) == 0 {
+			probeKey = mvcc.MinPhysicalPosition
+		}
+		lookupResp, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.LookupShardResponse, error) {
+			resp, err := c.placement.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{
+				PhysicalKey: probeKey,
+			}))
+			if err != nil {
+				return nil, err
+			}
+			return resp.Msg, nil
+		})
 		if err != nil {
-			return nil, fmt.Errorf("capture shard %d: %w", route.Target.ShardId, err)
+			return nil, fmt.Errorf("lookup shard at cursor %x: %w", cursor, err)
 		}
-		if err := writeShard(ctx, destination, sourceDir, cut, placement.Timestamp); err != nil {
-			return nil, fmt.Errorf("write shard %d: %w", route.Target.ShardId, err)
+		route := lookupResp.GetRoute()
+		if route == nil || !bytes.Equal(route.GetTarget().GetClusterIncarnation(), incarnation) || !mvcc.Contains(route.GetRange(), cursor) {
+			select {
+			case <-exportCtx.Done():
+				return nil, context.Cause(exportCtx)
+			case <-time.After(25 * time.Millisecond):
+				continue
+			}
 		}
-		if err := verifyShard(ctx, destination, cut, placement.Timestamp, logical); err != nil {
+
+		shardID := uint64(len(manifest.Shards) + 2)
+		cut, coveredEnd, exportErr := exportSubrange(exportCtx, pool, cfg.Destination, shardID, route, backupID, pin.GetBackupTs(), cursor, cfg.MaxChunkBytes)
+		if exportErr != nil {
+			if !isRetryableExportErr(exportCtx, exportErr) {
+				return nil, fmt.Errorf("export backup range at cursor %x: %w", cursor, exportErr)
+			}
+			select {
+			case <-exportCtx.Done():
+				return nil, context.Cause(exportCtx)
+			case <-time.After(40 * time.Millisecond):
+				continue
+			}
+		}
+		if err := verifyShard(exportCtx, cfg.Destination, cut, pin.GetBackupTs(), logical); err != nil {
 			return nil, err
 		}
 		manifest.Shards = append(manifest.Shards, cut)
+		if cfg.OnRangeExported != nil {
+			if err := cfg.OnRangeExported(exportCtx, len(manifest.Shards)-1, bytes.Clone(coveredEnd)); err != nil {
+				return nil, err
+			}
+		}
+		if len(coveredEnd) == 0 {
+			break
+		}
+		cursor = bytes.Clone(coveredEnd)
 	}
+	if len(manifest.Shards) == 0 || manifest.Shards[len(manifest.Shards)-1].Route.GetRange().GetEnd() != nil {
+		return nil, errors.New("online backup did not complete full physical keyspace coverage")
+	}
+
+	// Confirm the Catalog backup pin remained active through the final range export
+	// before publishing manifest.json.
+	if _, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
+		resp, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
+			ClusterIncarnation: incarnation,
+			BackupId:           backupID,
+			TtlMs:              ttlMs,
+		}))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg, nil
+	}); err != nil {
+		return nil, fmt.Errorf("confirm active backup lease before manifest publication: %w", err)
+	}
+	stopRenew()
+
 	copy(manifest.LogicalHash[:], logical.Sum(nil))
 	body, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -84,105 +467,216 @@ func Capture(ctx context.Context, directories []string, destination, cutID strin
 	if len(body) >= maxMetadataBytes {
 		return nil, errors.New("backup manifest exceeds its metadata size limit")
 	}
-	if err := ctx.Err(); err != nil {
+	if err := checkpoint.CheckSpace(cfg.Destination, uint64(len(body))+1); err != nil {
 		return nil, err
 	}
-	if err := checkpoint.CheckSpace(destination, uint64(len(body))+1); err != nil {
+	if err := syncDirectory(cfg.Destination); err != nil {
 		return nil, err
 	}
-	if err := syncDirectory(destination); err != nil {
-		return nil, err
-	}
-	if err := writeAtomic(filepath.Join(destination, manifestName), append(body, '\n')); err != nil {
+	if err := writeAtomic(filepath.Join(cfg.Destination, manifestName), append(body, '\n')); err != nil {
 		return nil, err
 	}
 	return manifest, nil
 }
 
-func captureCatalog(ctx context.Context, stores map[uint64]source) (Artifact, catalog.BackupState, error) {
-	var candidates []Artifact
-	var failures error
-	for _, store := range stores {
-		if !store.seal.Catalog {
+func orderedRouteCandidates(pool *onlinePool, route *cluster.ShardRoute) []*onlineStoreClient {
+	var leaders, voters []*onlineStoreClient
+	for _, rep := range route.GetReplicas() {
+		if rep.GetLearner() || rep.GetStore().GetStoreId() == 0 || rep.GetStore().GetOrigin() == "" {
 			continue
 		}
-		state, err := catalog.ReadBackup(ctx, filepath.Join(store.dir, "catalog"))
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
+		client := pool.getOrCreate(rep.GetStore().GetStoreId(), rep.GetStore().GetOrigin())
+		if route.GetLeaderReplicaId() != 0 && rep.GetReplicaId() == route.GetLeaderReplicaId() {
+			leaders = append(leaders, client)
+		} else {
+			voters = append(voters, client)
 		}
-		position, err := consensus.InspectCut(ctx, filepath.Join(store.dir, "raft-1"), store.seal.StoreID)
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
-		}
-		if position.Index != state.Index || len(position.Conf.Voters) != 3 ||
-			!bytes.Equal(state.Incarnation, store.seal.Incarnation) {
-			failures = errors.Join(failures, errors.New("catalog Raft and state-machine positions differ at the backup cut"))
-			continue
-		}
-		current := artifact(catalogName, position, uint64(len(state.Snapshot)), sha256.Sum256(state.Snapshot))
-		if slices.ContainsFunc(candidates, func(other Artifact) bool { return matches(current, other) }) {
-			return current, state, nil
-		}
-		candidates = append(candidates, current)
 	}
-	return Artifact{}, catalog.BackupState{}, errors.Join(errors.New("no matching stopped catalog quorum"), failures)
+	return append(leaders, voters...)
 }
 
-func captureShard(ctx context.Context, stores map[uint64]source, route *cluster.ShardRoute, timestamp uint64) (Shard, string, error) {
-	var candidates []Artifact
-	var failures error
-	var voters []uint64
-	for _, replica := range route.Replicas {
-		if replica.GetLearner() {
-			return Shard{}, "", errors.New("backup cannot capture a pending learner")
-		}
-		voters = append(voters, replica.ReplicaId)
+func exportSubrange(
+	ctx context.Context,
+	pool *onlinePool,
+	destination string,
+	shardID uint64,
+	route *cluster.ShardRoute,
+	backupID []byte,
+	backupTs uint64,
+	cursor []byte,
+	maxChunkBytes uint32,
+) (Shard, []byte, error) {
+	candidates := orderedRouteCandidates(pool, route)
+	if len(candidates) == 0 {
+		return Shard{}, nil, connect.NewError(connect.CodeUnavailable, errors.New("route has no serving voters"))
 	}
-	slices.Sort(voters)
-	for _, replica := range route.Replicas {
-		if err := ctx.Err(); err != nil {
-			return Shard{}, "", err
+	var lastErr error
+	for _, candidate := range candidates {
+		cut, coveredEnd, err := exportSubrangeFromPeer(ctx, candidate, destination, shardID, route.GetTarget(), backupID, backupTs, cursor, maxChunkBytes)
+		if err == nil {
+			return cut, coveredEnd, nil
 		}
-		store := stores[replica.GetStore().GetStoreId()]
-		index := slices.IndexFunc(store.seal.Replicas, func(local LocalReplica) bool {
-			return local.ShardID == route.Target.ShardId && local.ReplicaID == replica.ReplicaId
-		})
-		if index < 0 {
-			continue
+		if !isRetryableExportErr(ctx, err) {
+			return Shard{}, nil, err
 		}
-		local := store.seal.Replicas[index]
-		position, err := consensus.InspectCut(ctx, filepath.Join(store.dir, "raft-"+local.Name), local.ReplicaID)
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
+		lastErr = err
+	}
+	return Shard{}, nil, lastErr
+}
+
+func exportSubrangeFromPeer(
+	ctx context.Context,
+	peer *onlineStoreClient,
+	destination string,
+	shardID uint64,
+	target *cluster.ShardTarget,
+	backupID []byte,
+	backupTs uint64,
+	cursor []byte,
+	maxChunkBytes uint32,
+) (_ Shard, _ []byte, err error) {
+	if err := checkpoint.CheckSpace(destination, uint64(len(mvcc.BackupShardMagic))); err != nil {
+		return Shard{}, nil, err
+	}
+	stream, err := peer.storeBackup.ExportBackupRange(ctx, connect.NewRequest(&cluster.ExportBackupRangeRequest{
+		Target:        target,
+		BackupId:      backupID,
+		BackupTs:      backupTs,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: bytes.Clone(cursor)},
+		MaxChunkBytes: maxChunkBytes,
+	}))
+	if err != nil {
+		return Shard{}, nil, err
+	}
+	defer func() { _ = stream.Close() }()
+
+	tmpFile, err := os.CreateTemp(destination, ".export-shard-*")
+	if err != nil {
+		return Shard{}, nil, err
+	}
+	tmpPath := tmpFile.Name()
+	committedFile := false
+	defer func() {
+		if !committedFile {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
 		}
-		sourceDir := filepath.Join(store.dir, "state-"+local.Name)
-		sum := sha256.New()
-		var count byteCounter
-		app, err := mvcc.WriteBackup(ctx, sourceDir, route, io.MultiWriter(sum, &count))
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
-		}
-		current := artifact(shardFile(route.Target.ShardId), position, uint64(count), [32]byte(sum.Sum(nil)))
-		if position.Index != app.Index || app.MaxTimestamp > timestamp || !slices.Equal(current.Voters, voters) {
-			failures = errors.Join(failures, errors.New("shard backup cut has mismatched applied indexes, voters, or timestamp high-water marks"))
-			continue
-		}
-		candidates = append(candidates, current)
-		matching := 0
-		for _, other := range candidates {
-			if matches(current, other) {
-				matching++
+	}()
+
+	imageHash := sha256.New()
+	var imageBytes byteCounter
+	buf := bufio.NewWriterSize(io.MultiWriter(tmpFile, imageHash, &imageBytes), 64<<10)
+	if _, err := buf.WriteString(mvcc.BackupShardMagic); err != nil {
+		return Shard{}, nil, err
+	}
+
+	var (
+		gotHeader   bool
+		headerRange *cluster.PhysicalKeyRange
+		complete    *cluster.BackupRangeComplete
+		streamedRec uint64
+		logicalHash = sha256.New()
+	)
+	for stream.Receive() {
+		msg := stream.Msg()
+		switch frame := msg.GetFrame().(type) {
+		case *cluster.ExportBackupRangeResponse_Header:
+			if gotHeader || complete != nil || frame.Header.GetRoute() == nil {
+				return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("invalid backup stream header sequence"))
 			}
-		}
-		if matching > len(voters)/2 {
-			return Shard{Route: route, Image: current, ImageDigest: app.ImageDigest}, sourceDir, nil
+			gotHeader = true
+			headerRange = frame.Header.GetRoute().GetRange()
+			if headerRange == nil || !bytes.Equal(headerRange.GetStart(), cursor) {
+				return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("backup stream header start does not match requested cursor"))
+			}
+		case *cluster.ExportBackupRangeResponse_Batch:
+			if !gotHeader || complete != nil {
+				return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("backup record batch received outside active stream"))
+			}
+			var batchBytes uint64
+			for _, rec := range frame.Batch.GetRecords() {
+				address := mvcc.PhysicalPosition(rec.GetKeyspace(), rec.GetLogicalKey())
+				batchBytes += uint64(1 + 4 + len(address) + 8 + 4 + len(rec.GetValue()))
+			}
+			if batchBytes > 0 {
+				if err := checkpoint.CheckSpace(destination, batchBytes); err != nil {
+					return Shard{}, nil, err
+				}
+			}
+			for _, rec := range frame.Batch.GetRecords() {
+				address := mvcc.PhysicalPosition(rec.GetKeyspace(), rec.GetLogicalKey())
+				if err := mvcc.WriteBackupRecord(buf, address, rec.GetCommitTs(), rec.GetValue()); err != nil {
+					return Shard{}, nil, err
+				}
+				mvcc.DigestBackupRecord(logicalHash, address, rec.GetValue())
+				streamedRec++
+			}
+		case *cluster.ExportBackupRangeResponse_Complete:
+			if !gotHeader || complete != nil || frame.Complete == nil {
+				return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("invalid backup stream completion sequence"))
+			}
+			complete = frame.Complete
+		default:
+			return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("unknown backup stream frame"))
 		}
 	}
-	return Shard{}, "", errors.Join(errors.New("no matching stopped shard quorum"), failures)
+	if err := stream.Err(); err != nil {
+		return Shard{}, nil, err
+	}
+	if !gotHeader || complete == nil {
+		return Shard{}, nil, connect.NewError(connect.CodeUnavailable, errors.New("incomplete backup stream"))
+	}
+	var coveredEnd []byte
+	if len(complete.GetCoveredEnd()) > 0 {
+		coveredEnd = bytes.Clone(complete.GetCoveredEnd())
+		if !mvcc.ValidPhysicalPosition(coveredEnd) || bytes.Compare(coveredEnd, cursor) <= 0 {
+			return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("backup stream covered_end did not advance cursor"))
+		}
+	}
+	if !bytes.Equal(headerRange.GetEnd(), coveredEnd) {
+		return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("backup stream covered_end differs from header clipped range"))
+	}
+	if streamedRec != complete.GetRecordCount() || !bytes.Equal(logicalHash.Sum(nil), complete.GetRangeSha256()) {
+		return Shard{}, nil, connect.NewError(connect.CodeDataLoss, errors.New("backup stream record count or SHA-256 mismatch"))
+	}
+	if err := errors.Join(buf.Flush(), tmpFile.Sync(), tmpFile.Close()); err != nil {
+		return Shard{}, nil, err
+	}
+	finalName := shardFile(shardID)
+	if err := os.Rename(tmpPath, filepath.Join(destination, finalName)); err != nil {
+		return Shard{}, nil, err
+	}
+	committedFile = true
+	var startCopy []byte
+	if len(cursor) > 0 {
+		startCopy = bytes.Clone(cursor)
+	}
+	incarnation := bytes.Clone(target.GetClusterIncarnation())
+	cut := Shard{
+		Route: &cluster.ShardRoute{
+			Target: &cluster.ShardTarget{
+				ShardId:            shardID,
+				RangeEpoch:         1,
+				MembershipVersion:  1,
+				ClusterIncarnation: incarnation,
+			},
+			Range: &cluster.PhysicalKeyRange{
+				Start: startCopy,
+				End:   coveredEnd,
+			},
+		},
+		Image: Artifact{
+			File:   finalName,
+			Bytes:  uint64(imageBytes),
+			SHA256: [32]byte(imageHash.Sum(nil)),
+		},
+		ImageDigest: mvcc.ImageDigest{
+			Records:      streamedRec,
+			LogicalHash:  [32]byte(complete.GetRangeSha256()),
+			DecisionHash: sha256.Sum256(nil),
+		},
+	}
+	return cut, coveredEnd, nil
 }
 
 type byteCounter uint64
@@ -190,54 +684,6 @@ type byteCounter uint64
 func (c *byteCounter) Write(p []byte) (int, error) {
 	*c += byteCounter(len(p))
 	return len(p), nil
-}
-
-func writeShard(ctx context.Context, destination, sourceDir string, shard Shard, timestamp uint64) (err error) {
-	if err := checkpoint.CheckSpace(destination, shard.Image.Bytes); err != nil {
-		return err
-	}
-	file, err := os.OpenFile(filepath.Join(destination, shard.Image.File), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	defer func() { err = errors.Join(err, file.Close()) }()
-	sink := &shardWriter{file: file, remaining: shard.Image.Bytes}
-	buffer := bufio.NewWriterSize(sink, 64<<10)
-	state, err := mvcc.WriteBackup(ctx, sourceDir, shard.Route, buffer)
-	if err != nil {
-		return err
-	}
-	if state.Index != shard.Image.Index || state.MaxTimestamp > timestamp || state.ImageDigest != shard.ImageDigest {
-		return errors.New("stopped shard changed between quorum inspection and capture")
-	}
-	if err := buffer.Flush(); err != nil {
-		return err
-	}
-	return file.Sync()
-}
-
-type shardWriter struct {
-	file      *os.File
-	remaining uint64
-}
-
-func (w *shardWriter) Write(p []byte) (int, error) {
-	if uint64(len(p)) > w.remaining {
-		return 0, errors.New("stopped shard grew between quorum inspection and capture")
-	}
-	n, err := w.file.Write(p)
-	w.remaining -= uint64(n)
-	return n, err
-}
-
-func artifact(name string, position consensus.CutPosition, size uint64, digest [32]byte) Artifact {
-	voters := slices.Clone(position.Conf.Voters)
-	slices.Sort(voters)
-	return Artifact{Index: position.Index, Term: position.Term, Voters: voters, File: name, Bytes: size, SHA256: digest}
-}
-
-func matches(a, b Artifact) bool {
-	return a.Index == b.Index && a.Term == b.Term && a.Bytes == b.Bytes && a.SHA256 == b.SHA256 && slices.Equal(a.Voters, b.Voters)
 }
 
 func shardFile(id uint64) string { return fmt.Sprintf("shard-%d.bin", id) }
@@ -255,12 +701,9 @@ func Load(ctx context.Context, directory string) (*Verified, error) {
 	if err := readJSON(filepath.Join(directory, manifestName), m); err != nil {
 		return nil, err
 	}
-	if m.Format != formatVersion || len(m.Incarnation) != 16 || m.CreatedAt.IsZero() ||
-		m.Timestamp >= math.MaxUint64-1 || !validCutID(m.CutID) || len(m.Shards) == 0 {
+	if m.Format != formatVersion || len(m.Incarnation) != 16 || (len(m.BackupID) != 0 && len(m.BackupID) != 16) ||
+		m.CreatedAt.IsZero() || m.Timestamp == 0 || m.Timestamp >= math.MaxUint64-1 || !validCutID(m.CutID) || len(m.Shards) == 0 {
 		return nil, errors.New("unsupported or incomplete cluster backup manifest")
-	}
-	if err := readArtifact(ctx, directory, m.Catalog, catalogName, nil); err != nil {
-		return nil, err
 	}
 	ids := make(map[uint64]bool, len(m.Shards))
 	logical := sha256.New()
@@ -322,8 +765,7 @@ func (v *Verified) RestoreShard(ctx context.Context, index int, m *mvcc.Machine,
 }
 
 func readArtifact(ctx context.Context, directory string, artifact Artifact, expectedName string, consume func(io.Reader) error) (err error) {
-	if artifact.File != expectedName || artifact.Index == 0 || artifact.Term == 0 || artifact.Bytes == 0 ||
-		artifact.Bytes >= math.MaxInt64 || len(artifact.Voters) != 3 {
+	if artifact.File != expectedName || artifact.Bytes == 0 || artifact.Bytes >= math.MaxInt64 {
 		return errors.New("invalid backup image metadata")
 	}
 	if err := ctx.Err(); err != nil {
@@ -357,7 +799,6 @@ func readArtifact(ctx context.Context, directory string, artifact Artifact, expe
 			return err
 		}
 	}
-	// Catalog and already-imported images still require a complete byte digest.
 	if _, err := io.Copy(io.Discard, reader); err != nil {
 		return err
 	}

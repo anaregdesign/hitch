@@ -38,8 +38,9 @@ The Stores' PVCs use the cluster's default StorageClass. Set
 `HITCH_KUBE_STORE_SIZE` to replace the default `1Gi` fixture request and
 `HITCH_KUBE_CLUSTER_DOMAIN` if DNS uses a suffix other than `cluster.local`.
 
-The PVC request is not a storage budget. The Store's 2 GiB encoded shard
-snapshot/seed limit (1 GiB on v0.3.0) is separate. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
+The PVC request is not a storage budget. Multi-chunk format-6 shard checkpoints
+and split/merge streams transfer in bounded verified chunks, separate from disk
+capacity. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
 to size each claim for live and retained records, journal/checkpoint files,
 staging and overlapping Tarp generations. Check actual usable space on each
 mounted filesystem and its backing storage before topology or recovery work;
@@ -73,7 +74,7 @@ For a restore, keep the headless peer Service reachable by the Stores but
 isolate every advertised Store origin from ordinary SDK and Gateway
 coordinators. Do not rely on Gateway readiness, DNS changes, or Service
 removal to close established connections. Follow the
-[isolated restore gate](../../docs/operations.md#quiesced-backup-and-restore)
+[isolated restore gate](../../docs/operations.md#online-backup-and-isolated-restore)
 before exposing either ingress path.
 
 ```sh

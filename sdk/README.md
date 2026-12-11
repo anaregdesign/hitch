@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.5.0` uses `sdk@v0.4.0` with the tagged
-[Protobuf module](../pb/README.md) `pb@v0.6.0`.
+cluster over Connect. Hitch `v0.6.0` uses `sdk@v0.5.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.7.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.4.0
+go get github.com/anaregdesign/hitch/sdk@v0.5.0
 ```
 
 Configure the three catalog voter Store IDs and HTTPS origins, a certificate with a `hitch://coordinator/<id>` URI SAN, and the cluster CA roots. The SDK discovers shard replicas through the catalog. Make the advertised Store origins reachable from the SDK process. Each connection verifies the Store hostname and its exact `hitch://store/<id>` identity.
@@ -97,7 +97,8 @@ When an application wants multi-key reads across shard splits or `1PC` writes wi
 - `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*kv.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
-- `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
+- `space.ApplyWithOptions(ctx, request, sdk.WriteOptions{ReadSet: rs})` attaches a `sdk.ReadSet` (`rs.ObserveGet` / `rs.ObserveBatchGet` / `rs.ObserveRecord` / `rs.ObserveAbsent`) to guard point keys observed during a read-then-write workflow without issuing synthetic writes, preventing cross-shard write skew across `1PC` and `2PC`.
+- `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits or merges before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
 
 ## Verification
 
@@ -107,6 +108,7 @@ When an application wants multi-key reads across shard splits or `1PC` writes wi
 - `Hitch.KV.scan_token_cannot_cross_context` Binds a continuation to the exact incarnation, Keyspace and range.
 - `Hitch.KV.ambiguous_apply_only_retries_after_durable_no_effect` Requires verified durable no-effect evidence before retrying an ambiguous dispatch as a fresh attempt.
 - `Hitch.KV.absent_guard_prevents_replay` Models how an absence guard protects a retained receipt.
+- `Hitch.KV.read_set_prevents_cross_shard_write_skew` Proves point-key `ReadSet` guards prevent cross-shard write skew without synthetic mutations.
 - `Hitch.Documentation.Client.cas_never_exceeds_its_submission_budget` Bounds RetryCAS submissions, including the first attempt.
 - `Hitch.Documentation.Client.cas_second_submission_requires_a_failed_condition` Requires a definite failed condition before another submission.
 - `Hitch.Documentation.Client.cas_unknown_commit_stops_without_replay` Preserves uncertainty and stops submitting after an unknown commit.

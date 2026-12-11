@@ -23,11 +23,14 @@ const (
 	operationFamily
 	phaseFamily
 	automaticFamily
+	protocolFamily
+	backupFamily
 )
 
 type catalogRow struct {
-	key   []byte
-	value []byte
+	key     []byte
+	value   []byte
+	deleted bool
 }
 
 type operationRecord struct {
@@ -100,7 +103,7 @@ func topologyRows(t, previous *topology) ([]catalogRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, catalogRow{append([]byte{topologyPrefix[0], operationFamily}, id[:]...), value})
+		rows = append(rows, catalogRow{key: append([]byte{topologyPrefix[0], operationFamily}, id[:]...), value: value})
 	}
 	return rows, nil
 }
@@ -110,21 +113,35 @@ func topologyLayoutRows(t, previous *topology) ([]catalogRow, error) {
 	if previous == nil || previous.shardIDs != t.shardIDs || previous.replicaIDs != t.replicaIDs {
 		raw := binary.BigEndian.AppendUint64(nil, t.shardIDs)
 		raw = binary.BigEndian.AppendUint64(raw, t.replicaIDs)
-		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], metaFamily}, append(raw, t.incarnation...)})
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], metaFamily}, value: append(raw, t.incarnation...)})
 	}
 	if t.phase != nil && (previous == nil || t.phase != previous.phase) {
 		raw, err := json.Marshal(t.phase)
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], phaseFamily}, raw})
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], phaseFamily}, value: raw})
 	}
 	if t.automatic != nil && (previous == nil || t.automatic != previous.automatic) {
 		raw, err := json.Marshal(t.automatic)
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, catalogRow{[]byte{topologyPrefix[0], automaticFamily}, raw})
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], automaticFamily}, value: raw})
+	}
+	if t.protocol != nil && (previous == nil || t.protocol != previous.protocol) {
+		raw, err := marshalProtocolState(t.protocol)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], protocolFamily}, value: raw})
+	}
+	if t.backup != nil && (previous == nil || t.backup != previous.backup) {
+		raw, err := marshalBackupState(t.backup)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], backupFamily}, value: raw})
 	}
 	for _, id := range slices.Sorted(maps.Keys(t.routes)) {
 		route := t.routes[id]
@@ -135,7 +152,14 @@ func topologyLayoutRows(t, previous *topology) ([]catalogRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, catalogRow{topologyIDKey(routeFamily, id), value})
+		rows = append(rows, catalogRow{key: topologyIDKey(routeFamily, id), value: value})
+	}
+	if previous != nil {
+		for _, id := range slices.Sorted(maps.Keys(previous.routes)) {
+			if t.routes[id] == nil {
+				rows = append(rows, catalogRow{key: topologyIDKey(routeFamily, id), deleted: true})
+			}
+		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(t.stores)) {
 		store := t.stores[id]
@@ -146,7 +170,7 @@ func topologyLayoutRows(t, previous *topology) ([]catalogRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, catalogRow{topologyIDKey(storeFamily, id), value})
+		rows = append(rows, catalogRow{key: topologyIDKey(storeFamily, id), value: value})
 	}
 	return rows, nil
 }
@@ -218,6 +242,14 @@ func (t *topology) loadRow(row catalogRow) error {
 	case row.key[1] == automaticFamily && len(row.key) == 2 && t.automatic == nil:
 		t.automatic = new(AutomaticPolicy)
 		return json.Unmarshal(row.value, t.automatic)
+	case row.key[1] == protocolFamily && len(row.key) == 2 && t.protocol == nil:
+		var err error
+		t.protocol, err = unmarshalProtocolState(row.value)
+		return err
+	case row.key[1] == backupFamily && len(row.key) == 2 && t.backup == nil:
+		var err error
+		t.backup, err = unmarshalBackupState(row.value)
+		return err
 	}
 	return fmt.Errorf("invalid or duplicate catalog topology key %x", row.key)
 }
@@ -244,9 +276,10 @@ func (t *topology) validate() error {
 			(op.status.State != inProgress && op.status.State != succeeded && op.status.State != failed) {
 			return fmt.Errorf("invalid persisted topology operation")
 		}
-		if op.status.State == failed && (op.step.GetId().GetKind() != fenceParent ||
-			op.status.Detail == "" || len(op.completed) != 0) {
-			return fmt.Errorf("invalid persisted split rejection")
+		if op.status.State == failed &&
+			((op.step.GetId().GetKind() != fenceParent && op.step.GetId().GetKind() != fenceMergeSource) ||
+				op.status.Detail == "" || len(op.completed) != 0) {
+			return fmt.Errorf("invalid persisted topology rejection")
 		}
 		if op.step != nil {
 			if err := t.validateStep(op); err != nil {
@@ -255,6 +288,9 @@ func (t *topology) validate() error {
 		} else if op.status.State != succeeded || op.intent.GetRegisterStore() == nil {
 			return fmt.Errorf("invalid persisted register operation")
 		}
+	}
+	if err := t.validateProtocol(); err != nil {
+		return err
 	}
 	return t.validateAutomatic()
 }
@@ -298,6 +334,20 @@ func (t *topology) validateStep(op *operation) error {
 		if err := t.validateRoute(step.GetChild()); err != nil {
 			return err
 		}
+	case fenceMergeSource, absorbMergeSource, retireMergeSource:
+		merge := step.GetMerge()
+		if op.intent.GetMergeShard() == nil || merge == nil {
+			return fmt.Errorf("catalog merge has no merge assignment")
+		}
+		if err := t.validateRoute(merge.GetLeftTarget()); err != nil {
+			return err
+		}
+		if err := t.validateRoute(merge.GetRightSource()); err != nil {
+			return err
+		}
+		if err := t.validateRoute(merge.GetMergedRoute()); err != nil {
+			return err
+		}
 	case addLearner, promoteLearner, transferLeader, removeVoter:
 		replacement := step.GetReplacement()
 		if op.intent.GetMoveReplica() == nil || replacement.GetIncoming().GetReplicaId() == 0 ||
@@ -313,7 +363,11 @@ func (t *topology) validateStep(op *operation) error {
 
 func applyRows(metrics telemetry.TarpDatabase, db *tarp.DB, rows []catalogRow, batch *tarp.WriteBatch) error {
 	for _, row := range rows {
-		batch.Put(row.key, row.value)
+		if row.deleted {
+			batch.Delete(row.key)
+		} else {
+			batch.Put(row.key, row.value)
+		}
 	}
 	return metrics.Apply(db, batch)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
@@ -41,11 +42,14 @@ func (n *Node) servePhaseFloor(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) phaseFloor(ctx context.Context, store uint64, input phaseFloorInput) (catalog.PhaseFloor, error) {
-	if !n.cfg.ReclaimTransactions || n.cfg.BackupCutID != "" || n.inspection.Load() {
+	if !n.cfg.ReclaimTransactions || n.inspection.Load() {
 		return catalog.PhaseFloor{}, errors.New("transaction retirement is disabled or suspended")
 	}
 	if err := n.catalogBarrier(ctx); err != nil {
 		return catalog.PhaseFloor{}, err
+	}
+	if n.catalog.MinActiveBackupTs(uint64(time.Now().UnixMilli())) > 0 {
+		return catalog.PhaseFloor{}, errors.New("transaction retirement is deferred during active online backup")
 	}
 	if n.catalog.Store(store) == nil {
 		return catalog.PhaseFloor{}, catalog.ErrStoreNotRegistered
@@ -98,6 +102,9 @@ type terminalSweep struct {
 func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, target *cluster.ShardTarget,
 	sweep *terminalSweep, pressure func() string,
 ) error {
+	if o.node.appliedBackupHoldTs.Load() > 0 {
+		return nil
+	}
 	floor, err := o.node.requestPhaseFloor(ctx, phaseFloorInput{})
 	if err != nil {
 		return err

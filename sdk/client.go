@@ -107,6 +107,15 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
+// ActiveProtocolVersion returns the highest cluster active_protocol_version
+// observed by this client on catalog route lookups, or 0 before any lookup.
+func (c *Client) ActiveProtocolVersion() uint32 {
+	if c == nil || c.router == nil {
+		return 0
+	}
+	return c.router.ActiveProtocolVersion()
+}
+
 // DefaultKeyspace is the conventional default Keyspace name.
 const DefaultKeyspace = "default"
 
@@ -161,9 +170,16 @@ func (c *Client) CloseIdleConnections() {
 	}
 }
 
-// Close retires the client and releases its idle connections.
+// Close retires the client, drains background secondary lock pushes, and
+// releases its idle connections.
 func (c *Client) Close() {
-	if c != nil && c.router != nil {
+	if c == nil {
+		return
+	}
+	if c.coordinator != nil {
+		c.coordinator.Close()
+	}
+	if c.router != nil {
 		c.router.Close()
 	}
 }

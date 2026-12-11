@@ -14,21 +14,30 @@ import (
 )
 
 const (
-	maxPhysicalKey = 64 + 1 + 16*1024
-	fenceParent    = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT
-	bootstrapChild = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD
-	addLearner     = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER
-	promoteLearner = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER
-	transferLeader = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP
-	removeVoter    = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER
-	inProgress     = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS
-	succeeded      = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
-	failed         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
+	maxPhysicalKey     = 64 + 1 + 16*1024
+	fenceParent        = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT
+	bootstrapChild     = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD
+	addLearner         = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER
+	promoteLearner     = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER
+	transferLeader     = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_TRANSFER_LEADERSHIP
+	removeVoter        = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REMOVE_VOTER
+	fenceMergeSource   = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE
+	absorbMergeSource  = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE
+	retireMergeSource  = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_RETIRE_MERGE_SOURCE
+	deferMergeQuiesce  = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_MERGE_QUIESCE
+	expireMergeQuiesce = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_MERGE_QUIESCE
+	inProgress         = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS
+	succeeded          = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED
+	failed             = cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_FAILED
 
-	splitSeedFailure = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
-	splitExpired     = "automatic pre-fence window expired without a durable fence"
-	splitFenced      = "parent fenced; waiting for a serving child quorum"
-	splitOutstanding = "ranges published; a voter has not finished child bootstrap"
+	splitSeedFailure       = "encoded child seed exceeds the supported size; choose a boundary that transfers a smaller upper range"
+	splitExpired           = "automatic pre-fence window expired without a durable fence"
+	splitFenced            = "parent fenced; waiting for a serving child quorum"
+	splitOutstanding       = "ranges published; a voter has not finished child bootstrap"
+	mergeQuiesceDeferred   = "merge source quiesce deferred; waiting for open 2PC intents and pending work to drain"
+	mergeQuiesceExpired    = "merge quiesce window expired with active intents or pending work; left and right shards remain active"
+	mergeSourceFenced      = "merge source fenced; waiting for left target to absorb source state"
+	mergeRetireOutstanding = "merged range published; a voter has not retired the fenced merge source"
 )
 
 var (
@@ -52,6 +61,8 @@ type topology struct {
 	ordered     []*cluster.ShardRoute
 	phase       *phaseSeal
 	automatic   *AutomaticPolicy
+	protocol    *protocolState
+	backup      *backupState
 }
 
 type operation struct {
@@ -165,6 +176,8 @@ func (t *topology) submitTopology(request *cluster.SubmitTopologyChangeRequest, 
 		op.step, err = t.splitStep(request.Id, kind.SplitShard)
 	case *cluster.SubmitTopologyChangeRequest_MoveReplica:
 		op.step, err = t.moveStep(request.Id, kind.MoveReplica)
+	case *cluster.SubmitTopologyChangeRequest_MergeShard:
+		op.step, err = t.mergeStep(request.Id, kind.MergeShard)
 	default:
 		return nil, ErrInvalid
 	}
@@ -260,6 +273,10 @@ func (t *topology) moveStep(id *cluster.TopologyChangeId, request *cluster.MoveR
 	if destination == nil {
 		return nil, ErrStoreNotRegistered
 	}
+	if active := t.activeProtocolVersion(); active > DefaultProtocolVersion &&
+		!SupportsProtocol(t.storeCapabilities(destination.StoreId), active) {
+		return nil, ErrProtocolUnsupported
+	}
 	if t.busy(route.Target.ShardId, outgoing.Store.StoreId) ||
 		t.automaticStoreBusy(route, []uint64{destination.StoreId}, outgoing.Store.StoreId) {
 		return nil, ErrBusy
@@ -277,10 +294,94 @@ func (t *topology) moveStep(id *cluster.TopologyChangeId, request *cluster.MoveR
 	}, nil
 }
 
+func (t *topology) mergeStep(id *cluster.TopologyChangeId, request *cluster.MergeShard) (*cluster.TopologyStep, error) {
+	left, err := t.checkedRoute(request.GetLeftTarget())
+	if err != nil {
+		return nil, err
+	}
+	right, err := t.checkedRoute(request.GetRightTarget())
+	if err != nil {
+		return nil, err
+	}
+	if left.Target.ShardId == right.Target.ShardId ||
+		len(left.Range.End) == 0 || !bytes.Equal(left.Range.End, right.Range.Start) {
+		return nil, ErrInvalid
+	}
+	if hasLearner(left) || hasLearner(right) {
+		return nil, ErrBusy
+	}
+	if !sameVoterStores(left, right) {
+		return nil, ErrInvalid
+	}
+	if t.busy(left.Target.ShardId, 0) || t.busy(right.Target.ShardId, 0) ||
+		t.splitStoresBusy(left) || t.automaticStoreBusy(left, nil, 0) {
+		return nil, ErrBusy
+	}
+	if right.Target.RangeEpoch == math.MaxUint64 {
+		return nil, ErrExhausted
+	}
+	fencedRightEpoch := right.Target.RangeEpoch + 1
+	maxEpoch := max(left.Target.RangeEpoch, fencedRightEpoch)
+	if maxEpoch == math.MaxUint64 {
+		return nil, ErrExhausted
+	}
+	leftTarget := proto.CloneOf(left)
+	rightSource := proto.CloneOf(right)
+	rightSource.Target.RangeEpoch = fencedRightEpoch
+	mergedRoute := proto.CloneOf(left)
+	mergedRoute.Target.RangeEpoch = maxEpoch + 1
+	mergedRoute.Range.End = bytes.Clone(right.Range.End)
+	return &cluster.TopologyStep{
+		Id:     &cluster.TopologyStepId{Change: id, Kind: fenceMergeSource},
+		Source: proto.CloneOf(right),
+		Assignment: &cluster.TopologyStep_Merge{Merge: &cluster.MergeAssignment{
+			LeftTarget:  leftTarget,
+			RightSource: rightSource,
+			MergedRoute: mergedRoute,
+		}},
+	}, nil
+}
+
+func hasLearner(route *cluster.ShardRoute) bool {
+	for _, replica := range route.GetReplicas() {
+		if replica.Learner {
+			return true
+		}
+	}
+	return false
+}
+
+func sameVoterStores(a, b *cluster.ShardRoute) bool {
+	if len(a.GetReplicas()) == 0 || len(a.Replicas) != len(b.GetReplicas()) {
+		return false
+	}
+	for _, replica := range a.Replicas {
+		if replica.Learner {
+			return false
+		}
+		other := replicaByStore(b, replica.GetStore().GetStoreId())
+		if other == nil || other.Learner {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *topology) busy(shardID, replacingStore uint64) bool {
 	for _, op := range t.operations {
 		step := op.step
 		if step == nil {
+			continue
+		}
+		if merge := step.GetMerge(); merge != nil {
+			if op.status.State == inProgress &&
+				(merge.GetLeftTarget().GetTarget().GetShardId() == shardID ||
+					merge.GetRightSource().GetTarget().GetShardId() == shardID) {
+				return true
+			}
+			if op.retireOutstanding() && merge.GetRightSource().GetTarget().GetShardId() == shardID {
+				return true
+			}
 			continue
 		}
 		parent := step.Source.Target.ShardId
@@ -304,6 +405,16 @@ func (op *operation) outstanding() bool {
 
 func (op *operation) awaiting(storeID uint64) bool {
 	return replicaByStore(op.step.GetChild(), storeID) != nil && !slices.Contains(op.completed, storeID)
+}
+
+func (op *operation) retireOutstanding() bool {
+	return op.step.Id.Kind == retireMergeSource &&
+		len(op.completed) < len(op.step.GetMerge().GetRightSource().GetReplicas())
+}
+
+func (op *operation) awaitingRetire(storeID uint64) bool {
+	return replicaByStore(op.step.GetMerge().GetRightSource(), storeID) != nil &&
+		!slices.Contains(op.completed, storeID)
 }
 
 // Do not budget the same free space for multiple child installations on a
@@ -350,12 +461,20 @@ func (t *topology) reconcile(request *cluster.ReconcileStoreRequest) (*cluster.R
 	if t.stores[request.StoreId] == nil {
 		return nil, ErrStoreNotRegistered
 	}
+	if err := t.recordStoreCapabilities(request.StoreId, request.Capabilities); err != nil {
+		return nil, err
+	}
+	t.recordAppliedBackupHold(request.StoreId, request.AppliedBackupHoldTs)
 	if report := request.Completed; report != nil {
 		if err := t.report(request.StoreId, report); err != nil {
 			return nil, err
 		}
 	}
-	return &cluster.ReconcileStoreResponse{Step: t.assignment(request.StoreId)}, nil
+	return &cluster.ReconcileStoreResponse{
+		Step:                  t.assignment(request.StoreId),
+		ActiveProtocolVersion: t.activeProtocolVersion(),
+		MinActiveBackupTs:     t.minActiveBackupTs(0),
+	}, nil
 }
 
 func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error {
@@ -369,6 +488,9 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	}
 	if IsSplitDeferral(report.Kind) {
 		return t.reportSplitDeferral(key, op, storeID, report.Kind)
+	}
+	if IsMergeDeferral(report.Kind) {
+		return t.reportMergeDeferral(key, op, storeID)
 	}
 	switch report.Kind {
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_REJECT_SPLIT_SEED,
@@ -391,6 +513,21 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 		}
 		t.operations[key] = &next
 		return nil
+	case expireMergeQuiesce:
+		if op.intent.GetMergeShard() == nil || !op.mayReport(storeID) {
+			return ErrUnauthorized
+		}
+		if op.status.State == failed {
+			return nil
+		}
+		if op.status.State != inProgress || op.step.Id.Kind != fenceMergeSource {
+			return ErrStale
+		}
+		next := *op
+		next.status = proto.CloneOf(op.status)
+		next.status.State, next.status.Detail = failed, mergeQuiesceExpired
+		t.operations[key] = &next
+		return nil
 	}
 	if report.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_UNSPECIFIED || report.Kind > op.step.Id.Kind {
 		return ErrInvalid
@@ -398,7 +535,7 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	if report.Kind < op.step.Id.Kind {
 		return nil // Already completed by an earlier durable report.
 	}
-	if op.status.State != inProgress && report.Kind != bootstrapChild {
+	if op.status.State != inProgress && report.Kind != bootstrapChild && report.Kind != retireMergeSource {
 		return nil
 	}
 	if !op.mayReport(storeID) {
@@ -416,6 +553,14 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 		if err := t.reportBootstrap(&next, storeID); err != nil {
 			return err
 		}
+	case fenceMergeSource:
+		next.step.Id.Kind = absorbMergeSource
+		next.step.Source = proto.CloneOf(next.step.GetMerge().GetLeftTarget())
+		next.status.Detail = mergeSourceFenced
+	case absorbMergeSource:
+		t.reportMergeAbsorb(&next)
+	case retireMergeSource:
+		t.reportMergeRetire(&next, storeID)
 	case addLearner, promoteLearner, transferLeader, removeVoter:
 		t.reportMove(&next)
 	default:
@@ -423,6 +568,62 @@ func (t *topology) report(storeID uint64, report *cluster.TopologyStepId) error 
 	}
 	t.operations[key] = &next
 	return nil
+}
+
+func IsMergeDeferral(kind cluster.TopologyStepKind) bool {
+	return kind == deferMergeQuiesce
+}
+
+func (t *topology) reportMergeDeferral(key [16]byte, op *operation, storeID uint64) error {
+	if op.intent.GetMergeShard() == nil {
+		return ErrInvalid
+	}
+	if op.status.State != inProgress || op.step.Id.Kind != fenceMergeSource {
+		return nil
+	}
+	if !op.mayReport(storeID) {
+		return ErrUnauthorized
+	}
+	if op.status.Detail != mergeQuiesceDeferred {
+		next := *op
+		next.status = proto.CloneOf(op.status)
+		next.status.Detail = mergeQuiesceDeferred
+		t.operations[key] = &next
+	}
+	return nil
+}
+
+func (t *topology) reportMergeAbsorb(op *operation) {
+	merge := op.step.GetMerge()
+	merged := proto.CloneOf(merge.GetMergedRoute())
+	rightShardID := merge.GetRightSource().GetTarget().GetShardId()
+	t.routes[merged.Target.ShardId] = merged
+	delete(t.routes, rightShardID)
+	if t.phase != nil {
+		if _, ok := t.phase.Acks[rightShardID]; ok {
+			seal := *t.phase
+			seal.Acks = maps.Clone(t.phase.Acks)
+			delete(seal.Acks, rightShardID)
+			t.phase = &seal
+		}
+	}
+	t.orderRoutes()
+	op.step.Id.Kind = retireMergeSource
+	op.step.Source = proto.CloneOf(merge.GetRightSource())
+	op.completed = nil
+	op.status.State = succeeded
+	op.status.Detail = mergeRetireOutstanding
+}
+
+func (t *topology) reportMergeRetire(op *operation, storeID uint64) {
+	if slices.Contains(op.completed, storeID) {
+		return
+	}
+	op.completed = append(op.completed, storeID)
+	slices.Sort(op.completed)
+	if !op.retireOutstanding() {
+		op.status.Detail = ""
+	}
 }
 
 func IsSplitDeferral(kind cluster.TopologyStepKind) bool {
@@ -479,6 +680,8 @@ func (op *operation) mayReport(storeID uint64) bool {
 	switch op.step.Id.Kind {
 	case bootstrapChild:
 		return replicaByStore(op.step.GetChild(), storeID) != nil
+	case retireMergeSource:
+		return replicaByStore(op.step.GetMerge().GetRightSource(), storeID) != nil
 	case transferLeader:
 		return op.step.GetReplacement().Incoming.Store.StoreId == storeID
 	case promoteLearner:
@@ -586,6 +789,9 @@ func (t *topology) assignment(storeID uint64) *cluster.TopologyStep {
 func (op *operation) assigned(storeID uint64) bool {
 	if op.step.Id.Kind == bootstrapChild {
 		return op.awaiting(storeID)
+	}
+	if op.step.Id.Kind == retireMergeSource {
+		return op.awaitingRetire(storeID)
 	}
 	if op.status.State != inProgress {
 		return false

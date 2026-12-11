@@ -90,7 +90,7 @@ func (n *Node) inspectSplitProbe(w http.ResponseWriter, r *http.Request) {
 
 func (input splitProbeInput) valid() bool {
 	if input.Destination {
-		return input.Target == nil && input.LeaderRoute == nil && !input.Catalog && !input.Transfer && input.NeedBytes == 2*checkpoint.MaxBytes
+		return input.Target == nil && input.LeaderRoute == nil && !input.Catalog && !input.Transfer && input.NeedBytes == moveStagingBytes
 	}
 	if !validSplitProbeTarget(input.Target) {
 		return false
@@ -113,7 +113,7 @@ func (input splitProbeInput) budget() time.Duration {
 }
 
 func (n *Node) splitMaintenanceActive() bool {
-	return n.cfg.BackupCutID != "" || n.cfg.RestoreBackupDir != "" || n.inspection.Load() ||
+	return n.cfg.RestoreBackupDir != "" || n.inspection.Load() ||
 		(n.operations != nil && n.operations.sorting.Load())
 }
 

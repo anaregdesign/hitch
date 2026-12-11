@@ -457,9 +457,13 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 
 	ackedMu.Lock()
 	expected := make(map[string]keyExpectation, len(acked))
+	var ackedExpected int
 	for k, v := range acked {
 		cp := keyExpectation{acked: v.acked, attempts: slices.Clone(v.attempts)}
 		expected[k] = cp
+		if len(v.acked.revision) > 0 {
+			ackedExpected++
+		}
 	}
 	ackedMu.Unlock()
 
@@ -467,7 +471,7 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 	if len(routes) != 5 {
 		t.Fatalf("expected 5 data shards after 3->4->6 scale-out, got %d", len(routes))
 	}
-	var scannedTotal int
+	var scannedAcked int
 	var prevKey []byte
 	ks1Start := mvcc.PhysicalPosition("default", nil)
 	ks1End := mvcc.KeyspaceEnd("default")
@@ -498,7 +502,9 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 				}
 				prevKey = slices.Clone(rec.Key)
 				if exp, ok := expected[string(rec.Key)]; ok {
-					matchedAcked := bytes.Equal(rec.Value, exp.acked.value) && bytes.Equal(rec.Revision, exp.acked.revision)
+					matchedAcked := len(exp.acked.revision) > 0 &&
+						bytes.Equal(rec.Value, exp.acked.value) &&
+						bytes.Equal(rec.Revision, exp.acked.revision)
 					matchedAmbiguous := false
 					if !matchedAcked {
 						for _, amb := range exp.attempts {
@@ -512,7 +518,9 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 						t.Fatalf("key %x mismatch: got (%q, %x), want acked (%q, %x) or subsequent ambiguous attempt %q",
 							rec.Key, rec.Value, rec.Revision, exp.acked.value, exp.acked.revision, exp.attempts)
 					}
-					scannedTotal++
+					if len(exp.acked.revision) > 0 {
+						scannedAcked++
+					}
 				}
 				after = mvcc.PhysicalPosition("default", rec.Key)
 			}
@@ -521,8 +529,8 @@ func TestLiveTrafficMultiStoreAutomaticScaleOut(t *testing.T) {
 			}
 		}
 	}
-	if scannedTotal != len(expected) {
-		t.Fatalf("verified %d keys via ordered cross-shard scan, want all %d acknowledged keys", scannedTotal, len(expected))
+	if scannedAcked != ackedExpected {
+		t.Fatalf("verified %d keys via ordered cross-shard scan, want all %d acknowledged keys", scannedAcked, ackedExpected)
 	}
 }
 

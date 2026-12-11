@@ -1,7 +1,7 @@
 connectrpc.com/connect v1.21.1 h1:h2kacdlzXpZU2OQFSv98xkjYXNUSr/ptxmGVbS/+CRM=
 connectrpc.com/connect v1.21.1/go.mod h1:fhMcVJ5w6r/yTYhnkEbW6+sIF7OZ5Ay7KYgmfebh2ek=
-github.com/anaregdesign/hitch/pb v0.6.0 h1:CGqDIe28Sdn1UfAwfQCftykSnnUPnvNJXsqKyLL9VJ8=
-github.com/anaregdesign/hitch/pb v0.6.0/go.mod h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=
+github.com/anaregdesign/hitch/pb v0.7.0 h1:zWBzv/+M8kxj6RwX/KbGBo96eSqgYKvTGfMMhics5U4=
+github.com/anaregdesign/hitch/pb v0.7.0/go.mod h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=
 github.com/anaregdesign/tarp v0.18.0 h1:dUNXe61tVjrw8SlnvdI4HBf3BW++FYs71KLqs00itHE=
 github.com/anaregdesign/tarp v0.18.0/go.mod h1:V+x1ZRDKaituOeiBNQl7XvWP43S8iqPAVEfsN/JtUXc=
 github.com/cockroachdb/datadriven v1.0.2 h1:H9MtNqVoVhvd9nCBwOyDjUEdZCREqbIdCJD93PBm/jA=

@@ -279,3 +279,18 @@ func PutMutation(key, value []byte) *pb.Mutation {
 func DeleteMutation(key []byte) *pb.Mutation {
 	return &pb.Mutation{Key: key, Operation: &pb.Mutation_Delete{Delete: new(pb.Delete)}}
 }
+
+// CheckRevision builds a Check precondition requiring key to match revision.
+func CheckRevision(key, revision []byte) *pb.Check {
+	return &pb.Check{Key: key, Condition: &pb.Check_Revision{Revision: revision}}
+}
+
+// CheckAbsent builds a Check precondition requiring key to be absent.
+func CheckAbsent(key []byte) *pb.Check {
+	return &pb.Check{Key: key, Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}
+}
+
+// CheckPresent builds a Check precondition requiring key to be present.
+func CheckPresent(key []byte) *pb.Check {
+	return &pb.Check{Key: key, Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_PRESENT}}
+}

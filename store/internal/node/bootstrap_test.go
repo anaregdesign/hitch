@@ -145,7 +145,7 @@ func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
 	if winner.err != nil || !errors.Is(loser.err, errBootstrapLayout) {
 		t.Fatalf("fenced bootstrap publishers returned %v and %v", winner.err, loser.err)
 	}
-	saved, err := readBootstrapLayout(filepath.Join(first.DataDir, bootstrapLayoutName))
+	saved, err := readBootstrapLayout(&first, filepath.Join(first.DataDir, bootstrapLayoutName))
 	if err != nil || saved == nil || !bytes.Equal(saved.Digest[:16], winner.incarnation) {
 		t.Fatalf("bootstrap marker does not match the winning publisher: %+v, %v", saved, err)
 	}
@@ -158,7 +158,7 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 		Splits: [][]byte{mvcc.PhysicalPosition("default", []byte{0x51}), mvcc.PhysicalPosition("secondary", nil)},
 	}
 	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, restored.Splits, restored.Digest[:])
-	if _, err := pinBootstrapLayout(filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
+	if _, err := pinBootstrapLayout(&cfg, filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
 		Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
 	}); err != nil {
 		t.Fatal(err)

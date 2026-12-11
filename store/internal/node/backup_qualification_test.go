@@ -5,13 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -26,96 +23,60 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestFormatOneCaptureQualification(t *testing.T) {
+func TestOnlineCaptureQualification(t *testing.T) {
 	size := os.Getenv("HITCH_TEST_CAPTURE_MIB_PER_SHARD")
 	if size == "" {
-		t.Skip("set HITCH_TEST_CAPTURE_MIB_PER_SHARD for the sealed three-Store capture fixture")
+		t.Skip("set HITCH_TEST_CAPTURE_MIB_PER_SHARD for the online three-Store capture fixture")
 	}
 	mib, err := strconv.Atoi(size)
 	if err != nil || mib < 8 || mib > 64 {
 		t.Fatal("HITCH_TEST_CAPTURE_MIB_PER_SHARD must be between 8 and 64")
 	}
+	ensureTestPKI(t)
 	f := newQualificationCluster(t, "off", false, "")
 	input := t.TempDir()
 	writeFormatOneCut(t, input, 2*mib, mvcc.MaxValueBytes)
-	const cutID = "stage-a-sealed-cut"
-	var dirs []string
+	const cutID = "stage-a-online-cut"
 	for _, p := range f.stores[1:4] {
 		p.cfg.RestoreBackupDir = input
 		f.start(p.ID)
-		dirs = append(dirs, p.cfg.DataDir)
 	}
 	key := []byte("cut-proof")
 	leader := f.leader(2)
 	target := leader.node.localReplica(2).shardState.Target()
-	request := f.onePhase(target, key, []byte("acknowledged before quiescence"))
+	request := f.onePhase(target, key, []byte("acknowledged before online cut"))
 	ack := f.apply(2, request)
-	for _, p := range f.stores[1:4] {
-		f.stop(p)
-		p.cfg.RestoreBackupDir, p.cfg.BackupCutID = "", cutID
-	}
-	for _, p := range f.stores[1:4] {
-		f.start(p.ID)
-	}
-	leader = f.leader(2)
+
 	api := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
 	read := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
-	isFenced := func(err error) bool {
-		return connect.CodeOf(err) == connect.CodeUnavailable && strings.Contains(err.Error(), "quiescing")
+
+	seeds := make(map[uint64]string, 3)
+	for id := uint64(1); id <= 3; id++ {
+		seeds[id] = f.stores[id].origin
 	}
-	if _, err := api.Get(f.ctx, connect.NewRequest(read)); !isFenced(err) {
-		t.Fatalf("quiesced Store did not block a coordinator read: %v", err)
-	}
-	if _, err := api.Apply(f.ctx, connect.NewRequest(request)); !isFenced(err) {
-		t.Fatalf("quiesced Store did not block a coordinator replay: %v", err)
-	}
-	catalogLeader := f.leader(catalogGroupID)
-	if _, err := f.admin(catalogLeader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(&cluster.SubmitTopologyChangeRequest{
-		Id: qualificationChangeID(target.ClusterIncarnation, 15),
-		Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
-			Target: target, PhysicalSplitKey: mvcc.PhysicalPosition("default", key),
-		}},
-	})); !isFenced(err) {
-		t.Fatalf("quiesced Catalog did not block a new operator change: %v", err)
-	}
-	placement := func(p *qualificationStore, caller *qualificationStore) clusterv1connect.PlacementServiceClient {
-		return clusterv1connect.NewPlacementServiceClient(f.client(p, caller.credentials), p.origin)
-	}
-	if _, err := placement(catalogLeader, leader).AllocateTimestamp(f.ctx,
-		connect.NewRequest(new(cluster.AllocateTimestampRequest))); err != nil {
-		t.Fatalf("quiesced cluster blocked Store-role timestamp allocation for recovery: %v", err)
-	}
-	for _, group := range []uint64{1, 2, 3, 4} {
-		current := f.leader(group).node.localReplica(group)
-		if err := current.raft.QuorumReadBarrier(f.ctx); err != nil {
-			t.Fatal(err)
+	onlineCfg := func(dest string) backup.OnlineConfig {
+		return backup.OnlineConfig{
+			Seeds:       seeds,
+			Incarnation: target.ClusterIncarnation,
+			Credentials: f.operator,
+			Destination: dest,
+			CutID:       cutID,
 		}
-		f.wait(fmt.Sprintf("stopped-cut alignment for group %d", group), func() bool {
-			for _, p := range f.stores[1:4] {
-				r := p.node.localReplica(group)
-				if r == nil || r.raft.Leader() != current.replicaID || r.raft.Applied() != current.raft.Applied() {
-					return false
-				}
-			}
-			return true
-		})
 	}
-	var stopping sync.WaitGroup
-	for _, p := range f.stores[1:4] {
-		stopping.Go(func() { f.stop(p) })
-	}
-	stopping.Wait()
-	t.Log("coordinator read/replay and operator change fenced; Store recovery allocator permitted; stopped quorum aligned")
 
 	parent := t.TempDir()
 	destination := filepath.Join(parent, "complete")
 	var cut *backup.Manifest
-	measureCutStage(t, "sealed_capture", parent, 0, func() error {
+	measureCutStage(t, "online_capture", parent, 0, func() error {
 		var err error
-		cut, err = backup.Capture(f.ctx, dirs, destination, cutID)
+		cut, err = backup.CaptureOnline(f.ctx, onlineCfg(destination))
 		return err
 	})
-	var total = cut.Catalog.Bytes
+	// Reads remain unblocked on the live source cluster.
+	if _, err := api.Get(f.ctx, connect.NewRequest(read)); err != nil {
+		t.Fatalf("live source Store rejected a coordinator read around online backup: %v", err)
+	}
+	var total uint64
 	for _, shard := range cut.Shards {
 		total += shard.Image.Bytes
 	}
@@ -127,11 +88,11 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 		_, err := backup.Load(f.ctx, destination)
 		return err
 	})
-	t.Logf("format=%d ranges=%d cut_bytes=%d image_mib_per_range=%d sealed_timestamp=%d logical_sha256=%x",
+	t.Logf("format=%d ranges=%d cut_bytes=%d image_mib_per_range=%d backup_ts=%d logical_sha256=%x",
 		cut.Format, len(cut.Shards), total, mib, cut.Timestamp, cut.LogicalHash)
 
 	if tight := os.Getenv("HITCH_TEST_LOW_SPACE_DIR"); tight != "" {
-		negativeCutSpace(t, f, dirs, destination, tight, cutID)
+		negativeCutSpace(t, f, onlineCfg, destination, tight)
 	}
 	partial := filepath.Join(parent, "partial")
 	ctx, cancel := context.WithCancel(f.ctx)
@@ -145,16 +106,19 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 				seen <- false
 				return
 			case <-ticker.C:
-				if info, err := os.Stat(filepath.Join(partial, cut.Shards[0].Image.File)); err == nil &&
-					info.Size() > 0 && uint64(info.Size()) < cut.Shards[0].Image.Bytes {
-					seen <- true
-					cancel()
-					return
+				matches, _ := filepath.Glob(filepath.Join(partial, ".export-shard-*"))
+				for _, match := range matches {
+					if info, err := os.Stat(match); err == nil &&
+						info.Size() > 0 && uint64(info.Size()) < cut.Shards[0].Image.Bytes {
+						seen <- true
+						cancel()
+						return
+					}
 				}
 			}
 		}
 	}()
-	_, captureErr := backup.Capture(ctx, dirs, partial, cutID)
+	_, captureErr := backup.CaptureOnline(ctx, onlineCfg(partial))
 	cancel()
 	if !<-seen || !errors.Is(captureErr, context.Canceled) {
 		t.Fatalf("capture did not stop after partial shard output: %v", captureErr)
@@ -166,11 +130,11 @@ func TestFormatOneCaptureQualification(t *testing.T) {
 	if err != nil || prior.Manifest.LogicalHash != cut.LogicalHash {
 		t.Fatalf("interruption damaged the completed cut: %v", err)
 	}
-	retry, err := backup.Capture(f.ctx, dirs, partial, cutID)
+	retry, err := backup.CaptureOnline(f.ctx, onlineCfg(partial))
 	if err != nil || retry.LogicalHash != cut.LogicalHash {
 		t.Fatalf("source could not reproduce its completed cut after interruption: %v", err)
 	}
-	t.Log("interrupted after partial shard output; incomplete cut rejected; stopped source and prior cut preserved on retry")
+	t.Log("interrupted after partial shard output; incomplete cut rejected; live source and prior cut preserved on retry")
 
 	restored := newQualificationCluster(t, "off", false, "")
 	// A fixture budget for one generation, not an operator sizing rule.
@@ -266,7 +230,7 @@ func measureCutStage(t *testing.T, stage, dir string, maxStageBytes uint64, run 
 	}
 }
 
-func negativeCutSpace(t *testing.T, f *qualificationCluster, sources []string, original, tight, cutID string) {
+func negativeCutSpace(t *testing.T, f *qualificationCluster, onlineCfg func(string) backup.OnlineConfig, original, tight string) {
 	t.Helper()
 	dir, err := os.MkdirTemp(tight, "hitch-cut-space-")
 	if err != nil {
@@ -278,7 +242,7 @@ func negativeCutSpace(t *testing.T, f *qualificationCluster, sources []string, o
 		}
 	}()
 	refused := filepath.Join(dir, "no-room")
-	if _, err := backup.Capture(f.ctx, sources, refused, cutID); !errors.Is(err, checkpoint.ErrSpace) {
+	if _, err := backup.CaptureOnline(f.ctx, onlineCfg(refused)); !errors.Is(err, checkpoint.ErrSpace) {
 		t.Fatalf("capture accepted a low-space destination: %v", err)
 	} else {
 		t.Logf("capture low disk: %v", err)

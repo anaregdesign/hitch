@@ -39,7 +39,7 @@ func (m *Machine) applyPhaseSeal(next *state, raw []byte) error {
 	if err := unmarshalCommand(raw[8:], target); err != nil {
 		return err
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return err
 	}
 	if through == 0 {
@@ -345,7 +345,7 @@ func (m *Machine) applyTerminalPrune(batch *tarp.WriteBatch, next *state, data [
 	if err := unmarshalCommand(header, target); err != nil {
 		return nil, err
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return nil, err
 	}
 	view, err := m.db.Snapshot()

@@ -77,8 +77,12 @@ func (p *txnRouteTestPeer) LookupShard(context.Context, *connect.Request[cluster
 }
 
 func (p *txnRouteTestPeer) ResolveLocks(ctx context.Context, req *connect.Request[cluster.ResolveLocksRequest]) (*connect.Response[cluster.ResolveLocksResponse], error) {
+	if len(req.Msg.GetEntries()) != 1 {
+		return nil, rpcError(connect.CodeInvalidArgument, "expected single resolution entry")
+	}
+	keys := req.Msg.Entries[0].GetKeys()
 	if !proto.Equal(req.Msg.Target, p.current.Target) {
-		if len(req.Msg.Keys) != 2 {
+		if len(keys) != 2 {
 			return nil, rpcError(connect.CodeInvalidArgument, "old range did not contain both keys")
 		}
 		p.calls <- "hint"
@@ -91,7 +95,7 @@ func (p *txnRouteTestPeer) ResolveLocks(ctx context.Context, req *connect.Reques
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, nil)
 	}
 	p.calls <- "resolve"
-	if len(req.Msg.Keys) != 1 || string(req.Msg.Keys[0]) != "b" {
+	if len(keys) != 1 || string(keys[0]) != "b" {
 		return nil, rpcError(connect.CodeInvalidArgument, "new range must clip the second key")
 	}
 	return connect.NewResponse(new(cluster.ResolveLocksResponse)), nil

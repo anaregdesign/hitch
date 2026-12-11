@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -36,6 +37,17 @@ type routes interface {
 	ObserveRouteHint(*cluster.ShardRoute)
 }
 
+type causalTimestampAllocator interface {
+	AllocateTimestampAfter(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, error)
+}
+
+type routeCacheInspector interface {
+	PeekCachedRoute(position []byte) (*cluster.ShardRoute, bool)
+	HasCachedRoute(position []byte) bool
+	CachedIncarnation() []byte
+	AllocateTimestampWithIncarnation(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, []byte, error)
+}
+
 // Replica serves KV and transaction operations for a selected Store. Acquiring
 // it is separate from dispatch, so setup failures cannot imply an Apply outcome.
 type Replica interface {
@@ -61,6 +73,13 @@ type Coordinator struct {
 	parallelSecondaryPrewriteLimit int
 	cachedPrimaryFinishRoute       bool
 	recentConflicts                recentConflictTracker
+
+	pushMu     sync.Mutex
+	pushClosed bool
+	pushCtx    context.Context
+	pushCancel context.CancelFunc
+	pushQueues map[uint64]*shardResolveQueue
+	pushWG     sync.WaitGroup
 }
 
 // SetParallelSecondaryPrewriteLimit configures the per-Apply limit before use.
@@ -83,9 +102,50 @@ func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.
 }
 
 func New(router routes, coordinatorID string) *Coordinator {
-	coordinator := &Coordinator{routes: router, coordinatorID: coordinatorID, defaultTwoPhase: true}
+	pushCtx, pushCancel := context.WithCancel(context.Background())
+	coordinator := &Coordinator{
+		routes:          router,
+		coordinatorID:   coordinatorID,
+		defaultTwoPhase: true,
+		pushCtx:         pushCtx,
+		pushCancel:      pushCancel,
+		pushQueues:      make(map[uint64]*shardResolveQueue),
+	}
 	coordinator.applyTwoPhase = coordinator.coordinateTwoPhaseApply
 	return coordinator
+}
+
+// Close drains in-flight asynchronous secondary lock pushes within a bounded
+// grace window and stops background workers before router transports close.
+func (h *Coordinator) Close() {
+	if h == nil {
+		return
+	}
+	h.pushMu.Lock()
+	if h.pushClosed {
+		h.pushMu.Unlock()
+		h.pushWG.Wait()
+		return
+	}
+	h.pushClosed = true
+	cancel := h.pushCancel
+	h.pushMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		h.pushWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(250 * time.Millisecond)
+	select {
+	case <-done:
+		timer.Stop()
+	case <-timer.C:
+	}
+	if cancel != nil {
+		cancel()
+	}
+	<-done
 }
 
 // ValidKeyspace reports whether name satisfies Hitch's canonical Keyspace grammar

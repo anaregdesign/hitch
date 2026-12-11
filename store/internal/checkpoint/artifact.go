@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	MaxBytes        = 2 << 30
+	MaxBytes        = 64 << 30
 	version         = 1
 	MinFreeBytes    = 256 << 20
 	spaceCheckBytes = 16 << 20

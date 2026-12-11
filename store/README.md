@@ -1,7 +1,7 @@
 # Hitch Store (`store`)
 
 `github.com/anaregdesign/hitch/store` implements the stateful Multi-Raft storage
-node and its offline backup and live restore-verification CLIs. Each Store hosts
+node and its online backup and live restore-verification CLIs. Each Store hosts
 voting or learner replicas for the cluster `Catalog` (`group_id = 1`) and
 physical-key Shards (`group_id >= 2`). It persists Raft logs and ordered MVCC
 state through [`Tarp`](https://github.com/anaregdesign/tarp).
@@ -15,38 +15,37 @@ state through [`Tarp`](https://github.com/anaregdesign/tarp).
 
 ## Binaries
 
-`store/Dockerfile` compiles four static binaries (`CGO_ENABLED=0`) into a non-root `scratch` image (`65532:65532`):
+`store/Dockerfile` compiles three static binaries (`CGO_ENABLED=0`) into a non-root `scratch` image (`65532:65532`):
 
 | Package | Container binary | Purpose |
 | --- | --- | --- |
 | `./cmd/store` | `/usr/local/bin/hitch-store` | Default image entrypoint. Runs the mTLS Connect/HTTP server, `Catalog` and `Shard` Raft groups, shared `StoreJournal`, MVCC state machines, recovery workers, joint leadership balancer, and background maintenance. |
-| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an offline, quorum-verified format-2 cluster backup cut (`manifest.json` + per-group images) from stopped Store directories sealed with `HITCH_STORE_BACKUP_CUT_ID`. |
-| `./cmd/migrate-backup` | `/usr/local/bin/hitch-migrate-backup` | Translates a stopped `v0.4.0` format-1 numeric-Keyspace backup cut into a verified `v0.5.0` format-2 string-Keyspace backup cut (`HITCH_MIGRATE_*`) using bounded `16 MiB`/`16 MiB` `Tarp` staging without modifying the source cut. |
+| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an online, non-blocking, snapshot-consistent format-2 cluster backup cut (`manifest.json` + per-range images) at a pinned `backup_ts` over operator mTLS without stopping foreground traffic or topology changes. |
 | `./cmd/verify-restore` | `/usr/local/bin/hitch-verify-restore` | Verifies a restored cluster on an isolated network before opening client ingress, checking the derived cluster incarnation, complete ordered physical shard map, and live quorum SHA-256 digests against the cut. |
 
-All four binaries take configuration exclusively through environment variables and reject command-line arguments. See [`docs/configuration.md`](../docs/configuration.md) for the complete reference.
+All three binaries take configuration exclusively through environment variables and reject command-line arguments. See [`docs/configuration.md`](../docs/configuration.md) for the complete reference.
 
 ## Internal package layout
 
 | Package | Responsibility |
 | --- | --- |
-| `internal/catalog` | Replicated `Catalog` state machine (`group_id = 1`): shard route table, Store registry, contiguous timestamp-window high-water mark, idempotent `SplitShard` / `MoveReplica` workflows, certified transaction `phaseFloor`, and automatic split planning. |
-| `internal/consensus` | `go.etcd.io/raft/v3` replica driver with micro-batched proposals, decoupled peer/apply loops, multi-group `StoreJournal` group-commit (`raft-wal`), quorum `ReadIndex` barriers, and bounded snapshot streaming. |
-| `internal/mvcc` | `Tarp`-backed ordered MVCC engine: linearizable `ReadIndex` and fenced reads, `ReadView` generation tokens, Shard-Leader batch-ordered `1PC`, `Check-Before-Propose` + absent-delete elision, Percolator `2PC` intents/decisions, deterministic split-seed export, and foreground-paced history/terminal pruning. |
-| `internal/node` | Connect/HTTP server (`StoreKVService`, `TransactionService`, `PlacementService`, `TopologyAdminService`, `RaftTransportService`, `CredentialAdminService`), sorted key latches, pipelined/batched 2PC intent recovery, min-cost max-flow joint `1 / 1 / 1` leadership balancer, maintenance scheduler, and operator endpoints. |
-| `internal/checkpoint` | Streaming shard snapshot and split-seed staging, framing, SHA-256 verification, and filesystem free-space admission checks (`2 GiB` encoded cap + `256 MiB` reserve). |
-| `internal/backup` | Quiesced format-2 backup manifest, cut seals, offline replica quorum hashing, format-1 to format-2 backup migration (`hitch-migrate-backup`), and live restore inspection types. |
+| `internal/catalog` | Replicated `Catalog` state machine (`group_id = 1`): shard route table, Store registry + capability negotiation (`active_protocol_version`), contiguous timestamp-window high-water mark, online `BackupPin` leases (`min_active_backup_ts`), idempotent `SplitShard` / `MergeShard` / `MoveReplica` workflows, certified transaction `phaseFloor`, and `4x`-hysteresis automatic topology planning. |
+| `internal/consensus` | `go.etcd.io/raft/v3` replica driver with micro-batched proposals, decoupled peer/apply loops, multi-group `StoreJournal` group-commit (`raft-wal`), quorum `ReadIndex` barriers, and chunked multi-GiB snapshot streaming with `QuerySnapshotProgress` resume. |
+| `internal/mvcc` | `Tarp`-backed ordered MVCC engine: linearizable `ReadIndex` and fenced reads, `ReadView` generation tokens, Shard-Leader batch-ordered `1PC`, `Check-Before-Propose` + absent-delete elision, Percolator `2PC` intents/decisions, co-located split-child seek, `MergeShard` absorption, non-blocking online backup export, and foreground-paced history/terminal pruning. |
+| `internal/node` | Connect/HTTP server (`StoreKVService`, `StoreMergeService`, `StoreBackupService`, `TransactionService`, `PlacementService`, `TopologyAdminService`, `BackupAdminService`, `RaftTransportService`, `CredentialAdminService`), sorted key latches, Primary-pushed + pull-fallback batched 2PC lock resolution, min-cost max-flow joint `1 / 1 / 1` leadership balancer, maintenance scheduler, and operator endpoints. |
+| `internal/checkpoint` | Chunked streaming shard snapshot and split/merge staging, per-chunk SHA-256 verification, resume progress tracking, and filesystem free-space admission checks (`256 MiB` reserve). |
+| `internal/backup` | Online non-blocking format-2 backup coordinator (`CaptureOnline` with lease renewal and dynamic `[cursor, end)` range assembly across splits/merges), cut verification, and live restore inspection types. |
 | `internal/identity` | Hitch mTLS URI SAN parsing (`hitch://<role>/<id>`), authorization checks, and atomic live leaf/CA bundle rotation. |
-| `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, `hitch-migrate-backup`, and `hitch-verify-restore`. |
-| `internal/telemetry`, `internal/terminalpb` | Prometheus/`Tarp` metrics adapters and internal batched terminal-status/lock-resolution Protobuf messages. |
+| `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, and `hitch-verify-restore`. |
+| `internal/telemetry` | Prometheus/`Tarp` metrics adapters for Raft, storage, timestamps, recovery, and maintenance. |
 
 ## mTLS identities and operator endpoints
 
 Every inbound TLS connection requires a verified client certificate carrying exactly one Hitch URI SAN:
 
-- `hitch://store/<store-id>` — Store-to-Store `RaftTransportService`, `ReconcileStore`, peer timestamp forwarding, and Store-driven 2PC recovery.
-- `hitch://coordinator/<id>` — Direct Go `sdk.Client` and `hitch-gateway` outbound coordinator RPCs (`LookupShard`, `AllocateTimestamp`, `StoreKVService`, `TransactionService`). Rejected with `Unavailable` while `HITCH_STORE_BACKUP_CUT_ID` is set.
-- `hitch://operator/<id>` — Administrative RPCs (`TopologyAdminService`, `CredentialAdminService`) and operator HTTP endpoints:
+- `hitch://store/<store-id>` — Store-to-Store `RaftTransportService`, `StoreMergeService.ExportMergeSource`, `ReconcileStore`, peer timestamp forwarding, and Store-driven 2PC recovery.
+- `hitch://coordinator/<id>` — Direct Go `sdk.Client` and `hitch-gateway` outbound coordinator RPCs (`LookupShard`, `AllocateTimestamp`, `StoreKVService`, `TransactionService`).
+- `hitch://operator/<id>` — Administrative RPCs (`TopologyAdminService`, `BackupAdminService`, `StoreBackupService`, `CredentialAdminService`) and operator HTTP endpoints:
   - `GET /metrics` — Prometheus exposition for Raft, `StoreJournal`, `Tarp`, TSO, read barriers, prechecks, recovery, leadership balance, and MVCC GC.
   - `GET /operator/topology/balance-leaders` and `POST /operator/topology/balance-leaders` — Inspect or converge joint `Catalog + Data Shard` leadership (`{"dry_run": true}` or `{"timeout_ms": 8000}`).
   - `POST /operator/topology/split-recommendation` — Read-only traffic-split boundary assessment when `HITCH_STORE_TRAFFIC_SPLIT_MODE=recommend` (or `execute`).
@@ -56,9 +55,9 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.5.0` defaults
+## Key `HITCH_STORE_*` settings and `v0.6.0` defaults
 
-| Variable | `v0.5.0` default | Behavior |
+| Variable | `v0.6.0` default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |
@@ -67,12 +66,12 @@ Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and repl
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Coalesces Raft Ready persistence across local groups into one `raft-wal` `StoreJournal`; preserves existing layout when reopening older directories. |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Reserves contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation (`0` disables windowing). |
 | `HITCH_STORE_CHECK_BEFORE_PROPOSE` | `true` | Evaluates 1PC `Apply` preconditions and absent unconditional deletes at a quorum `ReadIndex` cut before TSO/Raft proposal (`0` WAL writes on violated checks or absent deletes). |
-| `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning. |
+| `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning (clamped by `min_active_backup_ts`). |
 | `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Triggers pipelined secondary 2PC lock resolution when reads observe terminal intents. |
 | `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `true` | Batches primary status lookups and secondary lock-resolution RPCs during recovery. |
-| `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | Keeps traffic sampling and automatic splitting disabled by default. `recommend` and `execute` require explicit operator opt-in (`execute` is not Tier 3 qualified in `v0.5.0`). |
+| `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | Keeps traffic sampling and automatic split/merge evaluation disabled by default. `recommend` and `execute` require explicit operator opt-in (`execute` enforces `4x` size hysteresis and per-keyspace cooldowns). |
 
-See [`docs/operations.md`](../docs/operations.md) for leadership balancing, capacity preflight, credential rotation, and `v0.4.0 -> v0.5.0` backup migration and isolated restore procedures.
+See [`docs/operations.md`](../docs/operations.md) for leadership balancing, protocol activation, capacity preflight, credential rotation, and online backup and isolated restore procedures.
 
 ## Build and test
 
@@ -97,11 +96,11 @@ docker build -t hitch-store:dev ./store
 
 - `Hitch.Storage.replayAfterUncertainApply` makes replay after uncertain batch durability equivalent to applying the entry once.
 - `Hitch.Operations.raft_transport_binds_role_store_and_membership` requires the modeled transport peer to have the Store role, the claimed Store ID, and replica membership.
-- `Hitch.Operations.Backup.backup_fences_both_entrypoints_while_recovery_drains` closes client and topology admission while modeled Raft and recovery work can drain.
-- `Hitch.Migration.published_cut_keeps_translated_payloads_and_repartitions_every_occurrence` preserves translated rows across a completed, published migration.
+- `Hitch.Operations.OnlineBackup.online_backup_keeps_foreground_admissions_open` keeps foreground client and topology admissions open while online backup pins are active.
+- `Hitch.Operations.OnlineBackup.crashed_backup_client_cannot_stall_mvcc_gc` reclaims expired online backup pins so crashed backup coordinators cannot stall MVCC GC.
 - `Hitch.Documentation.Deployment.default_split_mode_disables_the_controller` makes the unset mode unable to activate split-controller credentials.
 
 The [module test suites](#build-and-test) exercise the Go binaries, Raft, TLS,
-filesystem persistence, and recovery. Backup and migration qualification also
-uses the stopped-volume rehearsal and live readback in the
+filesystem persistence, and recovery. Online backup and isolated restore qualification also
+uses live mTLS capture and fresh-incarnation readback in the
 [release gate](../docs/release-qualification.md#published-artifact-gate).

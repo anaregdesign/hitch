@@ -453,8 +453,13 @@ func TestConcurrentWaveConditionFailedResolvesCheckOnlySecondaries(t *testing.T)
 		},
 		resolve: func(_ context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
 			resolvedMu.Lock()
-			for _, k := range req.GetKeys() {
-				resolvedKeys = append(resolvedKeys, string(k))
+			for _, entry := range req.GetEntries() {
+				if entry.GetPushedPrimaryStatus().GetRolledBack() == nil {
+					t.Errorf("expected pushed RolledBack status on secondary cleanup, got %v", entry)
+				}
+				for _, k := range entry.GetKeys() {
+					resolvedKeys = append(resolvedKeys, string(k))
+				}
 			}
 			resolvedMu.Unlock()
 			return &cluster.ResolveLocksResponse{}, nil
@@ -477,5 +482,107 @@ func TestConcurrentWaveConditionFailedResolvesCheckOnlySecondaries(t *testing.T)
 		t.Fatalf("expected check-only secondary key [e] to be resolved on rollback, got %v", gotKeys)
 	}
 }
+
+type causalTestRouter struct {
+	secondaryTestRouter
+	afterCalls atomic.Int32
+	minAfter   atomic.Uint64
+}
+
+func (r *causalTestRouter) AllocateTimestampAfter(_ context.Context, _ []byte, minAfterTs uint64) (uint64, error) {
+	r.afterCalls.Add(1)
+	r.minAfter.Store(minAfterTs)
+	return minAfterTs + 1, nil
+}
+
+func TestCommitUsesSingleStepCausalTimestampAndPushesCoalescedSecondaryResolves(t *testing.T) {
+	base := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("d", "h")}}
+	var startAlloc atomic.Uint64
+	base.allocate = func() uint64 { return startAlloc.Add(1) }
+
+	firstResolveEntered := make(chan struct{})
+	releaseFirstResolve := make(chan struct{})
+	var resolveCalls atomic.Int32
+	var resolvedMu sync.Mutex
+	var batches [][]*cluster.ResolveLocksEntry
+
+	store := resolvingSecondaryTestStore{
+		secondaryTestStore: secondaryTestStore{
+			transactionStore: transactionStore{finish: func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				return committed(req.GetCommit().GetCommitTs()), nil
+			}},
+			send: func(_ context.Context, req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+				if req.Target.ShardId == 3 {
+					return prepared(90), nil
+				}
+				return prepared(req.Transaction.StartTs + 5), nil
+			},
+		},
+		resolve: func(_ context.Context, req *cluster.ResolveLocksRequest) (*cluster.ResolveLocksResponse, error) {
+			if req.Target.ShardId == 3 && resolveCalls.Add(1) == 1 {
+				close(firstResolveEntered)
+				<-releaseFirstResolve
+			}
+			resolvedMu.Lock()
+			batches = append(batches, slices.Clone(req.GetEntries()))
+			resolvedMu.Unlock()
+			return &cluster.ResolveLocksResponse{}, nil
+		},
+	}
+
+	router := &causalTestRouter{secondaryTestRouter: secondaryTestRouter{transactionRouter: base, store: store}}
+	h := New(router, "coordinator")
+	h.SetParallelSecondaryPrewriteLimit(8)
+
+	// Transaction 1: start_ts = 1, secondary minCommitTs = 90 -> single-step AllocateTimestampAfter(minAfterTs=89) -> commit_ts = 90.
+	resp, err := h.Apply(t.Context(), &pb.ApplyRequest{
+		Keyspace: "default",
+		Mutations: []*pb.Mutation{
+			{Key: []byte("a1"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v1")}},
+			{Key: []byte("e1"), Operation: &pb.Mutation_PutValue{PutValue: []byte("v1")}},
+		},
+	})
+	if err != nil || resp.GetApplied() == nil {
+		t.Fatalf("first Apply = (%v, %v), want Applied", resp, err)
+	}
+	if router.afterCalls.Load() != 1 || router.minAfter.Load() != 89 {
+		t.Fatalf("causal AllocateTimestampAfter calls=%d minAfter=%d, want 1 and 89", router.afterCalls.Load(), router.minAfter.Load())
+	}
+	<-firstResolveEntered
+
+	// While shard 3's first ResolveLocks RPC is in flight, commit two more 2PC transactions touching shard 3.
+	for _, suffix := range []string{"2", "3"} {
+		r, applyErr := h.Apply(t.Context(), &pb.ApplyRequest{
+			Keyspace: "default",
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a" + suffix), Operation: &pb.Mutation_PutValue{PutValue: []byte("v")}},
+				{Key: []byte("e" + suffix), Operation: &pb.Mutation_PutValue{PutValue: []byte("v")}},
+			},
+		})
+		if applyErr != nil || r.GetApplied() == nil {
+			t.Fatalf("Apply(%s) = (%v, %v), want Applied", suffix, r, applyErr)
+		}
+	}
+
+	close(releaseFirstResolve)
+	h.Close()
+
+	if got := resolveCalls.Load(); got != 2 {
+		t.Fatalf("shard 3 ResolveLocks RPC count = %d, want 2 (1 initial + 1 coalesced batch of 2)", got)
+	}
+	resolvedMu.Lock()
+	defer resolvedMu.Unlock()
+	if len(batches) != 2 || len(batches[0]) != 1 || len(batches[1]) != 2 {
+		t.Fatalf("pushed ResolveLocks batch sizes = %d/%v, want [1, 2]", len(batches), batches)
+	}
+	for _, group := range batches {
+		for _, entry := range group {
+			if entry.GetPushedPrimaryStatus().GetCommitted().GetCommitTs() != 90 {
+				t.Fatalf("entry missing pushed Committed(90) status: %v", entry)
+			}
+		}
+	}
+}
+
 
 

@@ -310,11 +310,7 @@ func TestRedundantTombstoneElisionAcrossOnePhaseBatchAndTwoPhase(t *testing.T) {
 	finResp, err := DecodeFinishPrimary(finOut)
 	requireNoError(t, err)
 
-	resCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target:      machine.target,
-		Transaction: txn,
-		Keys:        [][]byte{[]byte("live"), []byte("never-2pc")},
-	}, finResp.GetStatus())
+	resCmd, err := ResolveCommand(SingleResolveRequest(machine.target, txn, [][]byte{[]byte("live"), []byte("never-2pc")}), finResp.GetStatus())
 	requireNoError(t, err)
 	_, err = machine.Apply(6, resCmd)
 	requireNoError(t, err)

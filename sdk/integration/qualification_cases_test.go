@@ -311,6 +311,10 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 	if _, err := admin.GetTopologyChange(ctx, connect.NewRequest(new(cluster.GetTopologyChangeRequest))); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("coordinator gained topology administration: %v", err)
 	}
+	backupAdmin := clusterv1connect.NewBackupAdminServiceClient(httpClient, backendOrigin(store))
+	if _, err := backupAdmin.BeginOnlineBackup(ctx, connect.NewRequest(new(cluster.BeginOnlineBackupRequest))); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("coordinator gained online backup administration: %v", err)
+	}
 	status := clusterv1connect.NewTransactionServiceClient(httpClient, backendOrigin(store))
 	ref := &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "gateway-2"}
 	if _, err := status.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: ref})); connect.CodeOf(err) != connect.CodePermissionDenied {
@@ -325,20 +329,19 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 		t.Fatalf("open authenticated coordinator connection: %v", err)
 	}
 	cmd := exec.CommandContext(ctx, "sh", "../../deploy/compose/hitch-compose.sh", f.env,
-		"-f", "../../deploy/compose/backup.yaml", "up", "-d", "--no-build", "store-1", "store-2", "store-3", "store-4")
+		"-f", "../../deploy/compose/backup.yaml", "run", "--rm", "cluster-backup")
 	cmd.Env = append(os.Environ(), "HITCH_COMPOSE_BACKUP_CUT_ID=parity-cut")
 	start := time.Now()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("activate fixture backup fence: %v\n%s", err, out)
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "logical_sha256=") {
+		t.Fatalf("capture online fixture backup: %v\n%s", err, out)
 	}
 	_, route = f.placement(ctx, key)
 	request.Target = route.Target
-	if _, err := proxied.Get(trace, connect.NewRequest(request)); connect.CodeOf(err) != connect.CodeUnavailable ||
-		!strings.Contains(err.Error(), "quiescing") || !reused.Load() {
-		t.Fatalf("pre-existing coordinator session was not fenced: reused=%t error=%v", reused.Load(), err)
+	if _, err := proxied.Get(trace, connect.NewRequest(request)); err != nil || !reused.Load() {
+		t.Fatalf("pre-existing coordinator session was interrupted by online backup: reused=%t error=%v", reused.Load(), err)
 	}
-	if reply, err := warm.Apply(ctx, f.pair("fenced", 1, true).request()); err == nil || reply.GetApplied() != nil {
-		t.Fatalf("pre-existing KV client admitted new work after fence: %v, %v", reply, err)
+	if reply, err := warm.Apply(ctx, f.pair("post-online-backup", 1, true).request()); err != nil || reply.GetApplied() == nil {
+		t.Fatalf("pre-existing KV client failed after online backup: %v, %v", reply, err)
 	}
-	t.Logf("wrong roles rejected; existing coordinator session refused after fixture Store restart into backup mode elapsed_ms=%d", time.Since(start).Milliseconds())
+	t.Logf("wrong roles rejected; online backup completed without interrupting existing coordinator session elapsed_ms=%d", time.Since(start).Milliseconds())
 }

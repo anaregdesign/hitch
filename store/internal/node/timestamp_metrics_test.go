@@ -111,12 +111,11 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		if err != nil || block.Msg.FirstTimestamp != 6 || block.Msg.LastTimestamp != 7 || group.Applied() != before+1 {
 			t.Fatalf("block resolved with a different allocation or proposal count: %v, %v, applied=%d before=%d", block, err, group.Applied(), before)
 		}
-		backup := &Node{cfg: config.Config{BackupCutID: "test cut"}}
-		if !backup.blocksBackupRPC(identity.CoordinatorRole, clusterv1connect.PlacementServiceAllocateTimestampProcedure) {
-			t.Fatal("a quiesced backup cut admitted a coordinator timestamp reservation")
-		}
-		if backup.blocksBackupRPC(identity.StoreRole, clusterv1connect.PlacementServiceAllocateTimestampProcedure) {
-			t.Fatal("a quiesced backup cut blocked Store recovery timestamp allocation")
+		for _, role := range []identity.Role{identity.CoordinatorRole, identity.ClientRole, identity.GatewayRole, identity.StoreRole} {
+			auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: role})
+			if _, err := instance.BeginOnlineBackup(auth, connect.NewRequest(&cluster.BeginOnlineBackupRequest{})); connect.CodeOf(err) != connect.CodePermissionDenied {
+				t.Fatalf("role %s was allowed to begin an online backup: %v", role, err)
+			}
 		}
 	})
 	t.Run("store reads distinguish timestamp, fence and snapshot", func(t *testing.T) {

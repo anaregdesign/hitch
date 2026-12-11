@@ -150,10 +150,6 @@ func metricOperation(procedure string) string {
 		return "get_primary_status"
 	case "GetTerminalPrimaryStatus":
 		return "get_terminal_primary_status"
-	case "BatchGetTerminalPrimaryStatus":
-		return "batch_get_terminal_primary_status"
-	case "BatchResolveLocks":
-		return "batch_resolve_locks"
 	case "ResolveLocks":
 		return "resolve_locks"
 	case "ReconcileStore":

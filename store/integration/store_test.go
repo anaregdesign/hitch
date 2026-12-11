@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -358,7 +359,16 @@ func (f *fixture) checkFailedSnapshots(ctx context.Context, test endpoint, route
 		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: header}}); err != nil {
 			f.t.Fatal(err)
 		}
-		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Data{Data: trial.data}}); err != nil &&
+		chunkSum := sha256.Sum256(trial.data)
+		if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Chunk{
+			Chunk: &cluster.SnapshotChunk{
+				ChunkIndex:  0,
+				OffsetBytes: 0,
+				Kind:        cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_METADATA,
+				ChunkSha256: chunkSum[:],
+				Data:        trial.data,
+			},
+		}}); err != nil &&
 			!errors.Is(err, io.EOF) {
 			f.t.Fatal(err)
 		}

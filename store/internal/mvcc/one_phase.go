@@ -37,7 +37,7 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 	if err := validateApply(req); err != nil {
 		return nil, err
 	}
-	if err := checkTarget(req.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(req.Target); err != nil {
 		return nil, err
 	}
 	txn := req.Transaction
@@ -211,7 +211,7 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 		m.readMu.Unlock()
 		return ApplyPrecheckResult{}, tarp.ErrClosed
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		m.readMu.Unlock()
 		return ApplyPrecheckResult{}, err
 	}

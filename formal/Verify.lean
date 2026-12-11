@@ -4,7 +4,6 @@ import Hitch.Documentation.Deployment
 import Hitch.Documentation.Evidence
 import Hitch.KeyspaceConfig
 import Hitch.KV
-import Hitch.Migration
 import Hitch.Namespace
 import Hitch.Operations
 import Hitch.Qualification

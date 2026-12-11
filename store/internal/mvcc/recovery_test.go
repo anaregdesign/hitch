@@ -122,9 +122,7 @@ func TestPrimaryRecoveryWorkPersistsAndFencesDelayedSecondary(t *testing.T) {
 	requireNoError(t, err)
 	terminal, err := DecodeFinishPrimary(result)
 	requireNoError(t, err)
-	done, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target: machine.Target(), Transaction: first, Keys: [][]byte{[]byte("x"), []byte("z")},
-	}, terminal.Status)
+	done, err := ResolveCommand(SingleResolveRequest(machine.Target(), first, [][]byte{[]byte("x"), []byte("z")}), terminal.Status)
 	requireNoError(t, err)
 	applyTopologyTest(t, machine, 4, done)
 	// A lost reply can repeat the same durable secondary resolution.
@@ -286,11 +284,10 @@ func TestUnpreparedPrimaryExpiryFencesLatePrewriteAndScansOrphanSecondaries(t *t
 		t.Fatalf("expected late primary prewrite to be fenced with ErrTxnConflict, got %v", err)
 	}
 
-	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target:      secondary.Target(),
-		Transaction: txn,
-		Keys:        items[0].Keys,
-	}, &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_RolledBack{RolledBack: new(cluster.RolledBack)}})
+	resolveCmd, err := ResolveCommand(
+		SingleResolveRequest(secondary.Target(), txn, items[0].Keys),
+		&cluster.PrimaryStatus{State: &cluster.PrimaryStatus_RolledBack{RolledBack: new(cluster.RolledBack)}},
+	)
 	requireNoError(t, err)
 	_, err = secondary.Apply(2, resolveCmd)
 	requireNoError(t, err)
@@ -356,11 +353,7 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 		t.Fatalf("expected commit at 12, got %v", committed)
 	}
 
-	resolveCmd, err := ResolveCommand(&cluster.ResolveLocksRequest{
-		Target:      secondary.Target(),
-		Transaction: txn,
-		Keys:        [][]byte{[]byte("s")},
-	}, committed)
+	resolveCmd, err := ResolveCommand(SingleResolveRequest(secondary.Target(), txn, [][]byte{[]byte("s")}), committed)
 	requireNoError(t, err)
 	_, err = secondary.Apply(4, resolveCmd)
 	requireNoError(t, err)

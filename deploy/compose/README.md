@@ -75,11 +75,11 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gat
 
 Configure a generated Connect client with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway uses its own outbound coordinator credential and waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
 
-To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version (for example `v0.4.0` for Hitch `v0.5.0`) and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.6.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway.
+To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version (for example `v0.5.0` for Hitch `v0.6.0`) and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.7.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway, and `./deploy/compose/online-backup-smoke.sh` to verify online `hitch-cluster-backup`, `hitch-verify-restore`, and fresh-incarnation restore readback.
 
 Run the [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
 to qualify a published release, or run `bash deploy/compose/qualify-tier2.sh ./tier2-evidence`
-to execute the five local [Tier 2 safety and resilience gates](../../docs/release-qualification.md#tier-2-distributed-kvs-safety-and-v050-release).
+to execute the five local [Tier 2 safety and resilience gates](../../docs/release-qualification.md#tier-2-distributed-kvs-safety-and-v060-release).
 See [`deploy/README.md`](../README.md) for an overview of all deployment fixtures.
 The smoke entrypoint works with both GNU and
 BSD `mktemp` and removes only its disposable Compose project and volumes.
@@ -96,9 +96,9 @@ The Direct SDK and the actual Gateway processes run on the test host. A test-onl
 mTLS bridge maps advertised origins to the Compose Stores without changing
 shard placement or simulating Store responses. It can drop a reply before
 forwarding or after a durable phase. Store-to-Store Raft traffic stays on the
-Compose network. The backup case reuses the coordinator's connection to the
-bridge while the backends restart into backup mode. It is not a live change to
-the Store's startup-only backup setting.
+Compose network. The backup case verifies role separation (`BackupAdminService`
+denial to coordinator credentials) and confirms that running online `cluster-backup`
+does not interrupt reused coordinator connections or foreground writes.
 
 Keep the evidence directory: it contains the source revision, fixture
 incarnations, leader placement, request/decision traces, recovery times and
@@ -204,13 +204,14 @@ HITCH_COMPOSE_SORT_ENV="$fixture_env" GOWORK=off GOTOOLCHAIN=go1.26.11 \
 ```
 
 For a recovery drill, create two new fixtures and build their images. The
-integration test starts the source, fences it with the backup overlay, waits for
-an interrupted transaction and a split, captures the stopped Store directories,
-and restores the cut under the second fixture's incarnation. The restore overlay
-uses an internal-only network and publishes no Store or Gateway ports. The drill
-runs `restore-verify` there, exercises mismatches and issues an isolated
-conditional write before explicitly reopening the client paths. Keep the usual
-fixture ports free before running it. Both sets of volumes are retained.
+integration test starts the source, leaves a pending pre-cut 2PC transaction and
+splits a shard while foreground writes continue, captures an online consistent cut
+over operator mTLS with the backup overlay (`cluster-backup`), and restores the cut
+under the second fixture's incarnation. The restore overlay uses an internal-only
+network and publishes no Store or Gateway ports. The drill runs `restore-verify`
+there, exercises mismatches and issues an isolated conditional write before
+explicitly reopening the client paths. Keep the usual fixture ports free before
+running it. Both sets of volumes are retained.
 
 ```sh
 source_env=$(GOWORK=off GOTOOLCHAIN=go1.26.11 go run ./deploy/compose/pki.go)
@@ -224,13 +225,11 @@ sh deploy/compose/hitch-compose.sh "$source_env" down
 sh deploy/compose/hitch-compose.sh "$restore_env" down
 ```
 
-The backup overlay adds the `cluster-backup` command and stores the completed cut
-in the project's `backup-data` volume. Set `HITCH_COMPOSE_BACKUP_CUT_ID` when
-using that overlay. For a source with joined scale-out Stores (`store-4..store-6`),
-include their stopped data volumes by setting
-`HITCH_COMPOSE_BACKUP_SOURCES=/sources/1,/sources/2,/sources/3,/sources/4` (up to
-`/sources/6`). Set `HITCH_COMPOSE_RESTORE_VOLUME` to the source project's full
-`backup-data` volume name when using the restore overlay (`restore.yaml` keeps
+The backup overlay adds the `cluster-backup` service and stores the completed cut
+in the project's `backup-data` volume using `operator/` mTLS credentials against
+`HITCH_STORE_SEEDS` while all Stores stay online. Set `HITCH_COMPOSE_BACKUP_CUT_ID`
+when using that overlay. Set `HITCH_COMPOSE_RESTORE_VOLUME` to the source project's
+full `backup-data` volume name when using the restore overlay (`restore.yaml` keeps
 `store-1..store-6` on an internal-only network with `HITCH_STORE_TRAFFIC_SPLIT_MODE=off`
 until live verification completes).
 

@@ -36,7 +36,7 @@ func (n *Node) locateTarget(target *cluster.ShardTarget) (*raftReplica, error) {
 	if current == nil {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
 	}
-	if !proto.Equal(target, current.shardState.Target()) {
+	if current.shardState.MergeFenced() || !proto.Equal(target, current.shardState.Target()) {
 		return nil, routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
 	}
 	return current, nil
@@ -44,7 +44,7 @@ func (n *Node) locateTarget(target *cluster.ShardTarget) (*raftReplica, error) {
 
 func routingError(reason cluster.RoutingFailureReason, current *raftReplica) error {
 	data := &cluster.RoutingFailure{Reason: reason}
-	if current != nil {
+	if current != nil && (current.shardState == nil || !current.shardState.MergeFenced()) {
 		data.RouteHint = routeFor(current)
 		if reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER &&
 			data.RouteHint != nil && data.RouteHint.LeaderReplicaId == current.replicaID {

@@ -10,7 +10,6 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -91,14 +90,20 @@ func (n *Node) resolveCurrentRead(ctx context.Context, current *raftReplica, tar
 
 func (n *Node) resolveReadOverlaps(ctx context.Context, current *raftReplica, target *cluster.ShardTarget, operation string, overlap *mvcc.ReadIntentOverlap) error {
 	if n.cfg.BatchTerminalResolution {
-		items := make([]*terminalpb.SecondaryKeys, len(overlap.Intents))
-		for i, intent := range overlap.Intents {
-			items[i] = &terminalpb.SecondaryKeys{Transaction: intent.Transaction, Keys: intent.Keys}
+		for start := 0; start < len(overlap.Intents); start += mvcc.MaxTerminalBatch {
+			chunk := overlap.Intents[start:min(start+mvcc.MaxTerminalBatch, len(overlap.Intents))]
+			entries := make([]*cluster.ResolveLocksEntry, len(chunk))
+			for i, intent := range chunk {
+				entries[i] = &cluster.ResolveLocksEntry{Transaction: intent.Transaction, Keys: intent.Keys}
+			}
+			if err := n.resolveTerminalItems(ctx, current, target, entries, operation, true); err != nil {
+				return err
+			}
 		}
-		return n.resolveTerminalItems(ctx, current, target, items, operation, true)
+		return nil
 	}
 	for _, intent := range overlap.Intents {
-		req := &cluster.ResolveLocksRequest{Target: target, Transaction: intent.Transaction, Keys: intent.Keys}
+		req := mvcc.SingleResolveRequest(target, intent.Transaction, intent.Keys)
 		if err := n.resolveTerminalBatch(ctx, current, req, operation); err != nil {
 			return err
 		}
@@ -107,9 +112,10 @@ func (n *Node) resolveReadOverlaps(ctx context.Context, current *raftReplica, ta
 }
 
 func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, operation string) (err error) {
-	target, txn := request.Target, request.Transaction
+	entry := request.GetEntries()[0]
+	target, txn := request.Target, entry.GetTransaction()
 	start := n.terminalTrialStart()
-	count := len(request.Keys)
+	count := len(entry.GetKeys())
 	defer func() {
 		n.traceTerminalRead(start, operation, "resolve", "", target.ShardId, txn, count, err)
 	}()
@@ -128,6 +134,7 @@ func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, r
 		if err := n.validateExactReadReplica(current, target); err != nil {
 			return err
 		}
+		curEntry := request.Entries[0]
 		flight, receipt, joined, err := n.admitResolution(ctx, current, request, operation, id)
 		if err != nil {
 			return err
@@ -142,7 +149,7 @@ func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, r
 		case flight != nil:
 			start := n.terminalTrialStart()
 			if joined {
-				n.traceTerminalRead(start, operation, "join", "", target.ShardId, txn, len(request.Keys), nil)
+				n.traceTerminalRead(start, operation, "join", "", target.ShardId, txn, len(curEntry.Keys), nil)
 			}
 			select {
 			case <-ctx.Done():
@@ -158,7 +165,7 @@ func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, r
 				}
 				return n.validateExactReadReplica(current, target)
 			}
-			n.traceTerminalRead(start, operation, "coalesced", "", target.ShardId, txn, len(request.Keys), err)
+			n.traceTerminalRead(start, operation, "coalesced", "", target.ShardId, txn, len(curEntry.Keys), err)
 			if err != nil {
 				// An inconclusive read probe or a conflict on another caller's
 				// extra keys is not proof that this request cannot be resolved.
@@ -168,13 +175,20 @@ func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, r
 				continue
 			}
 			var missing [][]byte
-			for _, key := range request.Keys {
+			for _, key := range curEntry.Keys {
 				if _, ok := flight.keys[sha256.Sum256(key)]; !ok {
 					missing = append(missing, key)
 				}
 			}
 			if len(missing) != 0 {
-				request = &cluster.ResolveLocksRequest{Target: target, Transaction: txn, Keys: missing}
+				request = &cluster.ResolveLocksRequest{
+					Target: target,
+					Entries: []*cluster.ResolveLocksEntry{{
+						Transaction:         txn,
+						Keys:                missing,
+						PushedPrimaryStatus: curEntry.PushedPrimaryStatus,
+					}},
+				}
 				continue
 			}
 			if background {
@@ -191,23 +205,29 @@ func (n *Node) resolveTerminalBatch(ctx context.Context, current *raftReplica, r
 }
 
 func (n *Node) admitResolution(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, operation string, id terminalResolutionID) (*terminalResolution, *resolutionReceipt, bool, error) {
+	entry := request.Entries[0]
 	set := &n.terminalResolutions
 	set.mu.Lock()
 	defer set.mu.Unlock()
 	if set.stopping || n.ctx.Err() != nil {
 		return nil, nil, false, proposalError(consensus.ErrClosed)
 	}
+	pushedCommit, hasPushed := mvcc.TerminalDecisionCommitTs(entry.Transaction, entry.GetPushedPrimaryStatus())
 	if flight := set.active[id]; flight != nil {
-		return flight, nil, true, nil
+		flightEntry := flight.request.Entries[0]
+		flightCommit, flightHasPushed := mvcc.TerminalDecisionCommitTs(flightEntry.Transaction, flightEntry.GetPushedPrimaryStatus())
+		if !hasPushed || !flightHasPushed || pushedCommit == flightCommit {
+			return flight, nil, true, nil
+		}
 	}
-	if receipt := set.receipts[id]; receipt != nil && receipt.covers(request.Keys) {
+	if receipt := set.receipts[id]; receipt != nil && receipt.covers(entry.Keys) && (!hasPushed || pushedCommit == receipt.commit) {
 		return nil, receipt, false, nil
 	}
 	if len(set.active) == maxResolutionFlights {
 		return nil, nil, false, nil
 	}
-	flight := &terminalResolution{done: make(chan struct{}), request: proto.CloneOf(request), keys: make(map[[32]byte]struct{}, len(request.Keys))}
-	for _, key := range request.Keys {
+	flight := &terminalResolution{done: make(chan struct{}), request: proto.CloneOf(request), keys: make(map[[32]byte]struct{}, len(entry.Keys))}
+	for _, key := range entry.Keys {
 		flight.keys[sha256.Sum256(key)] = struct{}{}
 	}
 	if set.active == nil {
@@ -277,10 +297,11 @@ func (set *terminalResolutionSet) remember(id terminalResolutionID, commit, inde
 }
 
 func (n *Node) confirmResolved(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, operation string, commit uint64) (resolved bool, err error) {
+	entry := request.Entries[0]
 	start := n.terminalTrialStart()
 	defer func() {
 		if resolved || err != nil {
-			n.traceTerminalRead(start, operation, "already_resolved", "", request.Target.ShardId, request.Transaction, len(request.Keys), err)
+			n.traceTerminalRead(start, operation, "already_resolved", "", request.Target.ShardId, entry.Transaction, len(entry.Keys), err)
 		}
 	}()
 	ok, err := current.shardState.AlreadyResolved(ctx, request, commit)
@@ -288,7 +309,7 @@ func (n *Node) confirmResolved(ctx context.Context, current *raftReplica, reques
 		return false, stateError(err, current)
 	}
 	if operation == resolveLocksOperation {
-		if err := n.confirmReceiptAuthority(ctx, current, request.Target, operation, request.Transaction, 1); err != nil {
+		if err := n.confirmReceiptAuthority(ctx, current, request.Target, operation, entry.Transaction, 1); err != nil {
 			return false, err
 		}
 		ok, err = current.shardState.AlreadyResolved(ctx, request, commit)
@@ -330,11 +351,16 @@ func (n *Node) resolutionAdmissionFallback(ctx context.Context, current *raftRep
 }
 
 func (n *Node) executeResolution(ctx context.Context, current *raftReplica, request *cluster.ResolveLocksRequest, operation string) (uint64, error) {
-	txn, group := request.Transaction, request.Target.ShardId
+	entry := request.Entries[0]
+	txn, group := entry.Transaction, request.Target.ShardId
 	var status *cluster.PrimaryStatus
 	var err error
 	if operation == resolveLocksOperation {
-		status, err = n.observePrimaryLookup(ctx, txn, "resolve_primary_status")
+		if _, ok := mvcc.TerminalDecisionCommitTs(txn, entry.GetPushedPrimaryStatus()); ok {
+			status = entry.GetPushedPrimaryStatus()
+		} else {
+			status, err = n.observePrimaryLookup(ctx, txn, "resolve_primary_status")
+		}
 	} else {
 		status, err = n.lookupTerminalPrimary(ctx, txn, group, operation)
 	}
@@ -348,7 +374,7 @@ func (n *Node) executeResolution(ctx context.Context, current *raftReplica, requ
 		return 0, err
 	}
 	start := n.terminalTrialStart()
-	_, err = n.proposeResolution(ctx, current, request, status)
-	n.traceTerminalRead(start, operation, "proposal", "", group, txn, len(request.Keys), err)
+	_, err = n.proposeResolution(ctx, current, mvcc.SingleResolveRequest(request.Target, txn, entry.Keys), status)
+	n.traceTerminalRead(start, operation, "proposal", "", group, txn, len(entry.Keys), err)
 	return status.GetCommitted().GetCommitTs(), err
 }

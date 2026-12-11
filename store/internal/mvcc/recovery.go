@@ -221,7 +221,7 @@ func (m *Machine) recoverySnapshot(target *cluster.ShardTarget, txn *cluster.Txn
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
-	if err := checkTarget(target, m.target); err != nil {
+	if err := m.checkActiveTarget(target); err != nil {
 		return nil, err
 	}
 	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
@@ -305,7 +305,7 @@ func (m *Machine) completeRecoveryWithView(batch txnWrites, next *state, snapsho
 	if err := validateTxn(request.Target, txn); err != nil {
 		return err
 	}
-	if err := checkTarget(request.Target, m.target); err != nil {
+	if err := m.checkActiveTarget(request.Target); err != nil {
 		return err
 	}
 	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {

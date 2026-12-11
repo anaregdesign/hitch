@@ -185,6 +185,7 @@ type historySweep struct {
 	generation string
 	target     *cluster.ShardTarget
 	mutations  uint64
+	heldFloor  uint64
 	before     []byte
 	started    bool
 	complete   bool
@@ -295,26 +296,56 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		terminalErr = o.pruneTerminal(terminalCtx, replica, target, &sweep.terminal, pressure)
 		cancel()
 	}
-	if stats.Mutations == 0 || (sweep.complete && sweep.mutations == stats.Mutations) {
+	if stats.Mutations == 0 {
 		return sweep, terminalErr
 	}
+	if sweep.complete && sweep.mutations == stats.Mutations {
+		if sweep.heldFloor == 0 {
+			return sweep, terminalErr
+		}
+		curHold, err := o.node.refreshBackupHold(ctx)
+		if err != nil {
+			return sweep, err
+		}
+		if curHold == sweep.heldFloor {
+			return sweep, terminalErr
+		}
+		sweep.started = false
+		sweep.complete = false
+		sweep.heldFloor = 0
+	}
 	if !sweep.started || sweep.complete {
-		ts, err := o.node.allocate(context.WithValue(ctx, maintenanceTimestamp{}, true))
+		allocatedTs, err := o.node.allocate(context.WithValue(ctx, maintenanceTimestamp{}, true))
 		if err != nil {
 			return sweep, err
 		}
-		command, err := mvcc.ReadFloorCommand(target, ts)
+		holdTs, err := o.node.refreshBackupHold(ctx)
 		if err != nil {
 			return sweep, err
 		}
-		result, err := replica.raft.Propose(ctx, command)
-		if err != nil {
-			return sweep, err
+		ts := allocatedTs
+		var heldFloor uint64
+		if holdTs > 0 && ts > holdTs {
+			ts = holdTs
+			heldFloor = holdTs
 		}
-		if err := mvcc.CheckOutcome(result); err != nil {
-			return sweep, err
+		if ts > stats.ReadFloor {
+			command, err := mvcc.ReadFloorCommand(target, ts)
+			if err != nil {
+				return sweep, err
+			}
+			result, err := replica.raft.Propose(ctx, command)
+			if err != nil {
+				return sweep, err
+			}
+			if err := mvcc.CheckOutcome(result); err != nil {
+				return sweep, err
+			}
+		} else if stats.ReadFloor == 0 {
+			sweep.started, sweep.complete, sweep.mutations, sweep.heldFloor, sweep.before = true, true, stats.Mutations, heldFloor, nil
+			return sweep, terminalErr
 		}
-		sweep.started, sweep.complete, sweep.mutations, sweep.before = true, false, stats.Mutations, nil
+		sweep.started, sweep.complete, sweep.mutations, sweep.heldFloor, sweep.before = true, false, stats.Mutations, heldFloor, nil
 	}
 	pages := 0
 	for {

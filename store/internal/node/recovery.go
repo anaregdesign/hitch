@@ -9,7 +9,6 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
-	"github.com/anaregdesign/hitch/store/internal/terminalpb"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -552,37 +551,34 @@ func (n *Node) recoverSecondaryBatch(tasks []secondaryIntentTask) {
 			statuses[i] = status
 		}
 	}
-	var batchItems []*terminalpb.SecondaryKeys
+	var batchEntries []*cluster.ResolveLocksEntry
 	for i, task := range tasks {
 		status := statuses[i]
 		if status == nil || (status.GetCommitted() == nil && status.GetRolledBack() == nil) {
 			continue
 		}
 		if n.cfg.BatchTerminalResolution {
-			batchItems = append(batchItems, &terminalpb.SecondaryKeys{
-				Transaction: task.item.Transaction,
-				Keys:        task.item.Keys,
+			batchEntries = append(batchEntries, &cluster.ResolveLocksEntry{
+				Transaction:         task.item.Transaction,
+				Keys:                task.item.Keys,
+				PushedPrimaryStatus: status,
 			})
 			continue
 		}
-		_, err := n.proposeResolution(ctx, current, &cluster.ResolveLocksRequest{
-			Target:      target,
-			Transaction: task.item.Transaction,
-			Keys:        task.item.Keys,
-		}, status)
+		_, err := n.proposeResolution(ctx, current, mvcc.SingleResolveRequest(target, task.item.Transaction, task.item.Keys), status)
 		if err != nil {
 			n.txnRecovery.retries.Add(1)
 			continue
 		}
 		n.txnRecovery.forgetSecondary(current, task.item.Transaction)
 	}
-	if len(batchItems) != 0 {
-		if err := n.resolveTerminalItems(ctx, current, target, batchItems, resolveLocksOperation, false); err != nil {
+	if len(batchEntries) != 0 {
+		if err := n.resolveTerminalItems(ctx, current, target, batchEntries, resolveLocksOperation, false); err != nil {
 			n.txnRecovery.retries.Add(1)
 			return
 		}
-		for _, item := range batchItems {
-			n.txnRecovery.forgetSecondary(current, item.Transaction)
+		for _, entry := range batchEntries {
+			n.txnRecovery.forgetSecondary(current, entry.Transaction)
 		}
 	}
 }

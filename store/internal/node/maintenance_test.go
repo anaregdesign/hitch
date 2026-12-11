@@ -102,6 +102,12 @@ func (c *historyClock) AllocateTimestamp(_ context.Context, req *connect.Request
 	}), nil
 }
 
+func (c *historyClock) ReconcileStore(_ context.Context, _ *connect.Request[cluster.ReconcileStoreRequest]) (*connect.Response[cluster.ReconcileStoreResponse], error) {
+	return connect.NewResponse(&cluster.ReconcileStoreResponse{
+		ActiveProtocolVersion: 1,
+	}), nil
+}
+
 func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 	defer stop()

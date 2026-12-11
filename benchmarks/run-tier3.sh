@@ -61,11 +61,6 @@ case "$subcommand" in
         rm -f "$cut_dir/hitch-workload"
 
         HITCH_COMPOSE_BACKUP_CUT_ID="tier3-preseed-cut" \
-            sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/backup.yaml" up -d --no-build store-1 store-2 store-3
-        sleep 1
-        HITCH_COMPOSE_BACKUP_CUT_ID="tier3-preseed-cut" \
-            sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/backup.yaml" stop store-1 store-2 store-3
-        HITCH_COMPOSE_BACKUP_CUT_ID="tier3-preseed-cut" \
             sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/backup.yaml" run --rm cluster-backup >"$cut_dir/cluster-backup.txt"
 
         # Tear down containers and source store volumes while keeping ${project}_backup-data for matched arms.
