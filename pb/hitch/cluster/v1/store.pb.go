@@ -558,6 +558,403 @@ func (*OnePhaseRetry) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{8}
 }
 
+type ExportMergeSourceRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Expected fenced right-hand source target at its fenced range_epoch.
+	SourceTarget *ShardTarget `protobuf:"bytes,1,opt,name=source_target,json=sourceTarget,proto3" json:"source_target,omitempty"`
+	// Left-hand target shard absorbing this fenced source.
+	LeftTarget *ShardTarget `protobuf:"bytes,2,opt,name=left_target,json=leftTarget,proto3" json:"left_target,omitempty"`
+	// Maximum approximate serialized entry bytes per batch frame.
+	MaxChunkBytes uint32 `protobuf:"varint,3,opt,name=max_chunk_bytes,json=maxChunkBytes,proto3" json:"max_chunk_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportMergeSourceRequest) Reset() {
+	*x = ExportMergeSourceRequest{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportMergeSourceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportMergeSourceRequest) ProtoMessage() {}
+
+func (x *ExportMergeSourceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportMergeSourceRequest.ProtoReflect.Descriptor instead.
+func (*ExportMergeSourceRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ExportMergeSourceRequest) GetSourceTarget() *ShardTarget {
+	if x != nil {
+		return x.SourceTarget
+	}
+	return nil
+}
+
+func (x *ExportMergeSourceRequest) GetLeftTarget() *ShardTarget {
+	if x != nil {
+		return x.LeftTarget
+	}
+	return nil
+}
+
+func (x *ExportMergeSourceRequest) GetMaxChunkBytes() uint32 {
+	if x != nil {
+		return x.MaxChunkBytes
+	}
+	return 0
+}
+
+type ExportMergeSourceResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Frame:
+	//
+	//	*ExportMergeSourceResponse_Header
+	//	*ExportMergeSourceResponse_Batch
+	//	*ExportMergeSourceResponse_Complete
+	Frame         isExportMergeSourceResponse_Frame `protobuf_oneof:"frame"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExportMergeSourceResponse) Reset() {
+	*x = ExportMergeSourceResponse{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExportMergeSourceResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExportMergeSourceResponse) ProtoMessage() {}
+
+func (x *ExportMergeSourceResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExportMergeSourceResponse.ProtoReflect.Descriptor instead.
+func (*ExportMergeSourceResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ExportMergeSourceResponse) GetFrame() isExportMergeSourceResponse_Frame {
+	if x != nil {
+		return x.Frame
+	}
+	return nil
+}
+
+func (x *ExportMergeSourceResponse) GetHeader() *MergeSourceHeader {
+	if x != nil {
+		if x, ok := x.Frame.(*ExportMergeSourceResponse_Header); ok {
+			return x.Header
+		}
+	}
+	return nil
+}
+
+func (x *ExportMergeSourceResponse) GetBatch() *MergeSourceBatch {
+	if x != nil {
+		if x, ok := x.Frame.(*ExportMergeSourceResponse_Batch); ok {
+			return x.Batch
+		}
+	}
+	return nil
+}
+
+func (x *ExportMergeSourceResponse) GetComplete() *MergeSourceComplete {
+	if x != nil {
+		if x, ok := x.Frame.(*ExportMergeSourceResponse_Complete); ok {
+			return x.Complete
+		}
+	}
+	return nil
+}
+
+type isExportMergeSourceResponse_Frame interface {
+	isExportMergeSourceResponse_Frame()
+}
+
+type ExportMergeSourceResponse_Header struct {
+	Header *MergeSourceHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
+}
+
+type ExportMergeSourceResponse_Batch struct {
+	Batch *MergeSourceBatch `protobuf:"bytes,2,opt,name=batch,proto3,oneof"`
+}
+
+type ExportMergeSourceResponse_Complete struct {
+	Complete *MergeSourceComplete `protobuf:"bytes,3,opt,name=complete,proto3,oneof"`
+}
+
+func (*ExportMergeSourceResponse_Header) isExportMergeSourceResponse_Frame() {}
+
+func (*ExportMergeSourceResponse_Batch) isExportMergeSourceResponse_Frame() {}
+
+func (*ExportMergeSourceResponse_Complete) isExportMergeSourceResponse_Frame() {}
+
+type MergeSourceHeader struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Applied route of the fenced right-hand source shard.
+	SourceRoute   *ShardRoute `protobuf:"bytes,1,opt,name=source_route,json=sourceRoute,proto3" json:"source_route,omitempty"`
+	AppliedIndex  uint64      `protobuf:"varint,2,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
+	PhaseFloor    uint64      `protobuf:"varint,3,opt,name=phase_floor,json=phaseFloor,proto3" json:"phase_floor,omitempty"`
+	ReadFence     uint64      `protobuf:"varint,4,opt,name=read_fence,json=readFence,proto3" json:"read_fence,omitempty"`
+	HighWaterTs   uint64      `protobuf:"varint,5,opt,name=high_water_ts,json=highWaterTs,proto3" json:"high_water_ts,omitempty"`
+	ReadFloor     uint64      `protobuf:"varint,6,opt,name=read_floor,json=readFloor,proto3" json:"read_floor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MergeSourceHeader) Reset() {
+	*x = MergeSourceHeader{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MergeSourceHeader) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MergeSourceHeader) ProtoMessage() {}
+
+func (x *MergeSourceHeader) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MergeSourceHeader.ProtoReflect.Descriptor instead.
+func (*MergeSourceHeader) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *MergeSourceHeader) GetSourceRoute() *ShardRoute {
+	if x != nil {
+		return x.SourceRoute
+	}
+	return nil
+}
+
+func (x *MergeSourceHeader) GetAppliedIndex() uint64 {
+	if x != nil {
+		return x.AppliedIndex
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetPhaseFloor() uint64 {
+	if x != nil {
+		return x.PhaseFloor
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetReadFence() uint64 {
+	if x != nil {
+		return x.ReadFence
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetHighWaterTs() uint64 {
+	if x != nil {
+		return x.HighWaterTs
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetReadFloor() uint64 {
+	if x != nil {
+		return x.ReadFloor
+	}
+	return 0
+}
+
+type MergeSourceEntry struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Canonical family-prefixed storage key within source_route.range.
+	StorageKey    []byte `protobuf:"bytes,1,opt,name=storage_key,json=storageKey,proto3" json:"storage_key,omitempty"`
+	Value         []byte `protobuf:"bytes,2,opt,name=value,proto3" json:"value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MergeSourceEntry) Reset() {
+	*x = MergeSourceEntry{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MergeSourceEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MergeSourceEntry) ProtoMessage() {}
+
+func (x *MergeSourceEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MergeSourceEntry.ProtoReflect.Descriptor instead.
+func (*MergeSourceEntry) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *MergeSourceEntry) GetStorageKey() []byte {
+	if x != nil {
+		return x.StorageKey
+	}
+	return nil
+}
+
+func (x *MergeSourceEntry) GetValue() []byte {
+	if x != nil {
+		return x.Value
+	}
+	return nil
+}
+
+type MergeSourceBatch struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Entries       []*MergeSourceEntry    `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MergeSourceBatch) Reset() {
+	*x = MergeSourceBatch{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MergeSourceBatch) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MergeSourceBatch) ProtoMessage() {}
+
+func (x *MergeSourceBatch) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MergeSourceBatch.ProtoReflect.Descriptor instead.
+func (*MergeSourceBatch) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *MergeSourceBatch) GetEntries() []*MergeSourceEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+type MergeSourceComplete struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	EntryCount uint64                 `protobuf:"varint,1,opt,name=entry_count,json=entryCount,proto3" json:"entry_count,omitempty"`
+	// Required 32-byte SHA-256 digest over the header watermarks and all
+	// streamed MergeSourceEntry records in ascending storage_key order.
+	PayloadSha256 []byte `protobuf:"bytes,2,opt,name=payload_sha256,json=payloadSha256,proto3" json:"payload_sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MergeSourceComplete) Reset() {
+	*x = MergeSourceComplete{}
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MergeSourceComplete) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MergeSourceComplete) ProtoMessage() {}
+
+func (x *MergeSourceComplete) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_store_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MergeSourceComplete.ProtoReflect.Descriptor instead.
+func (*MergeSourceComplete) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_store_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *MergeSourceComplete) GetEntryCount() uint64 {
+	if x != nil {
+		return x.EntryCount
+	}
+	return 0
+}
+
+func (x *MergeSourceComplete) GetPayloadSha256() []byte {
+	if x != nil {
+		return x.PayloadSha256
+	}
+	return nil
+}
+
 var File_hitch_cluster_v1_store_proto protoreflect.FileDescriptor
 
 const file_hitch_cluster_v1_store_proto_rawDesc = "" +
@@ -596,12 +993,44 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\bresponse\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseH\x00R\bresponse\x127\n" +
 	"\x05retry\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.OnePhaseRetryH\x00R\x05retryB\b\n" +
 	"\x06result\"\x0f\n" +
-	"\rOnePhaseRetry2\xb8\x02\n" +
+	"\rOnePhaseRetry\"\xc6\x01\n" +
+	"\x18ExportMergeSourceRequest\x12B\n" +
+	"\rsource_target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\fsourceTarget\x12>\n" +
+	"\vleft_target\x18\x02 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\n" +
+	"leftTarget\x12&\n" +
+	"\x0fmax_chunk_bytes\x18\x03 \x01(\rR\rmaxChunkBytes\"\xe4\x01\n" +
+	"\x19ExportMergeSourceResponse\x12=\n" +
+	"\x06header\x18\x01 \x01(\v2#.hitch.cluster.v1.MergeSourceHeaderH\x00R\x06header\x12:\n" +
+	"\x05batch\x18\x02 \x01(\v2\".hitch.cluster.v1.MergeSourceBatchH\x00R\x05batch\x12C\n" +
+	"\bcomplete\x18\x03 \x01(\v2%.hitch.cluster.v1.MergeSourceCompleteH\x00R\bcompleteB\a\n" +
+	"\x05frame\"\xfc\x01\n" +
+	"\x11MergeSourceHeader\x12?\n" +
+	"\fsource_route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\vsourceRoute\x12#\n" +
+	"\rapplied_index\x18\x02 \x01(\x04R\fappliedIndex\x12\x1f\n" +
+	"\vphase_floor\x18\x03 \x01(\x04R\n" +
+	"phaseFloor\x12\x1d\n" +
+	"\n" +
+	"read_fence\x18\x04 \x01(\x04R\treadFence\x12\"\n" +
+	"\rhigh_water_ts\x18\x05 \x01(\x04R\vhighWaterTs\x12\x1d\n" +
+	"\n" +
+	"read_floor\x18\x06 \x01(\x04R\treadFloor\"I\n" +
+	"\x10MergeSourceEntry\x12\x1f\n" +
+	"\vstorage_key\x18\x01 \x01(\fR\n" +
+	"storageKey\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\fR\x05value\"P\n" +
+	"\x10MergeSourceBatch\x12<\n" +
+	"\aentries\x18\x01 \x03(\v2\".hitch.cluster.v1.MergeSourceEntryR\aentries\"]\n" +
+	"\x13MergeSourceComplete\x12\x1f\n" +
+	"\ventry_count\x18\x01 \x01(\x04R\n" +
+	"entryCount\x12%\n" +
+	"\x0epayload_sha256\x18\x02 \x01(\fR\rpayloadSha2562\xb8\x02\n" +
 	"\x0eStoreKVService\x12B\n" +
 	"\x03Get\x12\x1c.hitch.cluster.v1.GetRequest\x1a\x1d.hitch.cluster.v1.GetResponse\x12Q\n" +
 	"\bBatchGet\x12!.hitch.cluster.v1.BatchGetRequest\x1a\".hitch.cluster.v1.BatchGetResponse\x12E\n" +
 	"\x04Scan\x12\x1d.hitch.cluster.v1.ScanRequest\x1a\x1e.hitch.cluster.v1.ScanResponse\x12H\n" +
-	"\x05Apply\x12\x1e.hitch.cluster.v1.ApplyRequest\x1a\x1f.hitch.cluster.v1.ApplyResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
+	"\x05Apply\x12\x1e.hitch.cluster.v1.ApplyRequest\x1a\x1f.hitch.cluster.v1.ApplyResponse2\x83\x01\n" +
+	"\x11StoreMergeService\x12n\n" +
+	"\x11ExportMergeSource\x12*.hitch.cluster.v1.ExportMergeSourceRequest\x1a+.hitch.cluster.v1.ExportMergeSourceResponse0\x01B=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
 
 var (
 	file_hitch_cluster_v1_store_proto_rawDescOnce sync.Once
@@ -615,56 +1044,72 @@ func file_hitch_cluster_v1_store_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_store_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_store_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_hitch_cluster_v1_store_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_hitch_cluster_v1_store_proto_goTypes = []any{
-	(*GetRequest)(nil),          // 0: hitch.cluster.v1.GetRequest
-	(*GetResponse)(nil),         // 1: hitch.cluster.v1.GetResponse
-	(*BatchGetRequest)(nil),     // 2: hitch.cluster.v1.BatchGetRequest
-	(*BatchGetResponse)(nil),    // 3: hitch.cluster.v1.BatchGetResponse
-	(*ScanRequest)(nil),         // 4: hitch.cluster.v1.ScanRequest
-	(*ScanResponse)(nil),        // 5: hitch.cluster.v1.ScanResponse
-	(*ApplyRequest)(nil),        // 6: hitch.cluster.v1.ApplyRequest
-	(*ApplyResponse)(nil),       // 7: hitch.cluster.v1.ApplyResponse
-	(*OnePhaseRetry)(nil),       // 8: hitch.cluster.v1.OnePhaseRetry
-	(*ShardTarget)(nil),         // 9: hitch.cluster.v1.ShardTarget
-	(*v1.GetRequest)(nil),       // 10: hitch.kv.v1.GetRequest
-	(*v1.GetResponse)(nil),      // 11: hitch.kv.v1.GetResponse
-	(*v1.BatchGetRequest)(nil),  // 12: hitch.kv.v1.BatchGetRequest
-	(*v1.BatchGetResponse)(nil), // 13: hitch.kv.v1.BatchGetResponse
-	(*PhysicalKeyRange)(nil),    // 14: hitch.cluster.v1.PhysicalKeyRange
-	(*v1.Record)(nil),           // 15: hitch.kv.v1.Record
-	(*v1.ApplyRequest)(nil),     // 16: hitch.kv.v1.ApplyRequest
-	(*TxnRef)(nil),              // 17: hitch.cluster.v1.TxnRef
-	(*v1.ApplyResponse)(nil),    // 18: hitch.kv.v1.ApplyResponse
+	(*GetRequest)(nil),                // 0: hitch.cluster.v1.GetRequest
+	(*GetResponse)(nil),               // 1: hitch.cluster.v1.GetResponse
+	(*BatchGetRequest)(nil),           // 2: hitch.cluster.v1.BatchGetRequest
+	(*BatchGetResponse)(nil),          // 3: hitch.cluster.v1.BatchGetResponse
+	(*ScanRequest)(nil),               // 4: hitch.cluster.v1.ScanRequest
+	(*ScanResponse)(nil),              // 5: hitch.cluster.v1.ScanResponse
+	(*ApplyRequest)(nil),              // 6: hitch.cluster.v1.ApplyRequest
+	(*ApplyResponse)(nil),             // 7: hitch.cluster.v1.ApplyResponse
+	(*OnePhaseRetry)(nil),             // 8: hitch.cluster.v1.OnePhaseRetry
+	(*ExportMergeSourceRequest)(nil),  // 9: hitch.cluster.v1.ExportMergeSourceRequest
+	(*ExportMergeSourceResponse)(nil), // 10: hitch.cluster.v1.ExportMergeSourceResponse
+	(*MergeSourceHeader)(nil),         // 11: hitch.cluster.v1.MergeSourceHeader
+	(*MergeSourceEntry)(nil),          // 12: hitch.cluster.v1.MergeSourceEntry
+	(*MergeSourceBatch)(nil),          // 13: hitch.cluster.v1.MergeSourceBatch
+	(*MergeSourceComplete)(nil),       // 14: hitch.cluster.v1.MergeSourceComplete
+	(*ShardTarget)(nil),               // 15: hitch.cluster.v1.ShardTarget
+	(*v1.GetRequest)(nil),             // 16: hitch.kv.v1.GetRequest
+	(*v1.GetResponse)(nil),            // 17: hitch.kv.v1.GetResponse
+	(*v1.BatchGetRequest)(nil),        // 18: hitch.kv.v1.BatchGetRequest
+	(*v1.BatchGetResponse)(nil),       // 19: hitch.kv.v1.BatchGetResponse
+	(*PhysicalKeyRange)(nil),          // 20: hitch.cluster.v1.PhysicalKeyRange
+	(*v1.Record)(nil),                 // 21: hitch.kv.v1.Record
+	(*v1.ApplyRequest)(nil),           // 22: hitch.kv.v1.ApplyRequest
+	(*TxnRef)(nil),                    // 23: hitch.cluster.v1.TxnRef
+	(*v1.ApplyResponse)(nil),          // 24: hitch.kv.v1.ApplyResponse
+	(*ShardRoute)(nil),                // 25: hitch.cluster.v1.ShardRoute
 }
 var file_hitch_cluster_v1_store_proto_depIdxs = []int32{
-	9,  // 0: hitch.cluster.v1.GetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	10, // 1: hitch.cluster.v1.GetRequest.request:type_name -> hitch.kv.v1.GetRequest
-	11, // 2: hitch.cluster.v1.GetResponse.response:type_name -> hitch.kv.v1.GetResponse
-	9,  // 3: hitch.cluster.v1.BatchGetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	12, // 4: hitch.cluster.v1.BatchGetRequest.request:type_name -> hitch.kv.v1.BatchGetRequest
-	13, // 5: hitch.cluster.v1.BatchGetResponse.response:type_name -> hitch.kv.v1.BatchGetResponse
-	9,  // 6: hitch.cluster.v1.ScanRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	14, // 7: hitch.cluster.v1.ScanRequest.physical_range:type_name -> hitch.cluster.v1.PhysicalKeyRange
-	15, // 8: hitch.cluster.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
-	9,  // 9: hitch.cluster.v1.ApplyRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	16, // 10: hitch.cluster.v1.ApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
-	17, // 11: hitch.cluster.v1.ApplyRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
-	18, // 12: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
+	15, // 0: hitch.cluster.v1.GetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	16, // 1: hitch.cluster.v1.GetRequest.request:type_name -> hitch.kv.v1.GetRequest
+	17, // 2: hitch.cluster.v1.GetResponse.response:type_name -> hitch.kv.v1.GetResponse
+	15, // 3: hitch.cluster.v1.BatchGetRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	18, // 4: hitch.cluster.v1.BatchGetRequest.request:type_name -> hitch.kv.v1.BatchGetRequest
+	19, // 5: hitch.cluster.v1.BatchGetResponse.response:type_name -> hitch.kv.v1.BatchGetResponse
+	15, // 6: hitch.cluster.v1.ScanRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	20, // 7: hitch.cluster.v1.ScanRequest.physical_range:type_name -> hitch.cluster.v1.PhysicalKeyRange
+	21, // 8: hitch.cluster.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
+	15, // 9: hitch.cluster.v1.ApplyRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	22, // 10: hitch.cluster.v1.ApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
+	23, // 11: hitch.cluster.v1.ApplyRequest.transaction:type_name -> hitch.cluster.v1.TxnRef
+	24, // 12: hitch.cluster.v1.ApplyResponse.response:type_name -> hitch.kv.v1.ApplyResponse
 	8,  // 13: hitch.cluster.v1.ApplyResponse.retry:type_name -> hitch.cluster.v1.OnePhaseRetry
-	0,  // 14: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
-	2,  // 15: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
-	4,  // 16: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
-	6,  // 17: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
-	1,  // 18: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
-	3,  // 19: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
-	5,  // 20: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
-	7,  // 21: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
-	18, // [18:22] is the sub-list for method output_type
-	14, // [14:18] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	15, // 14: hitch.cluster.v1.ExportMergeSourceRequest.source_target:type_name -> hitch.cluster.v1.ShardTarget
+	15, // 15: hitch.cluster.v1.ExportMergeSourceRequest.left_target:type_name -> hitch.cluster.v1.ShardTarget
+	11, // 16: hitch.cluster.v1.ExportMergeSourceResponse.header:type_name -> hitch.cluster.v1.MergeSourceHeader
+	13, // 17: hitch.cluster.v1.ExportMergeSourceResponse.batch:type_name -> hitch.cluster.v1.MergeSourceBatch
+	14, // 18: hitch.cluster.v1.ExportMergeSourceResponse.complete:type_name -> hitch.cluster.v1.MergeSourceComplete
+	25, // 19: hitch.cluster.v1.MergeSourceHeader.source_route:type_name -> hitch.cluster.v1.ShardRoute
+	12, // 20: hitch.cluster.v1.MergeSourceBatch.entries:type_name -> hitch.cluster.v1.MergeSourceEntry
+	0,  // 21: hitch.cluster.v1.StoreKVService.Get:input_type -> hitch.cluster.v1.GetRequest
+	2,  // 22: hitch.cluster.v1.StoreKVService.BatchGet:input_type -> hitch.cluster.v1.BatchGetRequest
+	4,  // 23: hitch.cluster.v1.StoreKVService.Scan:input_type -> hitch.cluster.v1.ScanRequest
+	6,  // 24: hitch.cluster.v1.StoreKVService.Apply:input_type -> hitch.cluster.v1.ApplyRequest
+	9,  // 25: hitch.cluster.v1.StoreMergeService.ExportMergeSource:input_type -> hitch.cluster.v1.ExportMergeSourceRequest
+	1,  // 26: hitch.cluster.v1.StoreKVService.Get:output_type -> hitch.cluster.v1.GetResponse
+	3,  // 27: hitch.cluster.v1.StoreKVService.BatchGet:output_type -> hitch.cluster.v1.BatchGetResponse
+	5,  // 28: hitch.cluster.v1.StoreKVService.Scan:output_type -> hitch.cluster.v1.ScanResponse
+	7,  // 29: hitch.cluster.v1.StoreKVService.Apply:output_type -> hitch.cluster.v1.ApplyResponse
+	10, // 30: hitch.cluster.v1.StoreMergeService.ExportMergeSource:output_type -> hitch.cluster.v1.ExportMergeSourceResponse
+	26, // [26:31] is the sub-list for method output_type
+	21, // [21:26] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_store_proto_init() }
@@ -679,15 +1124,20 @@ func file_hitch_cluster_v1_store_proto_init() {
 		(*ApplyResponse_Response)(nil),
 		(*ApplyResponse_Retry)(nil),
 	}
+	file_hitch_cluster_v1_store_proto_msgTypes[10].OneofWrappers = []any{
+		(*ExportMergeSourceResponse_Header)(nil),
+		(*ExportMergeSourceResponse_Batch)(nil),
+		(*ExportMergeSourceResponse_Complete)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_store_proto_rawDesc), len(file_hitch_cluster_v1_store_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   9,
+			NumMessages:   15,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_hitch_cluster_v1_store_proto_goTypes,
 		DependencyIndexes: file_hitch_cluster_v1_store_proto_depIdxs,

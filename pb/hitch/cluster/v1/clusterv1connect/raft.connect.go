@@ -36,6 +36,9 @@ const (
 	// RaftTransportServiceSendMessagesProcedure is the fully-qualified name of the
 	// RaftTransportService's SendMessages RPC.
 	RaftTransportServiceSendMessagesProcedure = "/hitch.cluster.v1.RaftTransportService/SendMessages"
+	// RaftTransportServiceQuerySnapshotProgressProcedure is the fully-qualified name of the
+	// RaftTransportService's QuerySnapshotProgress RPC.
+	RaftTransportServiceQuerySnapshotProgressProcedure = "/hitch.cluster.v1.RaftTransportService/QuerySnapshotProgress"
 	// RaftTransportServiceInstallSnapshotProcedure is the fully-qualified name of the
 	// RaftTransportService's InstallSnapshot RPC.
 	RaftTransportServiceInstallSnapshotProcedure = "/hitch.cluster.v1.RaftTransportService/InstallSnapshot"
@@ -46,8 +49,12 @@ type RaftTransportServiceClient interface {
 	// Success means the receiver admitted the batch. Raft messages carry the
 	// protocol's own acknowledgements for votes, persistence, and replication.
 	SendMessages(context.Context, *connect.Request[v1.SendMessagesRequest]) (*connect.Response[v1.SendMessagesResponse], error)
-	// Stream one header followed by data chunks. Stage the payload, verify it,
-	// and apply it only through the destination's Raft snapshot protocol.
+	// Query the contiguous prefix of verified chunks staged on target for an
+	// in-progress checkpoint transfer so interrupted multi-GiB transfers resume.
+	QuerySnapshotProgress(context.Context, *connect.Request[v1.QuerySnapshotProgressRequest]) (*connect.Response[v1.QuerySnapshotProgressResponse], error)
+	// Stream one SnapshotHeader followed by ordered SnapshotChunk frames. Stage
+	// and verify each chunk, and install only through the destination's Raft
+	// snapshot protocol once all chunks match payload_sha256.
 	InstallSnapshot(context.Context) *connect.ClientStreamForClient[v1.InstallSnapshotRequest, v1.InstallSnapshotResponse]
 }
 
@@ -68,6 +75,12 @@ func NewRaftTransportServiceClient(httpClient connect.HTTPClient, baseURL string
 			connect.WithSchema(raftTransportServiceMethods.ByName("SendMessages")),
 			connect.WithClientOptions(opts...),
 		),
+		querySnapshotProgress: connect.NewClient[v1.QuerySnapshotProgressRequest, v1.QuerySnapshotProgressResponse](
+			httpClient,
+			baseURL+RaftTransportServiceQuerySnapshotProgressProcedure,
+			connect.WithSchema(raftTransportServiceMethods.ByName("QuerySnapshotProgress")),
+			connect.WithClientOptions(opts...),
+		),
 		installSnapshot: connect.NewClient[v1.InstallSnapshotRequest, v1.InstallSnapshotResponse](
 			httpClient,
 			baseURL+RaftTransportServiceInstallSnapshotProcedure,
@@ -79,13 +92,19 @@ func NewRaftTransportServiceClient(httpClient connect.HTTPClient, baseURL string
 
 // raftTransportServiceClient implements RaftTransportServiceClient.
 type raftTransportServiceClient struct {
-	sendMessages    *connect.Client[v1.SendMessagesRequest, v1.SendMessagesResponse]
-	installSnapshot *connect.Client[v1.InstallSnapshotRequest, v1.InstallSnapshotResponse]
+	sendMessages          *connect.Client[v1.SendMessagesRequest, v1.SendMessagesResponse]
+	querySnapshotProgress *connect.Client[v1.QuerySnapshotProgressRequest, v1.QuerySnapshotProgressResponse]
+	installSnapshot       *connect.Client[v1.InstallSnapshotRequest, v1.InstallSnapshotResponse]
 }
 
 // SendMessages calls hitch.cluster.v1.RaftTransportService.SendMessages.
 func (c *raftTransportServiceClient) SendMessages(ctx context.Context, req *connect.Request[v1.SendMessagesRequest]) (*connect.Response[v1.SendMessagesResponse], error) {
 	return c.sendMessages.CallUnary(ctx, req)
+}
+
+// QuerySnapshotProgress calls hitch.cluster.v1.RaftTransportService.QuerySnapshotProgress.
+func (c *raftTransportServiceClient) QuerySnapshotProgress(ctx context.Context, req *connect.Request[v1.QuerySnapshotProgressRequest]) (*connect.Response[v1.QuerySnapshotProgressResponse], error) {
+	return c.querySnapshotProgress.CallUnary(ctx, req)
 }
 
 // InstallSnapshot calls hitch.cluster.v1.RaftTransportService.InstallSnapshot.
@@ -99,8 +118,12 @@ type RaftTransportServiceHandler interface {
 	// Success means the receiver admitted the batch. Raft messages carry the
 	// protocol's own acknowledgements for votes, persistence, and replication.
 	SendMessages(context.Context, *connect.Request[v1.SendMessagesRequest]) (*connect.Response[v1.SendMessagesResponse], error)
-	// Stream one header followed by data chunks. Stage the payload, verify it,
-	// and apply it only through the destination's Raft snapshot protocol.
+	// Query the contiguous prefix of verified chunks staged on target for an
+	// in-progress checkpoint transfer so interrupted multi-GiB transfers resume.
+	QuerySnapshotProgress(context.Context, *connect.Request[v1.QuerySnapshotProgressRequest]) (*connect.Response[v1.QuerySnapshotProgressResponse], error)
+	// Stream one SnapshotHeader followed by ordered SnapshotChunk frames. Stage
+	// and verify each chunk, and install only through the destination's Raft
+	// snapshot protocol once all chunks match payload_sha256.
 	InstallSnapshot(context.Context, *connect.ClientStream[v1.InstallSnapshotRequest]) (*connect.Response[v1.InstallSnapshotResponse], error)
 }
 
@@ -117,6 +140,12 @@ func NewRaftTransportServiceHandler(svc RaftTransportServiceHandler, opts ...con
 		connect.WithSchema(raftTransportServiceMethods.ByName("SendMessages")),
 		connect.WithHandlerOptions(opts...),
 	)
+	raftTransportServiceQuerySnapshotProgressHandler := connect.NewUnaryHandler(
+		RaftTransportServiceQuerySnapshotProgressProcedure,
+		svc.QuerySnapshotProgress,
+		connect.WithSchema(raftTransportServiceMethods.ByName("QuerySnapshotProgress")),
+		connect.WithHandlerOptions(opts...),
+	)
 	raftTransportServiceInstallSnapshotHandler := connect.NewClientStreamHandler(
 		RaftTransportServiceInstallSnapshotProcedure,
 		svc.InstallSnapshot,
@@ -127,6 +156,8 @@ func NewRaftTransportServiceHandler(svc RaftTransportServiceHandler, opts ...con
 		switch r.URL.Path {
 		case RaftTransportServiceSendMessagesProcedure:
 			raftTransportServiceSendMessagesHandler.ServeHTTP(w, r)
+		case RaftTransportServiceQuerySnapshotProgressProcedure:
+			raftTransportServiceQuerySnapshotProgressHandler.ServeHTTP(w, r)
 		case RaftTransportServiceInstallSnapshotProcedure:
 			raftTransportServiceInstallSnapshotHandler.ServeHTTP(w, r)
 		default:
@@ -140,6 +171,10 @@ type UnimplementedRaftTransportServiceHandler struct{}
 
 func (UnimplementedRaftTransportServiceHandler) SendMessages(context.Context, *connect.Request[v1.SendMessagesRequest]) (*connect.Response[v1.SendMessagesResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.RaftTransportService.SendMessages is not implemented"))
+}
+
+func (UnimplementedRaftTransportServiceHandler) QuerySnapshotProgress(context.Context, *connect.Request[v1.QuerySnapshotProgressRequest]) (*connect.Response[v1.QuerySnapshotProgressResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.RaftTransportService.QuerySnapshotProgress is not implemented"))
 }
 
 func (UnimplementedRaftTransportServiceHandler) InstallSnapshot(context.Context, *connect.ClientStream[v1.InstallSnapshotRequest]) (*connect.Response[v1.InstallSnapshotResponse], error) {

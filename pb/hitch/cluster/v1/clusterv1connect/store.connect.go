@@ -23,6 +23,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// StoreKVServiceName is the fully-qualified name of the StoreKVService service.
 	StoreKVServiceName = "hitch.cluster.v1.StoreKVService"
+	// StoreMergeServiceName is the fully-qualified name of the StoreMergeService service.
+	StoreMergeServiceName = "hitch.cluster.v1.StoreMergeService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -41,6 +43,9 @@ const (
 	StoreKVServiceScanProcedure = "/hitch.cluster.v1.StoreKVService/Scan"
 	// StoreKVServiceApplyProcedure is the fully-qualified name of the StoreKVService's Apply RPC.
 	StoreKVServiceApplyProcedure = "/hitch.cluster.v1.StoreKVService/Apply"
+	// StoreMergeServiceExportMergeSourceProcedure is the fully-qualified name of the
+	// StoreMergeService's ExportMergeSource RPC.
+	StoreMergeServiceExportMergeSourceProcedure = "/hitch.cluster.v1.StoreMergeService/ExportMergeSource"
 )
 
 // StoreKVServiceClient is a client for the hitch.cluster.v1.StoreKVService service.
@@ -193,4 +198,74 @@ func (UnimplementedStoreKVServiceHandler) Scan(context.Context, *connect.Request
 
 func (UnimplementedStoreKVServiceHandler) Apply(context.Context, *connect.Request[v1.ApplyRequest]) (*connect.Response[v1.ApplyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.StoreKVService.Apply is not implemented"))
+}
+
+// StoreMergeServiceClient is a client for the hitch.cluster.v1.StoreMergeService service.
+type StoreMergeServiceClient interface {
+	ExportMergeSource(context.Context, *connect.Request[v1.ExportMergeSourceRequest]) (*connect.ServerStreamForClient[v1.ExportMergeSourceResponse], error)
+}
+
+// NewStoreMergeServiceClient constructs a client for the hitch.cluster.v1.StoreMergeService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewStoreMergeServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) StoreMergeServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	storeMergeServiceMethods := v1.File_hitch_cluster_v1_store_proto.Services().ByName("StoreMergeService").Methods()
+	return &storeMergeServiceClient{
+		exportMergeSource: connect.NewClient[v1.ExportMergeSourceRequest, v1.ExportMergeSourceResponse](
+			httpClient,
+			baseURL+StoreMergeServiceExportMergeSourceProcedure,
+			connect.WithSchema(storeMergeServiceMethods.ByName("ExportMergeSource")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// storeMergeServiceClient implements StoreMergeServiceClient.
+type storeMergeServiceClient struct {
+	exportMergeSource *connect.Client[v1.ExportMergeSourceRequest, v1.ExportMergeSourceResponse]
+}
+
+// ExportMergeSource calls hitch.cluster.v1.StoreMergeService.ExportMergeSource.
+func (c *storeMergeServiceClient) ExportMergeSource(ctx context.Context, req *connect.Request[v1.ExportMergeSourceRequest]) (*connect.ServerStreamForClient[v1.ExportMergeSourceResponse], error) {
+	return c.exportMergeSource.CallServerStream(ctx, req)
+}
+
+// StoreMergeServiceHandler is an implementation of the hitch.cluster.v1.StoreMergeService service.
+type StoreMergeServiceHandler interface {
+	ExportMergeSource(context.Context, *connect.Request[v1.ExportMergeSourceRequest], *connect.ServerStream[v1.ExportMergeSourceResponse]) error
+}
+
+// NewStoreMergeServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewStoreMergeServiceHandler(svc StoreMergeServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	storeMergeServiceMethods := v1.File_hitch_cluster_v1_store_proto.Services().ByName("StoreMergeService").Methods()
+	storeMergeServiceExportMergeSourceHandler := connect.NewServerStreamHandler(
+		StoreMergeServiceExportMergeSourceProcedure,
+		svc.ExportMergeSource,
+		connect.WithSchema(storeMergeServiceMethods.ByName("ExportMergeSource")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.StoreMergeService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case StoreMergeServiceExportMergeSourceProcedure:
+			storeMergeServiceExportMergeSourceHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedStoreMergeServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedStoreMergeServiceHandler struct{}
+
+func (UnimplementedStoreMergeServiceHandler) ExportMergeSource(context.Context, *connect.Request[v1.ExportMergeSourceRequest], *connect.ServerStream[v1.ExportMergeSourceResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.StoreMergeService.ExportMergeSource is not implemented"))
 }

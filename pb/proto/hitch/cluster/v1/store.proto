@@ -81,3 +81,53 @@ message ApplyResponse {
 }
 
 message OnePhaseRetry {}
+
+// StoreMergeService streams sealed state from a fenced right-hand merge source
+// shard to an authenticated Store peer absorbing it into the left-hand target.
+service StoreMergeService {
+  rpc ExportMergeSource(ExportMergeSourceRequest) returns (stream ExportMergeSourceResponse);
+}
+
+message ExportMergeSourceRequest {
+  // Expected fenced right-hand source target at its fenced range_epoch.
+  ShardTarget source_target = 1;
+  // Left-hand target shard absorbing this fenced source.
+  ShardTarget left_target = 2;
+  // Maximum approximate serialized entry bytes per batch frame.
+  uint32 max_chunk_bytes = 3;
+}
+
+message ExportMergeSourceResponse {
+  oneof frame {
+    MergeSourceHeader header = 1;
+    MergeSourceBatch batch = 2;
+    MergeSourceComplete complete = 3;
+  }
+}
+
+message MergeSourceHeader {
+  // Applied route of the fenced right-hand source shard.
+  ShardRoute source_route = 1;
+  uint64 applied_index = 2;
+  uint64 phase_floor = 3;
+  uint64 read_fence = 4;
+  uint64 high_water_ts = 5;
+  uint64 read_floor = 6;
+}
+
+message MergeSourceEntry {
+  // Canonical family-prefixed storage key within source_route.range.
+  bytes storage_key = 1;
+  bytes value = 2;
+}
+
+message MergeSourceBatch {
+  repeated MergeSourceEntry entries = 1;
+}
+
+message MergeSourceComplete {
+  uint64 entry_count = 1;
+  // Required 32-byte SHA-256 digest over the header watermarks and all
+  // streamed MergeSourceEntry records in ascending storage_key order.
+  bytes payload_sha256 = 2;
+}

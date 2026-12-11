@@ -12,8 +12,12 @@ service RaftTransportService {
   // Success means the receiver admitted the batch. Raft messages carry the
   // protocol's own acknowledgements for votes, persistence, and replication.
   rpc SendMessages(SendMessagesRequest) returns (SendMessagesResponse);
-  // Stream one header followed by data chunks. Stage the payload, verify it,
-  // and apply it only through the destination's Raft snapshot protocol.
+  // Query the contiguous prefix of verified chunks staged on target for an
+  // in-progress checkpoint transfer so interrupted multi-GiB transfers resume.
+  rpc QuerySnapshotProgress(QuerySnapshotProgressRequest) returns (QuerySnapshotProgressResponse);
+  // Stream one SnapshotHeader followed by ordered SnapshotChunk frames. Stage
+  // and verify each chunk, and install only through the destination's Raft
+  // snapshot protocol once all chunks match payload_sha256.
   rpc InstallSnapshot(stream InstallSnapshotRequest) returns (InstallSnapshotResponse);
 }
 
@@ -61,21 +65,69 @@ message SnapshotHeader {
   // against the header, and supply it with the verified payload to the local
   // Raft replica.
   bytes raft_message = 6;
-  // Size and SHA-256 of the concatenated data chunks.
+  // Total byte length and 32-byte SHA-256 digest of the complete checkpoint
+  // across all chunks (unbounded above 2 GiB).
   uint64 size_bytes = 7;
   bytes payload_sha256 = 8;
   uint32 format_version = 9;
+  // Total number of ordered chunks in the complete checkpoint (>= 1).
+  uint64 total_chunks = 10;
+  // Zero-based chunk index at which this stream starts (0 for a fresh transfer,
+  // or verified_chunks when resuming).
+  uint64 start_chunk_index = 11;
+  // Cumulative byte offset at start_chunk_index (0 for a fresh transfer, or
+  // verified_bytes when resuming).
+  uint64 start_offset_bytes = 12;
+  // Total number of storage entries across the checkpoint image.
+  uint64 total_entries = 13;
+}
+
+enum SnapshotChunkKind {
+  SNAPSHOT_CHUNK_KIND_UNSPECIFIED = 0;
+  // Shard or catalog metadata, watermarks, and terminal transaction receipts.
+  SNAPSHOT_CHUNK_KIND_METADATA = 1;
+  // Ascending storage entries streamed into a sorted Tarp bulk writer.
+  SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES = 2;
+}
+
+message SnapshotChunk {
+  uint64 chunk_index = 1;
+  uint64 offset_bytes = 2;
+  SnapshotChunkKind kind = 3;
+  // Required 32-byte SHA-256 digest of data.
+  bytes chunk_sha256 = 4;
+  // Nonempty chunk payload bounded below the internal RPC message limit.
+  bytes data = 5;
+}
+
+message QuerySnapshotProgressRequest {
+  ShardTarget shard = 1;
+  RaftPeer target = 2;
+  uint64 last_included_index = 3;
+  uint64 last_included_term = 4;
+  bytes payload_sha256 = 5;
+  uint32 format_version = 6;
+}
+
+message QuerySnapshotProgressResponse {
+  // Contiguous prefix [0, verified_chunks) already verified in local staging
+  // for this exact snapshot binding and payload_sha256.
+  uint64 verified_chunks = 1;
+  uint64 verified_bytes = 2;
 }
 
 message InstallSnapshotRequest {
   oneof frame {
     SnapshotHeader header = 1;
-    // Nonempty chunk of at most 1 MiB.
-    bytes data = 2;
+    SnapshotChunk chunk = 2;
   }
 }
 
 message InstallSnapshotResponse {
   // Index of the verified snapshot after durable installation.
   uint64 last_included_index = 1;
+  // Total number of verified chunks staged or installed for this checkpoint.
+  uint64 verified_chunks = 2;
+  // Cumulative verified payload bytes staged or installed for this checkpoint.
+  uint64 verified_bytes = 3;
 }

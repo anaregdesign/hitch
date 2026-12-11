@@ -4,6 +4,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -22,6 +23,7 @@ func TestConsecutiveFieldNumbers(t *testing.T) {
 			return nil
 		}
 		checkFieldNumbers(t, file.Messages())
+		checkEnumNumbers(t, file.Enums())
 		return nil
 	})
 	if err != nil {
@@ -33,6 +35,9 @@ func checkFieldNumbers(t *testing.T, messages protoreflect.MessageDescriptors) {
 	t.Helper()
 	for i := 0; i < messages.Len(); i++ {
 		message := messages.Get(i)
+		if message.ReservedRanges().Len() > 0 || message.ReservedNames().Len() > 0 {
+			t.Errorf("%s has reserved ranges or names; keep canonical clean-slate numbering", message.FullName())
+		}
 		fields := message.Fields() // Includes oneof members in source order.
 		for j := 0; j < fields.Len(); j++ {
 			field := fields.Get(j)
@@ -41,5 +46,26 @@ func checkFieldNumbers(t *testing.T, messages protoreflect.MessageDescriptors) {
 			}
 		}
 		checkFieldNumbers(t, message.Messages())
+		checkEnumNumbers(t, message.Enums())
+	}
+}
+
+func checkEnumNumbers(t *testing.T, enums protoreflect.EnumDescriptors) {
+	t.Helper()
+	for i := 0; i < enums.Len(); i++ {
+		enumDesc := enums.Get(i)
+		if enumDesc.ReservedRanges().Len() > 0 || enumDesc.ReservedNames().Len() > 0 {
+			t.Errorf("%s has reserved ranges or names; keep canonical clean-slate numbering", enumDesc.FullName())
+		}
+		values := enumDesc.Values()
+		for j := 0; j < values.Len(); j++ {
+			val := values.Get(j)
+			if want := protoreflect.EnumNumber(j); val.Number() != want {
+				t.Errorf("%s has enum number %d, want %d", val.FullName(), val.Number(), want)
+			}
+			if j == 0 && !strings.HasSuffix(string(val.Name()), "_UNSPECIFIED") {
+				t.Errorf("%s zero value %s must end with _UNSPECIFIED", enumDesc.FullName(), val.Name())
+			}
+		}
 	}
 }

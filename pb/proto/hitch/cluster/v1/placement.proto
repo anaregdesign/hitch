@@ -28,6 +28,8 @@ message LookupShardRequest {
 message LookupShardResponse {
   // The catalog's active route. The Store still enforces applied ownership.
   ShardRoute route = 1;
+  // Durable cluster-wide active protocol version enforced by the catalog.
+  uint32 active_protocol_version = 2;
 }
 
 message AllocateTimestampRequest {
@@ -53,6 +55,11 @@ service TopologyAdminService {
   // Return the durably recorded operation, including on an identical replay.
   rpc SubmitTopologyChange(SubmitTopologyChangeRequest) returns (SubmitTopologyChangeResponse);
   rpc GetTopologyChange(GetTopologyChangeRequest) returns (GetTopologyChangeResponse);
+  // Inspect the active cluster protocol version and per-Store capabilities.
+  rpc GetClusterProtocol(GetClusterProtocolRequest) returns (GetClusterProtocolResponse);
+  // Monotonically advance the active cluster protocol version once every
+  // registered Store supports target_protocol_version.
+  rpc UpgradeClusterProtocol(UpgradeClusterProtocolRequest) returns (UpgradeClusterProtocolResponse);
 }
 
 message TopologyChangeId {
@@ -77,6 +84,15 @@ message MoveReplica {
   uint64 destination_store_id = 3;
 }
 
+message MergeShard {
+  // Lower adjacent shard [start, mid) that absorbs right_target and expands
+  // to [start, end) at max(left_epoch, fenced_right_epoch) + 1.
+  ShardTarget left_target = 1;
+  // Upper adjacent shard [mid, end) with identical voter Store placement that
+  // drains open intents, fences at right_epoch + 1, and retires after publish.
+  ShardTarget right_target = 2;
+}
+
 message SubmitTopologyChangeRequest {
   TopologyChangeId id = 1;
   oneof change {
@@ -84,6 +100,7 @@ message SubmitTopologyChangeRequest {
     StoreEndpoint register_store = 2;
     SplitShard split_shard = 3;
     MoveReplica move_replica = 4;
+    MergeShard merge_shard = 5;
   }
 }
 
@@ -132,6 +149,21 @@ enum TopologyStepKind {
   // Terminal report: the parent shard durably recorded that an automatic split
   // expired without fencing.
   TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT = 12;
+  // Drain and irreversibly fence the right-hand merge source shard once its
+  // open intents and pending recovery work reach zero.
+  TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE = 13;
+  // Ingest the fenced right-hand merge source into the left-hand target shard
+  // and advance its epoch and watermarks.
+  TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE = 14;
+  // Close and retire a merged right-hand source replica after the catalog
+  // publishes the expanded left-hand shard.
+  TOPOLOGY_STEP_KIND_RETIRE_MERGE_SOURCE = 15;
+  // Advisory report: the right-hand merge source still has open intents or
+  // recovery work draining before FENCE_MERGE_SOURCE can commit.
+  TOPOLOGY_STEP_KIND_DEFER_MERGE_QUIESCE = 16;
+  // Terminal report: the right-hand merge source durably aborted a merge
+  // before fencing because its quiesce window expired.
+  TOPOLOGY_STEP_KIND_EXPIRE_MERGE_QUIESCE = 17;
 }
 
 message TopologyStepId {
@@ -148,12 +180,28 @@ message TopologyStep {
     ShardRoute child = 3;
     // The move's new peer and the ID of the voter it replaces.
     ReplicaReplacement replacement = 4;
+    // Left target, fenced right source, and resulting merged shard routes.
+    MergeAssignment merge = 5;
   }
 }
 
 message ReplicaReplacement {
   ShardReplica incoming = 1;
   uint64 outgoing_replica_id = 2;
+}
+
+message MergeAssignment {
+  ShardRoute left_target = 1;
+  ShardRoute right_source = 2;
+  ShardRoute merged_route = 3;
+}
+
+message StoreCapabilities {
+  uint32 min_protocol_version = 1;
+  uint32 max_protocol_version = 2;
+  uint32 min_storage_format = 3;
+  uint32 max_storage_format = 4;
+  string build_version = 5;
 }
 
 message ReconcileStoreRequest {
@@ -163,9 +211,49 @@ message ReconcileStoreRequest {
   // Optional. Report only when this Store has verified the step's durable
   // completion criteria. Repeated reports are safe.
   TopologyStepId completed = 3;
+  // Supported wire protocol and storage format windows for this Store process.
+  StoreCapabilities capabilities = 4;
+  // Diagnostic: MVCC backup hold timestamp currently enforced on this Store.
+  uint64 applied_backup_hold_ts = 5;
 }
 
 message ReconcileStoreResponse {
   // Absent when this Store has no assigned work. A step can be redelivered.
   TopologyStep step = 1;
+  // Durable cluster-wide active protocol version enforced by the catalog.
+  uint32 active_protocol_version = 2;
+  // Minimum backup_ts across active OnlineBackupPin leases, or zero when none
+  // are active. Stores clamp shard MVCC readFloor <= min_active_backup_ts.
+  uint64 min_active_backup_ts = 3;
+}
+
+message StoreProtocolStatus {
+  StoreEndpoint store = 1;
+  StoreCapabilities capabilities = 2;
+  // True when the Store has reconciled within the catalog's liveness window.
+  bool reachable = 3;
+  // Catalog-observed age in milliseconds since the Store's latest reconcile.
+  uint64 last_contact_age_ms = 4;
+}
+
+message GetClusterProtocolRequest {
+  // Optional. When nonempty, the catalog verifies cluster_incarnation before
+  // returning status.
+  bytes cluster_incarnation = 1;
+}
+
+message GetClusterProtocolResponse {
+  bytes cluster_incarnation = 1;
+  uint32 active_protocol_version = 2;
+  repeated StoreProtocolStatus stores = 3;
+}
+
+message UpgradeClusterProtocolRequest {
+  bytes cluster_incarnation = 1;
+  uint32 target_protocol_version = 2;
+}
+
+message UpgradeClusterProtocolResponse {
+  bytes cluster_incarnation = 1;
+  uint32 active_protocol_version = 2;
 }

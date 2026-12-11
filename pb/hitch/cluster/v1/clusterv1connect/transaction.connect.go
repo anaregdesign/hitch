@@ -42,6 +42,9 @@ const (
 	// TransactionServiceGetPrimaryStatusProcedure is the fully-qualified name of the
 	// TransactionService's GetPrimaryStatus RPC.
 	TransactionServiceGetPrimaryStatusProcedure = "/hitch.cluster.v1.TransactionService/GetPrimaryStatus"
+	// TransactionServiceGetTerminalPrimaryStatusProcedure is the fully-qualified name of the
+	// TransactionService's GetTerminalPrimaryStatus RPC.
+	TransactionServiceGetTerminalPrimaryStatusProcedure = "/hitch.cluster.v1.TransactionService/GetTerminalPrimaryStatus"
 	// TransactionServiceResolveLocksProcedure is the fully-qualified name of the TransactionService's
 	// ResolveLocks RPC.
 	TransactionServiceResolveLocksProcedure = "/hitch.cluster.v1.TransactionService/ResolveLocks"
@@ -55,7 +58,11 @@ type TransactionServiceClient interface {
 	FinishPrimary(context.Context, *connect.Request[v1.FinishPrimaryRequest]) (*connect.Response[v1.FinishPrimaryResponse], error)
 	// Read authoritative status from the current owner of the primary key.
 	GetPrimaryStatus(context.Context, *connect.Request[v1.GetPrimaryStatusRequest]) (*connect.Response[v1.GetPrimaryStatusResponse], error)
-	// Resolve secondary locks after consulting the authoritative primary state.
+	// Read speculative terminal primary statuses in batch without advancing a
+	// durable rollback fence when a transaction is still pending or absent.
+	GetTerminalPrimaryStatus(context.Context, *connect.Request[v1.GetTerminalPrimaryStatusRequest]) (*connect.Response[v1.GetTerminalPrimaryStatusResponse], error)
+	// Resolve secondary locks in batch using pushed terminal primary statuses or
+	// by consulting each transaction's authoritative primary owner.
 	ResolveLocks(context.Context, *connect.Request[v1.ResolveLocksRequest]) (*connect.Response[v1.ResolveLocksResponse], error)
 }
 
@@ -88,6 +95,12 @@ func NewTransactionServiceClient(httpClient connect.HTTPClient, baseURL string, 
 			connect.WithSchema(transactionServiceMethods.ByName("GetPrimaryStatus")),
 			connect.WithClientOptions(opts...),
 		),
+		getTerminalPrimaryStatus: connect.NewClient[v1.GetTerminalPrimaryStatusRequest, v1.GetTerminalPrimaryStatusResponse](
+			httpClient,
+			baseURL+TransactionServiceGetTerminalPrimaryStatusProcedure,
+			connect.WithSchema(transactionServiceMethods.ByName("GetTerminalPrimaryStatus")),
+			connect.WithClientOptions(opts...),
+		),
 		resolveLocks: connect.NewClient[v1.ResolveLocksRequest, v1.ResolveLocksResponse](
 			httpClient,
 			baseURL+TransactionServiceResolveLocksProcedure,
@@ -99,10 +112,11 @@ func NewTransactionServiceClient(httpClient connect.HTTPClient, baseURL string, 
 
 // transactionServiceClient implements TransactionServiceClient.
 type transactionServiceClient struct {
-	prewrite         *connect.Client[v1.PrewriteRequest, v1.PrewriteResponse]
-	finishPrimary    *connect.Client[v1.FinishPrimaryRequest, v1.FinishPrimaryResponse]
-	getPrimaryStatus *connect.Client[v1.GetPrimaryStatusRequest, v1.GetPrimaryStatusResponse]
-	resolveLocks     *connect.Client[v1.ResolveLocksRequest, v1.ResolveLocksResponse]
+	prewrite                 *connect.Client[v1.PrewriteRequest, v1.PrewriteResponse]
+	finishPrimary            *connect.Client[v1.FinishPrimaryRequest, v1.FinishPrimaryResponse]
+	getPrimaryStatus         *connect.Client[v1.GetPrimaryStatusRequest, v1.GetPrimaryStatusResponse]
+	getTerminalPrimaryStatus *connect.Client[v1.GetTerminalPrimaryStatusRequest, v1.GetTerminalPrimaryStatusResponse]
+	resolveLocks             *connect.Client[v1.ResolveLocksRequest, v1.ResolveLocksResponse]
 }
 
 // Prewrite calls hitch.cluster.v1.TransactionService.Prewrite.
@@ -120,6 +134,11 @@ func (c *transactionServiceClient) GetPrimaryStatus(ctx context.Context, req *co
 	return c.getPrimaryStatus.CallUnary(ctx, req)
 }
 
+// GetTerminalPrimaryStatus calls hitch.cluster.v1.TransactionService.GetTerminalPrimaryStatus.
+func (c *transactionServiceClient) GetTerminalPrimaryStatus(ctx context.Context, req *connect.Request[v1.GetTerminalPrimaryStatusRequest]) (*connect.Response[v1.GetTerminalPrimaryStatusResponse], error) {
+	return c.getTerminalPrimaryStatus.CallUnary(ctx, req)
+}
+
 // ResolveLocks calls hitch.cluster.v1.TransactionService.ResolveLocks.
 func (c *transactionServiceClient) ResolveLocks(ctx context.Context, req *connect.Request[v1.ResolveLocksRequest]) (*connect.Response[v1.ResolveLocksResponse], error) {
 	return c.resolveLocks.CallUnary(ctx, req)
@@ -134,7 +153,11 @@ type TransactionServiceHandler interface {
 	FinishPrimary(context.Context, *connect.Request[v1.FinishPrimaryRequest]) (*connect.Response[v1.FinishPrimaryResponse], error)
 	// Read authoritative status from the current owner of the primary key.
 	GetPrimaryStatus(context.Context, *connect.Request[v1.GetPrimaryStatusRequest]) (*connect.Response[v1.GetPrimaryStatusResponse], error)
-	// Resolve secondary locks after consulting the authoritative primary state.
+	// Read speculative terminal primary statuses in batch without advancing a
+	// durable rollback fence when a transaction is still pending or absent.
+	GetTerminalPrimaryStatus(context.Context, *connect.Request[v1.GetTerminalPrimaryStatusRequest]) (*connect.Response[v1.GetTerminalPrimaryStatusResponse], error)
+	// Resolve secondary locks in batch using pushed terminal primary statuses or
+	// by consulting each transaction's authoritative primary owner.
 	ResolveLocks(context.Context, *connect.Request[v1.ResolveLocksRequest]) (*connect.Response[v1.ResolveLocksResponse], error)
 }
 
@@ -163,6 +186,12 @@ func NewTransactionServiceHandler(svc TransactionServiceHandler, opts ...connect
 		connect.WithSchema(transactionServiceMethods.ByName("GetPrimaryStatus")),
 		connect.WithHandlerOptions(opts...),
 	)
+	transactionServiceGetTerminalPrimaryStatusHandler := connect.NewUnaryHandler(
+		TransactionServiceGetTerminalPrimaryStatusProcedure,
+		svc.GetTerminalPrimaryStatus,
+		connect.WithSchema(transactionServiceMethods.ByName("GetTerminalPrimaryStatus")),
+		connect.WithHandlerOptions(opts...),
+	)
 	transactionServiceResolveLocksHandler := connect.NewUnaryHandler(
 		TransactionServiceResolveLocksProcedure,
 		svc.ResolveLocks,
@@ -177,6 +206,8 @@ func NewTransactionServiceHandler(svc TransactionServiceHandler, opts ...connect
 			transactionServiceFinishPrimaryHandler.ServeHTTP(w, r)
 		case TransactionServiceGetPrimaryStatusProcedure:
 			transactionServiceGetPrimaryStatusHandler.ServeHTTP(w, r)
+		case TransactionServiceGetTerminalPrimaryStatusProcedure:
+			transactionServiceGetTerminalPrimaryStatusHandler.ServeHTTP(w, r)
 		case TransactionServiceResolveLocksProcedure:
 			transactionServiceResolveLocksHandler.ServeHTTP(w, r)
 		default:
@@ -198,6 +229,10 @@ func (UnimplementedTransactionServiceHandler) FinishPrimary(context.Context, *co
 
 func (UnimplementedTransactionServiceHandler) GetPrimaryStatus(context.Context, *connect.Request[v1.GetPrimaryStatusRequest]) (*connect.Response[v1.GetPrimaryStatusResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TransactionService.GetPrimaryStatus is not implemented"))
+}
+
+func (UnimplementedTransactionServiceHandler) GetTerminalPrimaryStatus(context.Context, *connect.Request[v1.GetTerminalPrimaryStatusRequest]) (*connect.Response[v1.GetTerminalPrimaryStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TransactionService.GetTerminalPrimaryStatus is not implemented"))
 }
 
 func (UnimplementedTransactionServiceHandler) ResolveLocks(context.Context, *connect.Request[v1.ResolveLocksRequest]) (*connect.Response[v1.ResolveLocksResponse], error) {
