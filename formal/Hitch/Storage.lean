@@ -573,4 +573,207 @@ theorem localSplitChildSeekSelectsExactUpperHalf (family : Family)
   rw [← List.not_lt, ← List.not_lt]
   exact not_congr (splitSeedBoundPartitionsEveryFamily family recordSpace boundSpace record bound suffix)
 
+/-! ### Node-Shared Tarp CachePool, Decoupled MaxRecordBytes, and CreateSorted Bulk Ingest -/
+
+inductive CacheEntryKind
+  | cleanValue
+  | cleanPage
+  | dirtyPage
+  deriving DecidableEq
+
+def CacheEntryKind.isShareable : CacheEntryKind → Bool
+  | .cleanValue | .cleanPage => true
+  | .dirtyPage => false
+
+structure CacheCandidate where
+  dbID : Nat
+  kind : CacheEntryKind
+  bytes : Nat
+
+structure SharedCachePool where
+  totalBudgetBytes : Nat
+  maxSingleEntryBytes : Nat
+  entries : List CacheCandidate
+  activeDBs : List Nat
+
+def entriesBytes (entries : List CacheCandidate) : Nat :=
+  (entries.map CacheCandidate.bytes).sum
+
+def SharedCachePool.usedBytes (pool : SharedCachePool) : Nat :=
+  entriesBytes pool.entries
+
+def admitsSingleRecord (maxRecordBytes recordBytes : Nat) : Bool :=
+  decide (recordBytes ≤ maxRecordBytes)
+
+/-- Single-record storage admission checks `recordBytes ≤ maxRecordBytes`
+    independently of `totalBudgetBytes`, so records larger than the node-shared
+    `CachePool` budget still succeed while bypassing cache insertion. -/
+theorem singleRecordAdmissionDecoupledFromPoolBudget
+    (poolBudget maxRecordBytes recordBytes : Nat)
+    (_oversizedForCache : poolBudget < recordBytes)
+    (fitsRecordLimit : recordBytes ≤ maxRecordBytes) :
+    admitsSingleRecord maxRecordBytes recordBytes = true := by
+  simp [admitsSingleRecord, fitsRecordLimit]
+
+def evictCleanUntilFits (budget incomingBytes : Nat) : List CacheCandidate → List CacheCandidate
+  | [] => []
+  | head :: tail =>
+    if entriesBytes (head :: tail) + incomingBytes ≤ budget then
+      head :: tail
+    else
+      evictCleanUntilFits budget incomingBytes tail
+
+private theorem evictCleanUntilFitsBound (budget incomingBytes : Nat)
+    (hFits : incomingBytes ≤ budget) (entries : List CacheCandidate) :
+    entriesBytes (evictCleanUntilFits budget incomingBytes entries) + incomingBytes ≤ budget := by
+  induction entries with
+  | nil =>
+    simpa [evictCleanUntilFits, entriesBytes] using hFits
+  | cons head tail ih =>
+    unfold evictCleanUntilFits
+    split
+    · assumption
+    · exact ih
+
+def insertIntoSharedPool (pool : SharedCachePool) (cand : CacheCandidate) : SharedCachePool :=
+  if cand.kind.isShareable &&
+      decide (cand.dbID ∈ pool.activeDBs) &&
+      decide (cand.bytes ≤ pool.maxSingleEntryBytes) &&
+      decide (cand.bytes ≤ pool.totalBudgetBytes) then
+    let retained := evictCleanUntilFits pool.totalBudgetBytes cand.bytes pool.entries
+    { pool with entries := retained ++ [cand] }
+  else
+    pool
+
+/-- Unflushed dirty B+tree pages stay strictly DB-local and never enter or
+    evict entries in the node-shared `CachePool`. -/
+theorem dirtyPageNeverEntersSharedPool (pool : SharedCachePool) (cand : CacheCandidate)
+    (isDirty : cand.kind = .dirtyPage) :
+    insertIntoSharedPool pool cand = pool := by
+  simp [insertIntoSharedPool, isDirty, CacheEntryKind.isShareable]
+
+private theorem entriesBytesAppendSingleton (xs : List CacheCandidate) (x : CacheCandidate) :
+    entriesBytes (xs ++ [x]) = entriesBytes xs + x.bytes := by
+  simp [entriesBytes, List.map_append, List.sum_append]
+
+/-- Clean value and page insertions keep `usedBytes ≤ totalBudgetBytes` across
+    arbitrarily many co-located shard `DB` handles, while oversized entries
+    bypass cache insertion cleanly. -/
+theorem cachePoolStaysWithinNodeBudget (pool : SharedCachePool) (cand : CacheCandidate)
+    (withinBudget : pool.usedBytes ≤ pool.totalBudgetBytes) :
+    (insertIntoSharedPool pool cand).usedBytes ≤ (insertIntoSharedPool pool cand).totalBudgetBytes := by
+  unfold insertIntoSharedPool
+  split
+  · rename_i hInsert
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hInsert
+    have hFits : cand.bytes ≤ pool.totalBudgetBytes := hInsert.2
+    have hEvict := evictCleanUntilFitsBound pool.totalBudgetBytes cand.bytes hFits pool.entries
+    simpa [SharedCachePool.usedBytes, entriesBytesAppendSingleton] using hEvict
+  · exact withinBudget
+
+def closeSharedPoolDB (pool : SharedCachePool) (dbID : Nat) : SharedCachePool :=
+  { pool with
+    entries := pool.entries.filter (fun e => e.dbID != dbID)
+    activeDBs := pool.activeDBs.filter (fun id => id != dbID) }
+
+private theorem entriesBytesFilterLe (p : CacheCandidate → Bool) (xs : List CacheCandidate) :
+    entriesBytes (xs.filter p) ≤ entriesBytes xs := by
+  induction xs with
+  | nil => simp [entriesBytes]
+  | cons head tail ih =>
+    dsimp only [entriesBytes] at ih
+    by_cases hp : p head = true
+    · simp [hp, entriesBytes]
+      omega
+    · simp [hp, entriesBytes]
+      omega
+
+/-- Closing a retired shard or snapshot `DB` invalidates `dbID` in `activeDBs`,
+    purges its clean entries, and preserves the node-wide memory budget bound. -/
+theorem closeDBReclaimsSharedPoolEntriesAndBudget (pool : SharedCachePool) (dbID : Nat)
+    (withinBudget : pool.usedBytes ≤ pool.totalBudgetBytes) :
+    (closeSharedPoolDB pool dbID).usedBytes ≤ pool.totalBudgetBytes ∧
+      dbID ∉ (closeSharedPoolDB pool dbID).activeDBs ∧
+      ∀ e ∈ (closeSharedPoolDB pool dbID).entries, e.dbID ≠ dbID := by
+  refine ⟨?_, ?_, ?_⟩
+  · exact Nat.le_trans (entriesBytesFilterLe _ pool.entries) withinBudget
+  · simp [closeSharedPoolDB]
+  · intro e he
+    simp [closeSharedPoolDB] at he
+    exact he.2
+
+structure SortedKV where
+  key : List Byte
+  value : List Byte
+  deriving DecidableEq
+
+def createSortedLoop : Option (List Byte) → List SortedKV → List SortedKV → Option (List SortedKV)
+  | _, acc, [] => some acc.reverse
+  | none, acc, item :: rest => createSortedLoop (some item.key) (item :: acc) rest
+  | some prev, acc, item :: rest =>
+    if decide (prev < item.key) then
+      createSortedLoop (some item.key) (item :: acc) rest
+    else
+      none
+
+def createSortedIngest (stream : List SortedKV) : Option (List SortedKV) :=
+  createSortedLoop none [] stream
+
+private theorem createSortedLoopSomeOrdered (prev : List Byte) (acc stream : List SortedKV)
+    (hOrd : List.Pairwise (fun x y => x.key < y.key) stream)
+    (hPrev : ∀ x ∈ stream, prev < x.key) :
+    createSortedLoop (some prev) acc stream = some (acc.reverse ++ stream) := by
+  induction stream generalizing prev acc with
+  | nil => simp [createSortedLoop]
+  | cons item rest ih =>
+    cases hOrd with
+    | cons hItemRest hRestOrd =>
+      have hLt : prev < item.key := hPrev item (List.mem_cons_self ..)
+      simp only [createSortedLoop, decide_eq_true hLt, ↓reduceIte]
+      rw [ih item.key (item :: acc) hRestOrd (fun x hx => hItemRest x hx)]
+      simp [List.reverse_cons, List.append_assoc]
+
+/-- Single-pass `CreateSorted` bulk ingest accepts any strictly ascending key
+    stream in one pass and produces the exact ordered KV sequence. -/
+theorem createSortedPreservesExactStreamOnStrictlyAscendingKeys (stream : List SortedKV)
+    (hOrd : List.Pairwise (fun x y => x.key < y.key) stream) :
+    createSortedIngest stream = some stream := by
+  cases stream with
+  | nil => rfl
+  | cons first rest =>
+    cases hOrd with
+    | cons hFirstRest hRestOrd =>
+      unfold createSortedIngest createSortedLoop
+      rw [createSortedLoopSomeOrdered first.key [first] rest hRestOrd (fun x hx => hFirstRest x hx)]
+      rfl
+
+private theorem createSortedLoopRejectsBadPair (prev : Option (List Byte))
+    (acc pre suf : List SortedKV) (a b : SortedKV)
+    (notAscending : ¬ (a.key < b.key)) :
+    createSortedLoop prev acc (pre ++ a :: b :: suf) = none := by
+  induction pre generalizing prev acc with
+  | nil =>
+    cases prev with
+    | none =>
+      simp [createSortedLoop, notAscending]
+    | some p =>
+      by_cases hp : p < a.key
+      · simp [createSortedLoop, hp, notAscending]
+      · simp [createSortedLoop, hp]
+  | cons head tail ih =>
+    cases prev with
+    | none =>
+      simpa [createSortedLoop] using ih (some head.key) (head :: acc)
+    | some p =>
+      by_cases hp : p < head.key
+      · simpa [createSortedLoop, hp] using ih (some head.key) (head :: acc)
+      · simp [createSortedLoop, hp]
+
+/-- Single-pass `CreateSorted` bulk ingest deterministically rejects any stream
+    containing duplicate or out-of-order adjacent keys before publication. -/
+theorem createSortedRejectsNonAscendingKeys (pre suf : List SortedKV) (a b : SortedKV)
+    (notAscending : ¬ (a.key < b.key)) :
+    createSortedIngest (pre ++ a :: b :: suf) = none :=
+  createSortedLoopRejectsBadPair none [] pre suf a b notAscending
+
 end Hitch.Storage

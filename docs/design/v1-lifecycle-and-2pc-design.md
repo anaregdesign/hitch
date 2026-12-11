@@ -1,14 +1,14 @@
 # v1 Lifecycle, Shard Scale, Shared Tarp Memory, and Zero-Tradeoff 2PC Design
 
 > **Status: Implemented in `Hitch v0.6.0` ([Issue #99](https://github.com/anaregdesign/hitch/issues/99)).**
-> Pillars 1, 2, 3, and 5 (`pb@v0.7.0`, `sdk@v0.5.0`, online non-blocking
+> All five pillars (`pb@v0.7.0`, `sdk@v0.5.0`, `tarp@v0.22.0` — online non-blocking
 > cluster backup at pinned `backup_ts`, `StoreCapabilities` + `active_protocol_version`
-> quorum gate, format-6 chunked checkpoints with `QuerySnapshotProgress` resume,
-> co-located split-child local storage seek, bidirectional `MergeShard` with `4x`
-> hysteresis, and `sdk.ReadSet` + batched `AllocateTimestamp` + Primary-pushed
-> batched `ResolveLocks`) are implemented across `pb/`, `store/`, `gateway/`, and
-> `sdk/` alongside their Lean 4 proofs (`formal/Hitch/`). Pillar 4 (`tarp.CachePool`
-> and `CreateSorted` bulk ingest) pairs with `anaregdesign/tarp` `v0.22.0`.
+> quorum gate, format-6 chunked checkpoints with `QuerySnapshotProgress` resume and
+> single-pass `tarp.CreateSorted` bulk ingest, co-located split-child local storage seek,
+> bidirectional `MergeShard` with `4x` hysteresis, node-shared `tarp.CachePool` with
+> decoupled `MaxRecordBytes`, and `sdk.ReadSet` + batched `AllocateTimestamp` +
+> Primary-pushed batched `ResolveLocks`) are implemented across `pb/`, `store/`,
+> `gateway/`, and `sdk/` alongside their Lean 4 proofs (`formal/Hitch/`).
 > See the [Specification](../specification.md), [Operations guide](../operations.md),
 > [RPC contract](../rpc-contract.md), [Adopting Hitch](../adopting.md),
 > [Configuration](../configuration.md), and [Release qualification](../release-qualification.md)
@@ -19,7 +19,7 @@
 | [1. Online non-quiesced cluster backup](#pillar-1--online-non-quiesced-cluster-backup-at-pinned-backup_ts) | Pinned `backup_ts` cut, bounded-TTL MVCC GC hold, non-blocking per-shard `ReadFence(backup_ts)` export, and cursor-based range assembly across live `SplitShard` and `MergeShard` transitions | [`Hitch.Operations.OnlineBackup`](../../formal/Hitch/Operations/OnlineBackup.lean) |
 | [2. Rolling upgrades via `active_protocol_version`](#pillar-2--quorum-gated-rolling-upgrades-via-active_protocol_version) | Two-layer local storage compatibility (`[min_compat, max_compat]`) and Catalog-persisted cluster protocol gate (`[min_protocol_version, max_protocol_version]`) for mixed-quorum safety from `1.0` onward | [`Hitch.Operations.Upgrade`](../../formal/Hitch/Operations/Upgrade.lean) |
 | [3. `>2 GiB` chunked checkpoints & `MergeShard`](#pillar-3--chunked-2-gib-checkpoints-mergeshard-and-splitmerge-hysteresis) | `format = 6` chunked checkpoint manifests with resume and streaming Tarp bulk ingest, co-located split-child local seek, bidirectional `MergeShard` with receipt preservation, and `4x` + cooldown auto-topology hysteresis | [`Hitch.Storage`](../../formal/Hitch/Storage.lean), [`Hitch.Topology`](../../formal/Hitch/Topology.lean), [`Hitch.Namespace`](../../formal/Hitch/Namespace.lean) |
-| [4. Node-shared `Tarp` memory pool](#pillar-4--node-shared-tarp-memory-pool-boundary) | Sharded node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`) sharing immutable value cache entries and flushed clean B+tree pages while keeping dirty B+tree pages strictly DB-local | Engine/Store architectural boundary (`anaregdesign/tarp` + `store/`) |
+| [4. Node-shared `Tarp` memory pool](#pillar-4--node-shared-tarp-memory-pool-boundary) | Sharded node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`) sharing immutable value cache entries and flushed clean B+tree pages while keeping dirty B+tree pages strictly DB-local and `MaxRecordBytes` admission decoupled | [`Hitch.Storage`](../../formal/Hitch/Storage.lean) |
 | [5. Zero-tradeoff `2PC` & point-key strict serializability](#pillar-5--zero-tradeoff-cross-shard-2pc-and-point-key-strict-serializability) | `sdk.ReadSet` point-key write-skew prevention, batched `AllocateTimestamp(count, min_after_ts)`, and authoritative Primary `PrimaryStatus` push in async `BatchResolveLocks` | [`Hitch.KV`](../../formal/Hitch/KV.lean) |
 
 ---
@@ -548,6 +548,12 @@ should proceed in small, independently testable increments:
 - `Hitch.Storage.incompleteChunkStreamNeverInstalls` proves incomplete chunk streams never install partial replica state.
 - `Hitch.Storage.chunkedInstallPreservesMonotoneAndRetiredSafety` proves completed `format = 6` snapshot installation cannot rewind applied state or reopen a retired replica.
 - `Hitch.Storage.localSplitChildSeekSelectsExactUpperHalf` proves co-located split-child family-prefix seek selects the exact upper half `[boundary, stop)` from the fenced parent's local snapshot.
+- `Hitch.Storage.singleRecordAdmissionDecoupledFromPoolBudget` proves single-record `MaxRecordBytes` admission succeeds independently of the node-shared `CachePool` memory budget.
+- `Hitch.Storage.dirtyPageNeverEntersSharedPool` proves unflushed dirty B+tree pages stay strictly DB-local and never enter or evict the shared `CachePool`.
+- `Hitch.Storage.cachePoolStaysWithinNodeBudget` proves clean value and page insertions preserve `usedBytes <= totalBudgetBytes` across arbitrarily many co-located shard databases.
+- `Hitch.Storage.closeDBReclaimsSharedPoolEntriesAndBudget` proves `DB.Close()` invalidates `dbID` in `activeDBs` and purges its clean shared-pool entries within budget.
+- `Hitch.Storage.createSortedPreservesExactStreamOnStrictlyAscendingKeys` proves single-pass `CreateSorted` bulk ingest accepts strictly ascending key streams and preserves exact KV order.
+- `Hitch.Storage.createSortedRejectsNonAscendingKeys` proves single-pass `CreateSorted` bulk ingest rejects duplicate or out-of-order adjacent keys before publication.
 - `Hitch.Topology.merge_is_exact_inverse_of_split` proves `Range.merged` is the exact geometric inverse of `Range.lower` and `Range.upper`.
 - `Hitch.Topology.merge_source_fence_requires_drained_intents_and_work_family` proves `FENCE_MERGE_SOURCE` requires both zero open intents and zero pending async recovery work on the right source shard.
 - `Hitch.Topology.merge_irreversible_after_source_fence` proves `FENCE_MERGE_SOURCE` is an irreversible commit boundary that never un-fences back to `preparing` or `aborted`.

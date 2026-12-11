@@ -97,53 +97,56 @@ type Node struct {
 	clusterv1connect.UnimplementedRaftTransportServiceHandler
 	clusterv1connect.UnimplementedStoreMergeServiceHandler
 
-	cfg                      config.Config
-	catalog                  *catalog.Machine
-	credentials              *identity.Credentials
-	txnRecovery              recoveryState
-	timestamps               timestampWindow
-	terminalResolutions      terminalResolutionSet
-	privateAppliedTrial      *appliedTrialConfig
-	storeJournal             *consensus.StoreJournal
-	ctx                      context.Context
-	cancel                   context.CancelFunc
-	worker                   sync.WaitGroup
-	snapSlots                chan struct{}
-	snapSendSlots            chan struct{}
-	captureSlots             chan struct{}
-	snapshotStaging          string
-	snapshotResume           *checkpoint.ResumeStore
-	operations               *Operations
-	raftMetrics              raftProposalMetrics
-	raftReadyPersist         raftReadyPersistMetrics
-	raftCheckpoint           raftCheckpointMetrics
+	cfg                           config.Config
+	catalog                       *catalog.Machine
+	credentials                   *identity.Credentials
+	txnRecovery                   recoveryState
+	timestamps                    timestampWindow
+	terminalResolutions           terminalResolutionSet
+	privateAppliedTrial           *appliedTrialConfig
+	storeJournal                  *consensus.StoreJournal
+	ctx                           context.Context
+	cancel                        context.CancelFunc
+	fgCtx                         context.Context
+	cancelFG                      context.CancelFunc
+	worker                        sync.WaitGroup
+	snapSlots                     chan struct{}
+	snapSendSlots                 chan struct{}
+	captureSlots                  chan struct{}
+	snapshotStaging               string
+	snapshotResume                *checkpoint.ResumeStore
+	operations                    *Operations
+	raftMetrics                   raftProposalMetrics
+	raftReadyPersist              raftReadyPersistMetrics
+	raftCheckpoint                raftCheckpointMetrics
 	raftTransport                 raftTransportMetrics
 	tarpMetrics                   telemetry.Tarp
+	cachePool                     *tarp.CachePool
 	appliedBackupHoldTs           atomic.Uint64
 	inspection                    atomic.Bool
-	forceLowSplitSpace       atomic.Bool
-	splitSampler             *splitSampler
-	splitAssessing           atomic.Bool
-	splitProbeBusy           atomic.Bool
-	automaticBusy            atomic.Bool
-	automaticPlacementCursor   int
-	automaticSplitCursor         int
-	automaticNext                time.Time
-	leaderBalancing              atomic.Bool
+	forceLowSplitSpace            atomic.Bool
+	splitSampler                  *splitSampler
+	splitAssessing                atomic.Bool
+	splitProbeBusy                atomic.Bool
+	automaticBusy                 atomic.Bool
+	automaticPlacementCursor      int
+	automaticSplitCursor          int
+	automaticNext                 time.Time
+	leaderBalancing               atomic.Bool
 	leaderBalanceTickOverride     time.Duration
 	leaderBalanceHoldOverride     time.Duration
 	leaderBalanceCooldownOverride time.Duration
-	prewriteIntentWaitOverride   time.Duration
-	shuttingDown               atomic.Bool
-	shutdownOnce               sync.Once
-	observedProtocolVersion    atomic.Uint32
-	forceRemoteMergeExport     atomic.Bool
-	mergeQuiesceBudgetOverride time.Duration
+	prewriteIntentWaitOverride    time.Duration
+	shuttingDown                  atomic.Bool
+	shutdownOnce                  sync.Once
+	observedProtocolVersion       atomic.Uint32
+	forceRemoteMergeExport        atomic.Bool
+	mergeQuiesceBudgetOverride    time.Duration
 
 	mergeQuiesceMu        sync.Mutex
 	mergeQuiesceDeadlines map[string]time.Time
 	shardTransitionsMu    sync.Mutex
-	shardEpochTicks    map[[2]uint64]uint64
+	shardEpochTicks       map[[2]uint64]uint64
 
 	storeContactsMu sync.RWMutex
 	storeContacts   map[uint64]time.Time
@@ -205,18 +208,35 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
+	if cfg.TarpMemoryBudgetBytes < 0 {
+		return nil, errors.New("HITCH_STORE_TARP_MEMORY_BUDGET_BYTES must be positive")
+	}
+	tarpBudget := cfg.TarpMemoryBudgetBytes
+	if tarpBudget == 0 {
+		tarpBudget = config.DefaultTarpMemoryBudgetBytes
+	}
+	cfg.TarpMemoryBudgetBytes = tarpBudget
+	cachePool, err := tarp.NewCachePool(tarp.CachePoolOptions{
+		TotalBudgetBytes: tarpBudget,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Tarp cache pool: %w", err)
+	}
 	staging := filepath.Join(cfg.DataDir, "checkpoint-staging")
 	resumeStaging := filepath.Join(cfg.DataDir, "checkpoint-resume")
 	ctx, cancel := context.WithCancel(context.Background())
+	fgCtx, cancelFG := context.WithCancel(ctx)
 	node := &Node{
-		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel, privateAppliedTrial: trial,
-		replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
+		cfg: cfg, credentials: credentials, ctx: ctx, cancel: cancel, fgCtx: fgCtx, cancelFG: cancelFG, privateAppliedTrial: trial,
+		cachePool: cachePool,
+		replicas:  make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), snapSlots: make(chan struct{}, 2),
 		snapSendSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2), snapshotStaging: staging,
 		snapshotResume: checkpoint.NewResumeStore(resumeStaging, checkpoint.DefaultMaxResumeSessions),
 		storeContacts:  make(map[uint64]time.Time),
 	}
 	node.observedProtocolVersion.Store(catalog.DefaultProtocolVersion)
 	node.tarpMetrics.SetSyncDelay(cfg.BenchmarkWALSyncDelay)
+	node.tarpMetrics.SetCachePool(cachePool)
 	if cfg.RecommendSplits {
 		node.splitSampler = newSplitSampler(time.Now, splitWindowDuration)
 	}
@@ -233,10 +253,12 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 			node.seedStores = append(node.seedStores, peer)
 		}
 	}
-	node.assignments, err = tarp.Open(filepath.Join(cfg.DataDir, "assignments"), tarp.Options{})
+	assignmentsMetrics := node.tarpMetrics.Database("store", "assignments")
+	node.assignments, err = tarp.Open(filepath.Join(cfg.DataDir, "assignments"), assignmentsMetrics.Options(tarp.Options{}))
 	if err != nil {
 		return nil, fmt.Errorf("open replica assignments: %w", err)
 	}
+	assignmentsMetrics.Track(node.assignments)
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
@@ -1057,34 +1079,82 @@ func requireDir(path string) error {
 	return nil
 }
 
-func (n *Node) shutdownInterceptor() connect.UnaryInterceptorFunc {
-	return func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
-			if n.ctx == nil || n.ctx.Err() != nil {
-				return next(ctx, req)
-			}
-			reqCtx, reqCancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(n.ctx, reqCancel)
-			defer func() {
-				stop()
-				reqCancel()
-			}()
-			resp, err := next(reqCtx, req)
-			if err != nil && ctx.Err() == nil && n.ctx.Err() != nil && connect.CodeOf(err) == connect.CodeCanceled {
-				return nil, rpcError(connect.CodeUnavailable, "Store is shutting down")
-			}
-			return resp, err
+type nodeShutdownInterceptor struct {
+	node *Node
+}
+
+func (n *Node) shutdownInterceptor() connect.Interceptor {
+	return nodeShutdownInterceptor{node: n}
+}
+
+func (i nodeShutdownInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
+		n := i.node
+		isRaft := strings.HasPrefix(req.Spec().Procedure, "/"+clusterv1connect.RaftTransportServiceName+"/")
+		watchCtx := n.fgCtx
+		if watchCtx == nil || isRaft {
+			watchCtx = n.ctx
 		}
+		if (!isRaft && n.isShuttingDown()) || (watchCtx != nil && watchCtx.Err() != nil) {
+			return nil, rpcError(connect.CodeUnavailable, "Store is shutting down")
+		}
+		if watchCtx == nil {
+			return next(ctx, req)
+		}
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(watchCtx, reqCancel)
+		defer func() {
+			stop()
+			reqCancel()
+		}()
+		resp, err := next(reqCtx, req)
+		if err != nil && ctx.Err() == nil && n.isShuttingDown() && connect.CodeOf(err) == connect.CodeCanceled {
+			return nil, rpcError(connect.CodeUnavailable, "Store is shutting down")
+		}
+		return resp, err
+	}
+}
+
+func (i nodeShutdownInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+func (i nodeShutdownInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
+		n := i.node
+		isRaft := strings.HasPrefix(conn.Spec().Procedure, "/"+clusterv1connect.RaftTransportServiceName+"/")
+		watchCtx := n.fgCtx
+		if watchCtx == nil || isRaft {
+			watchCtx = n.ctx
+		}
+		if (!isRaft && n.isShuttingDown()) || (watchCtx != nil && watchCtx.Err() != nil) {
+			return rpcError(connect.CodeUnavailable, "Store is shutting down")
+		}
+		if watchCtx == nil {
+			return next(ctx, conn)
+		}
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		stop := context.AfterFunc(watchCtx, reqCancel)
+		defer func() {
+			stop()
+			reqCancel()
+		}()
+		err := next(reqCtx, conn)
+		if err != nil && ctx.Err() == nil && n.isShuttingDown() && connect.CodeOf(err) == connect.CodeCanceled {
+			return rpcError(connect.CodeUnavailable, "Store is shutting down")
+		}
+		return err
 	}
 }
 
 func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
-	interceptors := []connect.Interceptor{n.shutdownInterceptor()}
+	var interceptors []connect.Interceptor
 	if n.operations != nil {
 		interceptors = append(interceptors, n.operations.Interceptor())
 		mux.Handle("/metrics", n.operations.MetricsHandler())
 	}
+	interceptors = append(interceptors, n.shutdownInterceptor())
 	limits := []connect.HandlerOption{
 		connect.WithCodec(pooledProtoCodec{}),
 		connect.WithCompressMinBytes(minCompressResponseBytes),
@@ -1343,6 +1413,9 @@ func (n *Node) stopServing() {
 	n.mu.Lock()
 	n.closed = true
 	n.mu.Unlock()
+	if n.cancelFG != nil {
+		n.cancelFG()
+	}
 	n.cancel()
 }
 
@@ -1352,8 +1425,24 @@ func (n *Node) stopServing() {
 func (n *Node) BeginShutdown() {
 	n.shutdownOnce.Do(func() {
 		n.shuttingDown.Store(true)
+		fgTimer := time.AfterFunc(120*time.Millisecond, func() {
+			if n.cancelFG != nil {
+				n.cancelFG()
+			}
+		})
 		n.evacuateLeadership(450 * time.Millisecond)
+		fgTimer.Stop()
+		if n.cancelFG != nil {
+			n.cancelFG()
+		}
 		n.stopServing()
+		n.timestamps.stop()
+		for _, replica := range n.localReplicas() {
+			replica.onePhase.stop()
+		}
+		if n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution {
+			n.terminalResolutions.stop()
+		}
 	})
 }
 
@@ -1388,9 +1477,22 @@ func (n *Node) Close() error {
 		failures = append(failures, n.catalog.Close())
 	}
 	if n.assignments != nil {
-		failures = append(failures, n.assignments.Close())
+		failures = append(failures, n.tarpMetrics.Database("store", "assignments").Close(n.assignments))
+		n.assignments = nil
+	}
+	if n.cachePool != nil {
+		n.cachePool.Close()
 	}
 	return errors.Join(failures...)
+}
+
+// CachePoolMetrics returns a point-in-time snapshot of this Store's shared Tarp
+// clean value and B+tree page cache pool.
+func (n *Node) CachePoolMetrics() tarp.CachePoolMetrics {
+	if n == nil || n.cachePool == nil {
+		return tarp.CachePoolMetrics{}
+	}
+	return n.cachePool.Metrics()
 }
 
 type callerIdentityKey struct{}

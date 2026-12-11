@@ -278,8 +278,6 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	if sweep.generation != stats.Generation || !proto.Equal(sweep.target, target) {
 		sweep = historySweep{generation: stats.Generation, target: target}
 	}
-	ctx, cancel := context.WithTimeout(o.node.ctx, historyWorkPeriod)
-	defer cancel()
 	pressure := func() string {
 		if reason := o.hardOperationalPressure(o.node.localReplicas()); reason != "" {
 			return reason
@@ -292,10 +290,12 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	}
 	var terminalErr error
 	if o.node.cfg.ReclaimTransactions {
-		terminalCtx, cancel := context.WithTimeout(ctx, historyWorkPeriod/2)
+		terminalCtx, terminalCancel := context.WithTimeout(o.node.ctx, historyWorkPeriod/2)
 		terminalErr = o.pruneTerminal(terminalCtx, replica, target, &sweep.terminal, pressure)
-		cancel()
+		terminalCancel()
 	}
+	ctx, cancel := context.WithTimeout(o.node.ctx, historyWorkPeriod)
+	defer cancel()
 	if stats.Mutations == 0 {
 		return sweep, terminalErr
 	}

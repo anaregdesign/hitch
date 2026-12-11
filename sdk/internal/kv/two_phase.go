@@ -114,7 +114,7 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
 		}
 		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-		return resp, false, err
+		return resp, decision.GetRolledBack() != nil && err != nil, err
 	}
 	decision = h.primaryStatus(ctx, ref)
 	if terminalPrimaryDecision(decision) {
@@ -124,7 +124,7 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
 		}
 		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-		return resp, false, err
+		return resp, decision.GetRolledBack() != nil && err != nil, err
 	}
 	if deadline, ok := ctx.Deadline(); ok && electionWait {
 		for decision == nil && time.Until(deadline) >= 150*time.Millisecond {
@@ -143,13 +143,13 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 				h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
 			}
 			resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-			return resp, false, err
+			return resp, decision.GetRolledBack() != nil && err != nil, err
 		}
 	}
 	// The primary shard orders rollback against any delayed commit and returns
 	// the resulting terminal decision.
-	resp, _, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, wave.preparedSecondaries, electionWait)
-	return resp, false, rbErr
+	resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, wave.preparedSecondaries, electionWait)
+	return resp, rolledBack && rbErr != nil, rbErr
 }
 
 func transactionKeys(request *pb.ApplyRequest, keys [][]byte) []transactionKey {

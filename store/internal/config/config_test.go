@@ -46,9 +46,15 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
-	if cfg.CatalogTimestampWindow != 8192 || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
+	if cfg.CatalogTimestampWindow != 8192 || cfg.TarpMemoryBudgetBytes != DefaultTarpMemoryBudgetBytes || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
 		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
 	}
+	env["HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"] = "67108864"
+	cfg, err = Parse(nil, lookup(env))
+	if err != nil || cfg.TarpMemoryBudgetBytes != 67108864 {
+		t.Fatalf("explicit HITCH_STORE_TARP_MEMORY_BUDGET_BYTES did not take effect: %+v, %v", cfg, err)
+	}
+	delete(env, "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES")
 	env["HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"] = "0"
 	env["HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"] = "false"
 	env["HITCH_STORE_BATCH_TERMINAL_RESOLUTION"] = "false"
@@ -148,6 +154,11 @@ func TestParseRejectsAmbiguousConfiguration(t *testing.T) {
 		{name: "negative benchmark network rtt", env: map[string]string{"HITCH_BENCHMARK_NETWORK_RTT": "-1ms"}, match: "HITCH_BENCHMARK_NETWORK_RTT"},
 		{name: "oversized benchmark network rtt", env: map[string]string{"HITCH_BENCHMARK_NETWORK_RTT": "2s"}, match: "HITCH_BENCHMARK_NETWORK_RTT"},
 		{name: "invalid benchmark wal sync delay", env: map[string]string{"HITCH_BENCHMARK_WAL_SYNC_DELAY": "fast"}, match: "HITCH_BENCHMARK_WAL_SYNC_DELAY"},
+		{name: "zero tarp memory budget", env: map[string]string{"HITCH_STORE_TARP_MEMORY_BUDGET_BYTES": "0"}, match: "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"},
+		{name: "negative tarp memory budget", env: map[string]string{"HITCH_STORE_TARP_MEMORY_BUDGET_BYTES": "-1"}, match: "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"},
+		{name: "noncanonical tarp memory budget", env: map[string]string{"HITCH_STORE_TARP_MEMORY_BUDGET_BYTES": "01024"}, match: "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"},
+		{name: "malformed tarp memory budget", env: map[string]string{"HITCH_STORE_TARP_MEMORY_BUDGET_BYTES": "256MiB"}, match: "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"},
+		{name: "overflowing tarp memory budget", env: map[string]string{"HITCH_STORE_TARP_MEMORY_BUDGET_BYTES": "9223372036854775808"}, match: "HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := commonEnv()

@@ -6,16 +6,16 @@
   "deploy/kubernetes/README.md": "50eb922348479ac5573f3de00bb6d0c50074dfc2",
   "docs/README.md": "603d9f843b038373682bbb89f322e2e8e19656d9",
   "docs/adopting.md": "30538f69b57e42caba136b77bba9bedf04009ef5",
-  "docs/configuration.md": "aa00afaa94cb68f9d73ccb4f25b7dbc7f6ebd146",
-  "docs/design/v1-lifecycle-and-2pc-design.md": "d562639bd5e54117e749303d820435849ba1df99",
+  "docs/configuration.md": "e0a32fbfbde102c6a25e81ba252c227ba43e5c3d",
+  "docs/design/v1-lifecycle-and-2pc-design.md": "26c0f660c605824a0e4c3bb848bed11981dc1db5",
   "docs/glossary.md": "224b2b8dc0ad7d2993b1868dfbf6345d92070c5e",
-  "docs/operations.md": "76fa7c535c5a80888666fc0adb2ca1a11ecb4a76",
-  "docs/release-qualification.md": "be4f558c21b528c9387fab8462d10440929f8bfa",
+  "docs/operations.md": "f82da11dccd39bf1bc68a2be30a9a4635fa23129",
+  "docs/release-qualification.md": "8c05ef7c848901f132c9e26d0a3cf6432e999dc8",
   "docs/rpc-contract.md": "f5e76930c47f98a3a087e45393f57c88b2e69f98",
-  "docs/specification.md": "003770551d35b8850a7c108ec72b9f3d6a5a4b81",
-  "formal/README.md": "52510052b4728172c5f053a48953345c42aebc59",
+  "docs/specification.md": "7a23c01202e4a19fe0430c8fbaeaee71b0464cd5",
+  "formal/README.md": "033ccd50e9bce88da9f10df28905ff2fbbfa8193",
   "gateway/README.md": "641fc8636848a3e509919bce0d5875ea462e236e",
   "pb/README.md": "419080020737fd6edcff4d3c89b19170a79d1b65",
   "sdk/README.md": "e5bf57a08db96bd723d7c203a21e226e51f78df3",
-  "store/README.md": "8d19b4e6583406f6c9bf2c62fcc13708a05236d9"
+  "store/README.md": "5dd5de85833915fd2cf2b748e0f99d3076689a14"
 }

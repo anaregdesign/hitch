@@ -236,8 +236,8 @@ func (h *Coordinator) applyTwoPhaseWithConflictRetry(
 			}
 			if hasDeadline {
 				var reserve time.Duration
-				if lastWasFailoverRollback && failoverAttempts <= 2 {
-					reserve = max(minTwoPhaseRetryBudget, 300*time.Millisecond)
+				if lastWasFailoverRollback && conflictAttempts == 0 && failoverAttempts <= 2 {
+					reserve = max(minTwoPhaseRetryBudget, 220*time.Millisecond)
 				} else {
 					margin := min(250*time.Millisecond, initialBudget/4)
 					floor := min(initialBudget*11/20, 1100*time.Millisecond)

@@ -56,11 +56,14 @@ compatibility separately from equal-version performance.
 After Tier 1, run these five gates on the exact `main` revision in a
 disposable, real multi-voter mTLS fixture:
 
-1. Check concurrent single-key Linearizability and cross-shard 2PC Snapshot
-   Isolation using timed histories during leader kill/isolation, `Split`
-   and `MoveReplica`. Require no dirty or fractured reads, valid ordered
-   scans and no snapshot regression. Reconcile induced `unknown` outcomes
-   against exact receipts after convergence.
+1. Check concurrent single-key Linearizability, cross-shard 2PC Snapshot
+   Isolation, and point-key `sdk.ReadSet` Strict Serializability (`0`
+   Write-Skew violations under contending cross-shard 2PC) using timed
+   histories during leader kill/isolation, `SplitShard`, `MergeShard` and
+   `MoveReplica`. Require no dirty or fractured reads, valid ordered scans,
+   post-merge Direct/Gateway route refresh and receipt survival, and no
+   snapshot regression. Reconcile induced `unknown` outcomes against exact
+   receipts after convergence.
 2. Isolate a client-reachable former leader from the Raft majority, delay a
    follower, and stall a leader's StoreWAL I/O for 200–500 ms. Verify bounded
    step-down or failover, bounded RPC completion or explicit errors, no
@@ -70,14 +73,19 @@ disposable, real multi-voter mTLS fixture:
    then measure throughput and p95 recovery at the original offered load.
 4. Run multiple MVCC reclamation and compaction cycles over a fixed live
    keyset with overwrites, deletes, 2PC, expired intents and post-split
-   history. Verify sustained bounds on retained bytes, safe retirement below
-   the certified `phaseFloor`, and recovery after a stalled or abandoned
-   `Read View`. A `Read View` is an opaque validation token, not a lease
-   holding an MVCC snapshot open.
+   history. Verify `BeginOnlineBackup` `BackupPin` holding `MinReadFloor`
+   (with live `ExportBackupRange` snapshot verification at `backup_ts`)
+   followed by `ReleaseOnlineBackup` and lease-expiry reclamation, sustained
+   bounds on retained bytes and node-shared `tarp.CachePool` usage, safe
+   retirement below the certified `phaseFloor`, and recovery after a stalled
+   or abandoned `Read View`. A `Read View` is an opaque validation token, not
+   a lease holding an MVCC snapshot open.
 5. Gracefully restart three Stores and two Gateways one at a time at the
-   same version under continuous Direct and Gateway reads, 1PC and 2PC.
-   Measure tail latency and successful progress throughout; verify all
-   acknowledged writes and complete pairs after convergence.
+   same version under continuous Direct and Gateway reads, 1PC and 2PC,
+   verifying `GetClusterProtocol` / `UpgradeClusterProtocol` quorum-gate
+   activation and downgrade rejection across the rolling restart. Measure tail
+   latency and successful progress throughout; verify all acknowledged writes
+   and complete pairs after convergence.
 
 Run the local gates from a checkout of the source under qualification:
 

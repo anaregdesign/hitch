@@ -3,7 +3,9 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -21,6 +23,7 @@ type tierRetention struct {
 	PhasePruned   uint64 `json:"terminal_pruned_bytes_total"`
 	Certified     uint64 `json:"certified_phase_floor"`
 	MinReadFloor  uint64 `json:"min_read_floor"`
+	MaxReadFloor  uint64 `json:"max_read_floor"`
 	Intents       uint64 `json:"unresolved_replica_intents"`
 	Expired       uint64 `json:"expiry_decisions_total"`
 }
@@ -92,6 +95,21 @@ func TestTier2Retention(t *testing.T) {
 		var cycles []cycle
 		previous := postSplit
 		for round := 1; round <= 2; round++ {
+			var pin, shortPin *cluster.OnlineBackupPin
+			var expectedAtBackup map[string][]byte
+			if round == 2 {
+				expectedAtBackup = make(map[string][]byte, len(expected))
+				for k, v := range expected {
+					if v != nil {
+						expectedAtBackup[k] = bytes.Clone(v)
+					} else {
+						expectedAtBackup[k] = nil
+					}
+				}
+				pin = f.beginOnlineBackup(ctx, parent.Target.ClusterIncarnation, 300_000)
+				// Let Stores reconcile min_active_backup_ts before churning round 2 generations.
+				tierSleep(ctx, 800*time.Millisecond)
+			}
 			f.churn(ctx, round, 14, anchor, expected)
 			var logical uint64
 			for key, value := range expected {
@@ -103,14 +121,50 @@ func TestTier2Retention(t *testing.T) {
 				t.Fatal("fixture has no live logical bytes")
 			}
 			busy := f.retentionSample(ctx)
+			minFloorTarget := previous.MinReadFloor
+			if round == 2 {
+				holdWait, holdCancel := context.WithTimeout(ctx, 90*time.Second)
+				var held tierRetention
+				holdErr := tierPollSlow(holdWait, func() bool {
+					held = f.retentionSample(ctx)
+					return held.MaxReadFloor == pin.BackupTs && held.MinReadFloor <= pin.BackupTs
+				})
+				holdCancel()
+				if holdErr != nil || held.MaxReadFloor != pin.BackupTs || held.MinReadFloor > pin.BackupTs {
+					t.Fatalf("OnlineBackupPin backup_ts=%d failed to clamp ReadFloor (prev=%d min=%d max=%d err=%v)",
+						pin.BackupTs, previous.MinReadFloor, held.MinReadFloor, held.MaxReadFloor, holdErr)
+				}
+				exported := f.exportOnlineBackup(ctx, pin)
+				for key, want := range expectedAtBackup {
+					got, ok := exported[key]
+					if (want != nil) != ok || (want != nil && !bytes.Equal(got, want)) {
+						t.Fatalf("ExportBackupRange at backup_ts=%d mismatch for key %x: got present=%t len=%d, want present=%t len=%d",
+							pin.BackupTs, []byte(key), ok, len(got), want != nil, len(want))
+					}
+				}
+				// Exercise both explicit ReleaseOnlineBackup and short-TTL lease expiry without coordinator contact.
+				shortPin = f.beginOnlineBackup(ctx, parent.Target.ClusterIncarnation, 1500)
+				f.releaseOnlineBackup(ctx, parent.Target.ClusterIncarnation, pin.BackupId)
+				f.waitOnlineBackupsCleared(ctx, parent.Target.ClusterIncarnation)
+				minFloorTarget = max(minFloorTarget, shortPin.BackupTs)
+				evidence["online_backup_hold"] = map[string]any{
+					"backup_ts":         pin.BackupTs,
+					"short_lease_ts":    shortPin.BackupTs,
+					"held_min_floor":    held.MinReadFloor,
+					"held_max_floor":    held.MaxReadFloor,
+					"exported_keys":     len(exported),
+					"expected_live_set": len(expectedAtBackup),
+				}
+			}
 			start := time.Now()
-			wait, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			wait, cancel := context.WithTimeout(ctx, 6*time.Minute)
 			var stable tierRetention
 			err = tierPollSlow(wait, func() bool {
 				stable = f.retentionSample(ctx)
-				return stable.Intents == 0 && stable.MinReadFloor > previous.MinReadFloor &&
+				return stable.Intents == 0 && stable.MinReadFloor > minFloorTarget &&
 					stable.Certified > max(previous.Certified, ref.StartTs) &&
 					stable.HistoryPruned > previous.HistoryPruned && stable.PhasePruned > previous.PhasePruned &&
+					stable.TarpLiveBytes <= 6*3*logical &&
 					stable.SelectedBytes < busy.SelectedBytes && stable.SelectedBytes <= 8*3*logical
 			})
 			cancel()
@@ -157,10 +211,16 @@ func (f *tierFixture) retentionSample(ctx context.Context) tierRetention {
 		}
 		for _, name := range []string{"tarp_selected_bytes", "tarp_live_bytes", "mvcc_history_pruned_bytes_total",
 			"mvcc_transaction_metadata_reclaimed_bytes_total", "catalog_phase_floor_certified", `mvcc_read_floor{aggregate="min"}`,
-			"unresolved_intents", "recovery_expiry_decisions_total"} {
+			`mvcc_read_floor{aggregate="max"}`, "unresolved_intents", "recovery_expiry_decisions_total", "tarp_cache_pool_total_budget_bytes",
+			"tarp_cache_pool_value_bytes", "tarp_cache_pool_page_bytes", "tarp_cache_pool_active_dbs"} {
 			if _, ok := metrics["hitch_store_"+name]; !ok {
 				f.t.Fatalf("Store %d does not expose maintenance metric %s", id, name)
 			}
+		}
+		if used, budget := metrics["hitch_store_tarp_cache_pool_value_bytes"]+metrics["hitch_store_tarp_cache_pool_page_bytes"],
+			metrics["hitch_store_tarp_cache_pool_total_budget_bytes"]; budget == 0 || used > budget || metrics["hitch_store_tarp_cache_pool_active_dbs"] < 5 {
+			f.t.Fatalf("Store %d CachePool invariant violated: used=%d budget=%d active_dbs=%d",
+				id, used, budget, metrics["hitch_store_tarp_cache_pool_active_dbs"])
 		}
 		s.SelectedBytes += metrics["hitch_store_tarp_selected_bytes"]
 		s.TarpLiveBytes += metrics["hitch_store_tarp_live_bytes"]
@@ -168,6 +228,7 @@ func (f *tierFixture) retentionSample(ctx context.Context) tierRetention {
 		s.PhasePruned += metrics["hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total"]
 		s.Certified = max(s.Certified, metrics["hitch_store_catalog_phase_floor_certified"])
 		s.MinReadFloor = min(s.MinReadFloor, metrics[`hitch_store_mvcc_read_floor{aggregate="min"}`])
+		s.MaxReadFloor = max(s.MaxReadFloor, metrics[`hitch_store_mvcc_read_floor{aggregate="max"}`])
 		s.Intents += metrics["hitch_store_unresolved_intents"]
 		s.Expired += metrics["hitch_store_recovery_expiry_decisions_total"]
 	}
@@ -227,8 +288,8 @@ func (f *tierFixture) churn(ctx context.Context, round, generations int, anchor 
 			reply, err := f.direct.Apply(hop, req)
 			done()
 			switch {
-			case errors.Is(err, sdk.ErrTransactionConflict):
-				return false, nil // The previous 2PC's secondary resolution can still be running.
+			case errors.Is(err, sdk.ErrTransactionConflict), connect.CodeOf(err) == connect.CodeAborted:
+				return false, nil // The previous 2PC's secondary resolution or lease-expiry rollback can still be settling.
 			case err != nil:
 				return false, err
 			case len(reply.GetApplied().GetRevision()) == 0:
@@ -266,15 +327,200 @@ func (f *tierFixture) checkRetained(ctx context.Context, expected map[string][]b
 	}
 }
 
-func (f *tierFixture) split(ctx context.Context, boundary []byte) (parent, child *cluster.ShardRoute) {
+func (f *tierFixture) split(ctx context.Context, boundary []byte) (left, child *cluster.ShardRoute) {
 	f.t.Helper()
-	_, parent = f.lookupPlacement(ctx, boundary, false)
+	_, parent := f.lookupPlacement(ctx, boundary, false)
 	f.change(ctx, parent, &cluster.SubmitTopologyChangeRequest{Change: &cluster.SubmitTopologyChangeRequest_SplitShard{
 		SplitShard: &cluster.SplitShard{Target: parent.Target, PhysicalSplitKey: physicalKeyFor(sdk.DefaultKeyspace, boundary)},
 	}})
-	_, child = f.lookupPlacement(ctx, boundary, false)
-	if child.Target.ShardId == parent.Target.ShardId {
-		f.t.Fatalf("Split did not publish a new child at %x", boundary)
+	leftProbe := []byte{0x01}
+	if len(parent.Range.Start) > 0 {
+		if idx := bytes.IndexByte(parent.Range.Start, 0); idx >= 0 && idx+1 < len(parent.Range.Start) {
+			leftProbe = bytes.Clone(parent.Range.Start[idx+1:])
+		}
 	}
-	return parent, child
+	_, left = f.lookupPlacement(ctx, leftProbe, false)
+	_, child = f.lookupPlacement(ctx, boundary, false)
+	if child.Target.ShardId == parent.Target.ShardId || left.Target.RangeEpoch <= parent.Target.RangeEpoch {
+		f.t.Fatalf("Split did not publish updated left/child routes at %x", boundary)
+	}
+	return left, child
+}
+
+func (f *tierFixture) beginOnlineBackup(ctx context.Context, incarnation []byte, ttlMS uint64) *cluster.OnlineBackupPin {
+	f.t.Helper()
+	backupID := make([]byte, 16)
+	if _, err := rand.Read(backupID); err != nil {
+		f.t.Fatal(err)
+	}
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var pin *cluster.OnlineBackupPin
+	var last error
+	if err := tierPoll(wait, func() (bool, error) {
+		for id := uint64(1); id <= 3; id++ {
+			admin := clusterv1connect.NewBackupAdminServiceClient(client, f.storeOrigin(id))
+			hop, done := context.WithTimeout(wait, time.Second)
+			resp, err := admin.BeginOnlineBackup(hop, connect.NewRequest(&cluster.BeginOnlineBackupRequest{
+				ClusterIncarnation: incarnation,
+				BackupId:           backupID,
+				TtlMs:              ttlMS,
+			}))
+			done()
+			if err == nil && resp.Msg.GetPin().GetBackupTs() > 0 {
+				pin = resp.Msg.Pin
+				return true, nil
+			}
+			last = err
+		}
+		return false, nil
+	}); err != nil {
+		f.t.Fatalf("BeginOnlineBackup failed: %v (last=%v)", err, last)
+	}
+	return pin
+}
+
+func (f *tierFixture) releaseOnlineBackup(ctx context.Context, incarnation, backupID []byte) {
+	f.t.Helper()
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var last error
+	if err := tierPoll(wait, func() (bool, error) {
+		for id := uint64(1); id <= 3; id++ {
+			admin := clusterv1connect.NewBackupAdminServiceClient(client, f.storeOrigin(id))
+			hop, done := context.WithTimeout(wait, time.Second)
+			_, err := admin.ReleaseOnlineBackup(hop, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
+				ClusterIncarnation: incarnation,
+				BackupId:           backupID,
+			}))
+			done()
+			if err == nil {
+				return true, nil
+			}
+			last = err
+		}
+		return false, nil
+	}); err != nil {
+		f.t.Fatalf("ReleaseOnlineBackup failed: %v (last=%v)", err, last)
+	}
+}
+
+func (f *tierFixture) waitOnlineBackupsCleared(ctx context.Context, incarnation []byte) {
+	f.t.Helper()
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	wait, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	var last error
+	if err := tierPoll(wait, func() (bool, error) {
+		for id := uint64(1); id <= 3; id++ {
+			admin := clusterv1connect.NewBackupAdminServiceClient(client, f.storeOrigin(id))
+			hop, done := context.WithTimeout(wait, time.Second)
+			resp, err := admin.GetOnlineBackup(hop, connect.NewRequest(&cluster.GetOnlineBackupRequest{
+				ClusterIncarnation: incarnation,
+			}))
+			done()
+			if err == nil {
+				return resp.Msg.GetMinActiveBackupTs() == 0 && len(resp.Msg.GetActivePins()) == 0, nil
+			}
+			last = err
+		}
+		return false, nil
+	}); err != nil {
+		f.t.Fatalf("OnlineBackupPins did not clear after release + lease expiry: %v (last=%v)", err, last)
+	}
+}
+
+func (f *tierFixture) exportOnlineBackup(ctx context.Context, pin *cluster.OnlineBackupPin) map[string][]byte {
+	f.t.Helper()
+	client := f.operatorHTTP()
+	client.Timeout = 0
+	defer client.CloseIdleConnections()
+	records := make(map[string][]byte)
+	var cursor []byte
+	for {
+		probeKey := cursor
+		if len(probeKey) == 0 {
+			probeKey = physicalKeyFor("a", nil)
+		}
+		var route *cluster.ShardRoute
+		wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := tierPoll(wait, func() (bool, error) {
+			for id := uint64(1); id <= 3; id++ {
+				placement := clusterv1connect.NewPlacementServiceClient(f.coord, f.storeOrigin(id))
+				hop, done := context.WithTimeout(wait, time.Second)
+				resp, lookupErr := placement.LookupShard(hop, connect.NewRequest(&cluster.LookupShardRequest{PhysicalKey: probeKey}))
+				done()
+				if lookupErr == nil && resp.Msg.GetRoute().GetTarget().GetShardId() != 0 {
+					route = resp.Msg.Route
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+		cancel()
+		if err != nil {
+			f.t.Fatalf("LookupShard(%x) during ExportBackupRange: %v", cursor, err)
+		}
+
+		var complete *cluster.BackupRangeComplete
+		var lastErr error
+		for _, rep := range route.GetReplicas() {
+			storeID := rep.GetStore().GetStoreId()
+			backupClient := clusterv1connect.NewStoreBackupServiceClient(client, f.storeOrigin(storeID))
+			hop, done := context.WithTimeout(ctx, 15*time.Second)
+			stream, callErr := backupClient.ExportBackupRange(hop, connect.NewRequest(&cluster.ExportBackupRangeRequest{
+				Target:        route.Target,
+				BackupId:      pin.BackupId,
+				BackupTs:      pin.BackupTs,
+				PhysicalRange: &cluster.PhysicalKeyRange{Start: cursor},
+				MaxChunkBytes: 256 << 10,
+			}))
+			if callErr != nil {
+				done()
+				lastErr = callErr
+				continue
+			}
+			batchRecords := make(map[string][]byte)
+			for stream.Receive() {
+				msg := stream.Msg()
+				if batch := msg.GetBatch(); batch != nil {
+					for _, rec := range batch.GetRecords() {
+						if rec.GetCommitTs() > pin.BackupTs {
+							done()
+							f.t.Fatalf("ExportBackupRange returned record commit_ts=%d > backup_ts=%d", rec.GetCommitTs(), pin.BackupTs)
+						}
+						if rec.GetKeyspace() == sdk.DefaultKeyspace {
+							batchRecords[string(rec.GetLogicalKey())] = bytes.Clone(rec.GetValue())
+						}
+					}
+				}
+				if c := msg.GetComplete(); c != nil {
+					complete = c
+				}
+			}
+			recvErr := stream.Err()
+			done()
+			if recvErr == nil && complete != nil {
+				maps.Copy(records, batchRecords)
+				break
+			}
+			complete = nil
+			lastErr = recvErr
+		}
+		if complete == nil {
+			f.t.Fatalf("ExportBackupRange failed for shard %d at cursor %x: %v", route.Target.ShardId, cursor, lastErr)
+		}
+		if len(complete.GetCoveredEnd()) == 0 {
+			return records
+		}
+		if bytes.Compare(complete.GetCoveredEnd(), cursor) <= 0 {
+			f.t.Fatalf("ExportBackupRange covered_end %x did not advance cursor %x", complete.GetCoveredEnd(), cursor)
+		}
+		cursor = bytes.Clone(complete.GetCoveredEnd())
+	}
 }

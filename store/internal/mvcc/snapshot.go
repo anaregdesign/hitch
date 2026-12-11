@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
@@ -20,6 +23,11 @@ import (
 )
 
 const snapshotMagic = "hitch-shard\x01"
+
+var (
+	restoreStageSeq        atomic.Uint64
+	errCreateSortedStopped = errors.New("tarp CreateSorted stopped early")
+)
 
 func (m *Machine) Snapshot(index uint64) ([]byte, error) {
 	pin, err := m.PinCheckpoint(index)
@@ -167,12 +175,8 @@ func (m *Machine) PrepareRestore(ctx context.Context, index uint64, input io.Rea
 	if err != nil || already {
 		return staged, err
 	}
-	err = staged.stage(ctx, storageOptions(), func(db *tarp.DB, dir string) (state, error) {
-		next, err := loadSnapshot(ctx, db, dir, index, reader, entries)
-		if err == nil && [32]byte(hash.Sum(nil)) != digest {
-			err = fmt.Errorf("%w: snapshot checksum changed", errCorrupt)
-		}
-		return next, err
+	err = staged.stageSorted(ctx, storageOptions(), func(emit func(key, value []byte) error) (state, bool, error) {
+		return loadSnapshotSorted(ctx, index, reader, entries, hash, digest, emit)
 	})
 	if err != nil {
 		return nil, err
@@ -180,30 +184,92 @@ func (m *Machine) PrepareRestore(ctx context.Context, index uint64, input io.Rea
 	return staged, nil
 }
 
-func (s *PreparedRestore) stage(ctx context.Context, options tarp.Options, load func(*tarp.DB, string) (state, error)) (err error) {
-	dir, err := os.MkdirTemp(s.machine.dir, "state-restore-")
+func nextRestoreStageDir(parent string) (dir, name string, err error) {
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", "", err
+	}
+	for range 16 {
+		var entropy [8]byte
+		if _, err := rand.Read(entropy[:]); err != nil {
+			return "", "", err
+		}
+		candidate := fmt.Sprintf("state-restore-%x-%d", entropy, restoreStageSeq.Add(1))
+		full := filepath.Join(parent, candidate)
+		if _, statErr := os.Stat(full); errors.Is(statErr, os.ErrNotExist) {
+			return full, candidate, nil
+		} else if statErr != nil {
+			return "", "", statErr
+		}
+	}
+	return "", "", errors.New("failed to allocate unique restore stage directory")
+}
+
+func (s *PreparedRestore) stageSorted(
+	ctx context.Context,
+	options tarp.Options,
+	stream func(emit func(key, value []byte) error) (state, bool, error),
+) (err error) {
+	dir, name, err := nextRestoreStageDir(s.machine.dir)
 	if err != nil {
 		return err
 	}
-	s.name = filepath.Base(dir)
+	s.name = name
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, s.Close())
 		}
 	}()
-	db, err := tarp.Open(dir, options)
+	var (
+		next         state
+		seedEmitted  bool
+		pendingBytes int
+		previous     []byte
+	)
+	db, err := tarp.CreateSorted(ctx, dir, s.machine.dbMetrics.Options(options), func(yield func(tarp.Entry, error) bool) {
+		var stopped bool
+		emit := func(key, value []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if bytes.Compare(previous, key) >= 0 {
+				return fmt.Errorf("%w: invalid snapshot key order", errCorrupt)
+			}
+			charge := len(key) + len(value) + 48
+			if pendingBytes+charge > maxRecordSize {
+				if err := checkpoint.CheckSpace(s.machine.dir, uint64(pendingBytes+charge)); err != nil {
+					return err
+				}
+				pendingBytes = 0
+			} else {
+				pendingBytes += charge
+			}
+			previous = append(previous[:0], key...)
+			if !yield(tarp.Entry{Key: key, Value: value}, nil) {
+				stopped = true
+				return errCreateSortedStopped
+			}
+			return nil
+		}
+		var streamErr error
+		next, seedEmitted, streamErr = stream(emit)
+		if streamErr == nil && pendingBytes > 0 {
+			streamErr = checkpoint.CheckSpace(s.machine.dir, uint64(pendingBytes))
+		}
+		if streamErr != nil && !stopped {
+			yield(tarp.Entry{}, streamErr)
+		}
+	})
 	if err != nil {
 		return err
 	}
-	s.next, err = load(db, dir)
-	if err == nil && s.index == 0 {
-		err = db.Put(seedKey, s.digest[:])
+	s.db = db
+	s.next = next
+	if s.index == 0 && !seedEmitted {
+		if err := s.db.Put(seedKey, s.digest[:]); err != nil {
+			return err
+		}
 	}
-	if err = errors.Join(err, db.Close()); err != nil {
-		return err
-	}
-	s.db, err = tarp.OpenExisting(ctx, dir, s.machine.dbMetrics.Options(options))
-	return err
+	return nil
 }
 
 func (s *PreparedRestore) checkLocked() (bool, error) {
@@ -374,88 +440,78 @@ func readSnapshotRow(r io.Reader) (row snapshotRow, err error) {
 	return row, err
 }
 
-type restoreBatch struct {
-	db    *tarp.DB
-	dir   string
-	rows  tarp.WriteBatch
-	bytes int
-}
-
-func (b *restoreBatch) flush() error {
-	if err := checkpoint.CheckSpace(b.dir, uint64(b.bytes)); err != nil {
-		return err
-	}
-	if err := b.db.Apply(&b.rows); err != nil {
-		return err
-	}
-	b.rows.Reset()
-	b.bytes = 0
-	return nil
-}
-
-func (b *restoreBatch) put(key, value []byte) error {
-	charge := len(key) + len(value) + 48
-	if b.rows.Len() >= 256 || b.bytes+charge > maxRecordSize {
-		if err := b.flush(); err != nil {
-			return err
-		}
-	}
-	b.rows.Put(key, value)
-	b.bytes += charge
-	return nil
-}
-
-func loadSnapshot(ctx context.Context, db *tarp.DB, dir string, index uint64, r io.Reader, metadata []snapshotRow) (state, error) {
-	batch := restoreBatch{db: db, dir: dir}
-	var previous []byte
-	appendRow := func(row snapshotRow) error {
-		previous = row.key
-		return batch.put(row.key, row.value)
-	}
+func loadSnapshotSorted(
+	ctx context.Context,
+	index uint64,
+	r io.Reader,
+	metadata []snapshotRow,
+	hash hash.Hash,
+	digest [32]byte,
+	emit func(key, value []byte) error,
+) (state, bool, error) {
 	for _, row := range metadata {
-		if err := appendRow(row); err != nil {
-			return state{}, err
+		if err := emit(row.key, row.value); err != nil {
+			return state{}, false, err
 		}
 	}
+	var (
+		next        state
+		sawState    bool
+		seedEmitted bool
+	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return state{}, err
+			return state{}, false, err
 		}
 		row, err := readSnapshotRow(r)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return state{}, err
+			return state{}, false, err
 		}
-		if bytes.Compare(previous, row.key) >= 0 {
-			return state{}, fmt.Errorf("%w: invalid snapshot key order", errCorrupt)
+		if index == 0 && !seedEmitted && bytes.Compare(row.key, seedKey) >= 0 {
+			if bytes.Equal(row.key, seedKey) {
+				row.value = digest[:]
+				seedEmitted = true
+			} else {
+				if err := emit(seedKey, digest[:]); err != nil {
+					return state{}, false, err
+				}
+				seedEmitted = true
+			}
 		}
-		if err := appendRow(row); err != nil {
-			return state{}, err
+		if bytes.Equal(row.key, stateKey) {
+			next, err = decodeState(row.value)
+			if err != nil {
+				return state{}, false, err
+			}
+			if next.applied > index {
+				return state{}, false, fmt.Errorf("%w: snapshot state is ahead of its index", errCorrupt)
+			}
+			if next.applied < index {
+				next.applied, next.lastOutcome = index, nil
+				row.value = next.encode()
+			}
+			sawState = true
+		}
+		if err := emit(row.key, row.value); err != nil {
+			return state{}, false, err
 		}
 	}
-	if err := batch.flush(); err != nil {
-		return state{}, err
+	if !sawState {
+		return state{}, false, fmt.Errorf("%w: missing snapshot state", errCorrupt)
 	}
-	stateBytes, err := db.Get(stateKey)
-	if err != nil {
-		return state{}, err
-	}
-	next, err := decodeState(stateBytes)
-	if err != nil {
-		return state{}, err
-	}
-	if next.applied > index {
-		return state{}, fmt.Errorf("%w: snapshot state is ahead of its index", errCorrupt)
-	}
-	if next.applied < index {
-		next.applied, next.lastOutcome = index, nil
-		if err := db.Put(stateKey, next.encode()); err != nil {
-			return state{}, err
+	if index == 0 && !seedEmitted {
+		if err := emit(seedKey, digest[:]); err != nil {
+			return state{}, false, err
 		}
+		seedEmitted = true
 	}
-	return next, nil
+	if [32]byte(hash.Sum(nil)) != digest {
+		return state{}, false, fmt.Errorf("%w: snapshot checksum changed", errCorrupt)
+	}
+	return next, seedEmitted, nil
 }
 
 func appendField(dst, field []byte) []byte {
