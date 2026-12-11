@@ -338,14 +338,21 @@ func (m *Machine) SeedSplitChild(
 		return digest, 0, checkErr
 	}
 
-	err = staged.stage(ctx, storageOptions(), func(db *tarp.DB, dir string) (state, error) {
+	err = staged.stageSorted(ctx, storageOptions(), func(emit func(key, value []byte) error) (state, bool, error) {
 		targetBytes, err := deterministic.Marshal(seed.route.Target)
 		if err != nil {
-			return state{}, err
+			return state{}, false, err
 		}
 		rangeBytes, err := deterministic.Marshal(seed.route.Range)
 		if err != nil {
-			return state{}, err
+			return state{}, false, err
+		}
+		next, err := decodeState(seed.state)
+		if err != nil {
+			return state{}, false, err
+		}
+		if next.applied != 0 {
+			return state{}, false, fmt.Errorf("%w: split seed state must start at index 0", errCorrupt)
 		}
 		hasher := sha256.New()
 		var out io.Writer = hasher
@@ -354,23 +361,17 @@ func (m *Machine) SeedSplitChild(
 		}
 		sink := &seedSink{dst: out, remaining: MaxSplitSeedBytes}
 		if _, err := sink.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)); err != nil {
-			return state{}, err
+			return state{}, false, err
 		}
-		batch := restoreBatch{db: db, dir: dir}
-		var previous []byte
 		emitRow := func(key, value []byte) error {
-			if bytes.Compare(previous, key) >= 0 {
-				return fmt.Errorf("%w: invalid snapshot key order", errCorrupt)
-			}
-			previous = bytes.Clone(key)
 			if err := writeSnapshotRecord(sink, key, value); err != nil {
 				return err
 			}
-			return batch.put(key, value)
+			return emit(key, value)
 		}
 		for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, seed.state}} {
 			if err := emitRow(row[0], row[1]); err != nil {
-				return state{}, err
+				return state{}, false, err
 			}
 		}
 		for _, family := range [...]byte{decidedFamily, indexFamily, intentFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
@@ -378,34 +379,24 @@ func (m *Machine) SeedSplitChild(
 			upper := splitSeedBound(family, family+1, seed.route.Range.End)
 			for entry, err := range seed.snapshot.ScanRange(ctx, lower, upper) {
 				if err != nil {
-					return state{}, err
+					return state{}, false, err
 				}
 				key, err := physicalRecordKey(entry.Key)
 				if err != nil || !Contains(seed.route.Range, key) {
-					return state{}, errCorrupt
+					return state{}, false, errCorrupt
 				}
 				if err := emitRow(entry.Key, entry.Value); err != nil {
-					return state{}, err
+					return state{}, false, err
 				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return state{}, err
-		}
-		if err := batch.flush(); err != nil {
-			return state{}, err
-		}
-		next, err := decodeState(seed.state)
-		if err != nil {
-			return state{}, err
-		}
-		if next.applied != 0 {
-			return state{}, fmt.Errorf("%w: split seed state must start at index 0", errCorrupt)
+			return state{}, false, err
 		}
 		digest = [sha256.Size]byte(hasher.Sum(nil))
 		seedBytes = MaxSplitSeedBytes - sink.remaining
 		staged.digest = digest
-		return next, nil
+		return next, false, nil
 	})
 	if err != nil {
 		return digest, 0, err

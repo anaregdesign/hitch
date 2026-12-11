@@ -37,7 +37,7 @@ All three binaries take configuration exclusively through environment variables 
 | `internal/backup` | Online non-blocking format-2 backup coordinator (`CaptureOnline` with lease renewal and dynamic `[cursor, end)` range assembly across splits/merges), cut verification, and live restore inspection types. |
 | `internal/identity` | Hitch mTLS URI SAN parsing (`hitch://<role>/<id>`), authorization checks, and atomic live leaf/CA bundle rotation. |
 | `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, and `hitch-verify-restore`. |
-| `internal/telemetry` | Prometheus/`Tarp` metrics adapters for Raft, storage, timestamps, recovery, and maintenance. |
+| `internal/telemetry` | Prometheus/`Tarp` metrics adapters for Raft, storage, node-shared `tarp.CachePool`, timestamps, recovery, and maintenance. |
 
 ## mTLS identities and operator endpoints
 
@@ -66,6 +66,7 @@ Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and repl
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Coalesces Raft Ready persistence across local groups into one `raft-wal` `StoreJournal`; preserves existing layout when reopening older directories. |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Reserves contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation (`0` disables windowing). |
 | `HITCH_STORE_CHECK_BEFORE_PROPOSE` | `true` | Evaluates 1PC `Apply` preconditions and absent unconditional deletes at a quorum `ReadIndex` cut before TSO/Raft proposal (`0` WAL writes on violated checks or absent deletes). |
+| `HITCH_STORE_TARP_MEMORY_BUDGET_BYTES` | `268435456` (`256 MiB`) | Configures one node-shared `tarp.CachePool` (`64` shards) across all local `Tarp` databases while keeping dirty B+tree pages DB-local and `MaxRecordBytes` admission decoupled. |
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning (clamped by `min_active_backup_ts`). |
 | `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Triggers pipelined secondary 2PC lock resolution when reads observe terminal intents. |
 | `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `true` | Batches primary status lookups and secondary lock-resolution RPCs during recovery. |
@@ -99,6 +100,7 @@ docker build -t hitch-store:dev ./store
 - `Hitch.Operations.OnlineBackup.online_backup_keeps_foreground_admissions_open` keeps foreground client and topology admissions open while online backup pins are active.
 - `Hitch.Operations.OnlineBackup.crashed_backup_client_cannot_stall_mvcc_gc` reclaims expired online backup pins so crashed backup coordinators cannot stall MVCC GC.
 - `Hitch.Documentation.Deployment.default_split_mode_disables_the_controller` makes the unset mode unable to activate split-controller credentials.
+- `Hitch.Storage.cachePoolStaysWithinNodeBudget` keeps the node-shared `Tarp` `CachePool` within `totalBudgetBytes` across co-located shard databases.
 
 The [module test suites](#build-and-test) exercise the Go binaries, Raft, TLS,
 filesystem persistence, and recovery. Online backup and isolated restore qualification also

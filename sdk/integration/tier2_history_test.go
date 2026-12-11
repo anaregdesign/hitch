@@ -137,6 +137,7 @@ func TestTier2History(t *testing.T) {
 
 		var histories []registerBatch
 		var views [][3]tierPairRead
+		var skewRounds []tierWriteSkewRound
 		var workers sync.WaitGroup
 		stop := make(chan struct{})
 		done := func() bool {
@@ -172,6 +173,14 @@ func TestTier2History(t *testing.T) {
 				views = append(views, [3]tierPairRead{observePair(ctx, epoch, space, left),
 					observePair(ctx, epoch, space, right), observePair(ctx, epoch, space, left)})
 				tierSleep(ctx, 60*time.Millisecond)
+			}
+		})
+		workers.Go(func() {
+			for seq := uint16(1); seq <= 90 && !done(); seq++ {
+				if round, ok := f.writeSkewRound(ctx, epoch, seq); ok || round.Init.Operation != "" {
+					skewRounds = append(skewRounds, round)
+				}
+				tierSleep(ctx, 120*time.Millisecond)
 			}
 		})
 		defer func() {
@@ -250,6 +259,40 @@ func TestTier2History(t *testing.T) {
 		evidence["membership"] = map[string]any{"child_shard": moved.Target.ShardId, "retired_replica": source,
 			"destination_store": 4, "membership_version": moved.Target.MembershipVersion}
 
+		mergeKeyPre := []byte{0x40, 'm', 1}
+		mergeKeyPost := []byte{0x40, 'm', 2}
+		put(t, ctx, f.direct, mergeKeyPre, []byte("before-split"))
+		start = time.Since(epoch).Nanoseconds()
+		leftHalf, rightHalf := f.split(ctx, []byte{0x30})
+		windows = append(windows, window{Name: "split-lower", Start: start, End: time.Since(epoch).Nanoseconds()})
+		put(t, ctx, f.gateway, mergeKeyPost, []byte("on-merge-source"))
+		// Populate both Direct and Gateway route caches for rightHalf before fencing/merging it.
+		if got, err := f.direct.Get(ctx, &kv.GetRequest{Key: mergeKeyPost}); err != nil || !bytes.Equal(got.GetRecord().GetValue(), []byte("on-merge-source")) {
+			t.Fatalf("Direct pre-merge read on rightHalf failed: %v, %v", got, err)
+		}
+		start = time.Since(epoch).Nanoseconds()
+		merged := f.merge(ctx, leftHalf, rightHalf)
+		windows = append(windows, window{Name: "merge", Start: start, End: time.Since(epoch).Nanoseconds()})
+		for _, check := range []struct {
+			key  []byte
+			want []byte
+		}{
+			{mergeKeyPre, []byte("before-split")},
+			{mergeKeyPost, []byte("on-merge-source")},
+		} {
+			for _, space := range []kvKeyspace{f.direct, f.gateway} {
+				got, err := space.Get(ctx, &kv.GetRequest{Key: check.key})
+				if err != nil || !bytes.Equal(got.GetRecord().GetValue(), check.want) {
+					t.Fatalf("post-merge read of %x failed: got=%v err=%v", check.key, got.GetRecord(), err)
+				}
+			}
+		}
+		evidence["merge"] = map[string]any{
+			"left_shard":         leftHalf.Target.ShardId,
+			"retired_right":      rightHalf.Target.ShardId,
+			"merged_range_epoch": merged.Target.RangeEpoch,
+		}
+
 		tierSleep(ctx, 400*time.Millisecond)
 		close(stop)
 		workers.Wait()
@@ -268,6 +311,16 @@ func TestTier2History(t *testing.T) {
 					windows[at].Overlap++
 				}
 			}
+			for _, sr := range skewRounds {
+				if sr.Init.Start < windows[at].End && sr.Init.End > windows[at].Start {
+					windows[at].Overlap++
+				}
+				for _, c := range sr.Contenders {
+					if c.Operation != "" && c.Start < windows[at].End && c.End > windows[at].Start {
+						windows[at].Overlap++
+					}
+				}
+			}
 			if windows[at].Overlap == 0 {
 				t.Errorf("no recorded operation overlapped %s", windows[at].Name)
 			}
@@ -275,13 +328,38 @@ func TestTier2History(t *testing.T) {
 		for i := range histories {
 			f.checkRegisterBatch(ctx, &histories[i])
 		}
+		f.verifyWriteSkewRounds(ctx, skewRounds, evidence)
+		bgWrites := len(writes)
+		lost, partial, unresolved := f.verifyPairs(ctx, writes[:bgWrites])
+		waitPairReady, cancelPairReady := context.WithTimeout(ctx, 8*time.Second)
+		if err := tierPoll(waitPairReady, func() (bool, error) {
+			if observePair(waitPairReady, epoch, f.direct, left).Outcome != "ACK" ||
+				observePair(waitPairReady, epoch, f.direct, right).Outcome != "ACK" {
+				return false, nil
+			}
+			for _, origin := range f.origins {
+				gw := f.keyspace(origin)
+				if observePair(waitPairReady, epoch, gw, left).Outcome != "ACK" ||
+					observePair(waitPairReady, epoch, gw, right).Outcome != "ACK" {
+					return false, nil
+				}
+			}
+			return true, nil
+		}); err != nil {
+			cancelPairReady()
+			t.Fatalf("invariant pair keys did not settle after nemesis: %v", err)
+		}
+		cancelPairReady()
 		// The public API has no cross-shard Read View token. The three
 		// timed reads and the actual cross-shard revision guard are
 		// complementary oracles, not a multi-shard scan snapshot.
 		f.guardSnapshotPair(ctx, left, right, epoch, &writes, pairWrite, evidence)
 		f.checkUncommittedPair(ctx, epoch, evidence)
 		writes = append(writes, f.proveLostResponses(ctx, epoch)...)
-		lost, partial, unresolved := f.verifyPairs(ctx, writes)
+		postLost, postPartial, postUnresolved := f.verifyPairs(ctx, writes[bgWrites:])
+		lost += postLost
+		partial += postPartial
+		unresolved += postUnresolved
 		evidence["pair_writes"], evidence["pair_counts"] = writes, tierCountsFor(len(writes), writes)
 		evidence["lost_ack_reads"], evidence["partial_pair_reads"], evidence["unresolved"] = lost, partial, unresolved
 		checkPairViews(t, views, writes, evidence)
@@ -481,13 +559,27 @@ func checkPairViews(t *testing.T, views [][3]tierPairRead, writes []tierAttempt,
 func (f *tierFixture) guardSnapshotPair(ctx context.Context, left, right []byte, epoch time.Time, writes *[]tierAttempt,
 	pairWrite func(kvKeyspace, int) tierAttempt, evidence map[string]any) {
 	f.t.Helper()
-	previous := observePair(ctx, epoch, f.direct, left)
-	a := pairWrite(f.gateway, 999)
-	*writes = append(*writes, a)
+	var previous tierPairRead
+	var a tierAttempt
+	for seq := 999; seq < 1003; seq++ {
+		previous = observePair(ctx, epoch, f.direct, left)
+		a = pairWrite(f.gateway, seq)
+		*writes = append(*writes, a)
+		if a.Outcome == "ACK" {
+			break
+		}
+		if a.Outcome == "unknown" || a.Outcome == "unavailable" {
+			if _, _, err := f.settle(ctx, a.write.key, a.Outcome); err != nil {
+				f.t.Fatalf("settle guard pair write %d (%s): %v", seq, a.Error, err)
+			}
+		}
+		_ = observePair(ctx, epoch, f.direct, left)
+		_ = observePair(ctx, epoch, f.gateway, right)
+	}
 	latestA, latestB := observePair(ctx, epoch, f.direct, left), observePair(ctx, epoch, f.gateway, right)
 	if a.Outcome != "ACK" || previous.Outcome != "ACK" || bytes.Equal(previous.Revision, latestB.Revision) ||
 		!bytes.Equal(a.Revision, latestA.Revision) || !bytes.Equal(a.Revision, latestB.Revision) {
-		f.t.Fatalf("cannot establish distinct old/new cross-shard revisions for guard: previous %v current %v/%v", previous, latestA, latestB)
+		f.t.Fatalf("cannot establish distinct old/new cross-shard revisions for guard: write %+v previous %v current %v/%v", a, previous, latestA, latestB)
 	}
 	if len(previous.View) != 0 {
 		_, err := f.direct.Get(ctx, &kv.GetRequest{Key: left, ReadView: previous.View})
@@ -531,11 +623,21 @@ func (f *tierFixture) checkUncommittedPair(ctx context.Context, epoch time.Time,
 			f.t.Errorf("a pending intent was observed or returned an unexpected error: %+v", read)
 		}
 	}
-	route, err := f.txnRoute(ctx, ref)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	status, err := f.atPrimary(ctx, ref, route, true)
+	var status *cluster.PrimaryStatus
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	err := tierPoll(wait, func() (bool, error) {
+		route, err := f.txnRoute(wait, ref)
+		if err != nil {
+			return false, nil
+		}
+		got, err := f.atPrimary(wait, ref, route, true)
+		if err != nil || got.GetRolledBack() == nil {
+			return false, nil
+		}
+		status = got
+		return true, nil
+	})
+	cancel()
 	if err != nil || status.GetRolledBack() == nil {
 		f.t.Fatalf("could not fence the deliberately uncommitted pair: %v, %v", status, err)
 	}

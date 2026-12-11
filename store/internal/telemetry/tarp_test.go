@@ -57,3 +57,42 @@ func TestTarpStatsRetainReplacedHandleWithoutDoubleCounting(t *testing.T) {
 	}
 	check(3)
 }
+
+func TestTarpDatabaseSharesCachePoolAndReclaimsActiveDBs(t *testing.T) {
+	pool, err := tarp.NewCachePool(tarp.CachePoolOptions{TotalBudgetBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+
+	var metrics Tarp
+	metrics.SetCachePool(pool)
+	scope := metrics.Database("data", "state")
+
+	db1, err := tarp.Open(t.TempDir(), scope.Options(tarp.Options{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.Track(db1)
+	db2, err := tarp.Open(t.TempDir(), scope.Options(tarp.Options{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope.Track(db2)
+
+	if got := metrics.CachePoolMetrics().ActiveDBs; got != 2 {
+		t.Fatalf("ActiveDBs = %d, want 2", got)
+	}
+	if err := scope.Close(db1); err != nil {
+		t.Fatal(err)
+	}
+	if got := metrics.CachePoolMetrics().ActiveDBs; got != 1 {
+		t.Fatalf("ActiveDBs after first close = %d, want 1", got)
+	}
+	if err := scope.Close(db2); err != nil {
+		t.Fatal(err)
+	}
+	if got := metrics.CachePoolMetrics().ActiveDBs; got != 0 {
+		t.Fatalf("ActiveDBs after second close = %d, want 0", got)
+	}
+}

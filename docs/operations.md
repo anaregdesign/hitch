@@ -549,10 +549,13 @@ must understand compact terminal rows.
   seed export), two sends and two incoming stages, including restore
   preparation. The sender streams `1 MiB` verified chunks; the receiver
   validates each chunk frame's index and SHA-256 digest before staging and
-  decodes into at most 8 MiB / 256 rows per restore batch.
-  Protobuf and Tarp may keep their own copies; these are payload and batch
-  bounds, not a process heap limit. Tarp indexes, journals, caches and the
-  old and prepared application generations can coexist.
+  builds the prepared Tarp generation in a single strictly ascending pass via
+  `tarp.CreateSorted`.
+  Protobuf and Tarp may keep their own copies; these are payload and staging
+  bounds, not a process heap limit. Clean value slices and flushed B+tree pages
+  share the node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`),
+  while dirty B+tree write buffers stay DB-local and the old and prepared
+  application generations can coexist on disk.
 - For incoming shard snapshots, admission requires free bytes for twice
   the encoded image plus a 256 MiB filesystem reserve. Staging and restore
   check free space as they write. These checks are not reservations; budget
@@ -610,7 +613,7 @@ Before a split, voter move, catch-up, backup, or restore:
 
 | Watch per Store | Act when progress does not recover |
 | --- | --- |
-| `hitch_store_disk_available_bytes`, Tarp `hitch_store_tarp_live_bytes`, `hitch_store_tarp_selected_bytes`, `hitch_store_tarp_obsolete_bytes`, and filesystem/volume statistics | When free space trends below the measured peak plus reserve, defer concurrent maintenance or add verified usable space. Tarp gauges summarize tracked databases, not filesystem usage or transient files. Sample filesystem free space and directory usage during a drill for staging, journals and overlapping generations. |
+| `hitch_store_disk_available_bytes`, Tarp `hitch_store_tarp_live_bytes`, `hitch_store_tarp_selected_bytes`, `hitch_store_tarp_obsolete_bytes`, `hitch_store_tarp_cache_pool_*` (`total_budget_bytes`, `value_bytes`, `page_bytes`, `active_dbs`, hit/miss/eviction counters), and filesystem/volume statistics | When free space trends below the measured peak plus reserve, defer concurrent maintenance or add verified usable space. Tarp gauges summarize tracked databases and the node-shared `CachePool`, not filesystem usage or transient files. Sample filesystem free space and directory usage during a drill for staging, journals and overlapping generations. |
 | `hitch_store_split_preflight_total{outcome="stale"}` and `outcome="retry"`, plus Catalog `GetTopologyChange` by request ID | If stale proofs or retries recur without a durable transition, check write churn, apply lag and errors. On the streamed Store, check the operation detail for capacity, proposal-window, and pending-fence deferrals. An `oversized` result is distinct; check the terminal detail and use a smaller upper interval. Do not clear a fence by hand. |
 | `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries`, `hitch_store_unresolved_intents`, and changes in `hitch_store_recovery_completed_total` / `hitch_store_recovery_failed_attempts_total` | If lag or intents do not drain, check leadership/quorum, disk and peer connectivity. Compare `hitch_store_recovery_admissions_total{outcome="full"}`, recovery duration by `source` / `phase`, and Store RPC outcomes with `operation="install_snapshot"` to distinguish queue pressure from catch-up failures. Keep the cut or restore gate closed until recovery is confirmed. |
 
@@ -772,6 +775,7 @@ fixture budget prescribes production sizing.
 - `Hitch.Operations.Upgrade.advance_protocol_requires_every_registered_voter` gates `active_protocol_version` activation on support from every registered voter.
 - `Hitch.Operations.failed_catalog_probe_withdraws_readiness` withdraws Gateway readiness on a failed Catalog probe.
 - `Hitch.Storage.maintenanceYieldsToForeground` blocks modeled physical sorting under foreground pressure.
+- `Hitch.Storage.closeDBReclaimsSharedPoolEntriesAndBudget` reclaims retired `dbID` entries and preserves the node-wide `CachePool` budget when closing shard or snapshot databases.
 - `Hitch.Operations.installed_rotation_is_atomic_for_new_work` installs one active credential set for new authenticated work.
 - `Hitch.Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows` proves cursor-based online backup range assembly produces the exact ordered rows across concurrent splits and merges.
 - `Hitch.Operations.Backup.live_verification_checks_all_shards_routes_and_quorums` checks each modeled shard's routes and quorum during restore verification.

@@ -158,8 +158,26 @@ func metricOperation(procedure string) string {
 		return "submit_topology_change"
 	case "GetTopologyChange":
 		return "get_topology_change"
+	case "GetClusterProtocol":
+		return "get_cluster_protocol"
+	case "UpgradeClusterProtocol":
+		return "upgrade_cluster_protocol"
+	case "BeginOnlineBackup":
+		return "begin_online_backup"
+	case "RenewOnlineBackup":
+		return "renew_online_backup"
+	case "ReleaseOnlineBackup":
+		return "release_online_backup"
+	case "GetOnlineBackup":
+		return "get_online_backup"
+	case "ExportBackupRange":
+		return "export_backup_range"
+	case "ExportMergeSource":
+		return "export_merge_source"
 	case "SendMessages":
 		return "send_messages"
+	case "QuerySnapshotProgress":
+		return "query_snapshot_progress"
 	case "InstallSnapshot":
 		return "install_snapshot"
 	case "RotateCredentials":
@@ -290,6 +308,16 @@ func (o *Operations) recordTopology(kind cluster.TopologyStepKind) {
 		label = "defer_split_bootstrap"
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_AUTOMATIC_SPLIT:
 		label = "expire_automatic_split"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE:
+		label = "fence_merge_source"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE:
+		label = "absorb_merge_source"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_RETIRE_MERGE_SOURCE:
+		label = "retire_merge_source"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_MERGE_QUIESCE:
+		label = "defer_merge_quiesce"
+	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_EXPIRE_MERGE_QUIESCE:
+		label = "expire_merge_quiesce"
 	default:
 		return
 	}
@@ -465,12 +493,30 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_raft_max_apply_lag_entries", "gauge", lag)
 	writeScalar(&output, "hitch_store_raft_max_replication_lag_entries", "gauge", replicationLag)
 	writeScalar(&output, "hitch_store_unresolved_intents", "gauge", intents)
+	poolMetrics := o.node.CachePoolMetrics()
+	if o.node.cachePool != nil {
+		cacheBytes = uint64(max(poolMetrics.ValueBytes, 0))
+	}
 	writeScalar(&output, "hitch_store_tarp_live_bytes", "gauge", live)
 	writeScalar(&output, "hitch_store_tarp_selected_bytes", "gauge", selected)
 	writeScalar(&output, "hitch_store_tarp_obsolete_bytes", "gauge", obsolete)
 	writeScalar(&output, "hitch_store_tarp_selected_segments", "gauge", segments)
 	writeScalar(&output, "hitch_store_tarp_index_keys", "gauge", indexKeys)
 	writeScalar(&output, "hitch_store_tarp_value_cache_bytes", "gauge", cacheBytes)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_total_budget_bytes", "gauge", uint64(max(poolMetrics.TotalBudgetBytes, 0)))
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_budget_bytes", "gauge", uint64(max(poolMetrics.ValueBudgetBytes, 0)))
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_budget_bytes", "gauge", uint64(max(poolMetrics.PageBudgetBytes, 0)))
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_bytes", "gauge", uint64(max(poolMetrics.ValueBytes, 0)))
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_bytes", "gauge", uint64(max(poolMetrics.PageBytes, 0)))
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_entries", "gauge", poolMetrics.ValueEntries)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_entries", "gauge", poolMetrics.PageEntries)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_hits_total", "counter", poolMetrics.ValueHits)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_misses_total", "counter", poolMetrics.ValueMisses)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_value_evictions_total", "counter", poolMetrics.ValueEvictions)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_hits_total", "counter", poolMetrics.PageHits)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_misses_total", "counter", poolMetrics.PageMisses)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_page_evictions_total", "counter", poolMetrics.PageEvictions)
+	writeScalar(&output, "hitch_store_tarp_cache_pool_active_dbs", "gauge", poolMetrics.ActiveDBs)
 	writeType(&output, "hitch_store_mvcc_read_floor", "gauge")
 	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "min", minFloor)
 	fmt.Fprintf(&output, "hitch_store_mvcc_read_floor{aggregate=%q} %d\n", "max", maxFloor)

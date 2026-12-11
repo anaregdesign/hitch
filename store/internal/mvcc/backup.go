@@ -10,6 +10,8 @@ import (
 	"hash"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -447,13 +449,70 @@ func (m *Machine) PrepareBackup(ctx context.Context, input io.Reader, route *clu
 	if err := checkpoint.CheckSpace(m.dir, 0); err != nil {
 		return nil, err
 	}
-	err = staged.stage(ctx, backupStorageOptions(), func(db *tarp.DB, dir string) (state, error) {
+	err = staged.stageBackup(ctx, backupStorageOptions(), func(db *tarp.DB, dir string) (state, error) {
 		return loadBackup(ctx, db, dir, input, route, floor, expected)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return staged, nil
+}
+
+func (s *PreparedRestore) stageBackup(ctx context.Context, options tarp.Options, load func(*tarp.DB, string) (state, error)) (err error) {
+	dir, err := os.MkdirTemp(s.machine.dir, "state-restore-")
+	if err != nil {
+		return err
+	}
+	s.name = filepath.Base(dir)
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, s.Close())
+		}
+	}()
+	db, err := tarp.Open(dir, options)
+	if err != nil {
+		return err
+	}
+	s.next, err = load(db, dir)
+	if err == nil && s.index == 0 {
+		err = db.Put(seedKey, s.digest[:])
+	}
+	if err = errors.Join(err, db.Close()); err != nil {
+		return err
+	}
+	s.db, err = tarp.OpenExisting(ctx, dir, s.machine.dbMetrics.Options(options))
+	return err
+}
+
+type restoreBatch struct {
+	db    *tarp.DB
+	dir   string
+	rows  tarp.WriteBatch
+	bytes int
+}
+
+func (b *restoreBatch) flush() error {
+	if err := checkpoint.CheckSpace(b.dir, uint64(b.bytes)); err != nil {
+		return err
+	}
+	if err := b.db.Apply(&b.rows); err != nil {
+		return err
+	}
+	b.rows.Reset()
+	b.bytes = 0
+	return nil
+}
+
+func (b *restoreBatch) put(key, value []byte) error {
+	charge := len(key) + len(value) + 48
+	if b.rows.Len() >= 256 || b.bytes+charge > maxRecordSize {
+		if err := b.flush(); err != nil {
+			return err
+		}
+	}
+	b.rows.Put(key, value)
+	b.bytes += charge
+	return nil
 }
 
 func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, route *cluster.ShardRoute, floor uint64, expected ImageDigest) (state, error) {

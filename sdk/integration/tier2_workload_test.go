@@ -383,6 +383,24 @@ func TestTier2RollingRestart(t *testing.T) {
 		if len(warm) != 9 {
 			t.Errorf("normal load must complete all protocols on all paths before rolling: %v", warm)
 		}
+
+		initialProto := f.clusterProtocol(ctx)
+		if initialProto.GetActiveProtocolVersion() != 1 || len(initialProto.GetStores()) != 3 {
+			t.Fatalf("unexpected initial cluster protocol state: %+v", initialProto)
+		}
+		for _, st := range initialProto.GetStores() {
+			cap := st.GetCapabilities()
+			if !st.GetReachable() || cap.GetMinProtocolVersion() != 1 || cap.GetMaxProtocolVersion() < 2 ||
+				cap.GetMinStorageFormat() != 6 || cap.GetMaxStorageFormat() < 6 {
+				t.Fatalf("unexpected Store capability status before rolling restart: %+v", st)
+			}
+		}
+		if _, unsupportedErr := f.upgradeClusterProtocol(ctx, initialProto.GetClusterIncarnation(), 99); connect.CodeOf(unsupportedErr) != connect.CodeFailedPrecondition {
+			t.Fatalf("UpgradeClusterProtocol(99) = %v, want CodeFailedPrecondition", unsupportedErr)
+		}
+
+		var upgradedProto *cluster.UpgradeClusterProtocolResponse
+		var downgradeCode string
 		for _, p := range []*tierProcess{f.stores[1], f.stores[2], f.stores[3], f.gateways[0], f.gateways[1]} {
 			window := roll{Process: p.name, Start: time.Since(epoch).Nanoseconds()}
 			if err := p.stop(syscall.SIGTERM); err != nil {
@@ -405,10 +423,38 @@ func TestTier2RollingRestart(t *testing.T) {
 			tierSleep(ctx, 600*time.Millisecond)
 			window.End = time.Since(epoch).Nanoseconds()
 			rolls = append(rolls, window)
+			if p == f.stores[3] {
+				var err error
+				upgradedProto, err = f.upgradeClusterProtocol(ctx, initialProto.GetClusterIncarnation(), 2)
+				if err != nil || upgradedProto.GetActiveProtocolVersion() != 2 {
+					t.Fatalf("UpgradeClusterProtocol(2) after Store rolling restarts: %+v, %v", upgradedProto, err)
+				}
+				_, downErr := f.upgradeClusterProtocol(ctx, initialProto.GetClusterIncarnation(), 1)
+				downgradeCode = connect.CodeOf(downErr).String()
+				if downErr == nil {
+					t.Fatal("UpgradeClusterProtocol(1) downgrade unexpectedly succeeded")
+				}
+			}
 		}
 		close(stop)
 		workers.Wait()
 		stop = nil
+		finalProto := f.clusterProtocol(ctx)
+		if finalProto.GetActiveProtocolVersion() != 2 || len(finalProto.GetStores()) != 3 {
+			t.Fatalf("unexpected final cluster protocol state: %+v", finalProto)
+		}
+		for _, st := range finalProto.GetStores() {
+			if !st.GetReachable() || st.GetCapabilities().GetMaxProtocolVersion() < 2 {
+				t.Fatalf("Store not reachable on active_protocol_version=2 after rolling restart: %+v", st)
+			}
+		}
+		evidence["protocol_gate"] = map[string]any{
+			"initial_active_version": initialProto.GetActiveProtocolVersion(),
+			"upgraded_version":       upgradedProto.GetActiveProtocolVersion(),
+			"final_active_version":   finalProto.GetActiveProtocolVersion(),
+			"downgrade_reject_code":  downgradeCode,
+			"stores":                 len(finalProto.GetStores()),
+		}
 		evidence["attempts"] = attempts
 		evidence["rolls"] = rolls
 		evidence["counts"] = tierCountsFor(len(attempts), attempts)
@@ -472,4 +518,255 @@ func requireContinuousAcks(t *testing.T, attempts []tierAttempt, end int64) {
 			}
 		}
 	}
+}
+
+type tierWriteSkewRound struct {
+	Round      uint16         `json:"round"`
+	KeyA       []byte         `json:"key_a"`
+	KeyB       []byte         `json:"key_b"`
+	Init       tierAttempt    `json:"init"`
+	Contenders [2]tierAttempt `json:"contenders"`
+}
+
+func (f *tierFixture) writeSkewRound(ctx context.Context, epoch time.Time, seq uint16) (tierWriteSkewRound, bool) {
+	// KeyA starts at 0x18 (inside [0x00, 0x30), the left merge target in Gate 1).
+	// KeyB starts at 0xe8 (inside [0xc0, +inf), which Gate 1 splits and relocates across Stores).
+	r := tierWriteSkewRound{
+		Round: seq,
+		KeyA:  []byte{0x18, 'w', byte(seq >> 8), byte(seq), 'a'},
+		KeyB:  []byte{0xe8, 'w', byte(seq >> 8), byte(seq), 'b'},
+	}
+	receipt := []byte{0x18, 'w', byte(seq >> 8), byte(seq), 'i'}
+	initWrite := receiptWrite{key: receipt, receipt: receipt, value: []byte("on")}
+	initReq := &kv.ApplyRequest{
+		Checks: []*kv.Check{
+			sdk.CheckAbsent(r.KeyA),
+			sdk.CheckAbsent(r.KeyB),
+			sdk.CheckAbsent(receipt),
+		},
+		Mutations: []*kv.Mutation{
+			tierMutation(r.KeyA, []byte("on")),
+			tierMutation(r.KeyB, []byte("on")),
+			tierMutation(receipt, []byte("on")),
+		},
+	}
+	r.Init = tierAttemptOne(ctx, epoch, f.direct, "Direct", "2pc", nil, &initWrite, initReq)
+	if r.Init.Outcome != "ACK" {
+		return r, false
+	}
+
+	spaces := [2]struct {
+		name    string
+		space   kvKeyspace
+		key     []byte
+		receipt []byte
+		val     []byte
+	}{
+		{"Direct", f.direct, r.KeyA, []byte{0x18, 'w', byte(seq >> 8), byte(seq), '0'}, []byte("off-A")},
+		{"Gateway", f.gateway, r.KeyB, []byte{0xe8, 'w', byte(seq >> 8), byte(seq), '1'}, []byte("off-B")},
+	}
+	if seq%2 != 0 {
+		spaces[0].name, spaces[0].space, spaces[1].name, spaces[1].space =
+			spaces[1].name, spaces[1].space, spaces[0].name, spaces[0].space
+	}
+
+	var prepped [2]*kv.ApplyRequest
+	var entries [2]receiptWrite
+	var prepWG sync.WaitGroup
+	for i := range 2 {
+		prepWG.Go(func() {
+			hop, cancel := context.WithTimeout(ctx, tierDeadline)
+			defer cancel()
+			gotA, errA := spaces[i].space.Get(hop, &kv.GetRequest{Key: r.KeyA})
+			gotB, errB := spaces[i].space.Get(hop, &kv.GetRequest{Key: r.KeyB})
+			if errA != nil || errB != nil ||
+				!bytes.Equal(gotA.GetRecord().GetValue(), []byte("on")) ||
+				!bytes.Equal(gotB.GetRecord().GetValue(), []byte("on")) {
+				return
+			}
+			rs := sdk.NewReadSet()
+			if err := errors.Join(rs.ObserveGet(r.KeyA, gotA), rs.ObserveGet(r.KeyB, gotB)); err != nil {
+				return
+			}
+			req := rs.ApplyRequest(tierMutation(spaces[i].key, spaces[i].val), tierMutation(spaces[i].receipt, spaces[i].val))
+			req.Checks = append(req.Checks, sdk.CheckAbsent(spaces[i].receipt))
+			entries[i] = receiptWrite{key: spaces[i].receipt, receipt: spaces[i].receipt, value: spaces[i].val}
+			prepped[i] = req
+		})
+	}
+	prepWG.Wait()
+	if prepped[0] == nil || prepped[1] == nil {
+		return r, false
+	}
+
+	fire := make(chan struct{})
+	var runWG sync.WaitGroup
+	for i := range 2 {
+		runWG.Go(func() {
+			<-fire
+			r.Contenders[i] = tierAttemptOne(ctx, epoch, spaces[i].space, spaces[i].name, "2pc", nil, &entries[i], prepped[i])
+		})
+	}
+	close(fire)
+	runWG.Wait()
+	return r, true
+}
+
+func (f *tierFixture) verifyWriteSkewRounds(ctx context.Context, rounds []tierWriteSkewRound, evidence map[string]any) {
+	f.t.Helper()
+	var initialized, singleWinner, conflicts, violations int
+	for i := range rounds {
+		r := &rounds[i]
+		if r.Init.Outcome == "unexpected" {
+			f.t.Errorf("unexpected ReadSet init outcome in round %d: %+v", r.Round, r.Init)
+		}
+		if r.Init.Outcome != "ACK" {
+			continue
+		}
+		initialized++
+		for side := range 2 {
+			c := &r.Contenders[side]
+			if c.Operation == "" {
+				continue
+			}
+			if c.Outcome == "unexpected" {
+				f.t.Errorf("unexpected ReadSet contender outcome in round %d side %d: %+v", r.Round, side, *c)
+			}
+			if c.Outcome == "conflict" {
+				conflicts++
+			}
+			if c.Outcome == "unknown" || c.Outcome == "unavailable" {
+				if settled, rev, err := f.settle(ctx, c.write.key, c.Outcome); err != nil {
+					f.t.Errorf("settle ReadSet contender round %d side %d: %v", r.Round, side, err)
+				} else {
+					c.Settled, c.SettledRevision = settled, rev
+				}
+			}
+		}
+		directA, errDA := f.direct.Get(ctx, &kv.GetRequest{Key: r.KeyA})
+		directB, errDB := f.direct.Get(ctx, &kv.GetRequest{Key: r.KeyB})
+		gwA, errGA := f.gateway.Get(ctx, &kv.GetRequest{Key: r.KeyA})
+		gwB, errGB := f.gateway.Get(ctx, &kv.GetRequest{Key: r.KeyB})
+		if err := errors.Join(errDA, errDB, errGA, errGB); err != nil {
+			f.t.Errorf("read back ReadSet round %d: %v", r.Round, err)
+			continue
+		}
+		valA := string(directA.GetRecord().GetValue())
+		valB := string(directB.GetRecord().GetValue())
+		if valA != string(gwA.GetRecord().GetValue()) || valB != string(gwB.GetRecord().GetValue()) ||
+			!bytes.Equal(directA.GetRecord().GetRevision(), gwA.GetRecord().GetRevision()) ||
+			!bytes.Equal(directB.GetRecord().GetRevision(), gwB.GetRecord().GetRevision()) {
+			f.t.Errorf("Direct/Gateway divergence on ReadSet round %d: direct=(%q,%q) gateway=(%q,%q)",
+				r.Round, valA, valB, gwA.GetRecord().GetValue(), gwB.GetRecord().GetValue())
+			violations++
+			continue
+		}
+		if valA != "on" && valB != "on" {
+			f.t.Errorf("Write Skew violation on round %d: keyA=%q keyB=%q", r.Round, valA, valB)
+			violations++
+			continue
+		}
+		if (valA == "off-A") != (valB == "off-B") {
+			singleWinner++
+		}
+	}
+	evidence["read_set_write_skew"] = map[string]int{
+		"rounds_attempted":      len(rounds),
+		"rounds_initialized":    initialized,
+		"single_winner_commits": singleWinner,
+		"read_set_conflicts":    conflicts,
+		"write_skew_violations": violations,
+	}
+	if violations != 0 || initialized == 0 || singleWinner == 0 || conflicts == 0 {
+		f.t.Errorf("ReadSet Write-Skew qualification incomplete: initialized=%d single_winner=%d conflicts=%d violations=%d",
+			initialized, singleWinner, conflicts, violations)
+	}
+}
+
+func (f *tierFixture) merge(ctx context.Context, left, right *cluster.ShardRoute) *cluster.ShardRoute {
+	f.t.Helper()
+	f.change(ctx, left, &cluster.SubmitTopologyChangeRequest{
+		Change: &cluster.SubmitTopologyChangeRequest_MergeShard{
+			MergeShard: &cluster.MergeShard{
+				LeftTarget:  left.Target,
+				RightTarget: right.Target,
+			},
+		},
+	})
+	probe := left.Range.Start
+	if len(probe) == 0 {
+		probe = []byte{0x01}
+	} else if idx := bytes.IndexByte(probe, 0); idx >= 0 && idx+1 < len(probe) {
+		probe = bytes.Clone(probe[idx+1:])
+	}
+	_, merged := f.lookupPlacement(ctx, probe, false)
+	if merged.Target.ShardId != left.Target.ShardId ||
+		merged.Target.RangeEpoch <= max(left.Target.RangeEpoch, right.Target.RangeEpoch) ||
+		!bytes.Equal(merged.Range.End, right.Range.End) {
+		f.t.Fatalf("MergeShard did not publish merged left shard route: got %s", shardDescription(merged))
+	}
+	return merged
+}
+
+func (f *tierFixture) clusterProtocol(ctx context.Context) *cluster.GetClusterProtocolResponse {
+	f.t.Helper()
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var got *cluster.GetClusterProtocolResponse
+	var last error
+	if err := tierPoll(wait, func() (bool, error) {
+		for id := uint64(1); id <= 3; id++ {
+			admin := clusterv1connect.NewTopologyAdminServiceClient(client, f.storeOrigin(id))
+			hop, done := context.WithTimeout(wait, time.Second)
+			resp, err := admin.GetClusterProtocol(hop, connect.NewRequest(new(cluster.GetClusterProtocolRequest)))
+			done()
+			if err == nil && len(resp.Msg.GetClusterIncarnation()) > 0 {
+				got = resp.Msg
+				return true, nil
+			}
+			last = err
+		}
+		return false, nil
+	}); err != nil {
+		f.t.Fatalf("GetClusterProtocol failed: %v (last=%v)", err, last)
+	}
+	return got
+}
+
+func (f *tierFixture) upgradeClusterProtocol(ctx context.Context, incarnation []byte, target uint32) (*cluster.UpgradeClusterProtocolResponse, error) {
+	f.t.Helper()
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var resp *cluster.UpgradeClusterProtocolResponse
+	var terminalErr error
+	err := tierPoll(wait, func() (bool, error) {
+		for id := uint64(1); id <= 3; id++ {
+			admin := clusterv1connect.NewTopologyAdminServiceClient(client, f.storeOrigin(id))
+			hop, done := context.WithTimeout(wait, time.Second)
+			got, callErr := admin.UpgradeClusterProtocol(hop, connect.NewRequest(&cluster.UpgradeClusterProtocolRequest{
+				ClusterIncarnation:    incarnation,
+				TargetProtocolVersion: target,
+			}))
+			done()
+			if callErr == nil {
+				resp = got.Msg
+				terminalErr = nil
+				return true, nil
+			}
+			if code := connect.CodeOf(callErr); code != connect.CodeUnavailable && code != connect.CodeDeadlineExceeded {
+				terminalErr = callErr
+				return true, nil
+			}
+			terminalErr = callErr
+		}
+		return false, nil
+	})
+	if err != nil && terminalErr == nil {
+		terminalErr = err
+	}
+	return resp, terminalErr
 }

@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
@@ -344,5 +345,11 @@ func TestBeginShutdownEvacuatesLeadership(t *testing.T) {
 	if leaders[2] == leaders[3] {
 		t.Fatalf("expected evacuated data shards to spread across surviving stores, got both on store %d (%v)", leaders[2], leaders)
 	}
+	placement := clusterv1connect.NewPlacementServiceClient(f.client(target, f.writer), target.origin)
+	callCtx, cancel := context.WithTimeout(f.ctx, 500*time.Millisecond)
+	defer cancel()
+	_, err := placement.AllocateTimestamp(callCtx, connect.NewRequest(&cluster.AllocateTimestampRequest{Count: 1}))
+	if connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("AllocateTimestamp after BeginShutdown = %v, want CodeUnavailable", err)
+	}
 }
-

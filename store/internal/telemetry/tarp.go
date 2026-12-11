@@ -15,6 +15,7 @@ type Tarp struct {
 	active    map[*tarp.DB]tarpRole
 	retired   TarpStats
 	syncDelay time.Duration
+	cachePool *tarp.CachePool
 }
 
 type tarpRole struct{ group, database string }
@@ -47,6 +48,32 @@ func (t *Tarp) SetSyncDelay(delay time.Duration) {
 	t.syncDelay = max(time.Duration(0), delay)
 }
 
+// SetCachePool configures a node-shared clean cache pool injected into every
+// database opened through this collector.
+func (t *Tarp) SetCachePool(pool *tarp.CachePool) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.cachePool = pool
+	t.mu.Unlock()
+}
+
+// CachePoolMetrics returns a snapshot of the attached CachePool, or zero when
+// no pool is configured.
+func (t *Tarp) CachePoolMetrics() tarp.CachePoolMetrics {
+	if t == nil {
+		return tarp.CachePoolMetrics{}
+	}
+	t.mu.Lock()
+	pool := t.cachePool
+	t.mu.Unlock()
+	if pool == nil {
+		return tarp.CachePoolMetrics{}
+	}
+	return pool.Metrics()
+}
+
 func (d TarpDatabase) Apply(db *tarp.DB, batch *tarp.WriteBatch) error {
 	if d.metrics == nil || d.metrics.syncDelay <= 0 {
 		return db.Apply(batch)
@@ -62,7 +89,15 @@ func (d TarpDatabase) Apply(db *tarp.DB, batch *tarp.WriteBatch) error {
 }
 
 func (d TarpDatabase) Options(options tarp.Options) tarp.Options {
-	options.CommitTelemetry = options.CommitTelemetry || d.metrics != nil
+	if d.metrics == nil {
+		return options
+	}
+	options.CommitTelemetry = true
+	if options.CachePool == nil {
+		d.metrics.mu.Lock()
+		options.CachePool = d.metrics.cachePool
+		d.metrics.mu.Unlock()
+	}
 	return options
 }
 

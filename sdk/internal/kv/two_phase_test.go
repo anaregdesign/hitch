@@ -748,6 +748,39 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 			t.Fatalf("expected 1 pre-commit rollback before retry succeeded, got %d", rollbacks.Load())
 		}
 	})
+
+	t.Run("expiry_rollback_at_commit_retries_cleanly", func(t *testing.T) {
+		router := &transactionRouter{testRouter: testRouter{shardRoutes: routes}}
+		var ts, finishCalls atomic.Uint64
+		router.allocate = func() uint64 { return ts.Add(10) }
+		router.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			return prepared(req.Transaction.StartTs + 1), nil
+		}
+		router.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+			call := finishCalls.Add(1)
+			if call == 1 && req.GetCommit() != nil {
+				return rolledBack(), nil
+			}
+			if req.GetCommit() != nil {
+				return committed(req.GetCommit().GetCommitTs()), nil
+			}
+			return rolledBack(), nil
+		}
+		h := transactionHandler(router)
+		h.SetParallelSecondaryPrewriteLimit(8)
+		h.SetCachedPrimaryFinishRoute(true)
+		req := &pb.ApplyRequest{
+			Keyspace: keyspace,
+			Mutations: []*pb.Mutation{
+				{Key: []byte("a"), Operation: &pb.Mutation_PutValue{PutValue: []byte("va")}},
+				{Key: []byte("z"), Operation: &pb.Mutation_PutValue{PutValue: []byte("vz")}},
+			},
+		}
+		reply, err := h.Apply(t.Context(), req)
+		if err != nil || reply.GetApplied() == nil || finishCalls.Load() != 2 {
+			t.Fatalf("Apply after lease-expiry rollback at commit = %v, %v (finishCalls=%d)", reply, err, finishCalls.Load())
+		}
+	})
 }
 
 func TestTwoPhaseCheckFailureRequiresDefiniteRollback(t *testing.T) {
@@ -955,4 +988,3 @@ func TestTwoPhaseApplyRidesAcrossCatalogAndShardElection(t *testing.T) {
 		}
 	})
 }
-

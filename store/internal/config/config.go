@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	defaultListenAddr             = ":8443"
-	defaultSplit                  = "default:80"
-	defaultCatalogTimestampWindow = 8192
-	seedCount                     = 3
-	incarnationSize               = 16
-	maxSplits                     = 32
-	maxPhysicalKey                = 64 + 1 + 16*1024
+	DefaultTarpMemoryBudgetBytes  int64 = 256 << 20
+	defaultListenAddr                   = ":8443"
+	defaultSplit                        = "default:80"
+	defaultCatalogTimestampWindow       = 8192
+	seedCount                           = 3
+	incarnationSize                     = 16
+	maxSplits                           = 32
+	maxPhysicalKey                      = 64 + 1 + 16*1024
 )
 
 type Config struct {
@@ -45,6 +46,7 @@ type Config struct {
 	ExecuteSplits         bool
 	SplitControllerTLS    identity.Files
 	ReclaimTransactions   bool
+	TarpMemoryBudgetBytes int64
 
 	// Internal integration opt-ins. Parse enables SharedStoreJournal with
 	// directory auto-detection unless HITCH_STORE_SHARED_STORE_JOURNAL overrides it.
@@ -78,8 +80,16 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		SharedStoreJournal:     true,
 		AutoDetectStoreJournal: true,
 		CatalogTimestampWindow: defaultCatalogTimestampWindow,
+		TarpMemoryBudgetBytes:  DefaultTarpMemoryBudgetBytes,
 	}
 	var err error
+	if budgetText, explicit := lookup("HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"); explicit {
+		budget, err := strconv.ParseInt(budgetText, 10, 64)
+		if err != nil || budget <= 0 || strconv.FormatInt(budget, 10) != budgetText {
+			return Config{}, errors.New("HITCH_STORE_TARP_MEMORY_BUDGET_BYTES must be a canonical positive integer")
+		}
+		cfg.TarpMemoryBudgetBytes = budget
+	}
 	if shared, explicit := lookup("HITCH_STORE_SHARED_STORE_JOURNAL"); explicit {
 		cfg.AutoDetectStoreJournal = false
 		switch shared {
