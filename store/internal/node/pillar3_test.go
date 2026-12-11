@@ -245,13 +245,27 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 		return res.Msg.FirstTimestamp
 	}
 
+	submitTopology := func(req *cluster.SubmitTopologyChangeRequest) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		var lastErr error
+		for f.ctx.Err() == nil && time.Now().Before(deadline) {
+			ldr := catLeader()
+			_, lastErr = f.admin(ldr, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(req))
+			if lastErr == nil {
+				return
+			}
+			if connect.CodeOf(lastErr) != connect.CodeUnavailable {
+				t.Fatalf("SubmitTopologyChange: %v", lastErr)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("SubmitTopologyChange: %v", lastErr)
+	}
+
 	submitAndWait := func(req *cluster.SubmitTopologyChangeRequest, wantState cluster.TopologyChangeState) *cluster.TopologyChange {
 		t.Helper()
-		ldr := catLeader()
-		adm := f.admin(ldr, f.operator)
-		if _, err := adm.SubmitTopologyChange(f.ctx, connect.NewRequest(req)); err != nil {
-			t.Fatalf("SubmitTopologyChange: %v", err)
-		}
+		submitTopology(req)
 		var final *cluster.TopologyChange
 		f.wait(fmt.Sprintf("topology change %x -> %s", req.Id.RequestId, wantState), func() bool {
 			cur := catLeader()
@@ -263,6 +277,10 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 			}
 			op := res.Msg.GetOperation()
 			if op.GetState() == wantState {
+				if wantState == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED &&
+					len(cur.node.catalog.ActiveTransitionShards()) != 0 {
+					return false
+				}
 				final = op
 				return true
 			}
@@ -376,15 +394,13 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 
 	shard3Split := catLeader().node.catalog.Route(3)
 	mergeID := &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{0x32}, 16)}
-	if _, err := f.admin(catLeader(), f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(&cluster.SubmitTopologyChangeRequest{
+	submitTopology(&cluster.SubmitTopologyChangeRequest{
 		Id: mergeID,
 		Change: &cluster.SubmitTopologyChangeRequest_MergeShard{MergeShard: &cluster.MergeShard{
 			LeftTarget:  shard3Split.Target,
 			RightTarget: shard4Route.Target,
 		}},
-	})); err != nil {
-		t.Fatalf("SubmitTopologyChange(MergeShard): %v", err)
-	}
+	})
 
 	// Wait until Shard 4 stays IN_PROGRESS (un-fenced!) and verify live reads/writes on Shard 4 still succeed while deferring.
 	time.Sleep(250 * time.Millisecond)

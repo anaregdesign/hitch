@@ -746,7 +746,7 @@ func (f *qualificationCluster) topology(request *cluster.SubmitTopologyChangeReq
 		}
 		switch operation.State {
 		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED:
-			return true
+			return len(leader.node.catalog.ActiveTransitionShards()) == 0
 		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS:
 			return false
 		default:
