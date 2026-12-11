@@ -10,7 +10,9 @@ offers are not attempts; a timed-out write with no definitive outcome is
 `unknown`, not an abort. Keep the original classification even after
 reconciling ambiguity against exact receipts and settled durable state.
 Release evidence must match the Git revisions, public Go checksums and OCI
-digests in [#65](https://github.com/anaregdesign/hitch/issues/65).
+digests in [#65](https://github.com/anaregdesign/hitch/issues/65). Use the
+[benchmark reporting workflow](../benchmarks/README.md#recording-benchmark-results)
+to record results and retain release baselines.
 
 ### Tier 1: `main` integration and causal performance
 
@@ -119,11 +121,10 @@ standardized single-host Compose harness (`benchmarks/run-tier3.sh`),
 matched `recommend` / `split-only` (`3` Stores) / `split-plus-move` (`3 -> 4`
 and `3 -> 4 -> 6` Stores) scale-out matrix, multi-cycle MVCC/terminal GC and
 `16 MiB` `Tarp` compaction soak, and live-load `log-tail` / `snapshot` catch-up
-plus quiesced multi-shard backup/verify/restore RTO ([`docs/capacity-regression.md`](capacity-regression.md#standardized-harness-qualification-57)),
-while keeping `HITCH_STORE_TRAFFIC_SPLIT_MODE="off"` as the shipping default.
-Reuse an approved four-domain multi-host fixture for physical hardware
-qualification under [#66](https://github.com/anaregdesign/hitch/issues/66),
-with separate verdicts.
+plus quiesced multi-shard backup/verify/restore RTO, while keeping
+`HITCH_STORE_TRAFFIC_SPLIT_MODE="off"` as the shipping default. See the
+[full single-host results](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#standardized-harness-qualification-57).
+Record the physical-host qualification verdict separately.
 
 ## Published-artifact gate
 
@@ -238,30 +239,17 @@ On `main` (`a8de3eb3c27487659429d444ba9420cfdf0560c5`, [#78](https://github.com/
 
 ### Single-host Docker Compose CRUD and extended operational baselines (`174/174` windows)
 
-Measured on `main` (`a8de3eb3c27487659429d444ba9420cfdf0560c5`) in an isolated **single-host Docker Compose topology** (3 `Store`s + 2 `Gateway`s + Prometheus, `joint_leaders_balanced = true` `1 / 1 / 1` `Catalog + Data Shard` leader placement, `0` spurious Raft elections across all `174` windows). These single-host Compose measurements quantify causal architectural gains across Phases 0–5 ([#79](https://github.com/anaregdesign/hitch/pull/79)–[#85](https://github.com/anaregdesign/hitch/pull/85)); they do **not** establish independent multi-host physical HA or a production SLO envelope ([#57](https://github.com/anaregdesign/hitch/issues/57), [#66](https://github.com/anaregdesign/hitch/issues/66), [#51](https://github.com/anaregdesign/hitch/issues/51)).
-
-#### Core 30-profile CRUD suite (`120/120` valid windows, `0` `busy` / `timeout` / `unknown`)
-
-| Profile | Path (`gateway` / `direct`) | Phase 0 ACK ops/s (`p50` ms) | `v0.4.0` (Phase 5) ACK ops/s (`p50` ms) | Speedup | WAL syncs/op (`P0 → P5`) | Catalog TSO commits/op (`P0 → P5`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `create-1` | `gateway` / `direct` | `56.6` (`16.83`) / `54.6` (`17.38`) | `119.9` (`8.40`) / `149.3` (`6.94`) | `2.12x` / `2.73x` | `24.02 → 5.86 / 5.69` | `1.000 → 0.0000` |
-| `create-32` | `gateway` / `direct` | `94.2` (`352.62`) / `80.8` (`331.86`) | `1,071.2` (`29.41`) / `1,000.7` (`30.23`) | `11.37x` / `12.38x` | `21.59 → 0.61` / `21.93 → 0.58` | `1.000 → 0.0001` |
-| `update-32` | `gateway` / `direct` | `96.7` (`324.80`) / `84.2` (`371.85`) | `1,063.3` (`29.41`) / `1,084.9` (`28.08`) | `11.00x` / `12.88x` | `21.66 → 0.59` / `21.54 → 0.57` | `1.000 → 0.0001` |
-| `delete-32` | `gateway` / `direct` | `82.2` (`365.62`) / `81.7` (`389.60`) | `1,176.9` (`25.82`) / `1,234.2` (`24.76`) | `14.32x` / `15.11x` | `21.79 → 0.81` / `21.70 → 0.71` | `1.004 → 0.0002` |
-| `update-hot-8` | `gateway` / `direct` | `73.4` (`102.54`) / `82.7` (`90.53`) | `311.3` (`25.04`) / `311.7` (`25.47`) | `4.24x` / `3.77x` | `24.02 → 2.28 / 2.25` | `1.000 → 0.0003` |
-| `create-if-absent-hot-8` (completed) | `gateway` / `direct` | `79.4` / `74.3` | `805.6` / `831.5` | `10.15x` / `11.19x` | `24.03 → 1.07 / 1.05` | `1.000 → 0.0001` |
-| `delete-absent-8` | `gateway` / `direct` | `68.0` (`97.65`) / `75.9` (`99.80`) | `9,201.7` (`0.84`) / `13,457.2` (`0.58`) | `135.3x` / `177.3x` | `24.02 → 0.00` | `1.000 → 0.0000` |
-| `create-2pc-8` | `gateway` / `direct` | `27.8` (`292.11`) / `31.7` (`251.39`) | `143.7` (`54.55`) / `143.4` (`54.72`) | `5.17x` / `4.52x` | `77.03 → 4.99` / `75.30 → 5.11` | `2.000 → 0.0000` |
-| `update-2pc-8` | `gateway` / `direct` | `26.3` (`292.94`) / `27.2` (`283.31`) | `133.0` (`57.79`) / `137.8` (`56.13`) | `5.06x` / `5.07x` | `74.66 → 5.57` / `73.84 → 5.35` | `1.978 → 0.0007` |
-| `delete-2pc-8` | `gateway` / `direct` | `27.2` (`296.50`) / `27.8` (`286.63`) | `136.2` (`57.21`) / `131.2` (`59.61`) | `5.01x` / `4.72x` | `75.82 → 4.91` / `63.00 → 4.79` | `2.000 → 0.0008` |
-| `read-hit-32` | `gateway` / `direct` | `15,930.5` (`1.88`) / `25,243.0` (`1.16`) | `21,644.8` (`1.36`) / `32,088.8` (`0.91`) | `1.36x` / `1.27x` | `0.00 → 0.00` | `0.000 → 0.0000` |
-| `read-scan-32` | `gateway` / `direct` | `3,010.1` (`2.52`) / `5,222.0` (`1.42`) | `6,940.7` (`1.09`) / `9,774.4` (`0.77`) | `2.31x` / `1.87x` | `0.00 → 0.00` | `0.000 → 0.0000` |
-
-#### Extended operational suites (`54/54` valid windows, `0` `timeout` / `0` `unknown`)
-
-- **`crud-mixed` (`20` windows, `100.00%` `ACK`):** `mixed-80r-20w-1pc-8` achieved `1,357.7` Gateway / `1,643.7` Direct ops/s (`p50` `1.37 / 1.11 ms`); `mixed-80r-20w-2pc-8` achieved `641.0` Gateway / `695.2` Direct ops/s (`p50` `5.06 / 4.24 ms`); `mixed-read-2pc-hot-8` achieved `193.7` Gateway / `221.9` Direct ops/s (`100.00%` `ACK`).
-- **`crud-openloop` (`24` windows):** Clean `SkipBusy`/`SkipLate` admission pacing above the knee (`2x+` overload sustained `1,094.2 / 1,066.8` ops/s on `1PC`, `450.0 / 466.0` ops/s on `2PC`, and `1,271.4 / 1,415.0` ops/s on `mixed-2pc` with `0` livelock, `0` `timeout`, and `0` `unknown`), followed by immediate post-overload recovery (`100.00%` `ACK` on `1PC` and `2PC`, `99.84% / 99.96%` on `mixed-2pc`).
-- **Simulated multi-zone RTT + disk WAL latency (`10` windows, `HITCH_BENCHMARK_NETWORK_RTT=2ms` + `HITCH_BENCHMARK_WAL_SYNC_DELAY=1ms`, `100.00%` `ACK`):** `mixed-80r-20w-1pc-8` achieved `984.0` Gateway / `1,005.6` Direct ops/s (`p50` `4.68 / 4.45 ms`); `mixed-80r-20w-2pc-8` achieved `474.8` Gateway / `491.8` Direct ops/s (`p50` `6.90 / 6.54 ms`).
+The single-host Docker Compose fixture at `a8de3eb3c27487659429d444ba9420cfdf0560c5`
+completed 120 CRUD windows and 54 extended operational windows across the
+Direct and Gateway paths with zero timeouts or unknown outcomes. The fixture
+used three Stores, two Gateways and balanced `1 / 1 / 1` leader placement.
+The [v0.4.0 Release](https://github.com/anaregdesign/hitch/releases/tag/v0.4.0)
+includes the [qualification asset](https://github.com/anaregdesign/hitch/releases/download/v0.4.0/hitch-v0.4.0-qualification.json),
+which records the measured revision separately from the release build
+revision. See [#78](https://github.com/anaregdesign/hitch/issues/78) for the
+performance work and the [full baseline tables](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/release-qualification.md#single-host-docker-compose-crud-and-extended-operational-baselines-174174-windows)
+for throughput, latency and attribution. Production capacity and physical HA
+require [Tier 3 qualification](#tier-3-independent-domain-production-capacity-and-execute).
 
 ### `v0.3.0 -> v0.4.0` migration procedure
 
@@ -305,66 +293,12 @@ The drill rejected a backup without a quorum and a repeat capture into a complet
 
 ### Performance
 
-Qualify on an Apple M3 Max with macOS 26.7.3, Docker Engine 29.9.3, Compose v5.7.1 and a Linux arm64 VM reporting 16 CPUs and 15.59 GiB of memory. No per-container CPU or memory limits were applied. The three Stores used independent local Docker volumes. Both Gateways ran and the SDK used its preferred healthy endpoint. The fixture contains 512 nine-byte keys, 256 in each of the two initial ranges. A worker issues one request at a time. A 1PC request writes one key and a 2PC request writes the paired keys in opposite ranges. Uniform tests select all 256 key positions uniformly. Skew tests select 90% of operations from 16 hot positions and the remainder from the full range.
-
-Baseline mixes are 85/10/5 for read-heavy, 10/60/30 for write-heavy and 55/30/15 for mixed, in read/1PC/2PC order. They use eight workers and 256-byte values. The held-out write mix uses 30/25/45, 16 workers, uniform keys and 1 KiB values. The held-out read mix uses 70/15/15, four workers, skewed keys and 1 KiB values. Use a four-second submission window and drain outstanding requests before the next repetition. Run each mix three times with seeded requests.
-
-#### Initial baseline
-
-The table shows the median of the three repetition rates and percentiles. Latency is in milliseconds for successful operations. Each latency cell contains p50/p95/p99. `TSO` is the median of per-window means from remote `AllocateTimestamp` RPCs. It omits co-located timestamp allocations on the catalog leader.
-
-| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | TSO mean |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read-heavy uniform | 75.6 | 63.5 / 6.9 / 3.2 | 90 / 140 / 162 | 140 / 179 / 209 | 266 / 330 / 330 | 45.5 |
-| Write-heavy uniform | 18.7 | 2.2 / 12.2 / 3.2 | 188 / 213 / 213 | 359 / 556 / 667 | 651 / 769 / 769 | 124.7 |
-| Mixed uniform | 18.1 | 10.9 / 4.1 / 0.9 | 272 / 769 / 769 | 330 / 626 / 626 | 776 / 812 / 812 | 181.1 |
-| Read-heavy skew | 59.1 | 51.9 / 3.4 / 0.2 | 93 / 226 / 289 | 139 / 158 / 158 | 245 / 301 / 301 | 57.3 |
-| Write-heavy skew | 50.3 | 4.9 / 15.9 / 1.5 | 188 / 262 / 262 | 139 / 185 / 202 | 234 / 258 / 258 | 56.2 |
-| Mixed skew | 26.5 | 12.9 / 5.4 / 0.2 | 219 / 751 / 806 | 173 / 481 / 503 | 232 / 234 / 234 | 108.1 |
-| Held-out write mix | 28.9 | 9.3 / 6.1 / 8.8 | 216 / 640 / 2,287 | 283 / 495 / 531 | 557 / 757 / 779 | 127.5 |
-| Held-out read mix | 40.9 | 28.3 / 3.4 / 1.0 | 73 / 149 / 187 | 78 / 98 / 104 | 148 / 160 / 160 | 29.1 |
-
-The initial benchmark reported 3,602 successes, 815 transaction conflicts, 16 unavailable responses and 12 unknown commit outcomes. No conditions were supplied in this workload. One mixed-skew repetition had no successful 2PC, so its 2PC latency percentiles are absent. The largest sampled Store used 92.8 MiB and 27.4% of one CPU. The largest sampled Gateway used 41.3 MiB and 4.8% of one CPU. Two physical ordering runs unlinked 1.15 MB. The largest sampled apply lag was four entries. Window-to-window variability on Docker Desktop limits conclusions about production capacity.
-
-#### Candidate targets
-
-Evaluate bounded coalescing of concurrent timestamp allocations in one Raft proposal. The offer to batch applies only to overlapping arrivals. Every returned timestamp must be covered by a committed catalog entry. Keep the same transaction and read ordering, and rerun the fault suites. The target for this experiment is at least 15% higher successful throughput in two of the six baseline mixes, with no more than 20% regression in median 2PC p99 for either held-out mix. Compare outcome counts too. Treat small differences as inconclusive when the observed run ranges overlap.
-
-The fault qualification targets zero lost acknowledgements and zero partial commits. Use six seconds from fault injection to sustained read/write service and ten seconds from restore start to a verified read/write in these local fixtures. The recorded fault and restore runs met those limits.
-
-#### Timestamp batching experiment
-
-The candidate shared a catalog Raft proposal among up to 64 concurrent requests with a 225 µs maximum collection window for the first arrival. It returned timestamps only after apply. The comparison below uses median successful throughput summed across operation classes within each repetition, 2PC p99, and mean successful allocation batch size. Both sides used the same Compose deployment and six baseline and two held-out scenarios.
-
-| Scenario | Successes/s before → candidate | Change | 2PC p99 before → candidate | Mean batch size |
-| --- | ---: | ---: | ---: | ---: |
-| Read-heavy uniform | 75.4 → 108.9 | +44% | 330 → 195 ms | 2.8 |
-| Write-heavy uniform | 17.0 → 31.7 | +86% | 769 → 756 ms | 2.9 |
-| Mixed uniform | 15.7 → 49.2 | +213% | 812 → 241 ms | 2.8 |
-| Read-heavy skew | 55.5 → 24.6 | −56% | 301 → 680 ms | 2.7 |
-| Write-heavy skew | 21.8 → 23.9 | +10% | 258 → 233 ms | 2.9 |
-| Mixed skew | 18.8 → 19.3 | +3% | 234 → 548 ms | 2.8 |
-| Held-out write mix | 25.0 → 12.5 | −50% | 779 → 723 ms | 5.1 |
-| Held-out read mix | 32.9 → 8.0 | −76% | 160 → 147 ms | 1.4 |
-
-The candidate met the uniform throughput target and the selected 2PC tail thresholds, but two held-out read-mix repetitions had no successful 2PC and therefore contributed no latency sample. It returned 88 unknown commit outcomes, compared with 12 in the initial baseline. Store memory peaked at 168.3 MiB and 32.9% of one CPU in the candidate run. The held-out throughput and outcome regressions rule out shipping the candidate. The release keeps one scalar timestamp allocation per catalog proposal and adds local allocation metrics. Clock-model changes remain a separate evaluation with real-time read ordering as a requirement.
-
-#### Release rerun
-
-The final code reran all eight mixes and all 24 windows. TSO now reports the median local allocation rate and mean latency, including calls from shard leaders on the same Store as the catalog leader. Other units match the initial baseline.
-
-| Scenario | Attempts/s | Successes/s read/1PC/2PC | Read | 1PC | 2PC | Local TSO ops/s / mean ms |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Read-heavy uniform | 77.2 | 65.6 / 7.9 / 3.2 | 85 / 125 / 141 | 137 / 198 / 222 | 239 / 283 / 283 | 92.8 / 53.7 |
-| Write-heavy uniform | 44.0 | 4.6 / 21.8 / 10.5 | 98 / 175 / 221 | 154 / 222 / 267 | 258 / 332 / 351 | 85.4 / 58.8 |
-| Mixed uniform | 54.1 | 30.1 / 13.7 / 2.8 | 90 / 246 / 286 | 143 / 230 / 261 | 255 / 386 / 386 | 80.6 / 59.4 |
-| Read-heavy skew | 27.8 | 24.9 / 1.9 / 0.7 | 138 / 2,066 / 2,367 | 188 / 293 / 293 | 274 / 396 / 396 | 40.0 / 88.7 |
-| Write-heavy skew | 40.9 | 4.1 / 13.1 / 1.7 | 113 / 290 / 290 | 165 / 295 / 350 | 249 / 351 / 351 | 74.2 / 74.8 |
-| Mixed skew | 45.2 | 23.3 / 7.7 / 0.0 | 196 / 288 / 336 | 162 / 212 / 223 | 281 / 281 / 281 | 76.9 / 70.7 |
-| Held-out write mix | 44.7 | 13.6 / 8.8 / 9.8 | 181 / 508 / 576 | 298 / 375 / 393 | 505 / 662 / 683 | 72.8 / 133.3 |
-| Held-out read mix | 12.6 | 8.2 / 1.4 / 0.5 | 254 / 506 / 511 | 281 / 345 / 345 | 481 / 532 / 532 | 22.0 / 103.5 |
-
-The release rerun recorded 3,651 successes and 849 transaction conflicts. It returned zero unavailable or unknown outcomes in these windows. Two mixed-skew repetitions had no successful 2PC. The largest sampled Store used 110.8 MiB and 28.0% of one CPU. The largest sampled Gateway used 47.0 MiB and 5.3% of one CPU. One observed ordering run unlinked 812,942 bytes, and sampled apply lag peaked at three entries. The high skew tails and scarce 2PC progress identify work for later releases.
+The final single-host rerun covered eight mixes across 24 windows. The
+timestamp batching experiment improved the uniform mixes. The release
+excluded it after held-out throughput fell and unknown outcomes increased. The
+[v0.1.0 Release](https://github.com/anaregdesign/hitch/releases/tag/v0.1.0)
+and its [tagged benchmark report](https://github.com/anaregdesign/hitch/blob/v0.1.0/docs/release-qualification.md#performance)
+record the decision, fixture, and results.
 
 ### Reproduce
 
@@ -420,4 +354,5 @@ For local capacity comparisons, start both paths and each topology-treatment
 arm from matching data and record topology, offered rate, terminal and
 ambiguous outcomes, and receipt readback. A single Docker VM or loopback
 cluster is not evidence for the independent-host, one-hour or near-limit
-restore requirements in [capacity regression](capacity-regression.md).
+restore requirements documented in the
+[historical capacity report](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#remaining-qualification).

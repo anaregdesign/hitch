@@ -1,5 +1,38 @@
 # Hitch workload benchmarks
 
+## Recording benchmark results
+
+1. **Open or reuse a GitHub Issue.** Describe the question, the baseline and
+   candidate, the workload, and the metric or acceptance criteria. Link the
+   Issue from any implementation PR.
+2. **Run the benchmark and record the conditions.** Use a fresh output
+   directory outside the checkout for each arm. Record the date, source commit
+   and any local patch, the exact command and settings, runner and storage,
+   dataset and workload, offered load or concurrency, and repetitions. For
+   Direct versus Gateway or topology comparisons, record the actual Store
+   count and Catalog and shard leader placement. Keep the comparison at
+   matched conditions and report any differences.
+3. **Post the conclusion to the Issue.** Include the baseline and candidate
+   revisions, successful throughput, latency percentiles, outcome counts
+   such as `busy`, `timeout` and `unknown`, and variability across valid
+   windows. Identify excluded windows and the reason for exclusion. State the
+   decision and what the fixture supports, and link any available output.
+   Put a short before/after comparison and the Issue link in the PR.
+4. **Save the output according to its use.** Keep generated reports, logs,
+   and captures outside Git. If the benchmark runs in GitHub Actions, publish
+   the Markdown summary (for example, `crud-summary.md`) as a job summary
+   and upload the JSON and raw captures as workflow artifacts. Record the
+   run link in the Issue and keep the conclusion there because artifacts
+   expire. For a benchmark used as a published release baseline, summarize it
+   in the Release notes and attach a package containing the report, structured
+   results, and run configuration to the associated GitHub Release. Include
+   the measured revision even if it differs from the release tag's revision.
+
+See the [historical results index](https://github.com/anaregdesign/hitch/issues/95)
+and the [release qualification criteria](../docs/release-qualification.md).
+
+## Running the benchmarks
+
 Run the suite from the repository root with Go, Docker Compose, Python 3.9+
 and `curl` on the development workstation. The fixture starts three Stores
 and Prometheus, plus two Gateways for the default `gateway` path. Set
@@ -381,15 +414,3 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_sum[5m]))
 /
 sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]))
 ```
-
-The [local capacity regression](../docs/capacity-regression.md) records
-the paced Direct and Gateway captures and what remains unqualified. The
-[benchmark report](../docs/workload-benchmark.md) records the initial
-measurements and follow-up Issues. Follow-up reports cover
-[point reads and transaction recovery](../docs/performance-cycle-1.md),
-[1PC timestamp reservation](../docs/performance-cycle-2.md),
-[ordered Scan](../docs/performance-cycle-3.md),
-[Raft peer dispatch](../docs/performance-cycle-4.md),
-[reads scoped to transaction locks](../docs/performance-cycle-5.md), and
-[grouped primary-shard prewrite and single-record latency](../docs/performance-cycle-6.md).
-See [`docs/README.md`](../docs/README.md) and [`docs/release-qualification.md`](../docs/release-qualification.md#hitch-v040-qualification) for the `v0.4.0` CRUD, mixed, open-loop, and simulated-latency baselines.

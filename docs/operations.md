@@ -166,7 +166,7 @@ estimate the single-shard work limits at the desired tail latency; use the
 worst repeat for shared Catalog or Store capacity and the extra leader load
 that each voter can host. Include current Catalog timestamp/commit pressure,
 Store disk/CPU pressure, replication lag, seed sizing and staging overlap in
-that evidence. The [20 and 60 offers/s captures](capacity-regression.md) show
+that evidence. The [20 and 60 offers/s captures](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md) show
 why a single rate is not a default: similar rates produced very different
 Catalog tails and 2PC headroom across placements. No calibrated production
 thresholds ship with the feature.
@@ -262,7 +262,7 @@ post-settlement joint leadership balancing across all voter Stores. If there is 
 destination at planning time, the split can still complete; a deferred move
 retries its original plan, and a changed parent or child supersedes that plan.
 Do not treat the movement of voters as a guarantee of workload relief; see the
-[standardized single-host scale-out, soak, and RTO measurements](capacity-regression.md#standardized-harness-qualification-57)
+[standardized single-host scale-out, soak, and RTO measurements](https://github.com/anaregdesign/hitch/issues/57)
 for measured `3 -> 4 -> 6` Store curves and single-host `StoreWAL` disk-queue boundaries.
 
 `GET /operator/topology/automatic-split/status` lists up to 16 results in
@@ -584,7 +584,7 @@ use a **2 GiB** shard snapshot/seed cap and require free space for twice the
 encoded payload plus a 256 MiB filesystem reserve. Logical backups and restores
 have [separate working budgets](#backup-and-restore-resource-limits). The
 checks are not reservations or PVC-sizing rules; do not apply v0.4.0's
-limits to v0.3.0 builds. The [local trials](capacity-regression.md#integrated-scale-branch-follow-up)
+limits to v0.3.0 builds. The [local trials](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#integrated-scale-branch-follow-up)
 do not establish [#57](https://github.com/anaregdesign/hitch/issues/57)
 production margins or an RPO/RTO: sustained, near-limit mixed workloads on
 independently hosted Linux and size-matched fault and restore drills still
