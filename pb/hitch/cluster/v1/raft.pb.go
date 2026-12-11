@@ -21,6 +21,57 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type SnapshotChunkKind int32
+
+const (
+	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_UNSPECIFIED SnapshotChunkKind = 0
+	// Shard or catalog metadata, watermarks, and terminal transaction receipts.
+	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_METADATA SnapshotChunkKind = 1
+	// Ascending storage entries streamed into a sorted Tarp bulk writer.
+	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES SnapshotChunkKind = 2
+)
+
+// Enum value maps for SnapshotChunkKind.
+var (
+	SnapshotChunkKind_name = map[int32]string{
+		0: "SNAPSHOT_CHUNK_KIND_UNSPECIFIED",
+		1: "SNAPSHOT_CHUNK_KIND_METADATA",
+		2: "SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES",
+	}
+	SnapshotChunkKind_value = map[string]int32{
+		"SNAPSHOT_CHUNK_KIND_UNSPECIFIED":    0,
+		"SNAPSHOT_CHUNK_KIND_METADATA":       1,
+		"SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES": 2,
+	}
+)
+
+func (x SnapshotChunkKind) Enum() *SnapshotChunkKind {
+	p := new(SnapshotChunkKind)
+	*p = x
+	return p
+}
+
+func (x SnapshotChunkKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SnapshotChunkKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_raft_proto_enumTypes[0].Descriptor()
+}
+
+func (SnapshotChunkKind) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_raft_proto_enumTypes[0]
+}
+
+func (x SnapshotChunkKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SnapshotChunkKind.Descriptor instead.
+func (SnapshotChunkKind) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{0}
+}
+
 type RaftMessage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Raft group ID. Shard Raft groups use their shard ID. The catalog uses 1.
@@ -269,10 +320,21 @@ type SnapshotHeader struct {
 	// against the header, and supply it with the verified payload to the local
 	// Raft replica.
 	RaftMessage []byte `protobuf:"bytes,6,opt,name=raft_message,json=raftMessage,proto3" json:"raft_message,omitempty"`
-	// Size and SHA-256 of the concatenated data chunks.
+	// Total byte length and 32-byte SHA-256 digest of the complete checkpoint
+	// across all chunks (unbounded above 2 GiB).
 	SizeBytes     uint64 `protobuf:"varint,7,opt,name=size_bytes,json=sizeBytes,proto3" json:"size_bytes,omitempty"`
 	PayloadSha256 []byte `protobuf:"bytes,8,opt,name=payload_sha256,json=payloadSha256,proto3" json:"payload_sha256,omitempty"`
 	FormatVersion uint32 `protobuf:"varint,9,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
+	// Total number of ordered chunks in the complete checkpoint (>= 1).
+	TotalChunks uint64 `protobuf:"varint,10,opt,name=total_chunks,json=totalChunks,proto3" json:"total_chunks,omitempty"`
+	// Zero-based chunk index at which this stream starts (0 for a fresh transfer,
+	// or verified_chunks when resuming).
+	StartChunkIndex uint64 `protobuf:"varint,11,opt,name=start_chunk_index,json=startChunkIndex,proto3" json:"start_chunk_index,omitempty"`
+	// Cumulative byte offset at start_chunk_index (0 for a fresh transfer, or
+	// verified_bytes when resuming).
+	StartOffsetBytes uint64 `protobuf:"varint,12,opt,name=start_offset_bytes,json=startOffsetBytes,proto3" json:"start_offset_bytes,omitempty"`
+	// Total number of storage entries across the checkpoint image.
+	TotalEntries  uint64 `protobuf:"varint,13,opt,name=total_entries,json=totalEntries,proto3" json:"total_entries,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -370,12 +432,256 @@ func (x *SnapshotHeader) GetFormatVersion() uint32 {
 	return 0
 }
 
+func (x *SnapshotHeader) GetTotalChunks() uint64 {
+	if x != nil {
+		return x.TotalChunks
+	}
+	return 0
+}
+
+func (x *SnapshotHeader) GetStartChunkIndex() uint64 {
+	if x != nil {
+		return x.StartChunkIndex
+	}
+	return 0
+}
+
+func (x *SnapshotHeader) GetStartOffsetBytes() uint64 {
+	if x != nil {
+		return x.StartOffsetBytes
+	}
+	return 0
+}
+
+func (x *SnapshotHeader) GetTotalEntries() uint64 {
+	if x != nil {
+		return x.TotalEntries
+	}
+	return 0
+}
+
+type SnapshotChunk struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	ChunkIndex  uint64                 `protobuf:"varint,1,opt,name=chunk_index,json=chunkIndex,proto3" json:"chunk_index,omitempty"`
+	OffsetBytes uint64                 `protobuf:"varint,2,opt,name=offset_bytes,json=offsetBytes,proto3" json:"offset_bytes,omitempty"`
+	Kind        SnapshotChunkKind      `protobuf:"varint,3,opt,name=kind,proto3,enum=hitch.cluster.v1.SnapshotChunkKind" json:"kind,omitempty"`
+	// Required 32-byte SHA-256 digest of data.
+	ChunkSha256 []byte `protobuf:"bytes,4,opt,name=chunk_sha256,json=chunkSha256,proto3" json:"chunk_sha256,omitempty"`
+	// Nonempty chunk payload bounded below the internal RPC message limit.
+	Data          []byte `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotChunk) Reset() {
+	*x = SnapshotChunk{}
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotChunk) ProtoMessage() {}
+
+func (x *SnapshotChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotChunk.ProtoReflect.Descriptor instead.
+func (*SnapshotChunk) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *SnapshotChunk) GetChunkIndex() uint64 {
+	if x != nil {
+		return x.ChunkIndex
+	}
+	return 0
+}
+
+func (x *SnapshotChunk) GetOffsetBytes() uint64 {
+	if x != nil {
+		return x.OffsetBytes
+	}
+	return 0
+}
+
+func (x *SnapshotChunk) GetKind() SnapshotChunkKind {
+	if x != nil {
+		return x.Kind
+	}
+	return SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_UNSPECIFIED
+}
+
+func (x *SnapshotChunk) GetChunkSha256() []byte {
+	if x != nil {
+		return x.ChunkSha256
+	}
+	return nil
+}
+
+func (x *SnapshotChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+type QuerySnapshotProgressRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Shard             *ShardTarget           `protobuf:"bytes,1,opt,name=shard,proto3" json:"shard,omitempty"`
+	Target            *RaftPeer              `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
+	LastIncludedIndex uint64                 `protobuf:"varint,3,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
+	LastIncludedTerm  uint64                 `protobuf:"varint,4,opt,name=last_included_term,json=lastIncludedTerm,proto3" json:"last_included_term,omitempty"`
+	PayloadSha256     []byte                 `protobuf:"bytes,5,opt,name=payload_sha256,json=payloadSha256,proto3" json:"payload_sha256,omitempty"`
+	FormatVersion     uint32                 `protobuf:"varint,6,opt,name=format_version,json=formatVersion,proto3" json:"format_version,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *QuerySnapshotProgressRequest) Reset() {
+	*x = QuerySnapshotProgressRequest{}
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuerySnapshotProgressRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuerySnapshotProgressRequest) ProtoMessage() {}
+
+func (x *QuerySnapshotProgressRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuerySnapshotProgressRequest.ProtoReflect.Descriptor instead.
+func (*QuerySnapshotProgressRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *QuerySnapshotProgressRequest) GetShard() *ShardTarget {
+	if x != nil {
+		return x.Shard
+	}
+	return nil
+}
+
+func (x *QuerySnapshotProgressRequest) GetTarget() *RaftPeer {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *QuerySnapshotProgressRequest) GetLastIncludedIndex() uint64 {
+	if x != nil {
+		return x.LastIncludedIndex
+	}
+	return 0
+}
+
+func (x *QuerySnapshotProgressRequest) GetLastIncludedTerm() uint64 {
+	if x != nil {
+		return x.LastIncludedTerm
+	}
+	return 0
+}
+
+func (x *QuerySnapshotProgressRequest) GetPayloadSha256() []byte {
+	if x != nil {
+		return x.PayloadSha256
+	}
+	return nil
+}
+
+func (x *QuerySnapshotProgressRequest) GetFormatVersion() uint32 {
+	if x != nil {
+		return x.FormatVersion
+	}
+	return 0
+}
+
+type QuerySnapshotProgressResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Contiguous prefix [0, verified_chunks) already verified in local staging
+	// for this exact snapshot binding and payload_sha256.
+	VerifiedChunks uint64 `protobuf:"varint,1,opt,name=verified_chunks,json=verifiedChunks,proto3" json:"verified_chunks,omitempty"`
+	VerifiedBytes  uint64 `protobuf:"varint,2,opt,name=verified_bytes,json=verifiedBytes,proto3" json:"verified_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *QuerySnapshotProgressResponse) Reset() {
+	*x = QuerySnapshotProgressResponse{}
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuerySnapshotProgressResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuerySnapshotProgressResponse) ProtoMessage() {}
+
+func (x *QuerySnapshotProgressResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuerySnapshotProgressResponse.ProtoReflect.Descriptor instead.
+func (*QuerySnapshotProgressResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *QuerySnapshotProgressResponse) GetVerifiedChunks() uint64 {
+	if x != nil {
+		return x.VerifiedChunks
+	}
+	return 0
+}
+
+func (x *QuerySnapshotProgressResponse) GetVerifiedBytes() uint64 {
+	if x != nil {
+		return x.VerifiedBytes
+	}
+	return 0
+}
+
 type InstallSnapshotRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Frame:
 	//
 	//	*InstallSnapshotRequest_Header
-	//	*InstallSnapshotRequest_Data
+	//	*InstallSnapshotRequest_Chunk
 	Frame         isInstallSnapshotRequest_Frame `protobuf_oneof:"frame"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -383,7 +689,7 @@ type InstallSnapshotRequest struct {
 
 func (x *InstallSnapshotRequest) Reset() {
 	*x = InstallSnapshotRequest{}
-	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[5]
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -395,7 +701,7 @@ func (x *InstallSnapshotRequest) String() string {
 func (*InstallSnapshotRequest) ProtoMessage() {}
 
 func (x *InstallSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[5]
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -408,7 +714,7 @@ func (x *InstallSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstallSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*InstallSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{5}
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *InstallSnapshotRequest) GetFrame() isInstallSnapshotRequest_Frame {
@@ -427,10 +733,10 @@ func (x *InstallSnapshotRequest) GetHeader() *SnapshotHeader {
 	return nil
 }
 
-func (x *InstallSnapshotRequest) GetData() []byte {
+func (x *InstallSnapshotRequest) GetChunk() *SnapshotChunk {
 	if x != nil {
-		if x, ok := x.Frame.(*InstallSnapshotRequest_Data); ok {
-			return x.Data
+		if x, ok := x.Frame.(*InstallSnapshotRequest_Chunk); ok {
+			return x.Chunk
 		}
 	}
 	return nil
@@ -444,26 +750,29 @@ type InstallSnapshotRequest_Header struct {
 	Header *SnapshotHeader `protobuf:"bytes,1,opt,name=header,proto3,oneof"`
 }
 
-type InstallSnapshotRequest_Data struct {
-	// Nonempty chunk of at most 1 MiB.
-	Data []byte `protobuf:"bytes,2,opt,name=data,proto3,oneof"`
+type InstallSnapshotRequest_Chunk struct {
+	Chunk *SnapshotChunk `protobuf:"bytes,2,opt,name=chunk,proto3,oneof"`
 }
 
 func (*InstallSnapshotRequest_Header) isInstallSnapshotRequest_Frame() {}
 
-func (*InstallSnapshotRequest_Data) isInstallSnapshotRequest_Frame() {}
+func (*InstallSnapshotRequest_Chunk) isInstallSnapshotRequest_Frame() {}
 
 type InstallSnapshotResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Index of the verified snapshot after durable installation.
 	LastIncludedIndex uint64 `protobuf:"varint,1,opt,name=last_included_index,json=lastIncludedIndex,proto3" json:"last_included_index,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Total number of verified chunks staged or installed for this checkpoint.
+	VerifiedChunks uint64 `protobuf:"varint,2,opt,name=verified_chunks,json=verifiedChunks,proto3" json:"verified_chunks,omitempty"`
+	// Cumulative verified payload bytes staged or installed for this checkpoint.
+	VerifiedBytes uint64 `protobuf:"varint,3,opt,name=verified_bytes,json=verifiedBytes,proto3" json:"verified_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *InstallSnapshotResponse) Reset() {
 	*x = InstallSnapshotResponse{}
-	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[6]
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -475,7 +784,7 @@ func (x *InstallSnapshotResponse) String() string {
 func (*InstallSnapshotResponse) ProtoMessage() {}
 
 func (x *InstallSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[6]
+	mi := &file_hitch_cluster_v1_raft_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -488,12 +797,26 @@ func (x *InstallSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstallSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*InstallSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{6}
+	return file_hitch_cluster_v1_raft_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *InstallSnapshotResponse) GetLastIncludedIndex() uint64 {
 	if x != nil {
 		return x.LastIncludedIndex
+	}
+	return 0
+}
+
+func (x *InstallSnapshotResponse) GetVerifiedChunks() uint64 {
+	if x != nil {
+		return x.VerifiedChunks
+	}
+	return 0
+}
+
+func (x *InstallSnapshotResponse) GetVerifiedBytes() uint64 {
+	if x != nil {
+		return x.VerifiedBytes
 	}
 	return 0
 }
@@ -517,7 +840,7 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\bRaftPeer\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1d\n" +
 	"\n" +
-	"replica_id\x18\x02 \x01(\x04R\treplicaId\"\x9b\x03\n" +
+	"replica_id\x18\x02 \x01(\x04R\treplicaId\"\xbd\x04\n" +
 	"\x0eSnapshotHeader\x123\n" +
 	"\x05shard\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x05shard\x122\n" +
 	"\x06source\x18\x02 \x01(\v2\x1a.hitch.cluster.v1.RaftPeerR\x06source\x122\n" +
@@ -528,15 +851,44 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\n" +
 	"size_bytes\x18\a \x01(\x04R\tsizeBytes\x12%\n" +
 	"\x0epayload_sha256\x18\b \x01(\fR\rpayloadSha256\x12%\n" +
-	"\x0eformat_version\x18\t \x01(\rR\rformatVersion\"s\n" +
+	"\x0eformat_version\x18\t \x01(\rR\rformatVersion\x12!\n" +
+	"\ftotal_chunks\x18\n" +
+	" \x01(\x04R\vtotalChunks\x12*\n" +
+	"\x11start_chunk_index\x18\v \x01(\x04R\x0fstartChunkIndex\x12,\n" +
+	"\x12start_offset_bytes\x18\f \x01(\x04R\x10startOffsetBytes\x12#\n" +
+	"\rtotal_entries\x18\r \x01(\x04R\ftotalEntries\"\xc3\x01\n" +
+	"\rSnapshotChunk\x12\x1f\n" +
+	"\vchunk_index\x18\x01 \x01(\x04R\n" +
+	"chunkIndex\x12!\n" +
+	"\foffset_bytes\x18\x02 \x01(\x04R\voffsetBytes\x127\n" +
+	"\x04kind\x18\x03 \x01(\x0e2#.hitch.cluster.v1.SnapshotChunkKindR\x04kind\x12!\n" +
+	"\fchunk_sha256\x18\x04 \x01(\fR\vchunkSha256\x12\x12\n" +
+	"\x04data\x18\x05 \x01(\fR\x04data\"\xb3\x02\n" +
+	"\x1cQuerySnapshotProgressRequest\x123\n" +
+	"\x05shard\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x05shard\x122\n" +
+	"\x06target\x18\x02 \x01(\v2\x1a.hitch.cluster.v1.RaftPeerR\x06target\x12.\n" +
+	"\x13last_included_index\x18\x03 \x01(\x04R\x11lastIncludedIndex\x12,\n" +
+	"\x12last_included_term\x18\x04 \x01(\x04R\x10lastIncludedTerm\x12%\n" +
+	"\x0epayload_sha256\x18\x05 \x01(\fR\rpayloadSha256\x12%\n" +
+	"\x0eformat_version\x18\x06 \x01(\rR\rformatVersion\"o\n" +
+	"\x1dQuerySnapshotProgressResponse\x12'\n" +
+	"\x0fverified_chunks\x18\x01 \x01(\x04R\x0everifiedChunks\x12%\n" +
+	"\x0everified_bytes\x18\x02 \x01(\x04R\rverifiedBytes\"\x96\x01\n" +
 	"\x16InstallSnapshotRequest\x12:\n" +
-	"\x06header\x18\x01 \x01(\v2 .hitch.cluster.v1.SnapshotHeaderH\x00R\x06header\x12\x14\n" +
-	"\x04data\x18\x02 \x01(\fH\x00R\x04dataB\a\n" +
-	"\x05frame\"I\n" +
+	"\x06header\x18\x01 \x01(\v2 .hitch.cluster.v1.SnapshotHeaderH\x00R\x06header\x127\n" +
+	"\x05chunk\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.SnapshotChunkH\x00R\x05chunkB\a\n" +
+	"\x05frame\"\x99\x01\n" +
 	"\x17InstallSnapshotResponse\x12.\n" +
-	"\x13last_included_index\x18\x01 \x01(\x04R\x11lastIncludedIndex2\xdf\x01\n" +
+	"\x13last_included_index\x18\x01 \x01(\x04R\x11lastIncludedIndex\x12'\n" +
+	"\x0fverified_chunks\x18\x02 \x01(\x04R\x0everifiedChunks\x12%\n" +
+	"\x0everified_bytes\x18\x03 \x01(\x04R\rverifiedBytes*\x82\x01\n" +
+	"\x11SnapshotChunkKind\x12#\n" +
+	"\x1fSNAPSHOT_CHUNK_KIND_UNSPECIFIED\x10\x00\x12 \n" +
+	"\x1cSNAPSHOT_CHUNK_KIND_METADATA\x10\x01\x12&\n" +
+	"\"SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES\x10\x022\xd9\x02\n" +
 	"\x14RaftTransportService\x12]\n" +
-	"\fSendMessages\x12%.hitch.cluster.v1.SendMessagesRequest\x1a&.hitch.cluster.v1.SendMessagesResponse\x12h\n" +
+	"\fSendMessages\x12%.hitch.cluster.v1.SendMessagesRequest\x1a&.hitch.cluster.v1.SendMessagesResponse\x12x\n" +
+	"\x15QuerySnapshotProgress\x12..hitch.cluster.v1.QuerySnapshotProgressRequest\x1a/.hitch.cluster.v1.QuerySnapshotProgressResponse\x12h\n" +
 	"\x0fInstallSnapshot\x12(.hitch.cluster.v1.InstallSnapshotRequest\x1a).hitch.cluster.v1.InstallSnapshotResponse(\x01B=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
 
 var (
@@ -551,32 +903,43 @@ func file_hitch_cluster_v1_raft_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_raft_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_hitch_cluster_v1_raft_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_hitch_cluster_v1_raft_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_hitch_cluster_v1_raft_proto_goTypes = []any{
-	(*RaftMessage)(nil),             // 0: hitch.cluster.v1.RaftMessage
-	(*SendMessagesRequest)(nil),     // 1: hitch.cluster.v1.SendMessagesRequest
-	(*SendMessagesResponse)(nil),    // 2: hitch.cluster.v1.SendMessagesResponse
-	(*RaftPeer)(nil),                // 3: hitch.cluster.v1.RaftPeer
-	(*SnapshotHeader)(nil),          // 4: hitch.cluster.v1.SnapshotHeader
-	(*InstallSnapshotRequest)(nil),  // 5: hitch.cluster.v1.InstallSnapshotRequest
-	(*InstallSnapshotResponse)(nil), // 6: hitch.cluster.v1.InstallSnapshotResponse
-	(*ShardTarget)(nil),             // 7: hitch.cluster.v1.ShardTarget
+	(SnapshotChunkKind)(0),                // 0: hitch.cluster.v1.SnapshotChunkKind
+	(*RaftMessage)(nil),                   // 1: hitch.cluster.v1.RaftMessage
+	(*SendMessagesRequest)(nil),           // 2: hitch.cluster.v1.SendMessagesRequest
+	(*SendMessagesResponse)(nil),          // 3: hitch.cluster.v1.SendMessagesResponse
+	(*RaftPeer)(nil),                      // 4: hitch.cluster.v1.RaftPeer
+	(*SnapshotHeader)(nil),                // 5: hitch.cluster.v1.SnapshotHeader
+	(*SnapshotChunk)(nil),                 // 6: hitch.cluster.v1.SnapshotChunk
+	(*QuerySnapshotProgressRequest)(nil),  // 7: hitch.cluster.v1.QuerySnapshotProgressRequest
+	(*QuerySnapshotProgressResponse)(nil), // 8: hitch.cluster.v1.QuerySnapshotProgressResponse
+	(*InstallSnapshotRequest)(nil),        // 9: hitch.cluster.v1.InstallSnapshotRequest
+	(*InstallSnapshotResponse)(nil),       // 10: hitch.cluster.v1.InstallSnapshotResponse
+	(*ShardTarget)(nil),                   // 11: hitch.cluster.v1.ShardTarget
 }
 var file_hitch_cluster_v1_raft_proto_depIdxs = []int32{
-	0, // 0: hitch.cluster.v1.SendMessagesRequest.messages:type_name -> hitch.cluster.v1.RaftMessage
-	7, // 1: hitch.cluster.v1.SnapshotHeader.shard:type_name -> hitch.cluster.v1.ShardTarget
-	3, // 2: hitch.cluster.v1.SnapshotHeader.source:type_name -> hitch.cluster.v1.RaftPeer
-	3, // 3: hitch.cluster.v1.SnapshotHeader.target:type_name -> hitch.cluster.v1.RaftPeer
-	4, // 4: hitch.cluster.v1.InstallSnapshotRequest.header:type_name -> hitch.cluster.v1.SnapshotHeader
-	1, // 5: hitch.cluster.v1.RaftTransportService.SendMessages:input_type -> hitch.cluster.v1.SendMessagesRequest
-	5, // 6: hitch.cluster.v1.RaftTransportService.InstallSnapshot:input_type -> hitch.cluster.v1.InstallSnapshotRequest
-	2, // 7: hitch.cluster.v1.RaftTransportService.SendMessages:output_type -> hitch.cluster.v1.SendMessagesResponse
-	6, // 8: hitch.cluster.v1.RaftTransportService.InstallSnapshot:output_type -> hitch.cluster.v1.InstallSnapshotResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	1,  // 0: hitch.cluster.v1.SendMessagesRequest.messages:type_name -> hitch.cluster.v1.RaftMessage
+	11, // 1: hitch.cluster.v1.SnapshotHeader.shard:type_name -> hitch.cluster.v1.ShardTarget
+	4,  // 2: hitch.cluster.v1.SnapshotHeader.source:type_name -> hitch.cluster.v1.RaftPeer
+	4,  // 3: hitch.cluster.v1.SnapshotHeader.target:type_name -> hitch.cluster.v1.RaftPeer
+	0,  // 4: hitch.cluster.v1.SnapshotChunk.kind:type_name -> hitch.cluster.v1.SnapshotChunkKind
+	11, // 5: hitch.cluster.v1.QuerySnapshotProgressRequest.shard:type_name -> hitch.cluster.v1.ShardTarget
+	4,  // 6: hitch.cluster.v1.QuerySnapshotProgressRequest.target:type_name -> hitch.cluster.v1.RaftPeer
+	5,  // 7: hitch.cluster.v1.InstallSnapshotRequest.header:type_name -> hitch.cluster.v1.SnapshotHeader
+	6,  // 8: hitch.cluster.v1.InstallSnapshotRequest.chunk:type_name -> hitch.cluster.v1.SnapshotChunk
+	2,  // 9: hitch.cluster.v1.RaftTransportService.SendMessages:input_type -> hitch.cluster.v1.SendMessagesRequest
+	7,  // 10: hitch.cluster.v1.RaftTransportService.QuerySnapshotProgress:input_type -> hitch.cluster.v1.QuerySnapshotProgressRequest
+	9,  // 11: hitch.cluster.v1.RaftTransportService.InstallSnapshot:input_type -> hitch.cluster.v1.InstallSnapshotRequest
+	3,  // 12: hitch.cluster.v1.RaftTransportService.SendMessages:output_type -> hitch.cluster.v1.SendMessagesResponse
+	8,  // 13: hitch.cluster.v1.RaftTransportService.QuerySnapshotProgress:output_type -> hitch.cluster.v1.QuerySnapshotProgressResponse
+	10, // 14: hitch.cluster.v1.RaftTransportService.InstallSnapshot:output_type -> hitch.cluster.v1.InstallSnapshotResponse
+	12, // [12:15] is the sub-list for method output_type
+	9,  // [9:12] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_raft_proto_init() }
@@ -585,22 +948,23 @@ func file_hitch_cluster_v1_raft_proto_init() {
 		return
 	}
 	file_hitch_cluster_v1_routing_proto_init()
-	file_hitch_cluster_v1_raft_proto_msgTypes[5].OneofWrappers = []any{
+	file_hitch_cluster_v1_raft_proto_msgTypes[8].OneofWrappers = []any{
 		(*InstallSnapshotRequest_Header)(nil),
-		(*InstallSnapshotRequest_Data)(nil),
+		(*InstallSnapshotRequest_Chunk)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_raft_proto_rawDesc), len(file_hitch_cluster_v1_raft_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   7,
+			NumEnums:      1,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_hitch_cluster_v1_raft_proto_goTypes,
 		DependencyIndexes: file_hitch_cluster_v1_raft_proto_depIdxs,
+		EnumInfos:         file_hitch_cluster_v1_raft_proto_enumTypes,
 		MessageInfos:      file_hitch_cluster_v1_raft_proto_msgTypes,
 	}.Build()
 	File_hitch_cluster_v1_raft_proto = out.File

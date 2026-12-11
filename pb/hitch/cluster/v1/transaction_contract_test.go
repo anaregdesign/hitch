@@ -55,20 +55,90 @@ func TestRollbackModeRoundTrip(t *testing.T) {
 }
 
 func TestSecondaryResolutionKeyspaceRoundTrip(t *testing.T) {
+	target := &clusterv1.ShardTarget{
+		ShardId:            5,
+		RangeEpoch:         2,
+		MembershipVersion:  1,
+		ClusterIncarnation: []byte("current"),
+	}
 	request := &clusterv1.ResolveLocksRequest{
-		Transaction: &clusterv1.TxnRef{
-			Keyspace:           "prod/orders.v1",
-			StartTs:            42,
-			PrimaryKey:         []byte{0, 0xff},
-			ClusterIncarnation: []byte("current"),
-			CoordinatorId:      "gateway-a",
+		Target: target,
+		Entries: []*clusterv1.ResolveLocksEntry{
+			{
+				Transaction: &clusterv1.TxnRef{
+					Keyspace:           "prod/orders.v1",
+					StartTs:            42,
+					PrimaryKey:         []byte{0, 0xff},
+					ClusterIncarnation: []byte("current"),
+					CoordinatorId:      "gateway-a",
+				},
+				Keys: [][]byte{[]byte("a"), []byte("b")},
+				PushedPrimaryStatus: &clusterv1.PrimaryStatus{
+					State: &clusterv1.PrimaryStatus_Committed{Committed: &clusterv1.Committed{CommitTs: 88}},
+				},
+			},
+			{
+				Transaction: &clusterv1.TxnRef{
+					Keyspace:           "prod/orders.v1",
+					StartTs:            43,
+					PrimaryKey:         []byte("p2"),
+					ClusterIncarnation: []byte("current"),
+					CoordinatorId:      "gateway-b",
+				},
+				Keys: [][]byte{[]byte("c")},
+				PushedPrimaryStatus: &clusterv1.PrimaryStatus{
+					State: &clusterv1.PrimaryStatus_RolledBack{RolledBack: &clusterv1.RolledBack{}},
+				},
+			},
+			{
+				Transaction: &clusterv1.TxnRef{
+					Keyspace:           "prod/orders.v1",
+					StartTs:            44,
+					PrimaryKey:         []byte("p3"),
+					ClusterIncarnation: []byte("current"),
+					CoordinatorId:      "gateway-c",
+				},
+				Keys: [][]byte{[]byte("d")},
+			},
 		},
-		Keys: [][]byte{[]byte("a")},
 	}
 	var decoded clusterv1.ResolveLocksRequest
 	roundTripTransactionMessage(t, request, &decoded)
 	if !proto.Equal(request, &decoded) {
-		t.Fatalf("decoded namespaced resolution %v, want %v", &decoded, request)
+		t.Fatalf("decoded namespaced batch resolution %v, want %v", &decoded, request)
+	}
+}
+
+func TestGetTerminalPrimaryStatusBatchRoundTrip(t *testing.T) {
+	target := &clusterv1.ShardTarget{
+		ShardId:            2,
+		RangeEpoch:         1,
+		MembershipVersion:  1,
+		ClusterIncarnation: []byte("current"),
+	}
+	req := &clusterv1.GetTerminalPrimaryStatusRequest{
+		Target: target,
+		Transactions: []*clusterv1.TxnRef{
+			{Keyspace: "default", StartTs: 10, PrimaryKey: []byte("k1"), ClusterIncarnation: []byte("current")},
+			{Keyspace: "default", StartTs: 11, PrimaryKey: []byte("k2"), ClusterIncarnation: []byte("current")},
+		},
+	}
+	var decodedReq clusterv1.GetTerminalPrimaryStatusRequest
+	roundTripTransactionMessage(t, req, &decodedReq)
+	if !proto.Equal(req, &decodedReq) {
+		t.Fatalf("decoded GetTerminalPrimaryStatusRequest %v, want %v", &decodedReq, req)
+	}
+
+	resp := &clusterv1.GetTerminalPrimaryStatusResponse{
+		Results: []*clusterv1.TerminalPrimaryResult{
+			{Status: &clusterv1.PrimaryStatus{State: &clusterv1.PrimaryStatus_Committed{Committed: &clusterv1.Committed{CommitTs: 20}}}},
+			{},
+		},
+	}
+	var decodedResp clusterv1.GetTerminalPrimaryStatusResponse
+	roundTripTransactionMessage(t, resp, &decodedResp)
+	if !proto.Equal(resp, &decodedResp) {
+		t.Fatalf("decoded GetTerminalPrimaryStatusResponse %v, want %v", &decodedResp, resp)
 	}
 }
 

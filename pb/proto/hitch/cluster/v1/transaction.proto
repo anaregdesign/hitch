@@ -17,7 +17,11 @@ service TransactionService {
   rpc FinishPrimary(FinishPrimaryRequest) returns (FinishPrimaryResponse);
   // Read authoritative status from the current owner of the primary key.
   rpc GetPrimaryStatus(GetPrimaryStatusRequest) returns (GetPrimaryStatusResponse);
-  // Resolve secondary locks after consulting the authoritative primary state.
+  // Read speculative terminal primary statuses in batch without advancing a
+  // durable rollback fence when a transaction is still pending or absent.
+  rpc GetTerminalPrimaryStatus(GetTerminalPrimaryStatusRequest) returns (GetTerminalPrimaryStatusResponse);
+  // Resolve secondary locks in batch using pushed terminal primary statuses or
+  // by consulting each transaction's authoritative primary owner.
   rpc ResolveLocks(ResolveLocksRequest) returns (ResolveLocksResponse);
 }
 
@@ -142,13 +146,37 @@ message RolledBack {}
 
 message Unknown {}
 
-message ResolveLocksRequest {
+message GetTerminalPrimaryStatusRequest {
   ShardTarget target = 1;
-  TxnRef transaction = 2;
+  repeated TxnRef transactions = 2;
+}
+
+message TerminalPrimaryResult {
+  // Present only when the primary shard holds a terminal decision.
+  PrimaryStatus status = 1;
+}
+
+message GetTerminalPrimaryStatusResponse {
+  // One result per input transaction, in request order.
+  repeated TerminalPrimaryResult results = 1;
+}
+
+message ResolveLocksEntry {
+  // Must repeat primary_key and coordinator_id on every retry.
+  TxnRef transaction = 1;
   // Logical secondary keys still owned by the target. The Store resolves each
   // using the primary key's current owner and the primary's durable decision.
   // Rollback also fences later prewrites for listed keys with no current lock.
-  repeated bytes keys = 3;
+  repeated bytes keys = 2;
+  // Optional terminal primary status pushed by a Coordinator or primary Store
+  // (Committed or RolledBack). When absent, Pending, or Unknown, the secondary
+  // Store falls back to querying the primary shard.
+  PrimaryStatus pushed_primary_status = 3;
+}
+
+message ResolveLocksRequest {
+  ShardTarget target = 1;
+  repeated ResolveLocksEntry entries = 2;
 }
 
 message ResolveLocksResponse {}

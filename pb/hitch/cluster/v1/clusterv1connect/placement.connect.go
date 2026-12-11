@@ -50,6 +50,12 @@ const (
 	// TopologyAdminServiceGetTopologyChangeProcedure is the fully-qualified name of the
 	// TopologyAdminService's GetTopologyChange RPC.
 	TopologyAdminServiceGetTopologyChangeProcedure = "/hitch.cluster.v1.TopologyAdminService/GetTopologyChange"
+	// TopologyAdminServiceGetClusterProtocolProcedure is the fully-qualified name of the
+	// TopologyAdminService's GetClusterProtocol RPC.
+	TopologyAdminServiceGetClusterProtocolProcedure = "/hitch.cluster.v1.TopologyAdminService/GetClusterProtocol"
+	// TopologyAdminServiceUpgradeClusterProtocolProcedure is the fully-qualified name of the
+	// TopologyAdminService's UpgradeClusterProtocol RPC.
+	TopologyAdminServiceUpgradeClusterProtocolProcedure = "/hitch.cluster.v1.TopologyAdminService/UpgradeClusterProtocol"
 )
 
 // PlacementServiceClient is a client for the hitch.cluster.v1.PlacementService service.
@@ -185,6 +191,11 @@ type TopologyAdminServiceClient interface {
 	// Return the durably recorded operation, including on an identical replay.
 	SubmitTopologyChange(context.Context, *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error)
 	GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error)
+	// Inspect the active cluster protocol version and per-Store capabilities.
+	GetClusterProtocol(context.Context, *connect.Request[v1.GetClusterProtocolRequest]) (*connect.Response[v1.GetClusterProtocolResponse], error)
+	// Monotonically advance the active cluster protocol version once every
+	// registered Store supports target_protocol_version.
+	UpgradeClusterProtocol(context.Context, *connect.Request[v1.UpgradeClusterProtocolRequest]) (*connect.Response[v1.UpgradeClusterProtocolResponse], error)
 }
 
 // NewTopologyAdminServiceClient constructs a client for the hitch.cluster.v1.TopologyAdminService
@@ -210,13 +221,27 @@ func NewTopologyAdminServiceClient(httpClient connect.HTTPClient, baseURL string
 			connect.WithSchema(topologyAdminServiceMethods.ByName("GetTopologyChange")),
 			connect.WithClientOptions(opts...),
 		),
+		getClusterProtocol: connect.NewClient[v1.GetClusterProtocolRequest, v1.GetClusterProtocolResponse](
+			httpClient,
+			baseURL+TopologyAdminServiceGetClusterProtocolProcedure,
+			connect.WithSchema(topologyAdminServiceMethods.ByName("GetClusterProtocol")),
+			connect.WithClientOptions(opts...),
+		),
+		upgradeClusterProtocol: connect.NewClient[v1.UpgradeClusterProtocolRequest, v1.UpgradeClusterProtocolResponse](
+			httpClient,
+			baseURL+TopologyAdminServiceUpgradeClusterProtocolProcedure,
+			connect.WithSchema(topologyAdminServiceMethods.ByName("UpgradeClusterProtocol")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // topologyAdminServiceClient implements TopologyAdminServiceClient.
 type topologyAdminServiceClient struct {
-	submitTopologyChange *connect.Client[v1.SubmitTopologyChangeRequest, v1.SubmitTopologyChangeResponse]
-	getTopologyChange    *connect.Client[v1.GetTopologyChangeRequest, v1.GetTopologyChangeResponse]
+	submitTopologyChange   *connect.Client[v1.SubmitTopologyChangeRequest, v1.SubmitTopologyChangeResponse]
+	getTopologyChange      *connect.Client[v1.GetTopologyChangeRequest, v1.GetTopologyChangeResponse]
+	getClusterProtocol     *connect.Client[v1.GetClusterProtocolRequest, v1.GetClusterProtocolResponse]
+	upgradeClusterProtocol *connect.Client[v1.UpgradeClusterProtocolRequest, v1.UpgradeClusterProtocolResponse]
 }
 
 // SubmitTopologyChange calls hitch.cluster.v1.TopologyAdminService.SubmitTopologyChange.
@@ -229,12 +254,27 @@ func (c *topologyAdminServiceClient) GetTopologyChange(ctx context.Context, req 
 	return c.getTopologyChange.CallUnary(ctx, req)
 }
 
+// GetClusterProtocol calls hitch.cluster.v1.TopologyAdminService.GetClusterProtocol.
+func (c *topologyAdminServiceClient) GetClusterProtocol(ctx context.Context, req *connect.Request[v1.GetClusterProtocolRequest]) (*connect.Response[v1.GetClusterProtocolResponse], error) {
+	return c.getClusterProtocol.CallUnary(ctx, req)
+}
+
+// UpgradeClusterProtocol calls hitch.cluster.v1.TopologyAdminService.UpgradeClusterProtocol.
+func (c *topologyAdminServiceClient) UpgradeClusterProtocol(ctx context.Context, req *connect.Request[v1.UpgradeClusterProtocolRequest]) (*connect.Response[v1.UpgradeClusterProtocolResponse], error) {
+	return c.upgradeClusterProtocol.CallUnary(ctx, req)
+}
+
 // TopologyAdminServiceHandler is an implementation of the hitch.cluster.v1.TopologyAdminService
 // service.
 type TopologyAdminServiceHandler interface {
 	// Return the durably recorded operation, including on an identical replay.
 	SubmitTopologyChange(context.Context, *connect.Request[v1.SubmitTopologyChangeRequest]) (*connect.Response[v1.SubmitTopologyChangeResponse], error)
 	GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error)
+	// Inspect the active cluster protocol version and per-Store capabilities.
+	GetClusterProtocol(context.Context, *connect.Request[v1.GetClusterProtocolRequest]) (*connect.Response[v1.GetClusterProtocolResponse], error)
+	// Monotonically advance the active cluster protocol version once every
+	// registered Store supports target_protocol_version.
+	UpgradeClusterProtocol(context.Context, *connect.Request[v1.UpgradeClusterProtocolRequest]) (*connect.Response[v1.UpgradeClusterProtocolResponse], error)
 }
 
 // NewTopologyAdminServiceHandler builds an HTTP handler from the service implementation. It returns
@@ -256,12 +296,28 @@ func NewTopologyAdminServiceHandler(svc TopologyAdminServiceHandler, opts ...con
 		connect.WithSchema(topologyAdminServiceMethods.ByName("GetTopologyChange")),
 		connect.WithHandlerOptions(opts...),
 	)
+	topologyAdminServiceGetClusterProtocolHandler := connect.NewUnaryHandler(
+		TopologyAdminServiceGetClusterProtocolProcedure,
+		svc.GetClusterProtocol,
+		connect.WithSchema(topologyAdminServiceMethods.ByName("GetClusterProtocol")),
+		connect.WithHandlerOptions(opts...),
+	)
+	topologyAdminServiceUpgradeClusterProtocolHandler := connect.NewUnaryHandler(
+		TopologyAdminServiceUpgradeClusterProtocolProcedure,
+		svc.UpgradeClusterProtocol,
+		connect.WithSchema(topologyAdminServiceMethods.ByName("UpgradeClusterProtocol")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/hitch.cluster.v1.TopologyAdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case TopologyAdminServiceSubmitTopologyChangeProcedure:
 			topologyAdminServiceSubmitTopologyChangeHandler.ServeHTTP(w, r)
 		case TopologyAdminServiceGetTopologyChangeProcedure:
 			topologyAdminServiceGetTopologyChangeHandler.ServeHTTP(w, r)
+		case TopologyAdminServiceGetClusterProtocolProcedure:
+			topologyAdminServiceGetClusterProtocolHandler.ServeHTTP(w, r)
+		case TopologyAdminServiceUpgradeClusterProtocolProcedure:
+			topologyAdminServiceUpgradeClusterProtocolHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -277,4 +333,12 @@ func (UnimplementedTopologyAdminServiceHandler) SubmitTopologyChange(context.Con
 
 func (UnimplementedTopologyAdminServiceHandler) GetTopologyChange(context.Context, *connect.Request[v1.GetTopologyChangeRequest]) (*connect.Response[v1.GetTopologyChangeResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopologyAdminService.GetTopologyChange is not implemented"))
+}
+
+func (UnimplementedTopologyAdminServiceHandler) GetClusterProtocol(context.Context, *connect.Request[v1.GetClusterProtocolRequest]) (*connect.Response[v1.GetClusterProtocolResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopologyAdminService.GetClusterProtocol is not implemented"))
+}
+
+func (UnimplementedTopologyAdminServiceHandler) UpgradeClusterProtocol(context.Context, *connect.Request[v1.UpgradeClusterProtocolRequest]) (*connect.Response[v1.UpgradeClusterProtocolResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopologyAdminService.UpgradeClusterProtocol is not implemented"))
 }
