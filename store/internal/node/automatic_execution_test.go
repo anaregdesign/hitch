@@ -705,11 +705,38 @@ func qualificationChangeID(incarnation []byte, id byte) *cluster.TopologyChangeI
 	return &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{id}, 16)}
 }
 
+func (f *qualificationCluster) balanceLeaders() {
+	f.t.Helper()
+	var report leaderBalanceReport
+	f.wait("balanced cluster leadership", func() bool {
+		code, raw, err := f.exchange(f.stores[1], f.operator, http.MethodPost, leaderBalancePath, leaderBalanceInput{TimeoutMs: 4000})
+		if err != nil || code != http.StatusOK {
+			return false
+		}
+		if err := json.Unmarshal(raw, &report); err != nil {
+			f.t.Fatal(err)
+		}
+		return report.JointLeadersBalanced && report.DataShardsBalanced
+	})
+}
+
 func (f *qualificationCluster) topology(request *cluster.SubmitTopologyChangeRequest) {
 	f.t.Helper()
-	leader := f.leader(catalogGroupID)
-	if _, err := f.admin(leader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(request)); err != nil {
-		f.t.Fatalf("submit topology operation: %v", err)
+	submitDeadline := time.Now().Add(15 * time.Second)
+	var submitErr error
+	for f.ctx.Err() == nil && time.Now().Before(submitDeadline) {
+		leader := f.leader(catalogGroupID)
+		_, submitErr = f.admin(leader, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(request))
+		if submitErr == nil {
+			break
+		}
+		if connect.CodeOf(submitErr) != connect.CodeUnavailable {
+			f.t.Fatalf("submit topology operation: %v", submitErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if submitErr != nil {
+		f.t.Fatalf("submit topology operation: %v", submitErr)
 	}
 	f.wait(fmt.Sprintf("topology operation %x", request.Id.RequestId), func() bool {
 		leader := f.leader(catalogGroupID)
@@ -719,7 +746,7 @@ func (f *qualificationCluster) topology(request *cluster.SubmitTopologyChangeReq
 		}
 		switch operation.State {
 		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED:
-			return true
+			return len(leader.node.catalog.ActiveTransitionShards()) == 0
 		case cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_IN_PROGRESS:
 			return false
 		default:
@@ -778,24 +805,44 @@ func (f *qualificationCluster) onePhase(target *cluster.ShardTarget, key, value 
 
 func (f *qualificationCluster) apply(group uint64, request *cluster.ApplyRequest) []byte {
 	f.t.Helper()
-	leader := f.leader(group)
-	client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
-	result, err := client.Apply(f.ctx, connect.NewRequest(request))
-	if err != nil || result.Msg.GetResponse().GetApplied() == nil {
-		f.t.Fatalf("Store apply: %v, %v", result, err)
+	deadline := time.Now().Add(15 * time.Second)
+	var lastErr error
+	for f.ctx.Err() == nil && time.Now().Before(deadline) {
+		leader := f.leader(group)
+		client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
+		result, err := client.Apply(f.ctx, connect.NewRequest(request))
+		if err == nil && result.Msg.GetResponse().GetApplied() != nil {
+			return result.Msg.GetResponse().GetApplied().Revision
+		}
+		lastErr = err
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			f.t.Fatalf("Store apply: %v, %v", result, err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	return result.Msg.GetResponse().GetApplied().Revision
+	f.t.Fatalf("Store apply timed out after leader retries: %v", lastErr)
+	return nil
 }
 
 func (f *qualificationCluster) scan(request *cluster.ScanRequest) *cluster.ScanResponse {
 	f.t.Helper()
-	leader := f.leader(request.Target.ShardId)
-	client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
-	result, err := client.Scan(f.ctx, connect.NewRequest(request))
-	if err != nil {
-		f.t.Fatal(err)
+	deadline := time.Now().Add(15 * time.Second)
+	var lastErr error
+	for f.ctx.Err() == nil && time.Now().Before(deadline) {
+		leader := f.leader(request.Target.ShardId)
+		client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
+		result, err := client.Scan(f.ctx, connect.NewRequest(request))
+		if err == nil {
+			return result.Msg
+		}
+		lastErr = err
+		if connect.CodeOf(err) != connect.CodeUnavailable {
+			f.t.Fatal(err)
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	return result.Msg
+	f.t.Fatalf("Store scan timed out after leader retries: %v", lastErr)
+	return nil
 }
 
 func (f *qualificationCluster) installSplitWindows(target *cluster.ShardTarget, keys [][]byte) {

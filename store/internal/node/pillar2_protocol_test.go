@@ -55,6 +55,7 @@ func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 	for id := uint64(1); id <= 3; id++ {
 		waitForStoreMaxProto(id, 1)
 	}
+	f.balanceLeaders()
 
 	// Attempting UpgradeClusterProtocol(2) before rolling restart must reject with FailedPrecondition.
 	{

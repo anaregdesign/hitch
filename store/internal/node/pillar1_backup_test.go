@@ -77,6 +77,7 @@ func pillar1Get(t *testing.T, f *qualificationCluster, keyspace string, key []by
 func TestPillar1OnlineBackupConcurrentWritesAndFreshRestore(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", true, "default:80")
+	f.balanceLeaders()
 	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
 
 	// Warm the Catalog timestamp window and populate multiple keyspaces and shards.
@@ -291,6 +292,7 @@ func TestPillar1OnlineBackupSelectivePreCut2PCResolution(t *testing.T) {
 	ensureTestPKI(t)
 	// Disable background recovery so unresolved secondary intents remain in place for ExportBackupRange.
 	f := openQualificationCluster(t, "off", false, "default:80")
+	f.balanceLeaders()
 	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
 
 	allocTS := func(minAfter uint64) uint64 {
@@ -454,6 +456,7 @@ func TestPillar1OnlineBackupSelectivePreCut2PCResolution(t *testing.T) {
 func TestPillar1OnlineBackupAcrossMidStreamSplitAndMerge(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", true, "default:40,default:80")
+	f.balanceLeaders()
 	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
 
 	keys := [][]byte{
@@ -530,6 +533,7 @@ func TestPillar1OnlineBackupAcrossMidStreamSplitAndMerge(t *testing.T) {
 func TestPillar1OnlineBackupLeaseExpiryReclaimsMVCCReadFloor(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", true, "default:80")
+	f.balanceLeaders()
 	incarnation := bytes.Clone(f.stores[1].node.cfg.Incarnation)
 
 	key := []byte{0x15, 'g'}

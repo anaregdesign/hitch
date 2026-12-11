@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", false, "secondary:")
+	f.balanceLeaders()
 
 	const group = 2
 	source := f.leader(group)
@@ -44,7 +46,7 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	f.wait("all voters caught up before pausing recipient", func() bool {
 		for _, peer := range f.stores[1:4] {
 			rep := peer.node.localReplica(group)
-			if rep == nil || rep.raft.Applied() != s.raft.Applied() {
+			if rep == nil || rep.raft.Leader() != s.replicaID || rep.raft.Applied() != s.raft.Applied() {
 				return false
 			}
 		}
@@ -226,6 +228,7 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", false, "default:6d")
+	f.balanceLeaders()
 
 	catLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 	incarnation := catLeader().node.cfg.Incarnation
@@ -242,13 +245,27 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 		return res.Msg.FirstTimestamp
 	}
 
+	submitTopology := func(req *cluster.SubmitTopologyChangeRequest) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		var lastErr error
+		for f.ctx.Err() == nil && time.Now().Before(deadline) {
+			ldr := catLeader()
+			_, lastErr = f.admin(ldr, f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(req))
+			if lastErr == nil {
+				return
+			}
+			if connect.CodeOf(lastErr) != connect.CodeUnavailable {
+				t.Fatalf("SubmitTopologyChange: %v", lastErr)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("SubmitTopologyChange: %v", lastErr)
+	}
+
 	submitAndWait := func(req *cluster.SubmitTopologyChangeRequest, wantState cluster.TopologyChangeState) *cluster.TopologyChange {
 		t.Helper()
-		ldr := catLeader()
-		adm := f.admin(ldr, f.operator)
-		if _, err := adm.SubmitTopologyChange(f.ctx, connect.NewRequest(req)); err != nil {
-			t.Fatalf("SubmitTopologyChange: %v", err)
-		}
+		submitTopology(req)
 		var final *cluster.TopologyChange
 		f.wait(fmt.Sprintf("topology change %x -> %s", req.Id.RequestId, wantState), func() bool {
 			cur := catLeader()
@@ -260,6 +277,10 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 			}
 			op := res.Msg.GetOperation()
 			if op.GetState() == wantState {
+				if wantState == cluster.TopologyChangeState_TOPOLOGY_CHANGE_STATE_SUCCEEDED &&
+					len(cur.node.catalog.ActiveTransitionShards()) != 0 {
+					return false
+				}
 				final = op
 				return true
 			}
@@ -302,6 +323,7 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 	}
 
 	// Commit a 2PC transaction (primary + secondary key on Shard 4) so Shard 4 holds both primaryFamily and resolvedFamily receipts.
+	f.balanceLeaders()
 	shard4Route := catLeader().node.catalog.Route(4)
 	shard4Leader := f.leader(4)
 	shard4TxnClient := clusterv1connect.NewTransactionServiceClient(f.client(shard4Leader, f.writer), shard4Leader.origin)
@@ -372,15 +394,13 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 
 	shard3Split := catLeader().node.catalog.Route(3)
 	mergeID := &cluster.TopologyChangeId{ClusterIncarnation: incarnation, RequestId: bytes.Repeat([]byte{0x32}, 16)}
-	if _, err := f.admin(catLeader(), f.operator).SubmitTopologyChange(f.ctx, connect.NewRequest(&cluster.SubmitTopologyChangeRequest{
+	submitTopology(&cluster.SubmitTopologyChangeRequest{
 		Id: mergeID,
 		Change: &cluster.SubmitTopologyChangeRequest_MergeShard{MergeShard: &cluster.MergeShard{
 			LeftTarget:  shard3Split.Target,
 			RightTarget: shard4Route.Target,
 		}},
-	})); err != nil {
-		t.Fatalf("SubmitTopologyChange(MergeShard): %v", err)
-	}
+	})
 
 	// Wait until Shard 4 stays IN_PROGRESS (un-fenced!) and verify live reads/writes on Shard 4 still succeed while deferring.
 	time.Sleep(250 * time.Millisecond)
@@ -427,6 +447,7 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 	})
 
 	// Verify KV records from both halves, 1PC receipt from Shard 4, and 2PC terminal primary receipt from Shard 4 all live on Shard 3!
+	f.balanceLeaders()
 	shard3Leader := f.leader(3)
 	kvClient := clusterv1connect.NewStoreKVServiceClient(f.client(shard3Leader, f.writer), shard3Leader.origin)
 	for _, tc := range []struct {
@@ -501,6 +522,7 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 	}
 	shard2Route := catLeader().node.catalog.Route(2)
 	shard3AfterSecondMerge := catLeader().node.catalog.Route(3)
+	f.balanceLeaders()
 	shard3Leader = f.leader(3)
 	shard3WriterTxnClient := clusterv1connect.NewTransactionServiceClient(f.client(shard3Leader, f.writer), shard3Leader.origin)
 	stuckKey := []byte("n-stuck-intent")
@@ -621,6 +643,7 @@ func TestPillar3HysteresisAndAutomaticMergeController(t *testing.T) {
 	// 3. Live 3-Store cluster automatic merge controller under mode="size-and-traffic".
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "size-and-traffic", false, "default:6d")
+	f.balanceLeaders()
 	catLeader := func() *qualificationStore { return f.leader(catalogGroupID) }
 	incarnation := catLeader().node.cfg.Incarnation
 
@@ -649,10 +672,29 @@ func TestPillar3HysteresisAndAutomaticMergeController(t *testing.T) {
 
 	tickOnce := func() string {
 		t.Helper()
-		ldr := catLeader()
-		ldr.node.automaticNext = time.Time{}
 		var out automaticTickResult
-		f.call(ldr, f.controller, http.MethodPost, automaticTickPath, automaticTickRequest{Incarnation: incarnation}, &out, http.StatusOK)
+		f.wait("unthrottled automatic merge tick", func() bool {
+			ldr := catLeader()
+			if !ldr.node.automaticBusy.CompareAndSwap(false, true) {
+				return false
+			}
+			ldr.node.automaticNext = time.Time{}
+			ldr.node.automaticBusy.Store(false)
+			code, raw, err := f.exchange(ldr, f.controller, http.MethodPost, automaticTickPath, automaticTickRequest{Incarnation: incarnation})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if code == http.StatusConflict || code == http.StatusServiceUnavailable {
+				return false
+			}
+			if code != http.StatusOK {
+				t.Fatalf("automatic tick HTTP %d: %s", code, raw)
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		})
 		return out.Reason
 	}
 

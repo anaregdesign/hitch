@@ -23,6 +23,7 @@ import (
 
 func TestCheckpointWireRejectionAndLostAcknowledgement(t *testing.T) {
 	f := openQualificationCluster(t, "off", false, "secondary:")
+	f.balanceLeaders()
 	const group = 2
 	source := f.leader(group)
 	recipient := f.stores[source.ID%3+1]
