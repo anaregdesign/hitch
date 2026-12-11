@@ -37,7 +37,7 @@ fail the build. The GitHub Actions job is named **Lean specification**.
 | Repository structure and dependencies | [Qualification](Hitch/Qualification.lean) checks the declared component dependency direction. |
 | Development and releases | [Qualification](Hitch/Qualification.lean) models release coordinates, consecutive Protobuf numbering and persisted-format rejection. GitHub enforces the Lean check. Repository policy covers Issue tracking, naming and publication. |
 | Local integration tests | The [deployment model](Hitch/Operations/Deployment.lean) defines the profiles. The [Compose fixtures](../deploy/compose/README.md) exercise mTLS, recovery and actual container builds. |
-| Release qualification | [Qualification](Hitch/Qualification.lean) checks the required reports against the tested fixture and artifacts and verifies accounting of recorded outcomes. The [release qualification procedure](../docs/release-qualification.md) supplies measured histories and performance evidence. |
+| Release qualification | [Qualification](Hitch/Qualification.lean) checks the required reports against the tested fixture and artifacts and verifies accounting of recorded outcomes. The [release qualification procedure](../docs/release-qualification.md) identifies the required runtime checks and links to supporting evidence. |
 | v0.1 implementation checks | The fault-history mapping below links each scenario to its Lean checks and to the implementation boundary. |
 
 ## Fault histories
