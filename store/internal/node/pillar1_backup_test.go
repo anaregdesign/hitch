@@ -478,23 +478,33 @@ func TestPillar1OnlineBackupAcrossMidStreamSplitAndMerge(t *testing.T) {
 			case 0:
 				// After ["", "default\x00\x40") finishes, split ["default\x00\x40", "default\x00\x80") at "default\x00\x60".
 				middle := f.leader(catalogGroupID).node.catalog.Lookup(coveredEnd)
+				splitID := qualificationChangeID(incarnation, 0x91)
 				f.topology(&cluster.SubmitTopologyChangeRequest{
-					Id: qualificationChangeID(incarnation, 0x91),
+					Id: splitID,
 					Change: &cluster.SubmitTopologyChangeRequest_SplitShard{SplitShard: &cluster.SplitShard{
 						Target:           middle.Target,
 						PhysicalSplitKey: mvcc.PhysicalPosition("default", []byte{0x60}),
 					}},
 				})
+				f.wait("all voters finished split child bootstrap", func() bool {
+					retained, err := f.leader(catalogGroupID).node.catalog.SeedRetained(splitID)
+					return err == nil && !retained
+				})
 			case 1:
 				// After ["default\x00\x40", "default\x00\x60") finishes, merge ["default\x00\x60", "default\x00\x80") with ["default\x00\x80", +inf).
 				left := f.leader(catalogGroupID).node.catalog.Lookup(coveredEnd)
 				right := f.leader(catalogGroupID).node.catalog.Lookup(mvcc.PhysicalPosition("default", []byte{0x80}))
+				mergeID := qualificationChangeID(incarnation, 0x92)
 				f.topology(&cluster.SubmitTopologyChangeRequest{
-					Id: qualificationChangeID(incarnation, 0x92),
+					Id: mergeID,
 					Change: &cluster.SubmitTopologyChangeRequest_MergeShard{MergeShard: &cluster.MergeShard{
 						LeftTarget:  left.Target,
 						RightTarget: right.Target,
 					}},
+				})
+				f.wait("all voters retired merged source", func() bool {
+					op, err := f.leader(catalogGroupID).node.catalog.Operation(mergeID)
+					return err == nil && op.GetDetail() == ""
 				})
 			}
 			return nil
