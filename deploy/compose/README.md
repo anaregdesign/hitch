@@ -1,5 +1,15 @@
 # Local Hitch integration fixture
 
+Generate a fresh fixture for each independent test. Start with the three
+Stores, then add Gateways or Stores when the chosen test requires them.
+
+| Task | Procedure |
+| --- | --- |
+| Verify startup mismatches | [Bootstrap layout](#bootstrap-layout) |
+| Compare client paths or inject faults | [Direct SDK and optional Gateway](#direct-sdk-and-optional-gateway) and [matched fault qualification](#matched-fault-qualification) |
+| Test splits, relocation, or large checkpoints | [Online scale-out](#online-scale-out) |
+| Rehearse physical ordering, backup, or restore | [Operations and recovery](#operations-and-recovery) |
+
 Run these commands from the repository root on a development workstation with Docker Compose and Go 1.26.11.
 
 ```sh
@@ -223,3 +233,16 @@ include their stopped data volumes by setting
 `backup-data` volume name when using the restore overlay (`restore.yaml` keeps
 `store-1..store-6` on an internal-only network with `HITCH_STORE_TRAFFIC_SPLIT_MODE=off`
 until live verification completes).
+
+## Verification
+
+- `Hitch.Documentation.Deployment.compose_down_preserves_volume_unless_own_project_requests_removal` scopes modeled volume removal to the selected Compose project when explicitly requested.
+- `Hitch.Topology.boot_mismatch_cannot_reopen_or_vote` rejects reopening or voting with a mismatched bootstrap layout.
+- `Hitch.Operations.gateway_failure_behavior` describes what each client path requires when one Store and one Gateway are lost.
+- `Hitch.Operations.Backup.opening_restore_requires_verified_live_check` gates modeled restore ingress on successful live verification.
+
+The wrapper and Docker Compose perform the actual project and volume operations.
+Use the disposable [bootstrap](../../store/integration/bootstrap_test.go),
+[topology](../../store/integration/topology_test.go), and
+[backup](../../store/integration/backup_test.go) tests for network, persistence,
+and restore observations.

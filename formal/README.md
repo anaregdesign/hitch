@@ -1,17 +1,42 @@
 # Hitch Lean specification
 
-The models in this directory define and verify the operational contract of the
-[Hitch Specification](../docs/specification.md) including the string Keyspace contract in Issue #88. Use the
-pinned Lean toolchain in this directory and run:
+The models in this directory define and verify the operational contract
+described in the [specification](../docs/specification.md). The README and
+documentation pages link their contracts to individual theorems in a
+`Verification` section.
+
+## Verify a change
+
+From a Git checkout, use the [pinned Lean toolchain](lean-toolchain) and run:
 
 ```sh
 cd formal
-lake build
+lake build && lake env lean VerifyDocumentation.lean
 ```
 
-The build checks every model and audits its theorems for dependencies on axioms
-outside Lean's standard foundations. Warnings, including unfinished proofs,
-fail the build. The GitHub Actions job is named **Lean specification**.
+The build checks every model and audits its axioms. The second command reads
+the current working copies of tracked documentation on every invocation,
+including after an incremental build. It checks that each page has a reviewed
+Git blob ID and references existing theorems from the audited models. Both
+commands run in the required **Lean specification** GitHub Actions job.
+
+### Update a document
+
+1. Edit the page around the reader's task and update the affected Lean model
+   when the documented contract changes. Use the [requirements map](#requirements)
+   or the page's own `Verification` section to find the model.
+2. In that section, list each relevant theorem in a bullet beginning with its
+   full `Hitch.…` name in backticks, followed by the property it proves. Keep the
+   runtime checks for commands, integrations, or measured claims visible there.
+3. Review the document, the theorem references, and any changes in proof
+   scope. Compute its blob ID from the repository root using
+   `git hash-object -- docs/specification.md`, substituting your path,
+   and update [the documentation snapshot](documentation.json). Stage a new
+   document before running both checks so Git includes it in the inventory.
+
+The snapshot makes changes to prose, code examples, and links visible to
+reviewers. The theorems establish the stated properties of the models.
+The remaining implementation and operational checks are described below.
 
 ## Requirements
 
@@ -73,3 +98,12 @@ integration suites for implementation conformance, including actual wire and
 persisted sizes. Production availability, recovery time, capacity, observed fault
 histories, and workload-specific thresholds require release measurements under
 the deployment conditions in the specification.
+
+## Verification
+
+- `Hitch.KV.one_phase_stale_command_has_no_effect` covers the read-fence interleaving used in the fault-history map.
+- `Hitch.Qualification.qualificationRequiresMatchedEvidence` connects the modeled qualification decision to the required runs and artifact coordinates.
+
+Run the proof and document checks above to verify this guide's references.
+Use the Go and integration suites and the release qualification procedure
+for the real implementation and operational evidence.
