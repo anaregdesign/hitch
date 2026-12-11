@@ -14,6 +14,14 @@ define the behavior shared by the SDK, Gateway, and Store.
 | Qualify a release | [Release qualification](release-qualification.md) | Follow the source, safety, independent-host, and published-artifact gates. |
 | Look up a term | [Glossary](glossary.md) | Find the exact names used for placement, transactions, reads, and storage. |
 
+## Proposed target designs
+
+Core guides above describe shipped `v0.5.0` behavior. Forward specifications under `docs/design/` define and formally verify upcoming contracts before Go and Protobuf runtime changes land:
+
+| Issue | Design specification | Scope |
+| --- | --- | --- |
+| [#99](https://github.com/anaregdesign/hitch/issues/99) | [v1 lifecycle, shard scale, shared Tarp memory, and zero-tradeoff 2PC design](design/v1-lifecycle-and-2pc-design.md) | Online non-quiesced cluster backup at pinned `backup_ts`, rolling upgrades via `active_protocol_version`, `>2 GiB` chunked checkpoints with `MergeShard` and hysteresis, node-shared `tarp.CachePool`, and `sdk.ReadSet` / batched timestamps / Primary-pushed `BatchResolveLocks`. |
+
 ## Benchmarks
 
 See the [benchmark harness and reporting workflow](../benchmarks/README.md)
@@ -27,6 +35,7 @@ theorems and runtime checks relevant to that page.
 
 - `Hitch.KV.namespace_isolation` covers the Keyspace contract shared by the adopter guide and RPC reference.
 - `Hitch.Qualification.qualificationRequiresMatchedEvidence` covers the relationship between qualification criteria and recorded evidence.
+- `Hitch.Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows` covers the proposed online backup cut assembly linked under `docs/design/`.
 
 Use the runtime instructions in each guide to verify the implementation,
 deployment configuration, and measured outcomes.
