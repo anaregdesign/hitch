@@ -179,6 +179,19 @@ func TestLeaderBalanceClusterConvergenceLifecycle(t *testing.T) {
 		f.call(f.stores[2], f.operator, http.MethodGet, leaderBalancePath, nil, &check, http.StatusOK)
 		return check.JointLeadersBalanced && check.DataShardsBalanced
 	})
+	f.wait("all follower replicas observe converged 1/1/1 leaders", func() bool {
+		for _, groupID := range []uint64{catalogGroupID, 2, 3} {
+			leaderStore := f.leader(groupID)
+			wantReplicaID := leaderStore.node.localReplica(groupID).replicaID
+			for id := uint64(1); id <= 3; id++ {
+				rep := f.stores[id].node.localReplica(groupID)
+				if rep == nil || rep.raft.Leader() != wantReplicaID {
+					return false
+				}
+			}
+		}
+		return true
+	})
 
 	// Verify 0 spurious elections once balanced during a quiet observation window.
 	electionsBefore := make(map[uint64]uint64, 3)
