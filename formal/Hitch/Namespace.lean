@@ -75,4 +75,34 @@ theorem splitPreservesNamespaceScan (range : Range) (boundary : Position)
     · exact ⟨same, .inl lower⟩
     · exact ⟨same, .inr upper⟩
 
+theorem mergePreservesNamespaceScan (left right : Range)
+    (adj : left.adjacent right) (selected actual : Keyspace)
+    (key : Key) (fits : key.length ≤ 16384) :
+    let position := rank (physical actual key)
+    (scanRange selected).owns position ∧ (left.merged right).owns position ↔
+      selected = actual ∧ (left.owns position ∨ right.owns position) := by
+  dsimp only
+  rw [rankedScanIsolatesNamespace _ _ _ fits]
+  have ownership := Hitch.Topology.merge_owns_iff_either (key := rank (physical actual key)) adj
+  constructor
+  · rintro ⟨same, mergedOwns⟩
+    rcases ownership.mp mergedOwns with ⟨lOwns, _⟩ | ⟨rOwns, _⟩
+    · exact ⟨same, .inl lOwns⟩
+    · exact ⟨same, .inr rOwns⟩
+  · rintro ⟨same, lOwns | rOwns⟩
+    · refine ⟨same, ownership.mpr (.inl ⟨lOwns, ?_⟩)⟩
+      intro rOwns
+      have eqStop := adj.2.1
+      have below := lOwns.2
+      have ltStart : rank (physical actual key) < right.start := by
+        simpa [eqStop, Hitch.Topology.belowStop] using below
+      exact Nat.not_lt_of_ge rOwns.1 ltStart
+    · refine ⟨same, ownership.mpr (.inr ⟨rOwns, ?_⟩)⟩
+      intro lOwns
+      have eqStop := adj.2.1
+      have below := lOwns.2
+      have ltStart : rank (physical actual key) < right.start := by
+        simpa [eqStop, Hitch.Topology.belowStop] using below
+      exact Nat.not_lt_of_ge rOwns.1 ltStart
+
 end Hitch.Namespace

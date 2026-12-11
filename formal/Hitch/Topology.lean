@@ -1,4 +1,5 @@
 import Std
+import Hitch.KV
 
 namespace Hitch.Topology
 
@@ -936,5 +937,474 @@ def mayReceiveReplacement (phase : MovePhase) (incoming : Bool) : Bool :=
 
 theorem retired_replica_cannot_receive_peer_traffic :
     mayReceiveReplacement .retired false = false := rfl
+
+/-! ### `MergeShard` Bidirectional State Machine, Receipt Preservation, and Split/Merge Hysteresis -/
+
+def Range.adjacent (left right : Range) : Prop :=
+  left.start < right.start ∧ left.stop = some right.start ∧ belowStop right.start right.stop
+
+instance (left right : Range) : Decidable (left.adjacent right) := by
+  unfold Range.adjacent
+  infer_instance
+
+def Range.merged (left right : Range) : Range := ⟨left.start, right.stop⟩
+
+theorem merge_is_exact_inverse_of_split (range : Range) (middle : Position)
+    (valid : range.interior middle) :
+    (range.lower middle).adjacent (range.upper middle) ∧
+      (range.lower middle).merged (range.upper middle) = range := by
+  exact ⟨⟨valid.1, rfl, valid.2⟩, rfl⟩
+
+theorem merge_owns_iff_either {left right : Range} {key : Position}
+    (adj : left.adjacent right) :
+    (left.merged right).owns key ↔
+      (left.owns key ∧ ¬ right.owns key) ∨
+      (right.owns key ∧ ¬ left.owns key) := by
+  have interiorMid : (left.merged right).interior right.start := ⟨adj.1, adj.2.2⟩
+  have lowerEq : (left.merged right).lower right.start = left := by
+    cases left with
+    | mk lStart lStop =>
+      have stopEq : lStop = some right.start := adj.2.1
+      subst stopEq
+      rfl
+  have upperEq : (left.merged right).upper right.start = right := by
+    cases right
+    rfl
+  simpa [lowerEq, upperEq] using split_owns_exactly_one (key := key) interiorMid
+
+theorem publish_merge_preserves_owner_count (before after : List Range)
+    {left right : Range} (adj : left.adjacent right) (key : Position) :
+    ownerCount key (before ++ (left.merged right) :: after) =
+      ownerCount key (before ++ left :: right :: after) := by
+  have interiorMid : (left.merged right).interior right.start := ⟨adj.1, adj.2.2⟩
+  have lowerEq : (left.merged right).lower right.start = left := by
+    cases left with
+    | mk lStart lStop =>
+      have stopEq : lStop = some right.start := adj.2.1
+      subst stopEq
+      rfl
+  have upperEq : (left.merged right).upper right.start = right := by
+    cases right
+    rfl
+  simpa [lowerEq, upperEq] using
+    (publish_split_preserves_owner_count before after interiorMid key).symm
+
+structure MergeShardMeta where
+  epoch : Nat
+  phaseFloor : Nat
+  readFence : Nat
+  lastCommit : Nat
+  readFloor : Nat
+  openIntents : Nat
+  pendingRecoveryWork : Nat
+  voters : Voter → StoreId
+
+def mergeVotersAligned (left right : Voter → StoreId) : Bool :=
+  decide (left .first = right .first ∧
+    left .second = right .second ∧
+    left .third = right .third)
+
+structure MergeFenceEvidence where
+  adjacentRanges : Bool
+  alignedVoters : Bool
+  noLeftConflict : Bool
+  noRightConflict : Bool
+  currentRightTarget : Bool
+  zeroRightIntents : Bool
+  zeroRightWorkFamily : Bool
+  quorumHealthy : Bool
+  deriving DecidableEq, Repr
+
+def MergeFenceEvidence.fromShards (leftRange rightRange : Range)
+    (leftMeta rightMeta : MergeShardMeta)
+    (noLeftConflict noRightConflict currentRightTarget quorumHealthy : Bool) :
+    MergeFenceEvidence :=
+  {
+    adjacentRanges := decide (leftRange.adjacent rightRange)
+    alignedVoters := mergeVotersAligned leftMeta.voters rightMeta.voters
+    noLeftConflict := noLeftConflict
+    noRightConflict := noRightConflict
+    currentRightTarget := currentRightTarget
+    zeroRightIntents := decide (rightMeta.openIntents = 0)
+    zeroRightWorkFamily := decide (rightMeta.pendingRecoveryWork = 0)
+    quorumHealthy := quorumHealthy
+  }
+
+def MergeFenceEvidence.permits (ev : MergeFenceEvidence) : Bool :=
+  ev.adjacentRanges && ev.alignedVoters && ev.noLeftConflict && ev.noRightConflict &&
+    ev.currentRightTarget && ev.zeroRightIntents && ev.zeroRightWorkFamily && ev.quorumHealthy
+
+inductive MergeState where
+  | proposed
+  | rejected
+  | sourceFenced (fencedRightEpoch : Nat) (sourceSnapshot : Snapshot)
+  | absorbed (fencedRightEpoch : Nat) (mergedLeftEpoch : Nat)
+  | published (fencedRightEpoch : Nat) (mergedLeftEpoch : Nat) (rightRetired : Bool)
+  deriving DecidableEq, Repr
+
+inductive MergeEvent where
+  | fenceSource (rightEpoch : Nat) (evidence : MergeFenceEvidence) (snapshot : Snapshot)
+  | abortBeforeFence
+  | absorbIntoLeft (leftEpoch : Nat) (currentLeftTarget sourceVerified : Bool)
+  | publishCatalog (quorumCommitted : Bool)
+  | retireRight (catalogPublished : Bool)
+  deriving DecidableEq, Repr
+
+def mergeStep (state : MergeState) (event : MergeEvent) : MergeState :=
+  match state, event with
+  | .proposed, .fenceSource rightEpoch evidence snapshot =>
+    if evidence.permits then
+      .sourceFenced (rightEpoch + 1) snapshot
+    else
+      state
+  | .proposed, .abortBeforeFence => .rejected
+  | .sourceFenced fencedRightEpoch _, .absorbIntoLeft leftEpoch currentLeft verified =>
+    if currentLeft && verified then
+      .absorbed fencedRightEpoch (max leftEpoch fencedRightEpoch + 1)
+    else
+      state
+  | .absorbed fencedRightEpoch mergedLeftEpoch, .publishCatalog quorumCommitted =>
+    if quorumCommitted then
+      .published fencedRightEpoch mergedLeftEpoch false
+    else
+      state
+  | .published fencedRightEpoch mergedLeftEpoch _, .retireRight catalogPublished =>
+    if catalogPublished then
+      .published fencedRightEpoch mergedLeftEpoch true
+    else
+      state
+  | _, _ => state
+
+def runMerge (events : List MergeEvent) (state : MergeState := .proposed) : MergeState :=
+  events.foldl mergeStep state
+
+def MergeState.sourceCommitted : MergeState → Bool
+  | .sourceFenced _ _ | .absorbed _ _ | .published _ _ _ => true
+  | .proposed | .rejected => false
+
+theorem merge_source_fence_requires_drained_intents_and_work_family
+    (leftRange rightRange : Range) (leftMeta rightMeta : MergeShardMeta)
+    (noLeft noRight curRight quorum : Bool) (snapshot : Snapshot)
+    (next : MergeState)
+    (stepped : mergeStep .proposed
+      (.fenceSource rightMeta.epoch
+        (MergeFenceEvidence.fromShards leftRange rightRange leftMeta rightMeta
+          noLeft noRight curRight quorum)
+        snapshot) = next)
+    (fenced : next.sourceCommitted = true) :
+    leftRange.adjacent rightRange ∧
+      mergeVotersAligned leftMeta.voters rightMeta.voters = true ∧
+      noLeft = true ∧ noRight = true ∧
+      rightMeta.openIntents = 0 ∧
+      rightMeta.pendingRecoveryWork = 0 ∧
+      next = .sourceFenced (rightMeta.epoch + 1) snapshot := by
+  subst stepped
+  simp only [mergeStep] at fenced ⊢
+  split at fenced
+  · rename_i ok
+    simp only [ok, ↓reduceIte]
+    simp only [MergeFenceEvidence.permits, MergeFenceEvidence.fromShards,
+      Bool.and_eq_true, decide_eq_true_eq] at ok
+    rcases ok with ⟨⟨⟨⟨⟨⟨⟨adj, voters⟩, nL⟩, nR⟩, _⟩, zIntent⟩, zWork⟩, _⟩
+    exact ⟨adj, voters, nL, nR, zIntent, zWork, trivial⟩
+  · simp [MergeState.sourceCommitted] at fenced
+
+theorem merge_irreversible_after_source_fence (state : MergeState) (events : List MergeEvent)
+    (committed : state.sourceCommitted = true) :
+    (runMerge events state).sourceCommitted = true ∧
+      runMerge events state ≠ .proposed ∧
+      runMerge events state ≠ .rejected := by
+  have preserved : ∀ s ev, s.sourceCommitted = true → (mergeStep s ev).sourceCommitted = true := by
+    intro s ev hs
+    cases s <;> simp [MergeState.sourceCommitted] at hs
+    all_goals
+      cases ev <;> simp only [mergeStep]
+      all_goals (try split)
+      all_goals rfl
+  have runPreserved : ∀ evs s, s.sourceCommitted = true →
+      (runMerge evs s).sourceCommitted = true := by
+    intro evs
+    induction evs with
+    | nil => intro s hs; exact hs
+    | cons ev rest ih => intro s hs; exact ih (mergeStep s ev) (preserved s ev hs)
+  have finalCommitted := runPreserved events state committed
+  refine ⟨finalCommitted, ?_, ?_⟩
+  · intro eqProp
+    rw [eqProp] at finalCommitted
+    simp [MergeState.sourceCommitted] at finalCommitted
+  · intro eqRej
+    rw [eqRej] at finalCommitted
+    simp [MergeState.sourceCommitted] at finalCommitted
+
+def mergeRightAcceptsWrite : MergeState → Bool
+  | .proposed | .rejected => true
+  | .sourceFenced _ _ | .absorbed _ _ | .published _ _ _ => false
+
+def mergeLeftServesWrite (leftRange rightRange : Range) (key : Position) : MergeState → Prop
+  | .published _ _ _ => (leftRange.merged rightRange).owns key
+  | _ => leftRange.owns key
+
+def mergeRightServesWrite (rightRange : Range) (key : Position) : MergeState → Prop
+  | .proposed | .rejected => rightRange.owns key
+  | .sourceFenced _ _ | .absorbed _ _ | .published _ _ _ => False
+
+theorem fenced_merge_source_permanently_rejects_writes (state : MergeState)
+    (events : List MergeEvent)
+    (committed : state.sourceCommitted = true) :
+    mergeRightAcceptsWrite (runMerge events state) = false := by
+  have stillCommitted := (merge_irreversible_after_source_fence state events committed).1
+  cases h : runMerge events state <;>
+    simp_all [MergeState.sourceCommitted, mergeRightAcceptsWrite]
+
+theorem merge_no_simultaneous_write_ownership {leftRange rightRange : Range}
+    (adj : leftRange.adjacent rightRange) (key : Position) (state : MergeState) :
+    ¬ (mergeLeftServesWrite leftRange rightRange key state ∧
+      mergeRightServesWrite rightRange key state) := by
+  cases state with
+  | sourceFenced _ _ | absorbed _ _ | published _ _ _ =>
+    intro ⟨_, rightOwns⟩
+    exact rightOwns
+  | proposed | rejected =>
+    intro ⟨leftOwns, rightOwns⟩
+    have eqStop := adj.2.1
+    have below := leftOwns.2
+    have ltStart : key < rightRange.start := by simpa [eqStop, belowStop] using below
+    exact Nat.not_lt_of_ge rightOwns.1 ltStart
+
+def absorbMergeMeta (left fencedRight : MergeShardMeta) : MergeShardMeta :=
+  {
+    epoch := max left.epoch fencedRight.epoch + 1
+    phaseFloor := max left.phaseFloor fencedRight.phaseFloor
+    readFence := max left.readFence fencedRight.readFence
+    lastCommit := max left.lastCommit fencedRight.lastCommit
+    readFloor := max left.readFloor fencedRight.readFloor
+    openIntents := left.openIntents
+    pendingRecoveryWork := left.pendingRecoveryWork
+    voters := left.voters
+  }
+
+theorem absorb_merge_source_monotone_watermarks_and_epoch
+    (left fencedRight : MergeShardMeta)
+    (incarnation : BootstrapLayout) (leftShard : ShardId) (membership : Nat)
+    (mergedRange : Range) (key staleEpoch : Nat)
+    (stale : staleEpoch ≤ left.epoch ∨ staleEpoch ≤ fencedRight.epoch) :
+    let merged := absorbMergeMeta left fencedRight
+    let appliedRoute : Route :=
+      ⟨⟨incarnation, leftShard, merged.epoch, membership⟩, mergedRange⟩
+    let staleTarget : Target := ⟨incarnation, leftShard, staleEpoch, membership⟩
+    left.epoch < merged.epoch ∧
+      fencedRight.epoch < merged.epoch ∧
+      left.phaseFloor ≤ merged.phaseFloor ∧ fencedRight.phaseFloor ≤ merged.phaseFloor ∧
+      left.readFence ≤ merged.readFence ∧ fencedRight.readFence ≤ merged.readFence ∧
+      left.lastCommit ≤ merged.lastCommit ∧ fencedRight.lastCommit ≤ merged.lastCommit ∧
+      left.readFloor ≤ merged.readFloor ∧ fencedRight.readFloor ≤ merged.readFloor ∧
+      canServe appliedRoute staleTarget key = false := by
+  dsimp only
+  have gtLeft : left.epoch < (absorbMergeMeta left fencedRight).epoch := by
+    have leMax : left.epoch ≤ max left.epoch fencedRight.epoch := Nat.le_max_left _ _
+    dsimp [absorbMergeMeta]
+    omega
+  have gtRight : fencedRight.epoch < (absorbMergeMeta left fencedRight).epoch := by
+    have leMax : fencedRight.epoch ≤ max left.epoch fencedRight.epoch := Nat.le_max_right _ _
+    dsimp [absorbMergeMeta]
+    omega
+  have neEpoch : (absorbMergeMeta left fencedRight).epoch ≠ staleEpoch := by
+    rcases stale with leL | leR <;> omega
+  refine ⟨gtLeft, gtRight,
+    Nat.le_max_left _ _, Nat.le_max_right _ _,
+    Nat.le_max_left _ _, Nat.le_max_right _ _,
+    Nat.le_max_left _ _, Nat.le_max_right _ _,
+    Nat.le_max_left _ _, Nat.le_max_right _ _, ?_⟩
+  apply stale_or_outside_route_rejects
+  left
+  intro eqTarget
+  exact neEpoch (congrArg Target.rangeEpoch eqTarget)
+
+def publishedMergeRanges (leftRange rightRange : Range) : MergeState → List Range
+  | .published _ _ _ => [leftRange.merged rightRange]
+  | _ => [leftRange, rightRange]
+
+theorem merge_catalog_publication_preserves_partition (before after : List Range)
+    (leftRange rightRange : Range) (state : MergeState)
+    (adj : leftRange.adjacent rightRange)
+    (partition : ∀ key, ownerCount key (before ++ leftRange :: rightRange :: after) = 1) :
+    ∀ key, ownerCount key (before ++ publishedMergeRanges leftRange rightRange state ++ after) = 1 := by
+  intro key
+  cases state <;> simp [publishedMergeRanges] <;> try exact partition key
+  rw [publish_merge_preserves_owner_count before after adj]
+  exact partition key
+
+def mergeVersionChains (leftRange rightRange : Range)
+    (leftChains rightChains : Position → List Hitch.KV.Version)
+    (key : Position) : List Hitch.KV.Version :=
+  if leftRange.owns key then leftChains key
+  else if rightRange.owns key then rightChains key
+  else []
+
+theorem merge_preserves_mvcc_versions_down_to_read_floor
+    {leftRange rightRange : Range} (adj : leftRange.adjacent rightRange)
+    (leftMeta rightMeta : MergeShardMeta)
+    (leftChains rightChains : Position → List Hitch.KV.Version)
+    (key readTs : Nat)
+    (aboveMergedReadFloor : (absorbMergeMeta leftMeta rightMeta).readFloor ≤ readTs) :
+    leftMeta.readFloor ≤ readTs ∧
+      rightMeta.readFloor ≤ readTs ∧
+      (leftRange.owns key →
+        Hitch.KV.newestVersionAt (mergeVersionChains leftRange rightRange leftChains rightChains key) readTs =
+          Hitch.KV.newestVersionAt (leftChains key) readTs) ∧
+      (rightRange.owns key →
+        Hitch.KV.newestVersionAt (mergeVersionChains leftRange rightRange leftChains rightChains key) readTs =
+          Hitch.KV.newestVersionAt (rightChains key) readTs) := by
+  have leftFloorLe : leftMeta.readFloor ≤ readTs :=
+    Nat.le_trans (Nat.le_max_left _ _) aboveMergedReadFloor
+  have rightFloorLe : rightMeta.readFloor ≤ readTs :=
+    Nat.le_trans (Nat.le_max_right _ _) aboveMergedReadFloor
+  refine ⟨leftFloorLe, rightFloorLe, ?_, ?_⟩
+  · intro ownsL
+    simp [mergeVersionChains, ownsL]
+  · intro ownsR
+    have notOwnsL : ¬ leftRange.owns key := by
+      intro ownsL
+      have eqStop := adj.2.1
+      have below := ownsL.2
+      have ltStart : key < rightRange.start := by simpa [eqStop, belowStop] using below
+      exact Nat.not_lt_of_ge ownsR.1 ltStart
+    simp [mergeVersionChains, notOwnsL, ownsR]
+
+def attemptPrimaryPosition (attempt : Hitch.KV.Attempt) : Position :=
+  physicalPosition 16449 (Hitch.KV.physical attempt.space attempt.primary)
+
+def mergeOnePhaseReceipts (leftRange rightRange : Range)
+    (leftReceipts rightReceipts : Hitch.KV.Attempt → Option Hitch.KV.Receipt)
+    (attempt : Hitch.KV.Attempt) : Option Hitch.KV.Receipt :=
+  let pos := attemptPrimaryPosition attempt
+  if leftRange.owns pos then leftReceipts attempt
+  else if rightRange.owns pos then rightReceipts attempt
+  else none
+
+def mergePrimaryDecisions (leftRange rightRange : Range)
+    (leftPrimary rightPrimary : Hitch.KV.Attempt → Nat → Option Hitch.KV.Terminal)
+    (attempt : Hitch.KV.Attempt) (startTs : Nat) : Option Hitch.KV.Terminal :=
+  let pos := attemptPrimaryPosition attempt
+  if leftRange.owns pos then leftPrimary attempt startTs
+  else if rightRange.owns pos then rightPrimary attempt startTs
+  else none
+
+theorem merge_preserves_one_phase_and_primary_terminal_receipts
+    {leftRange rightRange : Range} (adj : leftRange.adjacent rightRange)
+    (leftReceipts rightReceipts : Hitch.KV.Attempt → Option Hitch.KV.Receipt)
+    (leftPrimary rightPrimary : Hitch.KV.Attempt → Nat → Option Hitch.KV.Terminal)
+    (attempt : Hitch.KV.Attempt) (startTs : Nat) :
+    let pos := attemptPrimaryPosition attempt
+    (leftRange.owns pos →
+      mergeOnePhaseReceipts leftRange rightRange leftReceipts rightReceipts attempt =
+        leftReceipts attempt ∧
+      mergePrimaryDecisions leftRange rightRange leftPrimary rightPrimary attempt startTs =
+        leftPrimary attempt startTs) ∧
+    (rightRange.owns pos →
+      mergeOnePhaseReceipts leftRange rightRange leftReceipts rightReceipts attempt =
+        rightReceipts attempt ∧
+      mergePrimaryDecisions leftRange rightRange leftPrimary rightPrimary attempt startTs =
+        rightPrimary attempt startTs) := by
+  dsimp only
+  refine ⟨?_, ?_⟩
+  · intro ownsL
+    simp [mergeOnePhaseReceipts, mergePrimaryDecisions, ownsL]
+  · intro ownsR
+    have notOwnsL : ¬ leftRange.owns (attemptPrimaryPosition attempt) := by
+      intro ownsL
+      have eqStop := adj.2.1
+      have below := ownsL.2
+      have ltStart : attemptPrimaryPosition attempt < rightRange.start := by
+        simpa [eqStop, belowStop] using below
+      exact Nat.not_lt_of_ge ownsR.1 ltStart
+    simp [mergeOnePhaseReceipts, mergePrimaryDecisions, notOwnsL, ownsR]
+
+structure SizeHysteresisPolicy where
+  mode : AutomaticMode := .off
+  splitBytesThreshold : Nat
+  mergeBytesThreshold : Nat
+  minTransitionCooldownAge : Nat
+  deriving DecidableEq, Repr
+
+def SizeHysteresisPolicy.valid (policy : SizeHysteresisPolicy) : Bool :=
+  decide (0 < policy.mergeBytesThreshold ∧
+    4 * policy.mergeBytesThreshold ≤ policy.splitBytesThreshold ∧
+    0 < policy.minTransitionCooldownAge)
+
+structure ShardAutoTelemetry where
+  estimatedBytes : Nat
+  ageSinceLastTransition : Nat
+  trafficRising : Bool
+  deriving DecidableEq, Repr
+
+def mayAutoSplit (policy : SizeHysteresisPolicy) (telemetry : ShardAutoTelemetry) : Bool :=
+  policy.valid &&
+    decide (policy.mode = .execute ∧
+      policy.minTransitionCooldownAge ≤ telemetry.ageSinceLastTransition ∧
+      policy.splitBytesThreshold ≤ telemetry.estimatedBytes)
+
+def mayAutoMergePair (policy : SizeHysteresisPolicy)
+    (left right : ShardAutoTelemetry) : Bool :=
+  policy.valid &&
+    decide (policy.mode = .execute ∧
+      policy.minTransitionCooldownAge ≤ left.ageSinceLastTransition ∧
+      policy.minTransitionCooldownAge ≤ right.ageSinceLastTransition ∧
+      left.trafficRising = false ∧ right.trafficRising = false ∧
+      left.estimatedBytes + right.estimatedBytes ≤ policy.mergeBytesThreshold)
+
+theorem default_auto_topology_mode_is_off (splitBytes mergeBytes cooldown : Nat)
+    (obs left right : ShardAutoTelemetry) :
+    let policy : SizeHysteresisPolicy := ⟨.off, splitBytes, mergeBytes, cooldown⟩
+    mayAutoSplit policy obs = false ∧ mayAutoMergePair policy left right = false := by
+  simp [mayAutoSplit, mayAutoMergePair]
+
+theorem rising_traffic_suppresses_auto_merge (policy : SizeHysteresisPolicy)
+    (left right : ShardAutoTelemetry)
+    (rising : left.trafficRising = true ∨ right.trafficRising = true) :
+    mayAutoMergePair policy left right = false := by
+  rcases rising with rL | rR
+  · simp [mayAutoMergePair, rL]
+  · simp [mayAutoMergePair, rR]
+
+theorem hysteresis_prevents_back_to_back_split_merge_oscillation
+    (policy : SizeHysteresisPolicy)
+    (obs left right : ShardAutoTelemetry) :
+    (obs.ageSinceLastTransition < policy.minTransitionCooldownAge →
+      mayAutoSplit policy obs = false) ∧
+    (left.ageSinceLastTransition < policy.minTransitionCooldownAge ∨
+        right.ageSinceLastTransition < policy.minTransitionCooldownAge →
+      mayAutoMergePair policy left right = false) ∧
+    (mayAutoSplit policy obs = true →
+      left.estimatedBytes + right.estimatedBytes ≤ policy.mergeBytesThreshold →
+      3 * policy.mergeBytesThreshold ≤
+        obs.estimatedBytes - (left.estimatedBytes + right.estimatedBytes)) ∧
+    (mayAutoMergePair policy left right = true →
+      mayAutoSplit policy { obs with estimatedBytes := left.estimatedBytes + right.estimatedBytes } =
+        false) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro young
+    have notLe : ¬ (policy.minTransitionCooldownAge ≤ obs.ageSinceLastTransition) :=
+      Nat.not_le.mpr young
+    simp [mayAutoSplit, notLe]
+  · intro young
+    rcases young with yL | yR
+    · simp [mayAutoMergePair, Nat.not_le.mpr yL]
+    · simp [mayAutoMergePair, Nat.not_le.mpr yR]
+  · intro splitOk mergedSmall
+    simp only [mayAutoSplit, SizeHysteresisPolicy.valid, Bool.and_eq_true,
+      decide_eq_true_eq] at splitOk
+    have fourX := splitOk.1.2.1
+    have aboveSplit := splitOk.2.2.2
+    omega
+  · intro mergeOk
+    simp only [mayAutoMergePair, SizeHysteresisPolicy.valid, Bool.and_eq_true,
+      decide_eq_true_eq] at mergeOk
+    have posMerge := mergeOk.1.1
+    have fourX := mergeOk.1.2.1
+    have sumLe := mergeOk.2.2.2.2
+    have belowSplit : ¬ (policy.splitBytesThreshold ≤ left.estimatedBytes + right.estimatedBytes) := by
+      omega
+    simp [mayAutoSplit, belowSplit]
 
 end Hitch.Topology

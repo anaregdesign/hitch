@@ -1612,4 +1612,469 @@ example :
       (s.coordinatorCommit 5 20).decision = none := by
   exact primary_cannot_verify_remote_prepare _ [2] 20 rfl (by decide) (by decide) (by decide)
 
+/-! ### Pillar 5: `sdk.ReadSet` Write-Skew Prevention, Batched `AllocateTimestamp`, and Primary-Pushed Lock Resolution -/
+
+/-- Translate an observed point-key read into an `ApplyRequest.Check` guard:
+    `EXISTENCE_ABSENT` when absent, `Check_Revision` when present. -/
+def readSetGuard (key : Key) : Option Record → Check
+  | none => ⟨key, .absent⟩
+  | some record => ⟨key, .revision record.revision⟩
+
+theorem read_set_guard_holds_on_observed_snapshot (request : Request) (db : Database)
+    (key : Key) :
+    checksKey request db (readSetGuard key (db (physical request.space key))) = true := by
+  cases h : db (physical request.space key) with
+  | none => simp [readSetGuard, checksKey, h, Condition.holds]
+  | some rec => simp [readSetGuard, checksKey, h, Condition.holds]
+
+theorem read_set_guard_rejects_changed_observation_on_prewrite
+    (s : TwoPhaseState) (db : Database) (key : Key) (observed : Option Record)
+    (latestKeyVersion readFence : Nat) (occupiedByOther onPrimaryShard : Bool)
+    (guarded : readSetGuard key observed ∈ s.request.checks)
+    (changed : (observed = none ∧ (db (physical s.request.space key)).isSome = true) ∨
+      ∃ obsRec, observed = some obsRec ∧
+        (db (physical s.request.space key) = none ∨
+          ∃ curRec, db (physical s.request.space key) = some curRec ∧
+            curRec.revision ≠ obsRec.revision)) :
+    s.prewrite db key latestKeyVersion readFence occupiedByOther onPrimaryShard = s := by
+  have checkFails : checksKey s.request db (readSetGuard key observed) = false := by
+    rcases changed with ⟨obsNone, curSome⟩ | ⟨obsRec, obsEq, goneOrChanged⟩
+    · subst obsNone
+      obtain ⟨curRec, curEq⟩ := Option.isSome_iff_exists.mp curSome
+      simp [readSetGuard, checksKey, curEq, Condition.holds]
+    · subst obsEq
+      rcases goneOrChanged with curNone | ⟨curRec, curEq, neRev⟩
+      · simp [readSetGuard, checksKey, curNone, Condition.holds]
+      · simp [readSetGuard, checksKey, curEq, Condition.holds, neRev]
+  have inFilter : readSetGuard key observed ∈
+      s.request.checks.filter (fun check => check.key == key) := by
+    apply List.mem_filter.mpr
+    refine ⟨guarded, ?_⟩
+    cases observed <;> simp [readSetGuard]
+  have notAll : ((s.request.checks.filter fun check => check.key == key).all
+      (checksKey s.request db)) = false := by
+    apply Bool.eq_false_iff.mpr
+    intro allTrue
+    have ok := List.all_eq_true.mp allTrue _ inFilter
+    simp [checkFails] at ok
+  unfold TwoPhaseState.prewrite
+  split
+  · rfl
+  · simp [notAll]
+
+theorem prewrite_rejects_snapshot_older_than_committed_version
+    (s : TwoPhaseState) (db : Database) (key : Key)
+    (latestKeyVersion readFence : Nat) (occupiedByOther onPrimaryShard : Bool)
+    (freshOnKey : (s.prepared.any fun item => item.key == key) = false)
+    (staleSnapshot : s.start < latestKeyVersion) :
+    ((s.prewrite db key latestKeyVersion readFence occupiedByOther onPrimaryShard).prepared.any
+      fun item => item.key == key) = false := by
+  have unchanged :
+      s.prewrite db key latestKeyVersion readFence occupiedByOther onPrimaryShard = s := by
+    unfold TwoPhaseState.prewrite
+    have condTrue : (s.decision.isSome || decide (s.attempt.space ≠ s.request.space) ||
+        !s.request.keys.contains key || (s.prepared.any fun item => item.key == key) ||
+        occupiedByOther || decide (s.start < latestKeyVersion) ||
+        decide (18446744073709551615 ≤ max s.start readFence)) = true := by
+      simp [staleSnapshot]
+    rw [condTrue]
+    rfl
+  rw [unchanged]
+  exact freshOnKey
+
+/-- Execution schedule of two cross-shard `2PC` transactions `T1` and `T2`
+    respecting per-key exclusive Percolator intent intervals and MVCC commit
+    version monotonicity on written keys. -/
+structure CrossShardSkewSchedule (s1 s2 : TwoPhaseState) (kA kB : Key)
+    (commit1 commit2 : Nat) where
+  prewrite1A : Nat
+  release1A : Nat
+  prewrite1B : Nat
+  release1B : Nat
+  commitStep1 : Nat
+  prewrite2A : Nat
+  release2A : Nat
+  prewrite2B : Nat
+  release2B : Nat
+  commitStep2 : Nat
+  latestAtPrewrite1A : Nat
+  latestAtPrewrite2B : Nat
+  order1A : prewrite1A < commitStep1 ∧ commitStep1 ≤ release1A
+  order1B : prewrite1B < commitStep1 ∧ commitStep1 ≤ release1B
+  order2A : prewrite2A < commitStep2 ∧ commitStep2 ≤ release2A
+  order2B : prewrite2B < commitStep2 ∧ commitStep2 ≤ release2B
+  exclusiveOnA : release1A < prewrite2A ∨ release2A < prewrite1A
+  exclusiveOnB : release1B < prewrite2B ∨ release2B < prewrite1B
+  versionVisibleAfterRelease1B : release1B < prewrite2B → commit1 ≤ latestAtPrewrite2B
+  versionVisibleAfterRelease2A : release2A < prewrite1A → commit2 ≤ latestAtPrewrite1A
+
+/-- Cross-shard `ReadSet` Write-Skew Impossibility (Snapshot Ordering):
+    If `T1` guards `kA` via `readSetGuard` and writes `kB`, while `T2` guards `kB`
+    via `readSetGuard` and writes `kA`, they cannot both prepare their participant
+    keys and commit from snapshots prior to each other's commits
+    (`s1.start < commit2` and `s2.start < commit1`). -/
+theorem read_set_prevents_cross_shard_write_skew
+    (s1 init1 s2 init2 : TwoPhaseState)
+    (db1 db2 : Database) (kA kB : Key) (obsA obsB : Option Record)
+    (fence1 fence2 coord1 coord2 commit1 commit2 : Nat)
+    (occ1 occ2 prim1 prim2 : Bool)
+    (sched : CrossShardSkewSchedule s1 s2 kA kB commit1 commit2)
+    (guard1 : readSetGuard kA obsA ∈ s1.request.checks)
+    (guard2 : readSetGuard kB obsB ∈ s2.request.checks)
+    (sameStart1 : init1.start = s1.start)
+    (sameStart2 : init2.start = s2.start)
+    (fresh1A : (init1.prepared.any fun item => item.key == kA) = false)
+    (fresh2B : (init2.prepared.any fun item => item.key == kB) = false)
+    (step1A : (s1.prepared.any fun item => item.key == kA) =
+      ((init1.prewrite db1 kA sched.latestAtPrewrite1A fence1 occ1 prim1).prepared.any
+        fun item => item.key == kA))
+    (step2B : (s2.prepared.any fun item => item.key == kB) =
+      ((init2.prewrite db2 kB sched.latestAtPrewrite2B fence2 occ2 prim2).prepared.any
+        fun item => item.key == kB))
+    (pending1 : s1.decision = none)
+    (pending2 : s2.decision = none)
+    (committed1 : (s1.coordinatorCommit coord1 commit1).decision = some (.committed commit1))
+    (committed2 : (s2.coordinatorCommit coord2 commit2).decision = some (.committed commit2))
+    (skew1 : s1.start < commit2)
+    (skew2 : s2.start < commit1) : False := by
+  have kAIn1 : kA ∈ s1.request.keys := by
+    have keyEq : (readSetGuard kA obsA).key = kA := by cases obsA <;> rfl
+    exact List.mem_append_left _ (keyEq ▸ List.mem_map_of_mem guard1)
+  have kBIn2 : kB ∈ s2.request.keys := by
+    have keyEq : (readSetGuard kB obsB).key = kB := by cases obsB <;> rfl
+    exact List.mem_append_left _ (keyEq ▸ List.mem_map_of_mem guard2)
+  obtain ⟨_, _, cov1, _⟩ := phase_commit_requires_every_participant s1 coord1 commit1 pending1 committed1
+  obtain ⟨_, _, cov2, _⟩ := phase_commit_requires_every_participant s2 coord2 commit2 pending2 committed2
+  by_cases firstCommitsEarlier : sched.commitStep1 ≤ sched.commitStep2
+  · have rel1BeforePre2 : sched.release1B < sched.prewrite2B := by
+      rcases sched.exclusiveOnB with ok | rev
+      · exact ok
+      · have h2 := sched.order2B.2
+        have h1 := sched.order1B.1
+        omega
+    have latestGeCommit1 : commit1 ≤ sched.latestAtPrewrite2B :=
+      sched.versionVisibleAfterRelease1B rel1BeforePre2
+    have staleInit2 : init2.start < sched.latestAtPrewrite2B := by
+      rw [sameStart2]
+      exact Nat.lt_of_lt_of_le skew2 latestGeCommit1
+    have rejected2B := prewrite_rejects_snapshot_older_than_committed_version
+      init2 db2 kB sched.latestAtPrewrite2B fence2 occ2 prim2 fresh2B staleInit2
+    obtain ⟨item2B, mem2B, key2B⟩ := cov2 kB kBIn2
+    have has2B : (s2.prepared.any fun item => item.key == kB) = true :=
+      List.any_eq_true.mpr ⟨item2B, mem2B, beq_iff_eq.mpr key2B⟩
+    rw [step2B, rejected2B] at has2B
+    cases has2B
+  · have secondCommitsEarlier : sched.commitStep2 < sched.commitStep1 :=
+      Nat.lt_of_not_ge firstCommitsEarlier
+    have rel2BeforePre1 : sched.release2A < sched.prewrite1A := by
+      rcases sched.exclusiveOnA with rev | ok
+      · have h1 := sched.order1A.2
+        have h2 := sched.order2A.1
+        omega
+      · exact ok
+    have latestGeCommit2 : commit2 ≤ sched.latestAtPrewrite1A :=
+      sched.versionVisibleAfterRelease2A rel2BeforePre1
+    have staleInit1 : init1.start < sched.latestAtPrewrite1A := by
+      rw [sameStart1]
+      exact Nat.lt_of_lt_of_le skew1 latestGeCommit2
+    have rejected1A := prewrite_rejects_snapshot_older_than_committed_version
+      init1 db1 kA sched.latestAtPrewrite1A fence1 occ1 prim1 fresh1A staleInit1
+    obtain ⟨item1A, mem1A, key1A⟩ := cov1 kA kAIn1
+    have has1A : (s1.prepared.any fun item => item.key == kA) = true :=
+      List.any_eq_true.mpr ⟨item1A, mem1A, beq_iff_eq.mpr key1A⟩
+    rw [step1A, rejected1A] at has1A
+    cases has1A
+
+/-! ### Batched `AllocateTimestamp(count, min_after_ts)` -/
+
+structure TimestampAllocator where
+  highWater : Nat
+  deriving DecidableEq, Repr
+
+def TimestampBlock.last (block : TimestampBlock) : Nat :=
+  block.first + block.count - 1
+
+def TimestampBlock.atOffset (block : TimestampBlock) (offset : Nat) : Nat :=
+  block.first + offset
+
+def allocateTimestampBatch (allocator : TimestampAllocator) (count minAfterTs : Nat) :
+    Option (TimestampAllocator × TimestampBlock) :=
+  match reserveTimestamps allocator.highWater minAfterTs count with
+  | some block => some (⟨block.last⟩, block)
+  | none => none
+
+theorem batched_timestamp_allocation_monotone_and_within_u64
+    (allocator next : TimestampAllocator) (count minAfterTs : Nat) (block : TimestampBlock)
+    (allocated : allocateTimestampBatch allocator count minAfterTs = some (next, block)) :
+    1 ≤ count ∧
+      block.count = count ∧
+      allocator.highWater < next.highWater ∧
+      next.highWater = block.last ∧
+      next.highWater < 18446744073709551616 ∧
+      (∀ i < count,
+        max allocator.highWater minAfterTs < block.atOffset i ∧
+        block.atOffset i ≤ next.highWater ∧
+        block.atOffset i < 18446744073709551616) ∧
+      (∀ i j, i < j → j < count → block.atOffset i < block.atOffset j) := by
+  unfold allocateTimestampBatch at allocated
+  cases hRes : reserveTimestamps allocator.highWater minAfterTs count with
+  | none => simp [hRes] at allocated
+  | some blk =>
+    rw [hRes] at allocated
+    simp only [Option.some.injEq, Prod.mk.injEq] at allocated
+    rcases allocated with ⟨rfl, rfl⟩
+    unfold reserveTimestamps at hRes
+    split at hRes
+    · rename_i bounds
+      cases Option.some.inj hRes
+      have posCount : 1 ≤ count := bounds.1
+      have fitsU64 : max allocator.highWater minAfterTs + count < 18446744073709551616 := bounds.2
+      have highLeMax : allocator.highWater ≤ max allocator.highWater minAfterTs :=
+        Nat.le_max_left _ _
+      refine ⟨posCount, rfl, ?_, rfl, ?_, ?_, ?_⟩
+      · dsimp [TimestampBlock.last]
+        omega
+      · dsimp [TimestampBlock.last]
+        omega
+      · intro i hi
+        dsimp [TimestampBlock.atOffset, TimestampBlock.last]
+        omega
+      · intro i j hij _
+        dsimp [TimestampBlock.atOffset]
+        omega
+    · simp at hRes
+
+theorem sequential_timestamp_batches_never_overlap
+    (a0 a1 a2 : TimestampAllocator) (c1 m1 c2 m2 : Nat)
+    (b1 b2 : TimestampBlock)
+    (alloc1 : allocateTimestampBatch a0 c1 m1 = some (a1, b1))
+    (alloc2 : allocateTimestampBatch a1 c2 m2 = some (a2, b2))
+    (i j : Nat) (hi : i < c1) (hj : j < c2) :
+    b1.atOffset i < b2.atOffset j := by
+  have firstProps := batched_timestamp_allocation_monotone_and_within_u64 a0 a1 c1 m1 b1 alloc1
+  have secondProps := batched_timestamp_allocation_monotone_and_within_u64 a1 a2 c2 m2 b2 alloc2
+  have iLeHigh1 : b1.atOffset i ≤ a1.highWater := (firstProps.2.2.2.2.2.1 i hi).2.1
+  have high1LtJ : max a1.highWater m2 < b2.atOffset j := (secondProps.2.2.2.2.2.1 j hj).1
+  have high1LeMax : a1.highWater ≤ max a1.highWater m2 := Nat.le_max_left _ _
+  omega
+
+theorem single_step_commit_timestamp_satisfies_two_phase_bounds
+    (allocator next : TimestampAllocator) (startTs minCommitTimestamp count : Nat)
+    (block : TimestampBlock)
+    (allocated : allocateTimestampBatch allocator count
+      (max startTs (minCommitTimestamp - 1)) = some (next, block)) :
+    let commitTs := block.first
+    startTs < commitTs ∧
+      minCommitTimestamp ≤ commitTs ∧
+      allocator.highWater < commitTs ∧
+      commitTs < 18446744073709551616 := by
+  have props := batched_timestamp_allocation_monotone_and_within_u64
+    allocator next count (max startTs (minCommitTimestamp - 1)) block allocated
+  have zeroLt : 0 < count := props.1
+  obtain ⟨aboveFloor, _, u64⟩ := props.2.2.2.2.2.1 0 zeroLt
+  have firstEq : block.atOffset 0 = block.first := by simp [TimestampBlock.atOffset]
+  rw [firstEq] at aboveFloor u64
+  have highLe : allocator.highWater ≤
+      max allocator.highWater (max startTs (minCommitTimestamp - 1)) := Nat.le_max_left _ _
+  have floorLe : max startTs (minCommitTimestamp - 1) ≤
+      max allocator.highWater (max startTs (minCommitTimestamp - 1)) := Nat.le_max_right _ _
+  have startLe : startTs ≤ max startTs (minCommitTimestamp - 1) := Nat.le_max_left _ _
+  have minSubLe : minCommitTimestamp - 1 ≤ max startTs (minCommitTimestamp - 1) :=
+    Nat.le_max_right _ _
+  dsimp only
+  omega
+
+/-! ### Authoritative Primary `PrimaryStatus` Push in Async `BatchResolveLocks` -/
+
+structure SecondaryIntent where
+  attempt : Attempt
+  startTs : Nat
+  lowerBound : Nat
+  mutation : Option Mutation
+  deriving DecidableEq
+
+structure SecondaryKeyState where
+  prior : Option Record
+  intent : Option SecondaryIntent
+  deriving DecidableEq
+
+structure PushedPrimaryProof where
+  attempt : Attempt
+  startTs : Nat
+  decision : Terminal
+  deriving DecidableEq
+
+def SecondaryIntent.validTerminal (intent : SecondaryIntent) (decision : Terminal) : Bool :=
+  match decision with
+  | .rolledBack => true
+  | .committed commitTs => decide (intent.startTs < commitTs ∧ intent.lowerBound ≤ commitTs)
+
+def validPushedPrimaryProof (shardIncarnation : Nat) (intent : SecondaryIntent)
+    (proof : PushedPrimaryProof) : Bool :=
+  proof.attempt == intent.attempt &&
+    proof.attempt.incarnation == shardIncarnation &&
+    proof.startTs == intent.startTs &&
+    intent.validTerminal proof.decision
+
+def applyTerminalResolution (prior : Option Record) (intent : SecondaryIntent)
+    (decision : Terminal) : SecondaryKeyState :=
+  match decision with
+  | .rolledBack => ⟨prior, none⟩
+  | .committed commitTs =>
+    let nextRecord := match intent.mutation with
+      | none => prior
+      | some mutVal => mutVal.record ⟨intent.attempt.incarnation, commitTs⟩
+    ⟨nextRecord, none⟩
+
+def resolveSecondaryPull (shardIncarnation : Nat) (state : SecondaryKeyState)
+    (primaryLookup : Attempt → Nat → PrimaryStatus) : SecondaryKeyState :=
+  match state.intent with
+  | none => state
+  | some intent =>
+    if intent.attempt.incarnation != shardIncarnation then state
+    else
+      match primaryLookup intent.attempt intent.startTs with
+      | .terminal decision =>
+        if intent.validTerminal decision then
+          applyTerminalResolution state.prior intent decision
+        else
+          state
+      | .missing => applyTerminalResolution state.prior intent .rolledBack
+      | .pending | .unreachable => state
+
+def resolveSecondaryPushOrPull (shardIncarnation : Nat) (state : SecondaryKeyState)
+    (pushed : Option PushedPrimaryProof)
+    (primaryLookup : Attempt → Nat → PrimaryStatus) : SecondaryKeyState :=
+  match pushed with
+  | none => resolveSecondaryPull shardIncarnation state primaryLookup
+  | some proof =>
+    match state.intent with
+    | none => state
+    | some intent =>
+      if validPushedPrimaryProof shardIncarnation intent proof then
+        applyTerminalResolution state.prior intent proof.decision
+      else
+        state
+
+theorem invalid_pushed_primary_status_rejected (shardIncarnation : Nat)
+    (state : SecondaryKeyState) (intent : SecondaryIntent)
+    (proof : PushedPrimaryProof) (primaryLookup : Attempt → Nat → PrimaryStatus)
+    (locked : state.intent = some intent)
+    (invalid : proof.attempt ≠ intent.attempt ∨
+      proof.attempt.incarnation ≠ shardIncarnation ∨
+      proof.startTs ≠ intent.startTs ∨
+      (∃ commitTs, proof.decision = .committed commitTs ∧
+        (commitTs ≤ intent.startTs ∨ commitTs < intent.lowerBound))) :
+    resolveSecondaryPushOrPull shardIncarnation state (some proof) primaryLookup = state := by
+  have notValid : validPushedPrimaryProof shardIncarnation intent proof = false := by
+    unfold validPushedPrimaryProof
+    rcases invalid with badAtt | badInc | badStart | ⟨commitTs, decEq, badCommit⟩
+    · simp [badAtt]
+    · simp [badInc]
+    · simp [badStart]
+    · have badTerm : intent.validTerminal proof.decision = false := by
+        rw [decEq]
+        unfold SecondaryIntent.validTerminal
+        exact decide_eq_false (fun both => by omega)
+      simp [badTerm]
+  simp [resolveSecondaryPushOrPull, locked, notValid]
+
+theorem pushed_primary_resolution_matches_pull_and_preserves_immutability
+    (shardIncarnation : Nat) (primaryState : TwoPhaseState) (followUp : Finish)
+    (state : SecondaryKeyState) (intent : SecondaryIntent)
+    (decision : Terminal) (pushed : Option PushedPrimaryProof)
+    (primaryLookup : Attempt → Nat → PrimaryStatus)
+    (locked : state.intent = some intent)
+    (sameIncarnation : intent.attempt.incarnation = shardIncarnation)
+    (primarySettled : primaryState.decision = some decision)
+    (validDecision : intent.validTerminal decision = true)
+    (lookupReflectsPrimary : primaryLookup intent.attempt intent.startTs = .terminal decision)
+    (authenticPush : ∀ proof, pushed = some proof →
+      proof = ⟨intent.attempt, intent.startTs, decision⟩) :
+    (primaryState.finish followUp).decision = some decision ∧
+      resolveSecondaryPushOrPull shardIncarnation state pushed primaryLookup =
+        resolveSecondaryPull shardIncarnation state primaryLookup ∧
+      (resolveSecondaryPushOrPull shardIncarnation state pushed primaryLookup).intent = none := by
+  have immutable : (primaryState.finish followUp).decision = some decision := by
+    rw [phase_finishes_at_most_once primaryState decision followUp primarySettled]
+    exact primarySettled
+  have pullResult :
+      resolveSecondaryPull shardIncarnation state primaryLookup =
+        applyTerminalResolution state.prior intent decision := by
+    simp [resolveSecondaryPull, locked, sameIncarnation, lookupReflectsPrimary, validDecision]
+  cases pushed with
+  | none =>
+    rw [show resolveSecondaryPushOrPull shardIncarnation state none primaryLookup =
+      resolveSecondaryPull shardIncarnation state primaryLookup from rfl]
+    refine ⟨immutable, rfl, ?_⟩
+    rw [pullResult]
+    cases decision <;> rfl
+  | some proof =>
+    have eqProof := authenticPush proof rfl
+    subst eqProof
+    have validProof :
+        validPushedPrimaryProof shardIncarnation intent ⟨intent.attempt, intent.startTs, decision⟩ =
+          true := by
+      simp [validPushedPrimaryProof, sameIncarnation, validDecision]
+    have pushResult :
+        resolveSecondaryPushOrPull shardIncarnation state
+            (some ⟨intent.attempt, intent.startTs, decision⟩) primaryLookup =
+          applyTerminalResolution state.prior intent decision := by
+      simp [resolveSecondaryPushOrPull, locked, validProof]
+    refine ⟨immutable, pushResult.trans pullResult.symm, ?_⟩
+    rw [pushResult]
+    cases decision <;> rfl
+
+/-- Version chain yielded by Secondary lock resolution: rolled-back or check-only
+    commits preserve `priorVersions`, while committed mutations prepend
+    `⟨commitTs, mutVal.record ⟨incarnation, commitTs⟩⟩`. -/
+def resolvedSecondaryVersions (priorVersions : List Version) (intent : SecondaryIntent)
+    (decision : Terminal) : List Version :=
+  match decision with
+  | .rolledBack => priorVersions
+  | .committed commitTs =>
+    match intent.mutation with
+    | none => priorVersions
+    | some mutVal => ⟨commitTs, mutVal.record ⟨intent.attempt.incarnation, commitTs⟩⟩ :: priorVersions
+
+theorem pushed_resolution_preserves_point_in_time_visibility
+    (priorVersions : List Version) (intent : SecondaryIntent) (decision : Terminal)
+    (readTime : Nat)
+    (validDecision : intent.validTerminal decision = true) :
+    let priorAtRead := (newestVersionAt priorVersions readTime).bind Version.record
+    let afterAtRead :=
+      (newestVersionAt (resolvedSecondaryVersions priorVersions intent decision) readTime).bind
+        Version.record
+    visibleIntent priorAtRead intent.attempt.incarnation intent.startTs readTime
+      intent.mutation (.terminal decision) = .ok afterAtRead := by
+  dsimp only
+  cases decision with
+  | rolledBack =>
+    unfold visibleIntent resolvedSecondaryVersions
+    split <;> rfl
+  | committed commitTs =>
+    have bounds : intent.startTs < commitTs ∧ intent.lowerBound ≤ commitTs :=
+      of_decide_eq_true (by simpa [SecondaryIntent.validTerminal] using validDecision)
+    by_cases hReadLeStart : readTime ≤ intent.startTs
+    · have notCommitLe : ¬ (commitTs ≤ readTime) := by omega
+      cases hMut : intent.mutation with
+      | none => simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hMut]
+      | some mutVal =>
+        simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hMut, newestVersionAt,
+          notCommitLe]
+    · by_cases hCommitLeRead : commitTs ≤ readTime
+      · cases hMut : intent.mutation with
+        | none =>
+          simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hCommitLeRead, hMut]
+        | some mutVal =>
+          simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hCommitLeRead, hMut,
+            newestVersionAt]
+      · cases hMut : intent.mutation with
+        | none =>
+          simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hCommitLeRead, hMut]
+        | some mutVal =>
+          simp [visibleIntent, resolvedSecondaryVersions, hReadLeStart, hCommitLeRead, hMut,
+            newestVersionAt]
+
 end Hitch.KV
+

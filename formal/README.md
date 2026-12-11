@@ -1,9 +1,10 @@
 # Hitch Lean specification
 
 The models in this directory define and verify the operational contract
-described in the [specification](../docs/specification.md). The README and
-documentation pages link their contracts to individual theorems in a
-`Verification` section.
+described in the [specification](../docs/specification.md) as well as forward
+target designs under [`docs/design/`](../docs/design/v1-lifecycle-and-2pc-design.md).
+The README and documentation pages link their contracts to individual theorems
+in a `Verification` section.
 
 ## Verify a change
 
@@ -63,6 +64,7 @@ The remaining implementation and operational checks are described below.
 | Development and releases | [Qualification](Hitch/Qualification.lean) models release coordinates, consecutive Protobuf numbering and persisted-format rejection. GitHub enforces the Lean check. Repository policy covers Issue tracking, naming and publication. |
 | Local integration tests | The [deployment model](Hitch/Operations/Deployment.lean) defines the profiles. The [Compose fixtures](../deploy/compose/README.md) exercise mTLS, recovery and actual container builds. |
 | Release qualification | [Qualification](Hitch/Qualification.lean) checks the required reports against the tested fixture and artifacts and verifies accounting of recorded outcomes. The [release qualification procedure](../docs/release-qualification.md) identifies the required runtime checks and links to supporting evidence. |
+| v1 lifecycle, shard scale, and 2PC target design ([#99](https://github.com/anaregdesign/hitch/issues/99)) | [OnlineBackup](Hitch/Operations/OnlineBackup.lean) verifies pinned `backup_ts` leases, non-blocking `ReadFence` export, and cursor assembly across live splits and merges. [Upgrade](Hitch/Operations/Upgrade.lean) verifies local compatibility windows, unanimous-voter `active_protocol_version` activation, and mixed-quorum command/snapshot safety. [Storage](Hitch/Storage.lean), [Topology](Hitch/Topology.lean), and [Namespace](Hitch/Namespace.lean) verify `format = 6` multi-GiB chunked checkpoints with resume, bidirectional `MergeShard` receipt/MVCC/scan preservation, and `4x` + cooldown hysteresis. [KV](Hitch/KV.lean) verifies `readSetGuard` cross-shard write-skew prevention, batched `AllocateTimestamp(count, min_after_ts)`, and Primary-pushed `BatchResolveLocks`. See the [target design specification](../docs/design/v1-lifecycle-and-2pc-design.md). |
 | v0.1 implementation checks | The fault-history mapping below links each scenario to its Lean checks and to the implementation boundary. |
 
 ## Fault histories
@@ -78,6 +80,9 @@ The remaining implementation and operational checks are described below.
 | Repeated or stale InstallSnapshot | `Storage.lostSnapshotReplyIsSafe`, `Storage.snapshotCannotRewind`, `Storage.snapshotCannotReopenRetiredPeer`, `Storage.interruptedSnapshotRecovers`. |
 | Large Apply, all-zero key, reopen and replay | `Storage.zeroKeyReachesVersionKeyBound`, `Storage.admittedFits`, `Storage.appliedBatchHasAllEffects`, `Storage.replayAfterUncertainApply`. Verify real encoded command, transport and Tarp charges against the running Store. |
 | Backup during a transaction and topology change, restart and restore | `Operations.Backup.maintenance_admissions_stay_closed_across_restarts_and_drain`, `Operations.Backup.seal_requires_all_pending_work_drained`, `Operations.Backup.verified_restore_recovers_exact_logical_rows_and_preserves_source`, `Operations.Backup.restored_cluster_rejects_all_source_artifacts`. |
+| Online backup across concurrent `1PC`, `2PC`, `SplitShard`, and `MergeShard` ([#99](https://github.com/anaregdesign/hitch/issues/99)) | `Operations.OnlineBackup.crashed_backup_client_cannot_stall_mvcc_gc`, `Operations.OnlineBackup.resolved_preexisting_intents_yield_exact_cut_state`, `Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows`. |
+| Rolling upgrade, `>2 GiB` chunked checkpoint resume, and `MergeShard` receipt lookup ([#99](https://github.com/anaregdesign/hitch/issues/99)) | `Operations.Upgrade.mixed_quorum_decodes_commands_and_snapshots_identically`, `Storage.chunkResumeMatchesUninterruptedTransfer`, `Topology.merge_irreversible_after_source_fence`, `Topology.merge_preserves_one_phase_and_primary_terminal_receipts`, `Topology.hysteresis_prevents_back_to_back_split_merge_oscillation`. |
+| Cross-shard point-key write skew and Primary-pushed Secondary cleanup ([#99](https://github.com/anaregdesign/hitch/issues/99)) | `KV.read_set_prevents_cross_shard_write_skew`, `KV.single_step_commit_timestamp_satisfies_two_phase_bounds`, `KV.pushed_primary_resolution_matches_pull_and_preserves_immutability`. |
 
 ## Assumptions and runtime evidence
 
@@ -103,6 +108,9 @@ the deployment conditions in the specification.
 
 - `Hitch.KV.one_phase_stale_command_has_no_effect` covers the read-fence interleaving used in the fault-history map.
 - `Hitch.Qualification.qualificationRequiresMatchedEvidence` connects the modeled qualification decision to the required runs and artifact coordinates.
+- `Hitch.Operations.Upgrade.mixed_quorum_decodes_commands_and_snapshots_identically` covers mixed-version rolling-upgrade command and snapshot gating in the target v1 design.
+- `Hitch.Topology.merge_preserves_one_phase_and_primary_terminal_receipts` covers `1PC` and `2PC` Primary receipt preservation across `MergeShard`.
+- `Hitch.KV.read_set_prevents_cross_shard_write_skew` covers point-key cross-shard write-skew elimination via `readSetGuard`.
 
 Run the proof and document checks above to verify this guide's references.
 Use the Go and integration suites and the release qualification procedure

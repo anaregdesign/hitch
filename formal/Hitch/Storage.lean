@@ -372,4 +372,205 @@ theorem maintenanceYieldsToForeground (budget : MaintenanceBudget) (bytes io cat
     permitsPhysicalSort budget bytes io catchUp = false := by
   simp [permitsPhysicalSort, pressured]
 
+/-! ### Chunked `> 2 GiB` Checkpoints (`format = 6`), Stream Resume, and Co-Located Split Ingest -/
+
+def checkpointFormatV5 : Nat := 5
+def checkpointFormatV6 : Nat := 6
+def legacyMonolithicCapBytes : Nat := 2147483648
+
+structure SnapshotBinding where
+  raftIndex : Nat
+  raftTerm : Nat
+  rangeEpoch : Nat
+  deriving DecidableEq, Repr
+
+structure ChunkDescriptor where
+  index : Nat
+  offset : Nat
+  byteLength : Nat
+  chunkDigest : Nat
+  deriving DecidableEq, Repr
+
+structure ChunkedManifest where
+  format : Nat := checkpointFormatV6
+  binding : SnapshotBinding
+  totalBytes : Nat
+  manifestDigest : Nat
+  chunks : List ChunkDescriptor
+  deriving DecidableEq, Repr
+
+def contiguousChunks (expectedIndex expectedOffset : Nat) : List ChunkDescriptor → Option Nat
+  | [] => some expectedOffset
+  | chunk :: rest =>
+    if chunk.index == expectedIndex && decide (0 < chunk.byteLength) &&
+        chunk.offset == expectedOffset then
+      contiguousChunks (expectedIndex + 1) (expectedOffset + chunk.byteLength) rest
+    else
+      none
+
+def ChunkedManifest.valid (manifest : ChunkedManifest)
+    (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat) : Bool :=
+  manifest.format == checkpointFormatV6 &&
+    manifest.manifestDigest ==
+      computeManifestDigest manifest.binding manifest.totalBytes manifest.chunks &&
+    contiguousChunks 0 0 manifest.chunks == some manifest.totalBytes
+
+theorem chunkedManifestAdmitsMultiGiB
+    (binding : SnapshotBinding)
+    (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat) :
+    let gib := 1073741824
+    let chunks : List ChunkDescriptor := [
+      ⟨0, 0, gib, 11⟩,
+      ⟨1, gib, gib, 22⟩,
+      ⟨2, 2 * gib, gib, 33⟩
+    ]
+    let total := 3 * gib
+    let manifest : ChunkedManifest :=
+      ⟨checkpointFormatV6, binding, total, computeManifestDigest binding total chunks, chunks⟩
+    manifest.valid computeManifestDigest = true ∧ legacyMonolithicCapBytes < manifest.totalBytes := by
+  dsimp only
+  refine ⟨?_, by decide⟩
+  simp [ChunkedManifest.valid, checkpointFormatV6, contiguousChunks]
+
+structure ChunkFrame where
+  binding : SnapshotBinding
+  index : Nat
+  offset : Nat
+  bytes : List Byte
+  deriving DecidableEq, Repr
+
+def verifyChunkFrame (hashBytes : List Byte → Nat) (manifest : ChunkedManifest)
+    (expectedIndex : Nat) (frame : ChunkFrame) : Bool :=
+  match manifest.chunks[expectedIndex]? with
+  | none => false
+  | some desc =>
+    frame.binding == manifest.binding &&
+      frame.index == expectedIndex &&
+      desc.index == expectedIndex &&
+      frame.offset == desc.offset &&
+      frame.bytes.length == desc.byteLength &&
+      hashBytes frame.bytes == desc.chunkDigest
+
+structure ChunkReceiver where
+  manifest : ChunkedManifest
+  verifiedCount : Nat := 0
+  stagedBytes : List Byte := []
+  deriving DecidableEq, Repr
+
+def ingestChunkFrame (hashBytes : List Byte → Nat) (receiver : ChunkReceiver)
+    (frame : ChunkFrame) : Option ChunkReceiver :=
+  if verifyChunkFrame hashBytes receiver.manifest receiver.verifiedCount frame &&
+      receiver.stagedBytes.length == frame.offset then
+    some {
+      receiver with
+      verifiedCount := receiver.verifiedCount + 1
+      stagedBytes := receiver.stagedBytes ++ frame.bytes
+    }
+  else
+    none
+
+def ingestChunkStream (hashBytes : List Byte → Nat) :
+    ChunkReceiver → List ChunkFrame → Option ChunkReceiver
+  | receiver, [] => some receiver
+  | receiver, frame :: rest =>
+    match ingestChunkFrame hashBytes receiver frame with
+    | none => none
+    | some next => ingestChunkStream hashBytes next rest
+
+theorem chunkStreamSplitsAtDisconnect (hashBytes : List Byte → Nat)
+    (initial : ChunkReceiver) (prefixFrames suffixFrames : List ChunkFrame) :
+    ingestChunkStream hashBytes initial (prefixFrames ++ suffixFrames) =
+      match ingestChunkStream hashBytes initial prefixFrames with
+      | none => none
+      | some checkpointed => ingestChunkStream hashBytes checkpointed suffixFrames := by
+  induction prefixFrames generalizing initial with
+  | nil => rfl
+  | cons frame rest ih =>
+    simp only [List.cons_append, ingestChunkStream]
+    cases ingestChunkFrame hashBytes initial frame with
+    | none => rfl
+    | some next => exact ih next
+
+theorem chunkResumeMatchesUninterruptedTransfer (hashBytes : List Byte → Nat)
+    (initial afterDisconnect completed : ChunkReceiver)
+    (frames : List ChunkFrame) (disconnectAfter : Nat)
+    (beforeDrop : ingestChunkStream hashBytes initial (frames.take disconnectAfter) =
+      some afterDisconnect)
+    (uninterrupted : ingestChunkStream hashBytes initial frames = some completed) :
+    ingestChunkStream hashBytes afterDisconnect (frames.drop disconnectAfter) =
+      some completed := by
+  have splitEq := chunkStreamSplitsAtDisconnect hashBytes initial
+    (frames.take disconnectAfter) (frames.drop disconnectAfter)
+  rw [List.take_append_drop, beforeDrop] at splitEq
+  exact splitEq.symm.trans uninterrupted
+
+theorem chunkedRejectsInvalidFrame (hashBytes : List Byte → Nat)
+    (receiver : ChunkReceiver) (frame : ChunkFrame)
+    (desc : ChunkDescriptor)
+    (atSlot : receiver.manifest.chunks[receiver.verifiedCount]? = some desc)
+    (invalid : frame.binding ≠ receiver.manifest.binding ∨
+      frame.index ≠ receiver.verifiedCount ∨
+      frame.offset ≠ desc.offset ∨
+      frame.bytes.length ≠ desc.byteLength ∨
+      hashBytes frame.bytes ≠ desc.chunkDigest) :
+    ingestChunkFrame hashBytes receiver frame = none := by
+  have verifyFalse : verifyChunkFrame hashBytes receiver.manifest receiver.verifiedCount frame = false := by
+    unfold verifyChunkFrame
+    rw [atSlot]
+    rcases invalid with badBind | badIdx | badOff | badLen | badHash
+    · simp [badBind]
+    · simp [badIdx]
+    · simp [badOff]
+    · simp [badLen]
+    · simp [badHash]
+  simp [ingestChunkFrame, verifyFalse]
+
+def finalizeChunkedSnapshot {Users Txns : Type}
+    (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat)
+    (receiver : ChunkReceiver) (peer : Peer Users Txns)
+    (decodedImage : Image Users Txns) : Peer Users Txns :=
+  if receiver.manifest.valid computeManifestDigest &&
+      receiver.verifiedCount == receiver.manifest.chunks.length &&
+      receiver.stagedBytes.length == receiver.manifest.totalBytes &&
+      decodedImage.applied == receiver.manifest.binding.raftIndex &&
+      decodedImage.term == receiver.manifest.binding.raftTerm then
+    installSnapshot peer receiver.manifest.binding.rangeEpoch decodedImage
+  else
+    peer
+
+theorem incompleteChunkStreamNeverInstalls {Users Txns : Type}
+    (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat)
+    (receiver : ChunkReceiver) (peer : Peer Users Txns)
+    (decodedImage : Image Users Txns)
+    (missingChunks : receiver.verifiedCount < receiver.manifest.chunks.length) :
+    finalizeChunkedSnapshot computeManifestDigest receiver peer decodedImage = peer := by
+  have neLen : (receiver.verifiedCount == receiver.manifest.chunks.length) = false :=
+    beq_eq_false_iff_ne.mpr (Nat.ne_of_lt missingChunks)
+  simp [finalizeChunkedSnapshot, neLen]
+
+theorem chunkedInstallPreservesMonotoneAndRetiredSafety {Users Txns : Type}
+    (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat)
+    (receiver : ChunkReceiver) (peer : Peer Users Txns)
+    (decodedImage : Image Users Txns) :
+    peer.image.applied ≤
+        (finalizeChunkedSnapshot computeManifestDigest receiver peer decodedImage).image.applied ∧
+      (peer.retired = true →
+        finalizeChunkedSnapshot computeManifestDigest receiver peer decodedImage = peer) := by
+  unfold finalizeChunkedSnapshot
+  split
+  · exact ⟨snapshotCannotRewind peer receiver.manifest.binding.rangeEpoch decodedImage,
+      snapshotCannotReopenRetiredPeer peer receiver.manifest.binding.rangeEpoch decodedImage⟩
+  · exact ⟨Nat.le_refl _, fun _ => rfl⟩
+
+/-- When a split child voter co-locates on the same Store as the fenced parent,
+    scanning each family from `splitSeedBound` selects the exact upper-half
+    records `physical boundSpace bound ≤ physical recordSpace record` without
+    re-encoding or staging parent-retained lower-half records. -/
+theorem localSplitChildSeekSelectsExactUpperHalf (family : Family)
+    (recordSpace boundSpace : Keyspace) (record bound suffix : List Byte) :
+    splitSeedBound family boundSpace bound ≤ recordKey family recordSpace record suffix ↔
+      physical boundSpace bound ≤ physical recordSpace record := by
+  rw [← List.not_lt, ← List.not_lt]
+  exact not_congr (splitSeedBoundPartitionsEveryFamily family recordSpace boundSpace record bound suffix)
+
 end Hitch.Storage
