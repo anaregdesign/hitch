@@ -27,6 +27,7 @@ online backup, credential rotation, and isolated restore sequences.
 | `HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE`, `HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE` | Unset | Optional pair, only in `execute` mode. Enables reconciliation ticks using a separate client-auth leaf with URI `hitch://split-controller/<Store ID>`. Its CA bundle is `HITCH_TLS_CA_FILE`. The role cannot perform manual topology or KV calls. |
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables [terminal metadata retirement](operations.md#mvcc-history-reclamation) alongside MVCC history pruning. Set to `false` across all Catalog and shard voters to pause terminal retirement; disabling maintenance does not reopen a sealed transaction start. |
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Explicit `true` or `false` override for the per-Store shared Raft journal (`raft-wal`). When unset, new Stores create a shared journal and existing Stores preserve their layout. |
+| `HITCH_STORE_JOURNAL_STRIPES` | `1` | Canonical integer in `1..8` configuring deterministic group-hash stripes for the shared Store Raft journal (`raft-wal` when `1`; `raft-wal/stripe-00..` when `> 1`), sharing the node-wide `tarp.CachePool`. Keep `1` on single-filesystem persistent volumes so cross-shard appends coalesce into single `fdatasync` batches; use `> 1` only when backing stripes with independent NVMe queues/devices. |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Canonical integer in `0..65536`. Reserves durable Catalog timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation. Set `0` (or `1`) to commit every timestamp individually through Catalog Raft. |
 | `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Resolves committed or rolled-back secondary 2PC intents inline on point and batch reads. Set to `false` to disable read-triggered secondary resolution. |
 | `HITCH_STORE_BATCH_TERMINAL_RESOLUTION` | `true` | Enables batched secondary lock resolution and recovery-completion RPCs. Set to `false` to resolve recovery locks individually. |
@@ -137,6 +138,7 @@ Store. Use matching images; the tagged v0.2.0 deployment is a separate reference
 - `Hitch.Documentation.Deployment.restore_startup_requires_seed_bootstrap_inputs` requires bootstrap with a seed, incarnation input, and no explicit split list.
 - `Hitch.Documentation.Deployment.configured_split_controller_requires_execute_and_both_paths` requires `execute` and two valid supplied paths for the optional controller credentials.
 - `Hitch.Storage.singleRecordAdmissionDecoupledFromPoolBudget` decouples single-record storage admission (`MaxRecordBytes`) from the node-shared `CachePool` memory budget.
+- `Hitch.StoreWALMitigation.stripe_routing_bounds_handles_and_isolates_distinct_stripes` bounds open shared-journal stripe handles to `HITCH_STORE_JOURNAL_STRIPES` and isolates distinct stripes.
 
 The [Store configuration tests](../store/internal/config/config_test.go) exercise
 the Go parsers. Deployment qualification checks certificates, seed connectivity,

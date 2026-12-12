@@ -87,6 +87,18 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if _, err := Parse(nil, lookup(env)); err == nil {
 		t.Fatal("accepted invalid HITCH_STORE_SHARED_STORE_JOURNAL")
 	}
+	delete(env, "HITCH_STORE_SHARED_STORE_JOURNAL")
+	env["HITCH_STORE_JOURNAL_STRIPES"] = "4"
+	cfg, err = Parse(nil, lookup(env))
+	if err != nil || cfg.StoreJournalStripes != 4 {
+		t.Fatalf("explicit HITCH_STORE_JOURNAL_STRIPES did not take effect: %+v, %v", cfg, err)
+	}
+	for _, invalid := range []string{"0", "9", "02", "abc"} {
+		env["HITCH_STORE_JOURNAL_STRIPES"] = invalid
+		if _, err := Parse(nil, lookup(env)); err == nil {
+			t.Fatalf("accepted invalid HITCH_STORE_JOURNAL_STRIPES=%q", invalid)
+		}
+	}
 }
 
 func TestParseRejectsAmbiguousConfiguration(t *testing.T) {

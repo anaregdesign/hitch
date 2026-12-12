@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"go.etcd.io/raft/v3"
@@ -196,3 +197,186 @@ func TestStoreJournalGroupCommitsConcurrentReplicaBatches(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreJournalActiveGroupTargetIgnoresIdleGroups(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	var mu sync.Mutex
+	var batches []StoreWALBatchSample
+	w.SetObserver(func(sample StoreWALBatchSample) {
+		cloned := sample
+		cloned.Requests = append([]StoreWALRequestSample(nil), sample.Requests...)
+		mu.Lock()
+		batches = append(batches, cloned)
+		mu.Unlock()
+	})
+
+	// Claim 4 groups (1 idle catalog + 3 active data shards).
+	names := []string{"raft-catalog", "raft-2", "raft-3", "raft-4"}
+	journals := make([]*journal, len(names))
+	for i, name := range names {
+		j, _, _, err := openJournal(Config{
+			ID: 1, Dir: filepath.Join(root, name), InitialVoters: []uint64{1}, StoreJournal: w,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer j.close()
+		journals[i] = j
+	}
+
+	// Clear startup metadata writes and wait beyond stream horizon so all groups start idle.
+	time.Sleep(storeJournalStreamHorizon + 2*time.Millisecond)
+	mu.Lock()
+	batches = nil
+	mu.Unlock()
+
+	// Single active group must fire immediately via StoreWALTriggerTarget without timer wait.
+	msg1 := []*raftpb.Message{{
+		Entries: []*raftpb.Entry{{Term: new(uint64(1)), Index: new(uint64(1)), Data: []byte("solo")}},
+		Term:    new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1)),
+	}}
+	if _, _, err := journals[1].saveAppendBatch(msg1, true); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if len(batches) != 1 || batches[0].Trigger != StoreWALTriggerTarget || len(batches[0].Requests) != 1 {
+		t.Fatalf("single active group batch = %+v, want 1 target-triggered request", batches)
+	}
+	batches = nil
+	mu.Unlock()
+
+	// Activate all 3 data groups into active streaming state while raft-catalog stays idle, then submit a 3-way burst.
+	for round := range 2 {
+		var warmWG sync.WaitGroup
+		warmErrs := make(chan error, 3)
+		for i := 1; i <= 3; i++ {
+			warmWG.Add(1)
+			go func(groupIdx int) {
+				defer warmWG.Done()
+				idx := journals[groupIdx].lastIndex() + 1
+				m := []*raftpb.Message{{
+					Entries: []*raftpb.Entry{{Term: new(uint64(1)), Index: new(idx), Data: fmt.Appendf(nil, "warm-%d", round)}},
+					Term:    new(uint64(1)), Vote: new(uint64(1)), Commit: new(idx),
+				}}
+				if _, _, err := journals[groupIdx].saveAppendBatch(m, true); err != nil {
+					warmErrs <- err
+				}
+			}(i)
+		}
+		warmWG.Wait()
+		close(warmErrs)
+		for err := range warmErrs {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	batches = nil
+	mu.Unlock()
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 1; i <= 3; i++ {
+		wg.Add(1)
+		go func(groupIdx int) {
+			defer wg.Done()
+			idx := journals[groupIdx].lastIndex() + 1
+			m := []*raftpb.Message{{
+				Entries: []*raftpb.Entry{{Term: new(uint64(1)), Index: new(idx), Data: []byte("burst")}},
+			}}
+			<-start
+			if _, _, err := journals[groupIdx].saveAppendBatch(m, true); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) == 0 {
+		t.Fatal("expected recorded StoreWAL batches")
+	}
+	totalReqs := 0
+	for _, b := range batches {
+		totalReqs += len(b.Requests)
+	}
+	if totalReqs != 3 {
+		t.Fatalf("recorded %d requests across batches, want 3", totalReqs)
+	}
+}
+
+func TestOpenStoreJournalStripedReopenAndInspectCut(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenStoreJournalStriped(root, true, 2, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{
+		filepath.Join(root, "raft-catalog"),
+		filepath.Join(root, "raft-2"),
+		filepath.Join(root, "raft-3"),
+		filepath.Join(root, "raft-4"),
+	}
+	for _, dir := range dirs {
+		j, _, _, err := openJournal(Config{
+			ID: 1, Dir: dir, InitialVoters: []uint64{1}, StoreJournal: w,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := j.saveReady(raft.Ready{
+			HardState: &raftpb.HardState{Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1))},
+			Entries:   []*raftpb.Entry{{Term: new(uint64(1)), Index: new(uint64(1)), Data: []byte("v")}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.saveApplied(1, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenStoreJournalStriped(root, true, 4, telemetry.TarpDatabase{}); err == nil {
+		t.Fatal("accepted mismatched stripe count on reopen")
+	}
+
+	reopened, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.stripes) != 2 {
+		t.Fatalf("auto-detected stripes = %d, want 2", len(reopened.stripes))
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range dirs {
+		cut, err := InspectCut(t.Context(), dir, 1)
+		if err != nil || cut.Index != 1 || cut.Term != 1 {
+			t.Fatalf("InspectCut(%s) = (%+v, %v), want index=1 term=1", dir, cut, err)
+		}
+	}
+}
+

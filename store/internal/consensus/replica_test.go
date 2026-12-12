@@ -1586,3 +1586,200 @@ func TestAsyncStorageWritesCoalescesConcurrentProposalsAndPreservesBackupCut(t *
 		}
 	}
 }
+
+func TestCrashReopenReconcilesDeferredCommitAndCompactsCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	repDir := filepath.Join(root, "raft-1")
+
+	app, err := openTestApp(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.db.Close()
+
+	var (
+		deferredCommits atomic.Int64
+		postQuorumMaxNs atomic.Int64
+	)
+	openShared := func() *StoreJournal {
+		t.Helper()
+		sj, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sj
+	}
+
+	sj := openShared()
+	cfg := Config{
+		ID:            1,
+		Dir:           repDir,
+		StoreJournal:  sj,
+		InitialVoters: []uint64{1},
+		Tick:          10 * time.Millisecond,
+		SnapshotEvery: 8,
+		Apply:         app.apply,
+		Snapshot:      app.snapshot,
+		Restore:       app.restore,
+		RecoverApplied: app.applied,
+		JournalWriteTiming: func(kind JournalWriteKind, synced bool) {
+			if kind == JournalWriteHardStateCommitOnly && !synced {
+				deferredCommits.Add(1)
+			}
+		},
+		ProposalTiming: func(sample ProposalTimings) {
+			ns := sample.PostQuorumPersist.Nanoseconds()
+			for {
+				cur := postQuorumMaxNs.Load()
+				if ns <= cur || postQuorumMaxNs.CompareAndSwap(cur, ns) {
+					break
+				}
+			}
+		},
+	}
+	group, err := Open(cfg)
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := group.Campaign(ctx); err != nil {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "single-voter leader", group.IsLeader)
+
+	for i := range 5 {
+		if _, err := group.Propose(ctx, []byte(fmt.Sprintf("v-%d", i))); err != nil {
+			_ = group.Close()
+			_ = sj.Close()
+			t.Fatal(err)
+		}
+	}
+	if deferredCommits.Load() == 0 {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatal("expected Commit-only HardState writes to be deferred")
+	}
+	if postQuorumMaxNs.Load() != 0 {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatalf("expected direct post-quorum apply dispatch (post_quorum_persist=0), got %dns", postQuorumMaxNs.Load())
+	}
+
+	finalApplied := group.Applied()
+	if err := group.Close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+
+	// Simulate an abrupt SIGKILL before flushApplied where durable state DB holds
+	// finalApplied while StoreJournal HardState.Commit and Applied still sit at 1.
+	j, _, _, err := openJournal(Config{ID: 1, Dir: repDir, StoreJournal: sj, RequireExisting: true})
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	rewound := j.state
+	rewound.Applied = 1
+	rewoundHard, err := proto.Marshal(&raftpb.HardState{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1)),
+	})
+	if err != nil {
+		_ = j.close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	rewound.HardState = rewoundHard
+	if err := j.write(j.newBatch(), rewound); err != nil {
+		_ = j.close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := j.close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+
+	// Reopening must reconcile Commit from RecoverApplied without re-applying entries.
+	beforeApplies := app.applyCount.Load()
+	cfg.RequireExisting = true
+	reopened, err := Open(cfg)
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if reopened.Applied() != finalApplied || reopened.committed.Load() != finalApplied {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatalf("reopened Applied=%d Committed=%d, want %d", reopened.Applied(), reopened.committed.Load(), finalApplied)
+	}
+	if app.applyCount.Load() != beforeApplies {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatalf("reopen re-executed already-applied entries (%d -> %d)", beforeApplies, app.applyCount.Load())
+	}
+
+	// Drive proposals past SnapshotEvery to verify compaction folds the reconciled Commit cleanly.
+	if err := reopened.Campaign(ctx); err != nil {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "reopened leader", reopened.IsLeader)
+	for i := range 10 {
+		if _, err := reopened.Propose(ctx, []byte(fmt.Sprintf("post-crash-%d", i))); err != nil {
+			_ = reopened.Close()
+			_ = sj.Close()
+			t.Fatal(err)
+		}
+	}
+	afterCompaction := reopened.Applied()
+	if err := reopened.Close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := sj.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cut, err := InspectCut(ctx, repDir, 1)
+	if err != nil || cut.Index != afterCompaction {
+		t.Fatalf("InspectCut after reconciled compaction = (%+v, %v), want index %d", cut, err, afterCompaction)
+	}
+
+	// Verify corruption guard: if state DB applied index exceeds StoreJournal Last, Open must reject.
+	sj2 := openShared()
+	defer sj2.Close()
+	j2, _, _, err := openJournal(Config{ID: 1, Dir: repDir, StoreJournal: sj2, RequireExisting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := j2.state
+	corrupt.Last = afterCompaction - 1
+	corrupt.Applied = min(corrupt.Applied, corrupt.Last)
+	corruptHard, err := proto.Marshal(&raftpb.HardState{
+		Term: new(uint64(2)), Vote: new(uint64(1)), Commit: new(corrupt.Last),
+	})
+	if err != nil {
+		_ = j2.close()
+		t.Fatal(err)
+	}
+	corrupt.HardState = corruptHard
+	if err := j2.write(j2.newBatch(), corrupt); err != nil {
+		_ = j2.close()
+		t.Fatal(err)
+	}
+	if err := j2.close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreJournal = sj2
+	if bad, err := Open(cfg); err == nil {
+		_ = bad.Close()
+		t.Fatal("Open accepted state DB applied index ahead of durable StoreJournal Last")
+	}
+}
+

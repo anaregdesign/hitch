@@ -81,8 +81,11 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		`hitch_store_timestamp_duration_seconds_count{path="peer",outcome="ok"} 1`,
 		`hitch_store_timestamp_in_flight 0`,
 		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="queue"} 1`,
+		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="quorum"} 1`,
+		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="post_quorum_persist"} 1`,
 		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="commit"} 1`,
 		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="apply"} 1`,
+		`hitch_store_raft_proposal_duration_seconds_count{group="catalog",phase="apply_sync"} 1`,
 	} {
 		if !strings.Contains(body, expected+"\n") {
 			t.Errorf("missing metric %q", expected)

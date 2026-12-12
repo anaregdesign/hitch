@@ -23,19 +23,87 @@ const (
 )
 
 var raftGroups = [raftGroupRoles]string{"catalog", "data"}
-var raftProposalPhases = [...]string{"queue", "commit", "apply"}
+var raftProposalPhases = [...]string{"queue", "quorum", "post_quorum_persist", "commit", "apply", "apply_sync"}
 var raftStorageOutcomes = [...]string{"ok", "error"}
+
+var walDurationBounds = [...]float64{0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}
+var walBatchRequestBounds = [...]uint64{1, 2, 4, 8, 16, 24, 32, 64}
+
+type walDurationMetric struct {
+	count   uint64
+	seconds float64
+	buckets [len(walDurationBounds)]uint64
+}
+
+func (m *walDurationMetric) add(duration time.Duration) {
+	seconds := duration.Seconds()
+	m.count++
+	m.seconds += seconds
+	for i, bound := range walDurationBounds {
+		if seconds <= bound {
+			m.buckets[i]++
+			return
+		}
+	}
+}
+
+func writeWALHistogram(output *bytes.Buffer, name, labels string, metric *walDurationMetric) {
+	var cumulative uint64
+	for i, bound := range walDurationBounds {
+		cumulative += metric.buckets[i]
+		fmt.Fprintf(output, "%s_bucket{%s,le=%q} %d\n", name, labels,
+			strconv.FormatFloat(bound, 'g', -1, 64), cumulative)
+	}
+	fmt.Fprintf(output, "%s_bucket{%s,le=\"+Inf\"} %d\n", name, labels, metric.count)
+	fmt.Fprintf(output, "%s_sum{%s} %g\n", name, labels, metric.seconds)
+	fmt.Fprintf(output, "%s_count{%s} %d\n", name, labels, metric.count)
+}
+
+type walCountMetric struct {
+	count   uint64
+	sum     uint64
+	buckets [len(walBatchRequestBounds)]uint64
+}
+
+func (m *walCountMetric) add(n uint64) {
+	m.count++
+	m.sum += n
+	for i, bound := range walBatchRequestBounds {
+		if n <= bound {
+			m.buckets[i]++
+			return
+		}
+	}
+}
+
+func writeWALCountHistogram(output *bytes.Buffer, name string, metric *walCountMetric) {
+	var cumulative uint64
+	for i, bound := range walBatchRequestBounds {
+		cumulative += metric.buckets[i]
+		fmt.Fprintf(output, "%s_bucket{le=%q} %d\n", name, strconv.FormatUint(bound, 10), cumulative)
+	}
+	fmt.Fprintf(output, "%s_bucket{le=\"+Inf\"} %d\n", name, metric.count)
+	fmt.Fprintf(output, "%s_sum %d\n", name, metric.sum)
+	fmt.Fprintf(output, "%s_count %d\n", name, metric.count)
+}
 
 type raftProposalMetrics struct {
 	mu     sync.Mutex
-	phases [raftGroupRoles][len(raftProposalPhases)]durationMetric
+	phases [raftGroupRoles][len(raftProposalPhases)]walDurationMetric
 }
 
-func (m *raftProposalMetrics) observer(group raftGroupRole) func(time.Duration, time.Duration, time.Duration) {
-	return func(queue, commit, apply time.Duration) {
+func (m *raftProposalMetrics) observer(group raftGroupRole) func(consensus.ProposalTimings) {
+	return func(timings consensus.ProposalTimings) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		for phase, elapsed := range [...]time.Duration{queue, commit, apply} {
+		for phase, elapsed := range [...]time.Duration{
+			timings.Queue,
+			timings.Quorum,
+			timings.PostQuorumPersist,
+			timings.Commit,
+			timings.Apply,
+			timings.ApplySync,
+		} {
 			m.phases[group][phase].add(elapsed)
 		}
 	}
@@ -52,9 +120,156 @@ func (m *raftProposalMetrics) write(output *bytes.Buffer) {
 			metric := &phases[group][phase]
 			if metric.count != 0 {
 				labels := fmt.Sprintf("group=%q,phase=%q", groupName, phaseName)
-				writeHistogram(output, name, labels, metric)
+				writeWALHistogram(output, name, labels, metric)
 			}
 		}
+	}
+}
+
+var raftJournalWriteKinds = [...]string{
+	consensus.JournalWriteEntries:             "entries",
+	consensus.JournalWriteHardStateMustSync:   "hard_state_must_sync",
+	consensus.JournalWriteHardStateCommitOnly: "hard_state_commit_only",
+	consensus.JournalWriteConfState:           "conf_state",
+	consensus.JournalWriteApplied:             "applied",
+	consensus.JournalWriteSnapshot:            "snapshot",
+	consensus.JournalWriteCompact:             "compact",
+}
+
+var raftJournalWriteActions = [...]string{"synced", "deferred"}
+
+type raftJournalWriteMetrics struct {
+	mu     sync.Mutex
+	counts [raftGroupRoles][len(raftJournalWriteKinds)][len(raftJournalWriteActions)]uint64
+}
+
+func (m *raftJournalWriteMetrics) observer(group raftGroupRole) func(consensus.JournalWriteKind, bool) {
+	return func(kind consensus.JournalWriteKind, synced bool) {
+		action := 0
+		if !synced {
+			action = 1
+		}
+		m.mu.Lock()
+		m.counts[group][kind][action]++
+		m.mu.Unlock()
+	}
+}
+
+func (m *raftJournalWriteMetrics) write(output *bytes.Buffer) {
+	const name = "hitch_store_raft_journal_writes_total"
+	m.mu.Lock()
+	counts := m.counts
+	m.mu.Unlock()
+	writeType(output, name, "counter")
+	for group, groupName := range raftGroups {
+		for kind, kindName := range raftJournalWriteKinds {
+			for action, actionName := range raftJournalWriteActions {
+				if value := counts[group][kind][action]; value != 0 {
+					fmt.Fprintf(output, "%s{group=%q,kind=%q,action=%q} %d\n",
+						name, groupName, kindName, actionName, value)
+				}
+			}
+		}
+	}
+}
+
+var storeWALModes = [...]string{"urgent", "batchable"}
+var storeWALRequestPhases = [...]string{"queue", "coalesce", "sync"}
+var storeWALTriggers = [...]string{
+	consensus.StoreWALTriggerImmediate: "immediate",
+	consensus.StoreWALTriggerUrgent:    "urgent",
+	consensus.StoreWALTriggerTarget:    "target",
+	consensus.StoreWALTriggerTimer:     "timer",
+}
+
+type storeWALMetrics struct {
+	mu            sync.Mutex
+	requestsTotal [len(storeWALModes)][len(raftStorageOutcomes)]uint64
+	requestPhases [len(storeWALModes)][len(storeWALRequestPhases)]walDurationMetric
+	batchesTotal  [len(storeWALTriggers)][len(raftStorageOutcomes)]uint64
+	batchSync     [len(storeWALTriggers)][len(raftStorageOutcomes)]walDurationMetric
+	batchRequests walCountMetric
+}
+
+func (m *storeWALMetrics) observer() consensus.StoreWALObserver {
+	return func(sample consensus.StoreWALBatchSample) {
+		outcome := 0
+		if !sample.OK {
+			outcome = 1
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.batchesTotal[sample.Trigger][outcome]++
+		m.batchSync[sample.Trigger][outcome].add(sample.Sync)
+		m.batchRequests.add(uint64(len(sample.Requests)))
+		for _, req := range sample.Requests {
+			mode := 0
+			if req.Batchable {
+				mode = 1
+			}
+			m.requestsTotal[mode][outcome]++
+			m.requestPhases[mode][0].add(req.Queue)
+			m.requestPhases[mode][1].add(req.Coalesce)
+			m.requestPhases[mode][2].add(req.Sync)
+		}
+	}
+}
+
+func (m *storeWALMetrics) write(output *bytes.Buffer) {
+	m.mu.Lock()
+	requestsTotal := m.requestsTotal
+	requestPhases := m.requestPhases
+	batchesTotal := m.batchesTotal
+	batchSync := m.batchSync
+	batchRequests := m.batchRequests
+	m.mu.Unlock()
+
+	const reqTotalName = "hitch_store_wal_requests_total"
+	writeType(output, reqTotalName, "counter")
+	for mode, modeName := range storeWALModes {
+		for outcome, outcomeName := range raftStorageOutcomes {
+			if value := requestsTotal[mode][outcome]; value != 0 {
+				fmt.Fprintf(output, "%s{mode=%q,outcome=%q} %d\n", reqTotalName, modeName, outcomeName, value)
+			}
+		}
+	}
+
+	const batchTotalName = "hitch_store_wal_batches_total"
+	writeType(output, batchTotalName, "counter")
+	for trigger, triggerName := range storeWALTriggers {
+		for outcome, outcomeName := range raftStorageOutcomes {
+			if value := batchesTotal[trigger][outcome]; value != 0 {
+				fmt.Fprintf(output, "%s{trigger=%q,outcome=%q} %d\n", batchTotalName, triggerName, outcomeName, value)
+			}
+		}
+	}
+
+	const reqDurName = "hitch_store_wal_request_duration_seconds"
+	writeType(output, reqDurName, "histogram")
+	for mode, modeName := range storeWALModes {
+		for phase, phaseName := range storeWALRequestPhases {
+			if metric := &requestPhases[mode][phase]; metric.count != 0 {
+				labels := fmt.Sprintf("mode=%q,phase=%q", modeName, phaseName)
+				writeWALHistogram(output, reqDurName, labels, metric)
+			}
+		}
+	}
+
+	const syncDurName = "hitch_store_wal_sync_duration_seconds"
+	writeType(output, syncDurName, "histogram")
+	for trigger, triggerName := range storeWALTriggers {
+		for outcome, outcomeName := range raftStorageOutcomes {
+			if metric := &batchSync[trigger][outcome]; metric.count != 0 {
+				labels := fmt.Sprintf("trigger=%q,outcome=%q", triggerName, outcomeName)
+				writeWALHistogram(output, syncDurName, labels, metric)
+			}
+		}
+	}
+
+	const batchReqName = "hitch_store_wal_batch_requests"
+	writeType(output, batchReqName, "histogram")
+	if batchRequests.count != 0 {
+		writeWALCountHistogram(output, batchReqName, &batchRequests)
 	}
 }
 

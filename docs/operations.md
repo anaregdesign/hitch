@@ -377,7 +377,8 @@ be correlated with a change in its series.
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
 | Store read barrier, pre-proposal check, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_apply_precheck_total`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
 | Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
-| Raft Ready journal persistence on every replica | `hitch_store_raft_ready_persist_duration_seconds` |
+| Raft Ready journal persistence and write-kind accounting on every replica | `hitch_store_raft_ready_persist_duration_seconds`, `hitch_store_raft_journal_writes_total` |
+| Shared `StoreJournal` (`StoreWAL`) admission, coalescing and batch sync | `hitch_store_wal_requests_total`, `hitch_store_wal_batches_total`, `hitch_store_wal_request_duration_seconds`, `hitch_store_wal_sync_duration_seconds`, `hitch_store_wal_batch_requests` |
 | Raft transport | `hitch_store_raft_peer_queue_duration_seconds`, `hitch_store_raft_peer_queue_rejections_total`, `hitch_store_raft_peer_send_duration_seconds`, `hitch_store_raft_peer_messages_attempted_total`, `hitch_store_raft_peer_admission_duration_seconds`, `hitch_store_raft_peer_standby_batches_total` |
 | Tarp batch commit phases | `hitch_store_tarp_commit_duration_seconds` |
 | Elections, leader loss, leadership balance and Raft lag | `hitch_store_raft_elections_observed_total`, `hitch_store_raft_leader_losses_total`, `hitch_store_leader_balance_total`, `hitch_store_raft_groups_without_leader`, `hitch_store_raft_max_apply_lag_entries`, `hitch_store_raft_max_replication_lag_entries` |
@@ -418,11 +419,24 @@ covers the complete allocation, including
 any forwarding and retries, by read operation. The next phase includes the
 read fence and MVCC read snapshot capture. The snapshot phase includes MVCC processing
 and any primary status lookup needed by a visible intent. Raft proposal phases
-cover queueing until admission, waiting until the committed entry is durably
-recorded, and applying it to the state machine and recording applied progress.
+cover queueing until admission (`phase="queue"`), quorum replication until the
+committed entry is ready for local application (`phase="quorum"`), any
+post-quorum `appendLoop` persistence wait before `applyCh` admission
+(`phase="post_quorum_persist"`), their combined commit duration
+(`phase="commit"`, equal to `quorum + post_quorum_persist`), and state-machine
+application (`phase="apply"`), with `phase="apply_sync"` isolating the durable
+`MVCC` or `Catalog` state `Tarp` commit inside `apply`.
 The histogram records completed local proposals. Raft Ready journal timings
-record one observation per nonempty persistence attempt, on leaders and
-followers, by `group`, `kind`, and `outcome`. A Ready with a snapshot uses
+record one observation per nonempty synchronous persistence attempt, on leaders and
+followers, by `group`, `kind`, and `outcome`, while `hitch_store_raft_journal_writes_total`
+counts `synced` and `deferred` replica journal updates across `entries`,
+`hard_state_must_sync`, `hard_state_commit_only`, `applied`, `conf_state`,
+`snapshot`, and `compact`. On the shared `StoreJournal` (`StoreWAL`),
+`hitch_store_wal_request_duration_seconds` separates per-request writer
+admission (`phase="queue"`), group-commit waiting (`phase="coalesce"`), and
+durable `Tarp` batch commit (`phase="sync"`), alongside batch flush triggers
+(`hitch_store_wal_batches_total` by `immediate`, `target`, `timer`, or `urgent`)
+and batch size (`hitch_store_wal_batch_requests`). A Ready with a snapshot uses
 `kind="snapshot"`; otherwise one with entries uses `kind="entries"` even
 when it also changes hard state. `kind="hard_state"` covers hard-state-only
 writes, including commit-index, term or vote updates. The timer includes
@@ -780,6 +794,7 @@ fixture budget prescribes production sizing.
 - `Hitch.Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows` proves cursor-based online backup range assembly produces the exact ordered rows across concurrent splits and merges.
 - `Hitch.Operations.Backup.live_verification_checks_all_shards_routes_and_quorums` checks each modeled shard's routes and quorum during restore verification.
 - `Hitch.Operations.Backup.restart_must_precede_opening_ingress` requires a normal restart before opening ingress in the modeled restore.
+- `Hitch.StoreWALMitigation.reopen_reconciles_deferred_commit_safely` reconciles deferred `Commit`-only `HardState` watermarks against durable state `recovered` indices on Store reopen.
 
 Run the [Compose topology and recovery drills](../deploy/compose/README.md)
 and [release qualification](release-qualification.md) for live RPCs, process

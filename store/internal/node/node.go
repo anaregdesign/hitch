@@ -118,6 +118,8 @@ type Node struct {
 	operations                    *Operations
 	raftMetrics                   raftProposalMetrics
 	raftReadyPersist              raftReadyPersistMetrics
+	raftJournalWrites             raftJournalWriteMetrics
+	storeWALMetrics               storeWALMetrics
 	raftCheckpoint                raftCheckpointMetrics
 	raftTransport                 raftTransportMetrics
 	tarpMetrics                   telemetry.Tarp
@@ -267,10 +269,11 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 		return nil, err
 	}
 	node.cfg.SharedStoreJournal = sharedJournal
-	node.storeJournal, err = consensus.OpenStoreJournal(cfg.DataDir, sharedJournal, node.tarpMetrics.Database("store", "journal"))
+	node.storeJournal, err = consensus.OpenStoreJournalStriped(cfg.DataDir, sharedJournal, cfg.StoreJournalStripes, node.tarpMetrics.Database("store", "journal"))
 	if err != nil {
 		return nil, err
 	}
+	node.storeJournal.SetObserver(node.storeWALMetrics.observer())
 	if err := cleanCheckpointStages(staging); err != nil {
 		return nil, err
 	}
@@ -467,6 +470,7 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 		SnapshotLimit:      maxCatalogSnapshot,
 		ProposalTiming:     n.raftMetrics.observer(raftCatalog),
 		ReadyPersistTiming: n.raftReadyPersist.observer(raftCatalog),
+		JournalWriteTiming: n.raftJournalWrites.observer(raftCatalog),
 		CheckpointTiming:   n.raftCheckpoint.observer(raftCatalog),
 		JournalMetrics:     n.tarpMetrics.Database("catalog", "journal"),
 		StoreJournal:       n.storeJournal,
@@ -874,6 +878,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		RecoverApplied:     func() (uint64, error) { return data.Applied(), nil },
 		ProposalTiming:     n.raftMetrics.observer(raftShard),
 		ReadyPersistTiming: n.raftReadyPersist.observer(raftShard),
+		JournalWriteTiming: n.raftJournalWrites.observer(raftShard),
 		CheckpointTiming:   n.raftCheckpoint.observer(raftShard),
 		CheckpointSize:     func(size uint64) { n.raftCheckpoint.size(raftShard, consensus.CheckpointCapture, size) },
 		JournalMetrics:     n.tarpMetrics.Database("data", "journal"),

@@ -120,12 +120,14 @@ type Config struct {
 	RecoverApplied  func() (uint64, error)
 	JournalMetrics  telemetry.TarpDatabase
 	StoreJournal    *StoreJournal
-	// ProposalTiming receives queue, durable commit, and application durations
-	// for a successfully applied command submitted by this replica.
-	ProposalTiming func(queue, commit, apply time.Duration)
+	// ProposalTiming receives decomposed phase durations for a successfully
+	// applied command submitted by this replica.
+	ProposalTiming func(ProposalTimings)
 	// ReadyPersistTiming observes actual journal work, not read-only or
 	// message-only Ready batches.
 	ReadyPersistTiming func(kind ReadyPersistKind, elapsed time.Duration, ok bool)
+	// JournalWriteTiming counts synced vs deferred journal metadata/entry writes.
+	JournalWriteTiming func(kind JournalWriteKind, synced bool)
 	// CheckpointTiming observes each attempted phase of a local checkpoint.
 	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
 }
@@ -164,9 +166,11 @@ type Replica struct {
 	term              atomic.Uint64
 	raftState         atomic.Uint32
 	stateLeader       atomic.Bool
-	durableTerm       atomic.Uint64
-	durableVote       atomic.Uint64
-	committed         atomic.Uint64
+	durableTerm          atomic.Uint64
+	durableVote          atomic.Uint64
+	durableLastIndex     atomic.Uint64
+	pendingAppendApplies atomic.Int64
+	committed            atomic.Uint64
 	applied           atomic.Uint64
 	elections         atomic.Uint64
 	leaderLosses      atomic.Uint64
@@ -213,14 +217,16 @@ type appendTask struct {
 }
 
 type applyItem struct {
-	entries  []CommittedEntry
-	ids      []proposalID
-	resps    []*raftpb.Message
-	durable  time.Time
-	durables []time.Time
-	rawBytes int64
-	barrier  chan error
-	pinReq   *checkpointPinRequest
+	entries    []CommittedEntry
+	ids        []proposalID
+	resps      []*raftpb.Message
+	committed  time.Time
+	committeds []time.Time
+	durable    time.Time
+	durables   []time.Time
+	rawBytes   int64
+	barrier    chan error
+	pinReq     *checkpointPinRequest
 }
 
 type pendingProposal struct {
@@ -360,11 +366,20 @@ func Open(cfg Config) (_ *Replica, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("recover application applied index: %w", err)
 		}
-		if g.recovered > hard.GetCommit() || g.recovered > j.state.Last {
+		if g.recovered > j.state.Last {
 			return nil, errors.New("application applied index disagrees with durable Raft state")
 		}
 		if g.snapshotAt <= j.state.Applied && (g.recovered < g.snapshotAt || g.recovered < j.state.Applied) {
 			return nil, errors.New("application applied index disagrees with durable Raft state")
+		}
+		if g.recovered > hard.GetCommit() {
+			reconciled := proto.CloneOf(hard)
+			reconciled.Commit = proto.Uint64(g.recovered)
+			if err := storage.SetHardState(reconciled); err != nil {
+				return nil, err
+			}
+			hard = reconciled
+			j.reconcileRecoveredCommit(g.recovered)
 		}
 		if g.recovered > j.state.Applied {
 			j.state.Applied = g.recovered
@@ -402,6 +417,7 @@ func Open(cfg Config) (_ *Replica, err error) {
 	g.scheduledApplied = j.state.Applied
 	g.applied.Store(j.state.Applied)
 	g.committed.Store(hard.GetCommit())
+	g.durableLastIndex.Store(j.state.Last)
 	g.term.Store(hard.GetTerm())
 	g.durableTerm.Store(hard.GetTerm())
 	g.durableVote.Store(hard.GetVote())
@@ -1256,10 +1272,16 @@ func (g *Replica) wakeApply() {
 	}
 }
 
+func (g *Replica) readsNeedAppend() bool {
+	return g.waitingFirstReads.Load() > 0 || (g.readsNeedApply.Load() > 0 && g.pendingAppendApplies.Load() > 0)
+}
+
 func (g *Replica) wakeUrgentFlush() {
-	g.wakeAppend()
 	g.wakeApply()
-	g.journal.wakeUrgent()
+	if g.readsNeedAppend() {
+		g.wakeAppend()
+		g.journal.wakeUrgent()
+	}
 }
 
 func (g *Replica) enqueueLocalSteps(msgs []*raftpb.Message) {
@@ -1309,10 +1331,8 @@ func (g *Replica) run() {
 		g.shutdownAppend()
 		g.shutdownApply()
 		g.stopCheckpoint()
-		if g.Err() == nil {
-			if err := g.journal.flushApplied(); err != nil {
-				g.fail(err)
-			}
+		if err := g.journal.flushApplied(); err != nil && g.Err() == nil {
+			g.fail(err)
 		}
 		g.failAllPending(ErrOutcomeUnknown)
 		g.failAllReads(errors.Join(ErrClosed, g.Err()))
@@ -1411,8 +1431,14 @@ func (g *Replica) haltApply(err error) {
 }
 
 func (g *Replica) sendAppend(task appendTask) error {
+	if task.apply != nil {
+		g.pendingAppendApplies.Add(1)
+	}
 	select {
 	case <-g.applyHalted:
+		if task.apply != nil {
+			g.pendingAppendApplies.Add(-1)
+		}
 		return g.Err()
 	case g.appendCh <- task:
 		return nil
@@ -1497,6 +1523,7 @@ func (g *Replica) rejectAppendTask(task appendTask) {
 		task.barrier <- err
 	}
 	if task.apply != nil {
+		g.pendingAppendApplies.Add(-1)
 		g.rejectApplyItem(*task.apply)
 	}
 }
@@ -1622,13 +1649,13 @@ func (g *Replica) appendLoop() {
 			}
 		}
 		role := raft.StateType(g.raftState.Load())
-		if peeked == nil && g.Err() == nil && !urgent && g.readsNeedApply.Load() == 0 {
+		if peeked == nil && g.Err() == nil && !urgent && !g.readsNeedAppend() {
 			if role == raft.StateLeader {
 				target := min(int(g.inFlightProposals.Load()), maxCoalesceEntries)
 				if target > 1 && max(appendEntriesCount, applyEntriesCount) < target {
 					timer := time.NewTimer(leaderAppendCoalesceWindow)
 				coalesceLeader:
-					for max(appendEntriesCount, applyEntriesCount) < target && !urgent && g.readsNeedApply.Load() == 0 {
+					for max(appendEntriesCount, applyEntriesCount) < target && !urgent && !g.readsNeedAppend() {
 						select {
 						case next, ok := <-g.appendCh:
 							if !ok {
@@ -1640,7 +1667,7 @@ func (g *Replica) appendLoop() {
 							}
 							accept(next)
 						case <-g.appendWake:
-							if g.readsNeedApply.Load() > 0 || raft.StateType(g.raftState.Load()) != raft.StateLeader {
+							if g.readsNeedAppend() || raft.StateType(g.raftState.Load()) != raft.StateLeader {
 								break coalesceLeader
 							}
 						case <-g.stop:
@@ -1657,7 +1684,7 @@ func (g *Replica) appendLoop() {
 				wait := min(followerAppendCoalesceWindow, max(g.cfg.Tick/5, 500*time.Microsecond))
 				timer := time.NewTimer(wait)
 			coalesceFollowerBurst:
-				for appendEntriesCount < maxCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && g.readsNeedApply.Load() == 0 {
+				for appendEntriesCount < maxCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.readsNeedAppend() {
 					select {
 					case next, ok := <-g.appendCh:
 						if !ok {
@@ -1669,7 +1696,7 @@ func (g *Replica) appendLoop() {
 						}
 						accept(next)
 					case <-g.appendWake:
-						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedApply.Load() > 0 {
+						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedAppend() {
 							break coalesceFollowerBurst
 						}
 					case <-g.stop:
@@ -1681,12 +1708,12 @@ func (g *Replica) appendLoop() {
 					}
 				}
 				timer.Stop()
-			} else if role == raft.StateFollower && appendEntriesCount == 0 && len(msgs) > 0 &&
+			} else if role == raft.StateFollower && !g.journal.deferCommitOnly && appendEntriesCount == 0 && len(msgs) > 0 &&
 				time.Since(lastFollowerEntryAppend) < followerStreamHorizon {
 				wait := min(followerCommitCoalesceWindow, g.cfg.Tick*3/2)
 				timer := time.NewTimer(wait)
 			coalesceFollower:
-				for appendEntriesCount == 0 && applyEntriesCount < maxFollowerCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && g.readsNeedApply.Load() == 0 {
+				for appendEntriesCount == 0 && applyEntriesCount < maxFollowerCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.readsNeedAppend() {
 					select {
 					case next, ok := <-g.appendCh:
 						if !ok {
@@ -1698,7 +1725,7 @@ func (g *Replica) appendLoop() {
 						}
 						accept(next)
 					case <-g.appendWake:
-						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedApply.Load() > 0 {
+						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedAppend() {
 							break coalesceFollower
 						}
 					case <-g.stop:
@@ -1712,18 +1739,21 @@ func (g *Replica) appendLoop() {
 				timer.Stop()
 			}
 		}
+		rejectApplies := func() {
+			for _, a := range applies {
+				g.pendingAppendApplies.Add(-1)
+				g.rejectApplyItem(*a)
+			}
+		}
 		if len(msgs) > 0 {
 			role = raft.StateType(g.raftState.Load())
 			followerBurst := appendEntriesCount > 1 || time.Since(lastFollowerEntryAppend) < followerStreamHorizon
-			batchable := !urgent && g.readsNeedApply.Load() == 0 &&
-				((role == raft.StateLeader && g.inFlightProposals.Load() > 1) ||
-					(role == raft.StateFollower && followerBurst))
+			batchable := !urgent && !g.readsNeedAppend() && appendEntriesCount > 0 &&
+				(role == raft.StateLeader || (role == raft.StateFollower && followerBurst))
 			merged, hard, err := g.journal.saveAppendBatch(msgs, batchable)
 			if err != nil {
 				g.haltApply(err)
-				for _, a := range applies {
-					g.rejectApplyItem(*a)
-				}
+				rejectApplies()
 				continue
 			}
 			if role == raft.StateFollower && appendEntriesCount > 0 {
@@ -1732,9 +1762,7 @@ func (g *Replica) appendLoop() {
 			if hard != nil {
 				if err := g.storage.SetHardState(hard); err != nil {
 					g.haltApply(err)
-					for _, a := range applies {
-						g.rejectApplyItem(*a)
-					}
+					rejectApplies()
 					continue
 				}
 				g.durableTerm.Store(hard.GetTerm())
@@ -1744,11 +1772,10 @@ func (g *Replica) appendLoop() {
 			if len(merged) > 0 {
 				if err := g.storage.Append(merged); err != nil {
 					g.haltApply(err)
-					for _, a := range applies {
-						g.rejectApplyItem(*a)
-					}
+					rejectApplies()
 					continue
 				}
+				g.durableLastIndex.Store(merged[len(merged)-1].GetIndex())
 			}
 			var allResps []*raftpb.Message
 			for _, m := range msgs {
@@ -1763,7 +1790,9 @@ func (g *Replica) appendLoop() {
 			}
 			for _, a := range applies {
 				a.durable = durable
-				if err := g.sendApply(*a); err != nil {
+				err := g.sendApply(*a)
+				g.pendingAppendApplies.Add(-1)
+				if err != nil {
 					g.rejectApplyItem(*a)
 				}
 			}
@@ -1802,8 +1831,10 @@ func (g *Replica) applyLoop() {
 		}
 		if trackTiming && len(item.entries) > 0 && len(item.durables) == 0 {
 			item.durables = make([]time.Time, len(item.entries))
+			item.committeds = make([]time.Time, len(item.entries))
 			for i := range item.durables {
 				item.durables[i] = item.durable
+				item.committeds[i] = item.committed
 			}
 		}
 		maxBatchSeen := len(item.entries)
@@ -1811,12 +1842,15 @@ func (g *Replica) applyLoop() {
 			if trackTiming && len(next.entries) > 0 {
 				if len(item.durables) == 0 && len(item.entries) > 0 {
 					item.durables = make([]time.Time, len(item.entries))
+					item.committeds = make([]time.Time, len(item.entries))
 					for i := range item.durables {
 						item.durables[i] = item.durable
+						item.committeds[i] = item.committed
 					}
 				}
 				for range next.entries {
 					item.durables = append(item.durables, next.durable)
+					item.committeds = append(item.committeds, next.committed)
 				}
 			}
 			maxBatchSeen = max(maxBatchSeen, len(next.entries))
@@ -1938,10 +1972,18 @@ func (g *Replica) applyLoop() {
 			}
 		}
 		var outcomes [][]byte
+		var applySyncElapsed time.Duration
 		if firstUnapplied < len(item.entries) {
 			toApply := item.entries[firstUnapplied:]
+			var applyStart time.Time
+			if trackTiming {
+				applyStart = time.Now()
+			}
 			var err error
 			outcomes, err = g.cfg.ApplyBatch(toApply)
+			if trackTiming {
+				applySyncElapsed = time.Since(applyStart)
+			}
 			if err != nil {
 				g.haltApply(fmt.Errorf("apply Raft index %d: %w", toApply[0].Index, err))
 				continue
@@ -1956,14 +1998,22 @@ func (g *Replica) applyLoop() {
 		g.applied.Store(lastIndex)
 		for i, entry := range item.entries {
 			var out []byte
-			if i >= firstUnapplied && i-firstUnapplied < len(outcomes) {
-				out = outcomes[i-firstUnapplied]
+			var entryApplySync time.Duration
+			if i >= firstUnapplied {
+				entryApplySync = applySyncElapsed
+				if i-firstUnapplied < len(outcomes) {
+					out = outcomes[i-firstUnapplied]
+				}
 			}
 			durable := item.durable
 			if i < len(item.durables) {
 				durable = item.durables[i]
 			}
-			g.completePending(item.ids[i], entry.Index, out, durable)
+			committed := item.committed
+			if i < len(item.committeds) {
+				committed = item.committeds[i]
+			}
+			g.completePending(item.ids[i], entry.Index, out, committed, durable, entryApplySync)
 		}
 		g.wakeReads(lastIndex)
 		if g.waitingFirstReads.Load() > 0 {
@@ -2005,7 +2055,7 @@ func (g *Replica) hasPending() bool {
 	return g.pendingCount.Load() > 0
 }
 
-func (g *Replica) completePending(id proposalID, index uint64, value []byte, durable time.Time) {
+func (g *Replica) completePending(id proposalID, index uint64, value []byte, committed, durable time.Time, applySync time.Duration) {
 	if g.pendingCount.Load() == 0 {
 		return
 	}
@@ -2022,7 +2072,17 @@ func (g *Replica) completePending(id proposalID, index uint64, value []byte, dur
 	}
 	if !p.accepted.IsZero() && g.cfg.ProposalTiming != nil {
 		applied := time.Now()
-		g.cfg.ProposalTiming(p.accepted.Sub(p.queued), durable.Sub(p.accepted), applied.Sub(durable))
+		if committed.IsZero() || committed.After(durable) {
+			committed = durable
+		}
+		g.cfg.ProposalTiming(ProposalTimings{
+			Queue:             max(time.Duration(0), p.accepted.Sub(p.queued)),
+			Quorum:            max(time.Duration(0), committed.Sub(p.accepted)),
+			PostQuorumPersist: max(time.Duration(0), durable.Sub(committed)),
+			Commit:            max(time.Duration(0), durable.Sub(p.accepted)),
+			Apply:             max(time.Duration(0), applied.Sub(durable)),
+			ApplySync:         max(time.Duration(0), applySync),
+		})
 	}
 	p.reply <- proposalResult{value: bytes.Clone(value), index: index}
 }
@@ -2359,6 +2419,7 @@ func (g *Replica) handleSnapshotAppend(appendMsg *raftpb.Message, prepared Prepa
 	if err := g.storage.Append(appendMsg.GetEntries()); err != nil {
 		return err
 	}
+	g.durableLastIndex.Store(g.journal.lastIndex())
 	g.deliverResponses(appendMsg.GetResponses())
 	g.drainLocalSteps()
 	return nil
@@ -2400,6 +2461,9 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 			switch message.GetTo() {
 			case raft.LocalAppendThread:
 				appendMsg = message
+				if hs := extractAppendHardState(message); hs != nil && len(message.GetEntries()) == 0 {
+					g.journal.stagePendingCommit(min(hs.GetCommit(), g.durableLastIndex.Load()))
+				}
 			case raft.LocalApplyThread:
 				applyMsg = message
 			default:
@@ -2422,6 +2486,10 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 			appendMsg = nil
 		}
 		if applyMsg != nil && hasConfChangeEntries(applyMsg.GetEntries()) {
+			var committedAt time.Time
+			if g.hasPending() && g.cfg.ProposalTiming != nil {
+				committedAt = time.Now()
+			}
 			if appendMsg != nil {
 				if err := g.sendAppend(appendTask{msg: appendMsg}); err != nil {
 					return err
@@ -2438,7 +2506,7 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 			if g.hasPending() && g.cfg.ProposalTiming != nil {
 				durable = time.Now()
 			}
-			if err := g.dispatchCommitted(applyMsg.GetEntries(), durable); err != nil {
+			if err := g.dispatchCommitted(applyMsg.GetEntries(), committedAt, durable); err != nil {
 				return err
 			}
 			if err := g.drainApply(); err != nil {
@@ -2457,11 +2525,34 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 				_ = g.drainApply()
 				return err
 			}
-			if err := g.sendAppend(appendTask{msg: appendMsg, apply: item}); err != nil {
-				return err
+			lastApplyIndex := g.scheduledApplied
+			if g.hasPending() && g.cfg.ProposalTiming != nil {
+				now := time.Now()
+				item.committed = now
+				item.durable = now
 			}
-			appendMsg = nil
-			applyMsg = nil
+			if lastApplyIndex <= g.durableLastIndex.Load() && g.pendingAppendApplies.Load() == 0 {
+				if appendMsg != nil {
+					if err := g.sendAppend(appendTask{msg: appendMsg}); err != nil {
+						g.rejectApplyItem(*item)
+						return err
+					}
+					appendMsg = nil
+				}
+				if err := g.sendApply(*item); err != nil {
+					g.rejectApplyItem(*item)
+					return err
+				}
+				applyMsg = nil
+			} else {
+				item.durable = time.Time{}
+				if err := g.sendAppend(appendTask{msg: appendMsg, apply: item}); err != nil {
+					g.rejectApplyItem(*item)
+					return err
+				}
+				appendMsg = nil
+				applyMsg = nil
+			}
 		} else if appendMsg != nil {
 			if err := g.sendAppend(appendTask{msg: appendMsg}); err != nil {
 				return err
@@ -2481,7 +2572,7 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 	return nil
 }
 
-func (g *Replica) dispatchCommitted(committed []*raftpb.Entry, durable time.Time) error {
+func (g *Replica) dispatchCommitted(committed []*raftpb.Entry, committedAt, durable time.Time) error {
 	if len(committed) == 0 {
 		return nil
 	}
@@ -2495,10 +2586,11 @@ func (g *Replica) dispatchCommitted(committed []*raftpb.Entry, durable time.Time
 			return nil
 		}
 		err := g.sendApply(applyItem{
-			entries:  normalEntries,
-			ids:      normalIDs,
-			durable:  durable,
-			rawBytes: normalBytes,
+			entries:   normalEntries,
+			ids:       normalIDs,
+			committed: committedAt,
+			durable:   durable,
+			rawBytes:  normalBytes,
 		})
 		normalEntries = nil
 		normalIDs = nil
@@ -2535,7 +2627,7 @@ func (g *Replica) dispatchCommitted(committed []*raftpb.Entry, durable time.Time
 		if err := g.drainApply(); err != nil {
 			return err
 		}
-		if err := g.applyConfEntry(entry, durable); err != nil {
+		if err := g.applyConfEntry(entry, committedAt, durable); err != nil {
 			return err
 		}
 	}
@@ -2595,7 +2687,7 @@ func (g *Replica) restore(snapshot *raftpb.Snapshot, prepared PreparedRestore) e
 	return nil
 }
 
-func (g *Replica) applyConfEntry(entry *raftpb.Entry, durable time.Time) error {
+func (g *Replica) applyConfEntry(entry *raftpb.Entry, committedAt, durable time.Time) error {
 	index := entry.GetIndex()
 	if index != g.Applied()+1 {
 		return fmt.Errorf("noncontiguous Raft applied index %d after %d", index, g.Applied())
@@ -2626,8 +2718,16 @@ func (g *Replica) applyConfEntry(entry *raftpb.Entry, durable time.Time) error {
 		return err
 	}
 	var value []byte
+	var applySyncElapsed time.Duration
 	if index > g.recovered {
+		var applyStart time.Time
+		if g.cfg.ProposalTiming != nil {
+			applyStart = time.Now()
+		}
 		value, err = g.cfg.Apply(index, nil)
+		if g.cfg.ProposalTiming != nil {
+			applySyncElapsed = time.Since(applyStart)
+		}
 		if err != nil {
 			return fmt.Errorf("apply Raft index %d: %w", index, err)
 		}
@@ -2647,7 +2747,7 @@ func (g *Replica) applyConfEntry(entry *raftpb.Entry, durable time.Time) error {
 	rawLen := int64(len(entry.GetData()))
 	g.logBytes.Add(rawLen)
 	g.appliedLogBytes.Add(rawLen)
-	g.completePending(id, index, value, durable)
+	g.completePending(id, index, value, committedAt, durable, applySyncElapsed)
 	g.wakeReads(index)
 	return nil
 }
