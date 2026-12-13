@@ -236,6 +236,13 @@ bash .github/qualification/verify-published.sh \
   .github/qualification/releases/v0.7.0.json /path/to/new-private-scratch
 ```
 
+The verifier builds `hitch-smoke` for the host OS and architecture. A
+prebuilt `HITCH_RELEASE_SMOKE_BINARY` for the Compose checks must run in the
+Linux helper container and, for Gateway readback, on the host. On macOS,
+leave that variable unset. Supply the verified image digests and module
+versions as described in the [Compose guide](../deploy/compose/README.md)
+so the scripts build the appropriate host and Linux probes.
+
 ### Hosted evidence
 
 The [hosted v0.3.0 run](https://github.com/anaregdesign/hitch/actions/runs/47146359920)
