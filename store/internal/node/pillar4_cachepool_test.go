@@ -3,12 +3,12 @@ package node
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -16,6 +16,36 @@ import (
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
+
+// Topology balancing can transfer leadership between Apply and Get. Refresh
+// the client on each read and retry only an explicit NOT_LEADER response.
+func (f *qualificationCluster) checkCachePoolValue(group uint64, keyspace string, key, want []byte) {
+	f.t.Helper()
+	f.wait(fmt.Sprintf("read %s/%s from the current leader", keyspace, key), func() bool {
+		leader := f.leader(group)
+		client := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
+		resp, err := client.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
+			Target:  leader.node.localReplica(group).shardState.Target(),
+			Request: &kv.GetRequest{Keyspace: keyspace, Key: key},
+		}))
+		if err != nil {
+			var rpc *connect.Error
+			if errors.As(err, &rpc) && rpc.Code() == connect.CodeFailedPrecondition {
+				for _, detail := range rpc.Details() {
+					value, _ := detail.Value()
+					if failure, ok := value.(*cluster.RoutingFailure); ok && failure.GetReason() == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
+						return false
+					}
+				}
+			}
+			f.t.Fatalf("Get(%s/%q): %v", keyspace, key, err)
+		}
+		if got := resp.Msg.GetResponse().GetRecord().GetValue(); !bytes.Equal(got, want) {
+			f.t.Fatalf("Get(%s/%q): value mismatch, got %d bytes, want %d", keyspace, key, len(got), len(want))
+		}
+		return true
+	})
+}
 
 func TestPillar4CachePoolDecouplesMaxRecordBytesAndExportsMetrics(t *testing.T) {
 	ensureTestPKI(t)
@@ -63,31 +93,13 @@ func TestPillar4CachePoolDecouplesMaxRecordBytesAndExportsMetrics(t *testing.T) 
 		smallKey := []byte(fmt.Sprintf("small-record-%02d", i))
 		f.apply(group, f.onePhase(target, smallKey, bytes.Repeat([]byte{byte(i + 1)}, 8<<10)))
 	}
-	kvClient := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
-	for i := range 6 {
-		key := []byte(fmt.Sprintf("large-record-%02d", i))
-		want := bytes.Repeat([]byte{byte(0x30 + i)}, mvcc.MaxValueBytes)
-		resp, err := kvClient.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
-			Target:  leader.node.localReplica(group).shardState.Target(),
-			Request: &kv.GetRequest{Keyspace: "default", Key: key},
-		}))
-		if err != nil {
-			t.Fatalf("Get(%q): %v", key, err)
-		}
-		if !bytes.Equal(resp.Msg.GetResponse().GetRecord().GetValue(), want) {
-			t.Fatalf("Get(%q) len=%d, want %d", key, len(resp.Msg.GetResponse().GetRecord().GetValue()), len(want))
-		}
+	for _, mutation := range mutations {
+		f.checkCachePoolValue(group, "default", mutation.Key, mutation.GetPutValue())
 	}
-	for round := range 2 {
-		_ = round
+	for range 2 {
 		for i := range 8 {
 			smallKey := []byte(fmt.Sprintf("small-record-%02d", i))
-			if _, err := kvClient.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
-				Target:  leader.node.localReplica(group).shardState.Target(),
-				Request: &kv.GetRequest{Keyspace: "default", Key: smallKey},
-			})); err != nil {
-				t.Fatalf("Get(%q): %v", smallKey, err)
-			}
+			f.checkCachePoolValue(group, "default", smallKey, bytes.Repeat([]byte{byte(i + 1)}, 8<<10))
 		}
 	}
 
@@ -229,13 +241,7 @@ func TestPillar4CachePoolBoundsMemoryAndReclaimsActiveDBsAcross32PlusShards(t *t
 			}
 			f.apply(group, req)
 		}
-		kvClient := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
-		if _, err := kvClient.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
-			Target:  leader.node.localReplica(group).shardState.Target(),
-			Request: &kv.GetRequest{Keyspace: ks, Key: []byte("item-0")},
-		})); err != nil {
-			t.Fatalf("Get(%s/item-0): %v", ks, err)
-		}
+		f.checkCachePoolValue(group, ks, []byte("item-0"), bytes.Repeat([]byte{byte(i + 1)}, 32<<10))
 	}
 
 	const peakShards = 33
@@ -287,5 +293,4 @@ func TestPillar4CachePoolBoundsMemoryAndReclaimsActiveDBsAcross32PlusShards(t *t
 	f.wait("stopped Store ActiveDBs drops to 0", func() bool {
 		return stoppedNode.CachePoolMetrics().ActiveDBs == 0
 	})
-	_ = time.Now()
 }
