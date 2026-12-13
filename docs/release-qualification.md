@@ -159,13 +159,18 @@ Record the physical-host qualification verdict separately.
 
 ## Published-artifact gate
 
+See the [v0.7.0 record](../.github/qualification/releases/v0.7.0.json)
+for the service revision, both image platforms and the reused SDK and PB
+module pins. The [release assets](https://github.com/anaregdesign/hitch/releases/tag/v0.7.0)
+contain the measurements and instructions for replaying the comparison.
+
 ### Prepare the release record
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`
-named for the exact service tag (for example `v0.6.0.json`) with its tag
+named for the exact service tag (for example `v0.7.0.json`) with its tag
 revision, actual Store/Gateway index and platform digests, and actual SDK/PB
-versions, revisions and checksums (`sdk@v0.5.0` and `pb@v0.7.0` for `v0.6.0`).
+versions, revisions and checksums (`sdk@v0.5.0` and `pb@v0.7.0` for `v0.7.0`).
 Require fresh public cache verification of the SDK and PB archives and `go.mod`
 files, and exact revision and digest matches for both Linux platforms. The
 workflow binds the fixture to those verified pins. Do not add a placeholder
@@ -185,11 +190,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.6.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.7.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.6.0`. It runs only when dispatched or called; it cannot
+with `release: v0.7.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
@@ -228,7 +233,7 @@ Use a Go toolchain that satisfies the selected SDK's `go.mod`:
 ```sh
 bash .github/qualification/test-release-record.sh
 bash .github/qualification/verify-published.sh \
-  .github/qualification/releases/v0.6.0.json /path/to/new-private-scratch
+  .github/qualification/releases/v0.7.0.json /path/to/new-private-scratch
 ```
 
 ### Hosted evidence
