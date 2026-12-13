@@ -32,7 +32,21 @@ func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 		return cat, data2
 	}
 
-	// Warm up leadership ReadIndex so initial Raft noop entry is already applied.
+	// Initial capability reports also propose to Catalog. Exclude those
+	// background writes before checking for zero proposals from Apply.
+	f.wait("initial Store capabilities reconciled", func() bool {
+		for _, peer := range f.stores[1:] {
+			if peer.node != nil && catLeader.node.catalog.StoreCapabilities(peer.ID) == nil {
+				return false
+			}
+		}
+		return true
+	})
+	// Read barriers cover the gap between publishing the last state
+	// machine update and advancing the replica's Applied watermark.
+	if err := catLeader.node.catalogBarrier(f.ctx); err != nil {
+		t.Fatalf("warmup catalog: %v", err)
+	}
 	if _, err := kv2.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{
 		Target:  target2,
 		Request: &kv.GetRequest{Keyspace: "default", Key: []byte("alpha")},
