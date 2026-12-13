@@ -34,9 +34,28 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
+func TestStreamingRestoreRequiresBackupID(t *testing.T) {
+	source := t.TempDir()
+	writeOnlineCut(t, source, 2, 8)
+	path := filepath.Join(source, "manifest.json")
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(mustReadBootstrapFile(t, path), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	delete(manifest, "BackupID")
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteRestoreFile(t, path, data)
+	if _, err := backup.Load(t.Context(), source); err == nil {
+		t.Fatal("accepted a manifest without the online backup ID")
+	}
+}
+
 func TestStreamingRestoreResumesBeforeRaft(t *testing.T) {
 	source := t.TempDir()
-	writeFormatOneCut(t, source, 2, 8)
+	writeOnlineCut(t, source, 2, 8)
 	cfg := testBootstrapConfig(t, map[string]string{"HITCH_STORE_RESTORE_BACKUP_DIR": source})
 	credentials := offlineRestoreCredentials(t)
 
@@ -105,7 +124,7 @@ func TestStreamingRestoreResumesBeforeRaft(t *testing.T) {
 
 func TestStreamingRestoreRechecksBytesBeforePublication(t *testing.T) {
 	source := t.TempDir()
-	writeFormatOneCut(t, source, 2, 8)
+	writeOnlineCut(t, source, 2, 8)
 	cut, err := backup.Load(t.Context(), source)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +172,7 @@ func TestStreamingRestoreBudget(t *testing.T) {
 		t.Fatal("HITCH_TEST_RESTORE_MIB_PER_SHARD must be between 1 and 128")
 	}
 	source := t.TempDir()
-	payload := writeFormatOneCut(t, source, 2*mib, mvcc.MaxValueBytes)
+	payload := writeOnlineCut(t, source, 2*mib, mvcc.MaxValueBytes)
 	cfg := testBootstrapConfig(t, map[string]string{"HITCH_STORE_RESTORE_BACKUP_DIR": source})
 	credentials := offlineRestoreCredentials(t)
 	runtime.GC()
@@ -242,11 +261,11 @@ func sampleRestore(dir string, done <-chan struct{}, result chan<- restoreSample
 	}
 }
 
-func writeFormatOneCut(t *testing.T, dir string, records, valueBytes int) uint64 {
+func writeOnlineCut(t *testing.T, dir string, records, valueBytes int) uint64 {
 	t.Helper()
 	manifest := backup.Manifest{
 		Format: 2, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
-		Timestamp: 2, Incarnation: []byte("format-2-source!"),
+		Timestamp: 2, Incarnation: []byte("format-2-source!"), BackupID: []byte("format-2-backup!"),
 	}
 	artifact := func(name string, size uint64, digest [32]byte) backup.Artifact {
 		return backup.Artifact{File: name, Bytes: size, SHA256: digest}

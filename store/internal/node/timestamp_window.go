@@ -382,7 +382,7 @@ func (n *Node) proposeTimestamp(ctx context.Context, current *raftReplica, term,
 			if err == nil {
 				upper = first + count - 1
 			}
-			n.traceTimestamp("legacy_timestamp", began, count, term, first, upper, err)
+			n.traceTimestamp("direct_timestamp", began, count, term, first, upper, err)
 		}()
 	}
 	var payload []byte

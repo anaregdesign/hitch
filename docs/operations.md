@@ -499,10 +499,9 @@ Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
 
-New Stores enable the shared per-Store Raft journal (`raft-store-wal`,
-`HITCH_STORE_SHARED_STORE_JOURNAL` auto-`true`) by default, reporting
-`group="store",database="journal"`; reopened legacy per-replica journals (or
-explicit `HITCH_STORE_SHARED_STORE_JOURNAL=false`) report `group="catalog"` or
+The default shared Raft journal (`raft-store-wal`) reports
+`group="store",database="journal"`. Dedicated journals
+(`HITCH_STORE_SHARED_STORE_JOURNAL=false`) report `group="catalog"` or
 `group="data"`. Compare the summed `data_sync` count
 with `path="append",outcome="committed"` across the same Stores and work
 population. Report rotations separately and do not treat Ready samples or
@@ -585,7 +584,7 @@ must understand compact terminal rows.
 
 ### Checkpoint budgets and format
 
-- `v0.6.0` uses **format 6** chunked shard checkpoints (`SnapshotHeader` +
+- `v0.8.0` uses **format 7** chunked shard checkpoints (`SnapshotHeader` +
   indexed `SnapshotChunk` frames of at most `1 MiB` with per-chunk and total
   SHA-256 digests), lifting the legacy `2 GiB` monolithic single-payload cap.
   Interrupted multi-GiB transfers query `RaftTransportService.QuerySnapshotProgress`
@@ -619,8 +618,8 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-`Hitch v0.7.2` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
-(`min_storage_format = 6`, `max_storage_format = 6`), cluster protocol window
+`Hitch v0.8.0` (`pb@v0.7.0`, `sdk@v0.6.0`) uses storage compatibility format 7
+(`min_storage_format = 7`, `max_storage_format = 7`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
 while online backup pins are active) and the certified transaction `phaseFloor`.
@@ -631,19 +630,19 @@ accepted writes.
 
 ## Shared journal restart and recovery
 
-Keep the Store ID, incarnation and complete data directory together. For
-a rolling update from v0.6.0, keep the existing journal layout. Replace
-one voter at a time, wait for it to catch up, and verify successful guarded
-writes and receipts before advancing. With the default single writer the
-Tarp DB remains at `raft-store-wal/`. On a new striped Store, retain the
+Keep the Store ID, incarnation and complete data directory together.
+The v0.8.0 storage format requires Tarp's marker directory. Quiesce writes,
+verify a logical backup with the old release and restore to fresh volumes
+under a new incarnation. Do not perform a rolling upgrade from format 6.
+For same-version restarts, replace one voter at a time and verify catch-up
+and guarded writes before advancing. Retain the configured journal mode.
+With the default single writer the Tarp DB remains at `raft-store-wal/`. On a new striped Store, retain the
 `STRIPES` marker and all `stripe-N` directories as one unit. Omit
 `HITCH_STORE_JOURNAL_STRIPES` on restart to use the recorded width. To
 change the width, restore a verified logical backup into fresh volumes.
 
 After an unclean stop, use a binary that knows how to reconcile the
-application marker and pending commit. A v0.6.0 binary can reject a newer
-Store whose application marker advanced past its last persisted commit,
-even on a single writer. Use forward recovery. For rollback, retain a
+application marker and pending commit. Use forward recovery with matching binaries. For rollback, retain a
 verified pre-upgrade backup and its matching binary and restore into a
 fresh, isolated incarnation. Account for writes since that cut before
 reopening ingress. A graceful shutdown flushes pending metadata. Keep the
@@ -657,7 +656,7 @@ copy of a committed entry on that voter.
 
 ## Store capacity preflight
 
-Use the limits and observed peaks of the exact build in use. Format-6 Raft
+Use the limits and observed peaks of the exact build in use. Format-7 Raft
 snapshot transfers and split/merge streams transfer in bounded verified chunks,
 and history, intents, retained decisions, and metadata count toward staged
 generation size on disk. The
@@ -737,8 +736,9 @@ need measurement.
 1. Check [Store headroom](#store-capacity-preflight) and destination disk
    capacity. Foreground Direct SDK and Gateway reads/writes, `1PC` and `2PC`
    transactions, and online `SplitShard` / `MergeShard` operations stay open
-   throughout online backup; **do not** stop source Stores or fence client
-   traffic.
+   throughout routine online backup. For a format transition, keep the
+   source Stores online but drain and fence application writes from
+   before the final cut through cutover.
 2. Run [`hitch-cluster-backup`](configuration.md#cluster-backup-command) over
    operator mTLS against `HITCH_STORE_SEEDS` with a fresh `HITCH_BACKUP_DEST_DIR`
    and `HITCH_BACKUP_CUT_ID`. The coordinator calls
@@ -754,7 +754,8 @@ need measurement.
    `lowerBound <= backup_ts`, and streams its clipped `[shard_start, shard_end)`
    records and SHA-256 digest via `StoreBackupService.ExportBackupRange` while
    the coordinator advances its physical cursor seamlessly across concurrent
-   splits and merges. Capture publishes `manifest.json` last after all images
+   splits and merges. Restore requires a 16-byte `BackupID` in the manifest.
+   Capture publishes `manifest.json` last after all images
    and directory entries are durable; if capture is interrupted, retain the
    previous completed cut and retry to a new destination directory.
 3. Restore to a new, isolated network using fresh Store directories. Give all

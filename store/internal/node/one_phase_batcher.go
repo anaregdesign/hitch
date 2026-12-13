@@ -32,55 +32,21 @@ type onePhaseBatcher struct {
 	queue          []*onePhaseWaiter
 }
 
+// A waiter belongs to the queue until popNextBatchLocked or stop takes it.
+// Only that owner completes it. The caller can leave on cancellation without
+// waiting for the turn or consuming its buffered proposal result.
 type onePhaseWaiter struct {
-	ctx       context.Context
-	req       *cluster.ApplyRequest
-	mu        sync.Mutex
-	abandoned bool
-	completed bool
-	future    *consensus.OrderedFuture
-	err       error
-	done      chan struct{}
+	ctx    context.Context
+	req    *cluster.ApplyRequest
+	future *consensus.OrderedFuture
+	err    error
+	done   chan struct{}
 }
 
 func (w *onePhaseWaiter) complete(future *consensus.OrderedFuture, err error) {
-	w.mu.Lock()
-	if w.completed {
-		w.mu.Unlock()
-		if future != nil {
-			future.Release()
-		}
-		return
-	}
-	w.completed = true
-	if w.abandoned {
-		w.mu.Unlock()
-		if future != nil {
-			future.Release()
-		}
-		close(w.done)
-		return
-	}
 	w.future = future
 	w.err = err
-	w.mu.Unlock()
 	close(w.done)
-}
-
-func (w *onePhaseWaiter) abandon() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.completed {
-		return false
-	}
-	w.abandoned = true
-	return true
-}
-
-func (w *onePhaseWaiter) isAbandoned() bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.abandoned
 }
 
 func (b *onePhaseBatcher) init(n *Node, r *raftReplica) {
@@ -153,12 +119,6 @@ func (b *onePhaseBatcher) submit(ctx context.Context, req *cluster.ApplyRequest)
 	select {
 	case <-w.done:
 	case <-ctx.Done():
-		if w.abandon() {
-			return nil, proposalError(ctx.Err())
-		}
-		if w.future != nil {
-			w.future.Release()
-		}
 		return nil, proposalError(ctx.Err())
 	}
 	if w.err != nil {
@@ -204,9 +164,6 @@ func (b *onePhaseBatcher) popNextBatchLocked() []*onePhaseWaiter {
 		i++
 		if err := w.ctx.Err(); err != nil {
 			w.complete(nil, proposalError(err))
-			continue
-		}
-		if w.isAbandoned() {
 			continue
 		}
 		batch = append(batch, w)

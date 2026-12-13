@@ -119,26 +119,24 @@ func (t *topology) storeCapabilities(storeID uint64) *cluster.StoreCapabilities 
 	return t.protocol.Capabilities[storeID]
 }
 
+func (t *topology) capabilitiesChanged(storeID uint64, incoming *cluster.StoreCapabilities) (bool, error) {
+	if !ValidCapabilities(incoming) {
+		return false, ErrInvalid
+	}
+	if !SupportsProtocol(incoming, t.activeProtocolVersion()) {
+		return false, ErrProtocolUnsupported
+	}
+	return !proto.Equal(t.storeCapabilities(storeID), incoming), nil
+}
+
 func (t *topology) recordStoreCapabilities(storeID uint64, incoming *cluster.StoreCapabilities) error {
-	active := t.activeProtocolVersion()
-	if incoming != nil {
-		if !ValidCapabilities(incoming) {
-			return ErrInvalid
-		}
-		if !SupportsProtocol(incoming, active) {
-			return ErrProtocolUnsupported
-		}
-		if proto.Equal(t.storeCapabilities(storeID), incoming) {
-			return nil
-		}
-		next := t.protocol.clone()
-		next.Capabilities[storeID] = proto.CloneOf(incoming)
-		t.protocol = next
-		return nil
+	changed, err := t.capabilitiesChanged(storeID, incoming)
+	if err != nil || !changed {
+		return err
 	}
-	if active > DefaultProtocolVersion && !SupportsProtocol(t.storeCapabilities(storeID), active) {
-		return ErrProtocolUnsupported
-	}
+	next := t.protocol.clone()
+	next.Capabilities[storeID] = proto.CloneOf(incoming)
+	t.protocol = next
 	return nil
 }
 
@@ -245,19 +243,11 @@ func (c *Machine) ReconcileState(storeID uint64, incoming *cluster.StoreCapabili
 	if c.topology == nil || c.topology.stores[storeID] == nil {
 		return nil, 0, false, ErrStoreNotRegistered
 	}
-	active = c.topology.activeProtocolVersion()
-	if incoming != nil {
-		if !ValidCapabilities(incoming) {
-			return nil, 0, false, ErrInvalid
-		}
-		if !SupportsProtocol(incoming, active) {
-			return nil, 0, false, ErrProtocolUnsupported
-		}
-		needsPersist = !proto.Equal(c.topology.storeCapabilities(storeID), incoming)
-	} else if active > DefaultProtocolVersion && !SupportsProtocol(c.topology.storeCapabilities(storeID), active) {
-		return nil, 0, false, ErrProtocolUnsupported
+	needsPersist, err = c.topology.capabilitiesChanged(storeID, incoming)
+	if err != nil {
+		return nil, 0, false, err
 	}
-	return proto.CloneOf(c.topology.assignment(storeID)), active, needsPersist, nil
+	return proto.CloneOf(c.topology.assignment(storeID)), c.topology.activeProtocolVersion(), needsPersist, nil
 }
 
 func (c *Machine) ClusterProtocolStatus(incarnation []byte, contact func(uint64) (reachable bool, ageMs uint64)) (*cluster.GetClusterProtocolResponse, error) {

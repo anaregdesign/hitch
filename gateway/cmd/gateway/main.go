@@ -49,7 +49,6 @@ func run(ctx context.Context) error {
 		OperationTimeout:                cfg.RequestTimeout,
 		Observe:                         observability.Observe,
 		ParallelSecondaryPrewriteLimit:  prewriteLimit,
-		CachedPrimaryFinishRoute:        cfg.CachedPrimaryFinishRoute,
 		DisableCachedPrimaryFinishRoute: !cfg.CachedPrimaryFinishRoute,
 	})
 	if err != nil {

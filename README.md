@@ -7,15 +7,19 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.7.2` service and matching SDK
+### 1. Use the `v0.8.0` service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.5.0`, which selects `pb@v0.7.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.6.0`, which selects `pb@v0.7.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.5.0
+go get github.com/anaregdesign/hitch/sdk@v0.6.0
 ```
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.7.2` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.7.2`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.8.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.8.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+
+Use fresh volumes for v0.8.0. Before upgrading, quiesce application writes
+and restore a verified logical backup to a new cluster. See the
+[storage transition](docs/specification.md#durable-write-path).
 
 ### 2. Verify standalone Go modules from source
 
@@ -64,7 +68,7 @@ Public Connect caller (hitch://client/<id>) ──► Gateway ──► Store 1.
 | [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.7.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Optional stateless mTLS `KVService` proxy with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.5.0`) | Direct Go client library (`NewClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.6.0`) | Direct Go client library (`NewClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |

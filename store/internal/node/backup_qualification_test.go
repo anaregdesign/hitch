@@ -35,7 +35,7 @@ func TestOnlineCaptureQualification(t *testing.T) {
 	ensureTestPKI(t)
 	f := newQualificationCluster(t, "off", false, "")
 	input := t.TempDir()
-	writeFormatOneCut(t, input, 2*mib, mvcc.MaxValueBytes)
+	writeOnlineCut(t, input, 2*mib, mvcc.MaxValueBytes)
 	const cutID = "stage-a-online-cut"
 	for _, p := range f.stores[1:4] {
 		p.cfg.RestoreBackupDir = input

@@ -40,14 +40,14 @@ func TestPhaseFloorRequiresEveryCurrentGenerationAfterCatalogRestore(t *testing.
 			t.Fatalf("phase receipt for %v: got %+v, %v; want %+v, %v", target, got, err, want, wantErr)
 		}
 	}
-	_, through, err := OnePhaseTimestamps(f.apply([]byte{AllocateOnePhaseCommand}))
+	_, through, err := TimestampReservation(f.apply(TimestampReservationCommand(2)), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pending := PhaseFloor{Through: through}
 	phase(nil, 0, pending, nil)
 	phase(lower.Target, through, pending, nil)
-	start, commit, err := OnePhaseTimestamps(f.apply([]byte{AllocateOnePhaseCommand}))
+	start, commit, err := TimestampReservation(f.apply(TimestampReservationCommand(2)), 2)
 	if err != nil || start <= through {
 		t.Fatalf("allocated start %d crossed the sealed cut %d: %v", start, through, err)
 	}

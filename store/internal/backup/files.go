@@ -34,7 +34,7 @@ type Shard struct {
 type Manifest struct {
 	Format      int
 	CutID       string
-	BackupID    []byte `json:",omitempty"`
+	BackupID    []byte
 	Incarnation []byte
 	Timestamp   uint64
 	LogicalHash [32]byte

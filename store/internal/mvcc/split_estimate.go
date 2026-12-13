@@ -64,7 +64,7 @@ func (m *Machine) pinSplitEstimate(ctx context.Context, target *cluster.ShardTar
 		left.Close()
 		return nil, nil, err
 	}
-	state := splitState(m.state, 0).encode()
+	state := splitState(m.state, 0)
 	parent := &splitSeed{snapshot: left, state: state, route: &cluster.ShardRoute{
 		Target: parentTarget, Range: &cluster.PhysicalKeyRange{Start: bytes.Clone(m.bounds.Start), End: bytes.Clone(boundary)},
 	}}

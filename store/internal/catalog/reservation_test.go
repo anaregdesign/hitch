@@ -33,7 +33,7 @@ func TestTimestampReservationReplayAndSnapshot(t *testing.T) {
 	m := open(dir, false)
 	direct, err := m.Apply(1, TimestampReservationCommand(2))
 	check(direct, 2, 1, 2, err)
-	commands := [][]byte{{AllocateCommand}, {AllocateOnePhaseCommand}, TimestampReservationCommand(256)}
+	commands := [][]byte{{AllocateCommand}, TimestampReservationCommand(2), TimestampReservationCommand(256)}
 	out := make([][]byte, len(commands))
 	for i, command := range commands {
 		out[i], err = m.Apply(uint64(i+2), command)
@@ -42,9 +42,9 @@ func TestTimestampReservationReplayAndSnapshot(t *testing.T) {
 		}
 	}
 	single, err := Timestamp(out[0])
-	start, commit, pairErr := OnePhaseTimestamps(out[1])
+	start, commit, pairErr := TimestampReservation(out[1], 2)
 	if err != nil || pairErr != nil || single != 3 || start != 4 || commit != 5 {
-		t.Fatalf("legacy clocks between reservations: %d (%v), (%d,%d) (%v)", single, err, start, commit, pairErr)
+		t.Fatalf("scalar and pair between reservations: %d (%v), (%d,%d) (%v)", single, err, start, commit, pairErr)
 	}
 	check(out[2], 256, 6, 261, nil)
 	if err := m.Close(); err != nil {
@@ -94,20 +94,18 @@ func TestTimestampReservationRejectsBadCountsAndPreservesLastScalar(t *testing.T
 	if replay, err := m.Apply(1, TimestampReservationCommand(2)); err != nil || !bytes.Equal(replay, marker) {
 		t.Fatalf("did not replay fallback marker: %x, %v", replay, err)
 	}
-	out := make([][]byte, 3)
-	for i, command := range []byte{AllocateOnePhaseCommand, AllocateCommand, AllocateCommand} {
-		out[i], err = m.Apply(uint64(i+2), []byte{command})
-		if err != nil {
-			t.Fatal(err)
-		}
+	last, err := m.Apply(2, []byte{AllocateCommand})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := OnePhaseTimestamps(out[0]); !errors.Is(err, ErrExhausted) {
-		t.Fatal("pair fit in the last scalar")
+	if got, err := Timestamp(last); err != nil || got != math.MaxUint64-1 {
+		t.Fatalf("failed reservation spent final scalar: %d, %v", got, err)
 	}
-	if got, err := Timestamp(out[1]); err != nil || got != math.MaxUint64-1 {
-		t.Fatalf("failed pair spent final scalar: %d, %v", got, err)
+	exhausted, err := m.Apply(3, []byte{AllocateCommand})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := Timestamp(out[2]); !errors.Is(err, ErrExhausted) || m.timestampHighWater != math.MaxUint64 {
+	if _, err := Timestamp(exhausted); !errors.Is(err, ErrExhausted) || m.timestampHighWater != math.MaxUint64 {
 		t.Fatal("the exhaustion sentinel was not preserved")
 	}
 }
@@ -150,4 +148,3 @@ func TestTimestampReservationFloorAdvancesMonotonically(t *testing.T) {
 		t.Fatalf("near-limit floor = %x, %v, highWater=%d", exhausted, err, m.timestampHighWater)
 	}
 }
-

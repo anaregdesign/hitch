@@ -151,6 +151,11 @@ func (n *Node) ReconcileStore(ctx context.Context, req *connect.Request[cluster.
 	if !bytes.Equal(req.Msg.ClusterIncarnation, n.cfg.Incarnation) {
 		return nil, rpcError(connect.CodeFailedPrecondition, "different cluster incarnation")
 	}
+	// Refuse incompatible replicas before recording contact or assigning work.
+	caps := req.Msg.Capabilities
+	if caps.GetMinStorageFormat() != storeCompatibility || caps.GetMaxStorageFormat() != storeCompatibility {
+		return nil, rpcError(connect.CodeFailedPrecondition, "incompatible Store storage format")
+	}
 	local := n.localReplica(catalogGroupID)
 	if local == nil || !local.raft.IsLeader() {
 		return nil, rpcError(connect.CodeUnavailable, "catalog leader required")

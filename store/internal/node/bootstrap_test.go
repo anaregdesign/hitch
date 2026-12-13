@@ -102,7 +102,7 @@ func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
 }
 
 func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
-	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`} {
+	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`, `{"Format":6,"StoreID":1}`, `{"Format":4294967303,"StoreID":1}`} {
 		cfg := testBootstrapConfig(t, nil)
 		path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
 		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
@@ -116,6 +116,22 @@ func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(cfg.DataDir, "assignments")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("legacy layout rejection opened assignments: %v", err)
+		}
+	}
+}
+
+func TestReplicaRejectsOtherFormatsWithoutMutation(t *testing.T) {
+	for _, text := range []string{"hitch-store/6\n", "hitch-store/8\n", "hitch-store/07\n", "hitch-store/4294967303\n"} {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, replicaFormatName)
+		if err := os.WriteFile(marker, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareReplicaFormat(dir); err == nil {
+			t.Fatalf("accepted marker %q", text)
+		}
+		if saved := mustReadBootstrapFile(t, marker); string(saved) != text {
+			t.Fatalf("changed marker %q", text)
 		}
 	}
 }
@@ -145,7 +161,7 @@ func TestBootstrapLayoutHasOneConcurrentPublisher(t *testing.T) {
 	if winner.err != nil || !errors.Is(loser.err, errBootstrapLayout) {
 		t.Fatalf("fenced bootstrap publishers returned %v and %v", winner.err, loser.err)
 	}
-	saved, err := readBootstrapLayout(&first, filepath.Join(first.DataDir, bootstrapLayoutName))
+	saved, err := readBootstrapLayout(filepath.Join(first.DataDir, bootstrapLayoutName))
 	if err != nil || saved == nil || !bytes.Equal(saved.Digest[:16], winner.incarnation) {
 		t.Fatalf("bootstrap marker does not match the winning publisher: %+v, %v", saved, err)
 	}
@@ -158,7 +174,7 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 		Splits: [][]byte{mvcc.PhysicalPosition("default", []byte{0x51}), mvcc.PhysicalPosition("secondary", nil)},
 	}
 	digest := backup.BootstrapDigest(cfg.Incarnation, cfg.SeedStores, restored.Splits, restored.Digest[:])
-	if _, err := pinBootstrapLayout(&cfg, filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
+	if _, err := pinBootstrapLayout(filepath.Join(cfg.DataDir, bootstrapLayoutName), bootstrapLayout{
 		Format: bootstrapLayoutFormat, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
 	}); err != nil {
 		t.Fatal(err)

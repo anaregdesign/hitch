@@ -259,21 +259,20 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rangeBytes, err := deterministic.Marshal(bounds)
 			requireNoError(t, err)
-			state := parent.state.encode()
 			snapshot, err := parent.db.Snapshot()
 			requireNoError(t, err)
 			defer snapshot.Close()
 			want := binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)
 			want = appendField(appendField(want, targetKey), targetBytes)
 			want = appendField(appendField(want, rangeKey), rangeBytes)
-			want = appendField(appendField(want, stateKey), state)
+			want = appendField(appendField(want, stateKey), parent.state.encode())
 			for entry, err := range snapshot.ScanRange(t.Context(), []byte{1}, nil) {
 				requireNoError(t, err)
 				if Contains(bounds, addresses[string(entry.Key)]) {
 					want = appendField(appendField(want, entry.Key), entry.Value)
 				}
 			}
-			seed := &splitSeed{route: &cluster.ShardRoute{Target: target, Range: bounds}, state: state, snapshot: snapshot}
+			seed := &splitSeed{route: &cluster.ShardRoute{Target: target, Range: bounds}, state: parent.state, snapshot: snapshot}
 			got, err := seed.export(t.Context())
 			requireNoError(t, err)
 			if !bytes.Equal(got, want) {
@@ -431,6 +430,52 @@ func TestSplitExpiryAndFenceRetainFirstDurableOutcome(t *testing.T) {
 				t.Fatalf("late proposal changed the winning ownership: %v", route)
 			}
 		})
+	}
+}
+
+func TestSplitRejectsRetiredOpcodeWithoutApplying(t *testing.T) {
+	parent := openTestMachine(t, t.TempDir())
+	applyPendingSplitIntent(t, parent, 1, 9)
+	step := testSplitStep(parent, []byte("m"))
+	proof, err := parent.ProveSplit(t.Context(), step)
+	requireNoError(t, err)
+	if !bytes.HasPrefix(proof.Command, []byte{1, 13}) || setTarget != 11 {
+		t.Fatal("split or membership opcode changed")
+	}
+	// The retired wire format carried a valid topology step without its proof.
+	retired := append([]byte{1, 10}, proof.Command[2+splitProofBytes:]...)
+	if _, err := parent.Apply(2, retired); !errors.Is(err, errCorrupt) {
+		t.Fatalf("retired split applied directly: %v", err)
+	}
+	if _, err := parent.ApplyBatch([]BatchEntry{{Index: 2, Data: retired}, {Index: 3, Data: proof.Command}}); !errors.Is(err, errCorrupt) {
+		t.Fatalf("retired split applied through a batch: %v", err)
+	}
+	found, err := parent.SplitOutcome(step)
+	requireNoError(t, err)
+	if found || parent.Applied() != 1 || !proto.Equal(parent.Route(), step.Source) {
+		t.Fatal("retired split published a decision, advanced the index or changed ownership")
+	}
+	if _, err := parent.SplitSeed(t.Context(), step.GetChild()); !errors.Is(err, ErrStaleTarget) {
+		t.Fatalf("retired split published a child seed: %v", err)
+	}
+	applyTopologyTest(t, parent, 2, proof.Command)
+	if _, err := parent.Apply(3, retired); !errors.Is(err, errCorrupt) || parent.Applied() != 2 {
+		t.Fatalf("durable split marker masked a retired opcode: %v", err)
+	}
+}
+
+func TestSplitSeedRejectsStateWithoutReadFloor(t *testing.T) {
+	parent := openTestMachine(t, t.TempDir())
+	child := testSplitStep(parent, []byte("m")).GetChild()
+	route, err := deterministic.Marshal(child)
+	requireNoError(t, err)
+	raw := make([]byte, 41)
+	raw[0] = 1
+	record := appendField(appendField([]byte{1}, route), raw)
+	requireNoError(t, parent.db.Put(checkpointKey(child.Target.ShardId), record))
+	var out bytes.Buffer
+	if err := parent.WriteSplitSeed(t.Context(), child, &out); !errors.Is(err, errCorrupt) || out.Len() != 0 {
+		t.Fatalf("export of unsupported split state wrote %d bytes, err = %v", out.Len(), err)
 	}
 }
 

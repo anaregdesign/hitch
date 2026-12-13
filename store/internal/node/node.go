@@ -263,12 +263,7 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
-	sharedJournal, err := consensus.ResolveStoreJournalMode(cfg.DataDir, cfg.SharedStoreJournal, cfg.AutoDetectStoreJournal)
-	if err != nil {
-		return nil, err
-	}
-	node.cfg.SharedStoreJournal = sharedJournal
-	node.storeJournal, err = consensus.OpenStoreJournalStriped(cfg.DataDir, sharedJournal, cfg.StoreJournalStripes, node.tarpMetrics.Database("store", "journal"))
+	node.storeJournal, err = consensus.OpenStoreJournalStriped(cfg.DataDir, cfg.SharedStoreJournal, cfg.StoreJournalStripes, node.tarpMetrics.Database("store", "journal"))
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +283,7 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 		if err != nil {
 			return nil, err
 		}
-		record, err := decodeAssignment(&node.cfg, item.Value)
+		record, err := decodeAssignment(item.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -332,7 +327,7 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return err
 		}
-		if !supportsStorageFormat(&n.cfg, stored.Format) || stored.StoreID != n.cfg.StoreID ||
+		if stored.Format != storeCompatibility || stored.StoreID != n.cfg.StoreID ||
 			stored.Bootstrap != n.cfg.Bootstrap || len(stored.Incarnation) != 16 ||
 			(n.cfg.Bootstrap && !bytes.Equal(stored.Incarnation, n.cfg.Incarnation)) {
 			return errors.New("Store startup identity disagrees with the data directory")
@@ -361,7 +356,7 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		n.cfg.Incarnation = incarnation
 	}
 	record := storeIdentity{
-		Format: writeStorageFormat(&n.cfg), StoreID: n.cfg.StoreID,
+		Format: storeCompatibility, StoreID: n.cfg.StoreID,
 		Incarnation: n.cfg.Incarnation, Bootstrap: n.cfg.Bootstrap,
 	}
 	data, err := json.Marshal(record)
@@ -488,7 +483,7 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 		}
 		if record == nil {
 			record = &replicaAssignment{
-				Format: writeStorageFormat(&n.cfg), ReplicaID: n.cfg.StoreID,
+				Format: storeCompatibility, ReplicaID: n.cfg.StoreID,
 				Initial: route, Observed: route, Bootstrap: true, Ready: reopening,
 			}
 			if err := n.saveAssignment(record); err != nil {
@@ -701,7 +696,7 @@ func (n *Node) assignShardReplicaSeeded(parent *raftReplica, route *cluster.Shar
 		return nil, 0, err
 	}
 	record = &replicaAssignment{
-		Format:        writeStorageFormat(&n.cfg),
+		Format:        storeCompatibility,
 		ReplicaID:     replica.ReplicaId,
 		Initial:       proto.CloneOf(route),
 		Observed:      proto.CloneOf(route),
@@ -764,7 +759,7 @@ func (n *Node) assignShardReplica(route *cluster.ShardRoute, seeded *checkpoint.
 		return n.openShardReplica(record)
 	default:
 		record = &replicaAssignment{
-			Format: writeStorageFormat(&n.cfg), ReplicaID: replica.ReplicaId,
+			Format: storeCompatibility, ReplicaID: replica.ReplicaId,
 			Initial: proto.CloneOf(route), Observed: proto.CloneOf(route), Joining: joining,
 		}
 		if seeded != nil {
@@ -1020,15 +1015,15 @@ func (n *Node) loadAssignment(id uint64) (*replicaAssignment, error) {
 	if err != nil {
 		return nil, err
 	}
-	return decodeAssignment(&n.cfg, data)
+	return decodeAssignment(data)
 }
 
-func decodeAssignment(cfg *config.Config, data []byte) (*replicaAssignment, error) {
+func decodeAssignment(data []byte) (*replicaAssignment, error) {
 	var record replicaAssignment
 	if err := json.Unmarshal(data, &record); err != nil {
 		return nil, err
 	}
-	if !supportsStorageFormat(cfg, record.Format) || record.ReplicaID == 0 || record.Initial.GetTarget().GetShardId() <= catalogGroupID ||
+	if record.Format != assignmentFormat || record.ReplicaID == 0 || record.Initial.GetTarget().GetShardId() <= catalogGroupID ||
 		record.Observed.GetTarget().GetShardId() != record.Initial.Target.ShardId || (len(record.Seed) != 0 && len(record.Seed) != sha256.Size) {
 		return nil, errors.New("invalid replica assignment record")
 	}

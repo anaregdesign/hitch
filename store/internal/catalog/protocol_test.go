@@ -10,6 +10,33 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
+func testStoreCapabilities() *cluster.StoreCapabilities {
+	return &cluster.StoreCapabilities{
+		MinProtocolVersion: 1, MaxProtocolVersion: 2, MinStorageFormat: 7, MaxStorageFormat: 7, BuildVersion: "fixture-proto2",
+	}
+}
+
+func TestReconcileRequiresCurrentCapabilities(t *testing.T) {
+	f := openTestCatalog(t)
+	if _, err := f.report(1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := f.machine.ReconcileState(1, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("omitted capabilities at admission: %v", err)
+	}
+	request := &cluster.ReconcileStoreRequest{StoreId: 1, ClusterIncarnation: testIncarnation}
+	if _, err := ReconcileCommand(request); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("encoded missing capabilities: %v", err)
+	}
+	raw, err := makeTopologyCommand(reconcileCommand, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeReconcile(f.apply(raw)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("reused cached capabilities on replay: %v", err)
+	}
+}
+
 func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 	f := openTestCatalog(t)
 	if got := f.machine.ActiveProtocolVersion(); got != DefaultProtocolVersion {
@@ -23,8 +50,8 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 			Capabilities: &cluster.StoreCapabilities{
 				MinProtocolVersion: minProto,
 				MaxProtocolVersion: maxProto,
-				MinStorageFormat:   6,
-				MaxStorageFormat:   6,
+				MinStorageFormat:   7,
+				MaxStorageFormat:   7,
 				BuildVersion:       build,
 			},
 		})
@@ -46,13 +73,13 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 	}
 
 	// Before every voter reports support for protocol 2, upgrade must reject.
-	if _, err := reconcileCaps(1, 1, 2, "v0.6.0"); err != nil {
+	if _, err := reconcileCaps(1, 1, 2, "fixture-proto2"); err != nil {
 		t.Fatalf("reconcile store 1: %v", err)
 	}
-	if _, err := reconcileCaps(2, 1, 2, "v0.6.0"); err != nil {
+	if _, err := reconcileCaps(2, 1, 2, "fixture-proto2"); err != nil {
 		t.Fatalf("reconcile store 2: %v", err)
 	}
-	if _, err := reconcileCaps(3, 1, 1, "v0.5.0"); err != nil {
+	if _, err := reconcileCaps(3, 1, 1, "fixture-proto1"); err != nil {
 		t.Fatalf("reconcile store 3: %v", err)
 	}
 	if _, err := upgrade(2); !errors.Is(err, ErrProtocolUnsupported) {
@@ -60,14 +87,12 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 	}
 
 	// ReconcileState must avoid Raft log churn when capabilities have not changed.
-	if _, active, needsPersist, err := f.machine.ReconcileState(1, &cluster.StoreCapabilities{
-		MinProtocolVersion: 1, MaxProtocolVersion: 2, MinStorageFormat: 6, MaxStorageFormat: 6, BuildVersion: "v0.6.0",
-	}); err != nil || needsPersist || active != 1 {
+	if _, active, needsPersist, err := f.machine.ReconcileState(1, testStoreCapabilities()); err != nil || needsPersist || active != 1 {
 		t.Fatalf("steady-state ReconcileState = (active=%d, persist=%v, err=%v), want (1, false, nil)", active, needsPersist, err)
 	}
 
 	// Store 3 restarts with [1, 2]; quorum gate now admits protocol 2.
-	if _, err := reconcileCaps(3, 1, 2, "v0.6.0"); err != nil {
+	if _, err := reconcileCaps(3, 1, 2, "fixture-proto2"); err != nil {
 		t.Fatalf("reconcile upgraded store 3: %v", err)
 	}
 	up, err := upgrade(2)
@@ -88,7 +113,7 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 	}
 
 	// A downgraded binary reporting [1, 1] after protocol 2 activation is rejected on ReconcileStore.
-	if _, err := reconcileCaps(3, 1, 1, "v0.5.0"); !errors.Is(err, ErrProtocolUnsupported) {
+	if _, err := reconcileCaps(3, 1, 1, "fixture-proto1"); !errors.Is(err, ErrProtocolUnsupported) {
 		t.Fatalf("downgraded store reconcile = %v, want ErrProtocolUnsupported", err)
 	}
 
@@ -126,6 +151,7 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 		cmd, cErr := ReconcileCommand(&cluster.ReconcileStoreRequest{
 			StoreId:            1,
 			ClusterIncarnation: testIncarnation,
+			Capabilities:       testStoreCapabilities(),
 		})
 		if cErr != nil {
 			t.Fatal(cErr)

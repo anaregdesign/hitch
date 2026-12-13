@@ -211,9 +211,6 @@ theorem unupgraded_voter_blocks_premature_activation (state : ClusterProtocolSta
       simp [notSupported] at vOk
   simp [advanceProtocolVersion, notAll]
 
-def monolithicCheckpointFormat : Nat := 5
-def chunkedCheckpointFormat : Nat := 6
-
 structure GatedRaftCommand (Payload : Type) where
   envelopeProtocol : Nat
   minRequiredProtocol : Nat
@@ -253,7 +250,7 @@ def voterDecodeSnapshot {S : Type} (voter : VoterCapabilities)
   else
     none
 
-theorem upgraded_leader_gates_v6_snapshot_until_activation {S : Type}
+theorem upgraded_leader_gates_new_snapshot_until_activation {S : Type}
     (V : Nat) (snap : GatedSnapshotArtifact S)
     (requiresNextProtocol : V + 1 ≤ snap.minRequiredProtocol) :
     leaderMayEmitSnapshot V snap = false := by

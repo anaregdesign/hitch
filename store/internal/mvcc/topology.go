@@ -217,7 +217,7 @@ func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, 
 	}
 	// The intent count occupies eight bytes regardless of its value. The
 	// complete scan supplies that count for the admitted fence.
-	seed := &splitSeed{route: work.GetChild(), state: splitState(m.state, 0).encode(), snapshot: snapshot}
+	seed := &splitSeed{route: work.GetChild(), state: splitState(m.state, 0), snapshot: snapshot}
 	return seed, m.state.applied, nil
 }
 
@@ -347,13 +347,6 @@ func (m *Machine) SeedSplitChild(
 		if err != nil {
 			return state{}, false, err
 		}
-		next, err := decodeState(seed.state)
-		if err != nil {
-			return state{}, false, err
-		}
-		if next.applied != 0 {
-			return state{}, false, fmt.Errorf("%w: split seed state must start at index 0", errCorrupt)
-		}
 		hasher := sha256.New()
 		var out io.Writer = hasher
 		if pace != nil {
@@ -369,7 +362,7 @@ func (m *Machine) SeedSplitChild(
 			}
 			return emit(key, value)
 		}
-		for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, seed.state}} {
+		for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, seed.state.encode()}} {
 			if err := emitRow(row[0], row[1]); err != nil {
 				return state{}, false, err
 			}
@@ -396,7 +389,7 @@ func (m *Machine) SeedSplitChild(
 		digest = [sha256.Size]byte(hasher.Sum(nil))
 		seedBytes = MaxSplitSeedBytes - sink.remaining
 		staged.digest = digest
-		return next, false, nil
+		return seed.state, false, nil
 	})
 	if err != nil {
 		return digest, 0, err
@@ -409,7 +402,7 @@ func (m *Machine) SeedSplitChild(
 
 type splitSeed struct {
 	route    *cluster.ShardRoute
-	state    []byte
+	state    state
 	snapshot *tarp.Snapshot
 }
 
@@ -436,10 +429,17 @@ func (m *Machine) captureSplitSeed(ctx context.Context, child *cluster.ShardRout
 		return nil, errCorrupt
 	}
 	config, tail, valid := readField(record[1:])
-	state, rest, validState := readField(tail)
+	raw, rest, validState := readField(tail)
 	frozen := new(cluster.ShardRoute)
 	if !valid || !validState || len(rest) != 0 || proto.Unmarshal(config, frozen) != nil {
 		return nil, errCorrupt
+	}
+	next, err := decodeState(raw)
+	if err != nil {
+		return nil, err
+	}
+	if next.applied != 0 {
+		return nil, fmt.Errorf("%w: split seed state must start at index 0", errCorrupt)
 	}
 	if !proto.Equal(frozen.Target, child.Target) || !proto.Equal(frozen.Range, child.Range) {
 		return nil, ErrStaleTarget
@@ -448,7 +448,7 @@ func (m *Machine) captureSplitSeed(ctx context.Context, child *cluster.ShardRout
 	if err != nil {
 		return nil, err
 	}
-	return &splitSeed{route: frozen, state: state, snapshot: snapshot}, nil
+	return &splitSeed{route: frozen, state: next, snapshot: snapshot}, nil
 }
 
 func (s *splitSeed) export(ctx context.Context) ([]byte, error) {
@@ -491,7 +491,7 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 	if _, err := w.Write(binary.BigEndian.AppendUint64([]byte(snapshotMagic), 0)); err != nil {
 		return 0, err
 	}
-	for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, s.state}} {
+	for _, row := range [...][2][]byte{{targetKey, targetBytes}, {rangeKey, rangeBytes}, {stateKey, s.state.encode()}} {
 		if err := writeSnapshotRecord(w, row[0], row[1]); err != nil {
 			return 0, err
 		}
@@ -620,24 +620,20 @@ func verifyTargetChange(id *cluster.TopologyStepId, expected, target *cluster.Sh
 }
 
 func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, raw []byte) (*cluster.ShardRoute, error) {
-	switch kind {
-	case provedFenceMerge, stageMergeChunk, commitMergeAbsorb:
-		return m.applyMergeTopology(batch, next, kind, raw)
-	}
 	var id *cluster.TopologyStepId
 	var expected, change *cluster.ShardRoute
 	var child *cluster.ShardRoute
 	var generation, intents uint64
 	var rejection byte
 	switch kind {
-	case fenceSplit, provedFenceSplit:
-		if kind == provedFenceSplit {
-			if len(raw) < splitProofBytes || raw[16] > 2 {
-				return nil, errCorrupt
-			}
-			generation, intents, rejection = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16]
-			raw = raw[splitProofBytes:]
+	case provedFenceMerge, stageMergeChunk, commitMergeAbsorb:
+		return m.applyMergeTopology(batch, next, kind, raw)
+	case provedFenceSplit:
+		if len(raw) < splitProofBytes || raw[16] > 2 {
+			return nil, errCorrupt
 		}
+		generation, intents, rejection = binary.BigEndian.Uint64(raw), binary.BigEndian.Uint64(raw[8:]), raw[16]
+		raw = raw[splitProofBytes:]
 		step := new(cluster.TopologyStep)
 		if err := unmarshalCommand(raw, step); err != nil {
 			return nil, err
@@ -665,6 +661,8 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 		if err := verifyTargetChange(id, expected.Target, change.Target); err != nil {
 			return nil, err
 		}
+	default:
+		return nil, errCorrupt
 	}
 	hash := sha256.Sum256(raw)
 	markerKey := topologyKey(id)
@@ -683,14 +681,6 @@ func (m *Machine) applyTopology(batch *tarp.WriteBatch, next *state, kind byte, 
 		return nil, durableFailure{splitRejection(rejection)}
 	}
 	if child != nil {
-		if kind == fenceSplit {
-			// Only historical proofless entries still need the old in-apply count.
-			var err error
-			intents, err = m.legacySplitIntentCount(child.Range)
-			if err != nil {
-				return nil, err
-			}
-		}
 		if err := freezeUpper(batch, next, child, intents); err != nil {
 			return nil, err
 		}
@@ -756,19 +746,6 @@ func putRoute(batch *tarp.WriteBatch, route *cluster.ShardRoute) error {
 	batch.Put(targetKey, target)
 	batch.Put(rangeKey, bounds)
 	return nil
-}
-
-func (m *Machine) legacySplitIntentCount(bounds *cluster.PhysicalKeyRange) (uint64, error) {
-	lower := splitSeedBound(intentFamily, intentFamily, bounds.Start)
-	upper := splitSeedBound(intentFamily, intentFamily+1, bounds.End)
-	var count uint64
-	for _, err := range m.db.KeysRange(context.Background(), lower, upper) {
-		if err != nil {
-			return 0, err
-		}
-		count++
-	}
-	return count, nil
 }
 
 func splitState(s state, intents uint64) state {

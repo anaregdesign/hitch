@@ -197,7 +197,7 @@ func DecodeSubmit(raw []byte) (*cluster.SubmitTopologyChangeResponse, error) {
 }
 
 func ReconcileCommand(request *cluster.ReconcileStoreRequest) ([]byte, error) {
-	if request == nil {
+	if request.GetCapabilities() == nil {
 		return nil, ErrInvalid
 	}
 	return makeTopologyCommand(reconcileCommand, request)

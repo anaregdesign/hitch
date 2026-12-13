@@ -23,18 +23,53 @@ theorem capped_scan_preserves_target (groups streaming : Nat) :
   unfold scanTarget coalesceTarget
   omega
 
-/-- After draining, before selecting on the queue, read wake and timer.
-    One group count sample is used for both the check and the scan. -/
-def armTimer (groups streaming count : Nat) (urgent carry : Bool) : Bool :=
-  !urgent && !carry && decide (0 < groups) &&
+/-- Age in monotonic nanoseconds at the initial drain. An observed
+    multi-request drain counts immediately. None denotes a cold writer. -/
+def overlap (count : Nat) (age : Option Nat) : Bool :=
+  decide (1 < count) || match age with
+    | none => false
+    | some ns => decide (ns ≤ 25000000)
+
+/-- A single timer miss expires the observation. Work already waiting at
+    sync completion is new evidence even after such a timeout. Only the
+    initial drain can refresh the age before persistence. -/
+def afterSync (age : Option Nat) (initial final elapsed : Nat)
+    (timeout queued : Bool) : Option Nat :=
+  if queued then some 0
+  else if timeout && final = 1 then none
+  else if 1 < initial then some elapsed
+  else age.map (· + elapsed)
+
+theorem timer_alone_cannot_refresh (age : Option Nat) (final elapsed : Nat)
+    (joined : 1 < final) (timeout : Bool) :
+    afterSync age 1 final elapsed timeout false = age.map (· + elapsed) := by
+  have h : final ≠ 1 := by omega
+  simp [afterSync, h]
+
+theorem single_miss_resets (age : Option Nat) (elapsed : Nat) :
+    overlap 1 (afterSync age 1 1 elapsed true false) = false ∧
+    overlap 1 (afterSync age 1 1 elapsed true true) = true := by
+  simp [afterSync, overlap]
+
+/-- After the initial drain, before selecting on the queue, read wake
+    and timer. One group count sample is used for the check and the scan. -/
+def armTimer (groups streaming count : Nat) (urgent carry : Bool)
+    (age : Option Nat) : Bool :=
+  !urgent && !carry && overlap count age && decide (0 < groups) &&
     decide (count < scanTarget groups streaming)
 
 theorem timer_iff (groups streaming count : Nat) (urgent carry : Bool)
-    (nonempty : 0 < count) :
-    armTimer groups streaming count urgent carry = true ↔
+    (age : Option Nat) (nonempty : 0 < count) :
+    armTimer groups streaming count urgent carry age = true ↔
       urgent = false ∧ carry = false ∧
+      (1 < count ∨ ∃ ns, age = some ns ∧ ns ≤ 25000000) ∧
       count < groups ∧ count < 24 ∧ count < streaming := by
-  cases urgent <;> cases carry <;> simp [armTimer, scanTarget] <;> omega
+  cases age <;> cases urgent <;> cases carry <;>
+    simp [armTimer, overlap, scanTarget] <;> omega
+
+theorem cold_sequential_bypasses_timer (groups streaming : Nat) :
+    armTimer groups streaming 1 false false none = false := by
+  simp [armTimer, overlap]
 
 /-- Use the startup fallback for a zero (uninitialized) observation.
     Nonnegative nanoseconds, assuming the Go duration arithmetic fits. -/

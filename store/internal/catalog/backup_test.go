@@ -107,6 +107,7 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 		StoreId:             1,
 		ClusterIncarnation:  testIncarnation,
 		AppliedBackupHoldTs: 6,
+		Capabilities:        testStoreCapabilities(),
 	})
 	if err != nil {
 		t.Fatalf("ReconcileCommand: %v", err)

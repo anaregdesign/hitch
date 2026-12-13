@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -8,20 +9,40 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
+
+func TestReconcileRejectsIncompatibleStorageBeforeContact(t *testing.T) {
+	n := new(Node)
+	ctx := context.WithValue(t.Context(), callerIdentityKey{}, identity.Store(1))
+	for _, caps := range []*cluster.StoreCapabilities{
+		nil,
+		{MinStorageFormat: 6, MaxStorageFormat: 6},
+		{MinStorageFormat: 8, MaxStorageFormat: 8},
+		{MinStorageFormat: 6, MaxStorageFormat: 7},
+		{MinStorageFormat: 7, MaxStorageFormat: 8},
+	} {
+		for _, completed := range []*cluster.TopologyStepId{nil, {}} {
+			_, err := n.ReconcileStore(ctx, connect.NewRequest(&cluster.ReconcileStoreRequest{
+				StoreId: 1, Capabilities: caps, Completed: completed,
+			}))
+			if connect.CodeOf(err) != connect.CodeFailedPrecondition {
+				t.Fatalf("capabilities %v, completed %v: got %v", caps, completed, err)
+			}
+		}
+	}
+}
 
 func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 	ensureTestPKI(t)
 	f := newQualificationCluster(t, "off", false, "default:6d")
 
-	// Start all 3 seed Stores simulating protocol [1, 1] / storage [6, 6] ("v0.5.0-proto1").
+	// Start all 3 seed Stores simulating protocol [1, 1] / the current storage format ("fixture-proto1").
 	for id := uint64(1); id <= 3; id++ {
 		f.stores[id].cfg.MinProtocolVersion = 1
 		f.stores[id].cfg.MaxProtocolVersion = 1
-		f.stores[id].cfg.MinStorageFormat = 6
-		f.stores[id].cfg.MaxStorageFormat = 6
-		f.stores[id].cfg.BuildVersion = "v0.5.0-proto1"
+		f.stores[id].cfg.BuildVersion = "fixture-proto1"
 		f.start(id)
 	}
 
@@ -42,6 +63,8 @@ func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 				for _, st := range res.Msg.GetStores() {
 					if st.GetStore().GetStoreId() == storeID &&
 						st.GetCapabilities().GetMaxProtocolVersion() == wantMax &&
+						st.GetCapabilities().GetMinStorageFormat() == storeCompatibility &&
+						st.GetCapabilities().GetMaxStorageFormat() == storeCompatibility &&
 						st.GetReachable() {
 						return
 					}
@@ -69,7 +92,7 @@ func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 		}
 	}
 
-	// Write baseline KV state and roll-upgrade Stores 1 and 2 to protocol [1, 2] + storage [6, 7].
+	// Write baseline KV state and roll-upgrade Stores 1 and 2 to protocol [1, 2].
 	shard2Target := f.leader(2).node.localReplica(2).shardState.Target()
 	f.apply(2, f.onePhase(shard2Target, []byte("alpha"), []byte("v1")))
 
@@ -77,9 +100,7 @@ func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 		f.stop(f.stores[id])
 		f.stores[id].cfg.MinProtocolVersion = 1
 		f.stores[id].cfg.MaxProtocolVersion = 2
-		f.stores[id].cfg.MinStorageFormat = 6
-		f.stores[id].cfg.MaxStorageFormat = 7
-		f.stores[id].cfg.BuildVersion = "v0.6.0"
+		f.stores[id].cfg.BuildVersion = "fixture-proto2"
 		f.start(id)
 		waitForStoreMaxProto(id, 2)
 	}
@@ -96,22 +117,11 @@ func TestPillar2RollingProtocolActivationAndStorageEnvelope(t *testing.T) {
 		}
 	}
 
-	// Verify storage reopen envelope check on Store 3 before restarting it cleanly:
-	// [7, 7] does not include format 6 on disk and must fail deterministically before opening Tarp.
+	// The protocol can advance within one storage format.
 	f.stop(f.stores[3])
-	badCfg := f.stores[3].cfg
-	badCfg.MinStorageFormat = 7
-	badCfg.MaxStorageFormat = 7
-	if _, err := prepareBootstrap(f.ctx, &badCfg); err == nil {
-		t.Fatalf("expected out-of-window storage format [7,7] to reject format-6 data directory")
-	}
-
-	// Restart Store 3 with [1, 2] and compatible storage [6, 7].
 	f.stores[3].cfg.MinProtocolVersion = 1
 	f.stores[3].cfg.MaxProtocolVersion = 2
-	f.stores[3].cfg.MinStorageFormat = 6
-	f.stores[3].cfg.MaxStorageFormat = 7
-	f.stores[3].cfg.BuildVersion = "v0.6.0"
+	f.stores[3].cfg.BuildVersion = "fixture-proto2"
 	f.start(3)
 	waitForStoreMaxProto(3, 2)
 

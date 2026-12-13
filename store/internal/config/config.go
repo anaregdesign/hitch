@@ -48,10 +48,8 @@ type Config struct {
 	ReclaimTransactions   bool
 	TarpMemoryBudgetBytes int64
 
-	// Internal integration opt-ins. Parse enables SharedStoreJournal with
-	// directory auto-detection unless HITCH_STORE_SHARED_STORE_JOURNAL overrides it.
+	// A Store must reopen with the same journal mode.
 	SharedStoreJournal           bool
-	AutoDetectStoreJournal       bool
 	StoreJournalStripes          int // Zero preserves an existing layout and selects one writer on fresh Stores.
 	ResolveTerminalIntentsOnRead bool
 	BatchTerminalResolution      bool
@@ -60,11 +58,9 @@ type Config struct {
 	BenchmarkNetworkRTT          time.Duration
 	BenchmarkWALSyncDelay        time.Duration
 
-	// Optional protocol and storage capability overrides for rolling-upgrade qualification.
+	// Optional protocol capability overrides for rolling-upgrade qualification.
 	MinProtocolVersion uint32
 	MaxProtocolVersion uint32
-	MinStorageFormat   uint32
-	MaxStorageFormat   uint32
 	BuildVersion       string
 }
 
@@ -79,7 +75,6 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 
 	cfg := Config{
 		SharedStoreJournal:     true,
-		AutoDetectStoreJournal: true,
 		CatalogTimestampWindow: defaultCatalogTimestampWindow,
 		TarpMemoryBudgetBytes:  DefaultTarpMemoryBudgetBytes,
 	}
@@ -92,7 +87,6 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		cfg.TarpMemoryBudgetBytes = budget
 	}
 	if shared, explicit := lookup("HITCH_STORE_SHARED_STORE_JOURNAL"); explicit {
-		cfg.AutoDetectStoreJournal = false
 		switch shared {
 		case "true":
 			cfg.SharedStoreJournal = true

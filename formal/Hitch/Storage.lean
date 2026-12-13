@@ -372,10 +372,9 @@ theorem maintenanceYieldsToForeground (budget : MaintenanceBudget) (bytes io cat
     permitsPhysicalSort budget bytes io catchUp = false := by
   simp [permitsPhysicalSort, pressured]
 
-/-! ### Chunked `> 2 GiB` Checkpoints (`format = 6`), Stream Resume, and Co-Located Split Ingest -/
+/-! ### Chunked `> 2 GiB` Checkpoints (`format = 7`), Stream Resume, and Co-Located Split Ingest -/
 
-def checkpointFormatV5 : Nat := 5
-def checkpointFormatV6 : Nat := 6
+def checkpointFormat : Nat := 7
 def legacyMonolithicCapBytes : Nat := 2147483648
 
 structure SnapshotBinding where
@@ -392,7 +391,7 @@ structure ChunkDescriptor where
   deriving DecidableEq, Repr
 
 structure ChunkedManifest where
-  format : Nat := checkpointFormatV6
+  format : Nat := checkpointFormat
   binding : SnapshotBinding
   totalBytes : Nat
   manifestDigest : Nat
@@ -410,7 +409,7 @@ def contiguousChunks (expectedIndex expectedOffset : Nat) : List ChunkDescriptor
 
 def ChunkedManifest.valid (manifest : ChunkedManifest)
     (computeManifestDigest : SnapshotBinding → Nat → List ChunkDescriptor → Nat) : Bool :=
-  manifest.format == checkpointFormatV6 &&
+  manifest.format == checkpointFormat &&
     manifest.manifestDigest ==
       computeManifestDigest manifest.binding manifest.totalBytes manifest.chunks &&
     contiguousChunks 0 0 manifest.chunks == some manifest.totalBytes
@@ -426,11 +425,11 @@ theorem chunkedManifestAdmitsMultiGiB
     ]
     let total := 3 * gib
     let manifest : ChunkedManifest :=
-      ⟨checkpointFormatV6, binding, total, computeManifestDigest binding total chunks, chunks⟩
+      ⟨checkpointFormat, binding, total, computeManifestDigest binding total chunks, chunks⟩
     manifest.valid computeManifestDigest = true ∧ legacyMonolithicCapBytes < manifest.totalBytes := by
   dsimp only
   refine ⟨?_, by decide⟩
-  simp [ChunkedManifest.valid, checkpointFormatV6, contiguousChunks]
+  simp [ChunkedManifest.valid, checkpointFormat, contiguousChunks]
 
 structure ChunkFrame where
   binding : SnapshotBinding

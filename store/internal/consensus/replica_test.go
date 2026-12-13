@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
@@ -1363,6 +1364,97 @@ fillLoop:
 	unblockHold2()
 	if err := <-stepDone; err != nil {
 		t.Fatalf("StepVerified under full request queue failed: %v", err)
+	}
+}
+
+func TestAppendDrainsQueuedEntriesWithoutWaitingForMore(t *testing.T) {
+	for _, role := range []raft.StateType{raft.StateLeader, raft.StateFollower} {
+		t.Run(role.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stripe := &storeJournalStripe{queue: make(chan journalWrite)}
+				g := &Replica{
+					journal:  &journal{shared: &StoreJournal{}, stripe: stripe, deferCommitOnly: true},
+					storage:  &logStorage{MemoryStorage: raft.NewMemoryStorage()},
+					appendCh: make(chan appendTask, 2), appendDone: make(chan struct{}),
+				}
+				g.raftState.Store(uint32(role))
+				if role == raft.StateLeader {
+					queueUnrelatedProposals(t, g)
+				}
+				var replies []uint64
+				g.cfg = Config{ID: 1, Tick: 50 * time.Millisecond, Send: func(msgs []*raftpb.Message) {
+					for _, m := range msgs {
+						replies = append(replies, m.GetIndex())
+					}
+				}}
+				queue := func(index uint64) {
+					g.appendCh <- appendTask{msg: &raftpb.Message{
+						Entries:   []*raftpb.Entry{{Term: new(uint64(1)), Index: &index}},
+						Responses: []*raftpb.Message{{Type: raftpb.MsgAppResp.Enum(), To: new(uint64(2)), Index: &index}},
+					}}
+				}
+
+				start := time.Now()
+				go g.appendLoop()
+				defer close(g.appendCh)
+				queue(1)
+				first := <-stripe.queue
+				// Hold the first WAL sync so two more entries are ready together.
+				queue(2)
+				queue(3)
+				if len(replies) != 0 {
+					t.Errorf("replied before first WAL sync: %v", replies)
+				}
+				first.done <- nil
+				second := <-stripe.queue
+				if !slices.Equal(replies, []uint64{1}) || g.durableLastIndex.Load() != 1 {
+					t.Errorf("before second WAL sync: replies=%v durable=%d", replies, g.durableLastIndex.Load())
+				}
+				if !second.batchable {
+					t.Error("streaming append no longer eligible for shared WAL coalescing")
+				}
+				second.done <- nil
+				synctest.Wait()
+				if !slices.Equal(replies, []uint64{1, 2, 3}) || g.durableLastIndex.Load() != 3 {
+					t.Errorf("after second WAL sync: replies=%v durable=%d", replies, g.durableLastIndex.Load())
+				}
+				if elapsed := time.Since(start); elapsed != 0 {
+					t.Errorf("append waited %v for additional entries", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestLeaderApplyDrainsQueuedEntriesWithoutWaitingForMore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &Replica{journal: &journal{}, applyCh: make(chan applyItem, 2), applyDone: make(chan struct{})}
+		g.raftState.Store(uint32(raft.StateLeader))
+		g.stateLeader.Store(true)
+		queueUnrelatedProposals(t, g)
+		var batches []int
+		g.cfg.ApplyBatch = func(entries []CommittedEntry) ([][]byte, error) {
+			batches = append(batches, len(entries))
+			return nil, nil
+		}
+		for _, index := range []uint64{1, 2} {
+			g.applyCh <- applyItem{entries: []CommittedEntry{{Index: index}}, ids: []proposalID{{}}}
+		}
+		go g.applyLoop()
+		defer close(g.applyCh)
+		synctest.Wait()
+		if !slices.Equal(batches, []int{2}) || g.Applied() != 2 {
+			t.Fatalf("before any timer fires: batches=%v applied=%d", batches, g.Applied())
+		}
+	})
+}
+
+// These proposals have callers but cannot reach the storage workers yet.
+func queueUnrelatedProposals(t *testing.T, g *Replica) {
+	t.Helper()
+	g.requests = make(chan func(), 1)
+	if _, err := g.EnqueueOrderedProposals(t.Context(), make([]OrderedCommand, 4)); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -3,12 +3,16 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.7.2` uses `sdk@v0.5.0` with the tagged
+cluster over Connect. Hitch `v0.8.0` uses `sdk@v0.6.0` with the tagged
 [Protobuf module](../pb/README.md) `pb@v0.7.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.5.0
+go get github.com/anaregdesign/hitch/sdk@v0.6.0
 ```
+
+The unused `Config.CachedPrimaryFinishRoute` field has been removed.
+Omit it from struct literals. Cached routing is on by default. Set
+`DisableCachedPrimaryFinishRoute: true` to force a fresh Catalog lookup.
 
 Configure the three catalog voter Store IDs and HTTPS origins, a certificate with a `hitch://coordinator/<id>` URI SAN, and the cluster CA roots. The SDK discovers shard replicas through the catalog. Make the advertised Store origins reachable from the SDK process. Each connection verifies the Store hostname and its exact `hitch://store/<id>` identity.
 

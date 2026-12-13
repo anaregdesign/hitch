@@ -18,17 +18,15 @@ import (
 )
 
 const (
-	BarrierCommand           byte = 1
+	// Tags 1 and 5 are retired. Leave them unassigned.
 	AllocateCommand          byte = 2
 	submitCommand            byte = 3
 	reconcileCommand         byte = 4
-	AllocateOnePhaseCommand  byte = 5
 	phaseCommand             byte = 6
 	automaticCommand         byte = 7
 	ReserveTimestampsCommand byte = 8
 	protocolCommand          byte = 9
 	backupCommand            byte = 10
-	maxCatalogCommand        byte = backupCommand
 
 	MaxSnapshotBytes   = 64 << 20
 	MaxTimestampWindow = 65536
@@ -180,26 +178,20 @@ func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		nextTopology := workTopology
 		var outcome []byte
 		switch command {
-		case 0, BarrierCommand, AllocateCommand, AllocateOnePhaseCommand:
-			if (command == 0 && len(data) != 0) || (command != 0 && len(data) != 1) {
+		case 0:
+			if len(data) != 0 {
+				return nil, errors.New("invalid catalog no-op")
+			}
+		case AllocateCommand:
+			if len(data) != 1 {
 				return nil, errors.New("invalid catalog timestamp command")
 			}
-			switch command {
-			case AllocateCommand:
-				if nextValue != math.MaxUint64 {
-					// Reserve the final value as the durable exhausted outcome.
-					nextValue++
-				}
-				if nextValue != math.MaxUint64 {
-					outcome = binary.BigEndian.AppendUint64(nil, nextValue)
-				}
-			case AllocateOnePhaseCommand:
-				// A reservation either consumes both available values or neither.
-				if nextValue <= math.MaxUint64-3 {
-					nextValue += 2
-					outcome = binary.BigEndian.AppendUint64(nil, nextValue-1)
-					outcome = binary.BigEndian.AppendUint64(outcome, nextValue)
-				}
+			if nextValue != math.MaxUint64 {
+				// Reserve the final value as the durable exhausted outcome.
+				nextValue++
+			}
+			if nextValue != math.MaxUint64 {
+				outcome = binary.BigEndian.AppendUint64(nil, nextValue)
 			}
 		case ReserveTimestampsCommand:
 			if len(data) != 9 && len(data) != 17 {
@@ -297,13 +289,6 @@ func Timestamp(result []byte) (uint64, error) {
 		return 0, ErrExhausted
 	}
 	return binary.BigEndian.Uint64(result), nil
-}
-
-func OnePhaseTimestamps(result []byte) (start, commit uint64, err error) {
-	if len(result) != 16 {
-		return 0, 0, ErrExhausted
-	}
-	return binary.BigEndian.Uint64(result[:8]), binary.BigEndian.Uint64(result[8:]), nil
 }
 
 func (c *Machine) Snapshot(index uint64) ([]byte, error) {
@@ -441,10 +426,13 @@ func encodeState(index, value uint64, command byte) []byte {
 }
 
 func decodeState(data []byte) (uint64, uint64, byte, error) {
-	if len(data) != 17 || data[16] > maxCatalogCommand {
-		return 0, 0, 0, errors.New("invalid catalog state encoding")
+	if len(data) == 17 {
+		switch data[16] {
+		case 0, AllocateCommand, submitCommand, reconcileCommand, phaseCommand, automaticCommand, ReserveTimestampsCommand, protocolCommand, backupCommand:
+			return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
+		}
 	}
-	return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
+	return 0, 0, 0, errors.New("invalid catalog state encoding")
 }
 
 func appendField(raw, value []byte) []byte {

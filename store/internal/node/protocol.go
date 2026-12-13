@@ -14,21 +14,19 @@ import (
 const (
 	defaultMinProtocolVersion uint32 = 1
 	defaultMaxProtocolVersion uint32 = 2
-	defaultBuildVersion              = "v0.7.2"
+	defaultBuildVersion              = "v0.8.0"
 	storeLivenessWindow              = 5 * time.Second
 )
 
 func (n *Node) storeCapabilities() *cluster.StoreCapabilities {
 	minProto := cmp.Or(n.cfg.MinProtocolVersion, defaultMinProtocolVersion)
 	maxProto := cmp.Or(n.cfg.MaxProtocolVersion, defaultMaxProtocolVersion)
-	minFmt := cmp.Or(n.cfg.MinStorageFormat, uint32(storeCompatibility))
-	maxFmt := cmp.Or(n.cfg.MaxStorageFormat, uint32(storeCompatibility))
 	buildVer := cmp.Or(n.cfg.BuildVersion, defaultBuildVersion)
 	return &cluster.StoreCapabilities{
 		MinProtocolVersion: minProto,
 		MaxProtocolVersion: maxProto,
-		MinStorageFormat:   minFmt,
-		MaxStorageFormat:   maxFmt,
+		MinStorageFormat:   storeCompatibility,
+		MaxStorageFormat:   storeCompatibility,
 		BuildVersion:       buildVer,
 	}
 }
