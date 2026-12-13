@@ -7,6 +7,7 @@ import argparse
 import base64
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import re
@@ -751,23 +752,30 @@ def cmd_sidecar_soak(args: argparse.Namespace) -> int:
         time.sleep(args.interval)
 
 
-def get_checkpoint_captures(ctx: ssl.SSLContext, ports: list[int]) -> float:
+def get_checkpoint_captures(ctx: ssl.SSLContext, ports: list[int]) -> float | None:
     total = 0.0
     for port in ports:
         try:
             m = parse_prom_text(http_text(ctx, port, "/metrics", timeout=2.0))
-            total += m.get(
-                'hitch_store_raft_checkpoint_duration_seconds_count{group="data",phase="capture",outcome="ok"}',
-                0.0,
-            )
-        except Exception:
-            continue
+        except OSError:
+            return None
+        if "hitch_store_raft_groups_without_leader" not in m:
+            return None
+        total += m.get(
+            'hitch_store_raft_checkpoint_duration_seconds_count{group="data",phase="capture",outcome="ok"}',
+            0.0,
+        )
     return total
 
 
-def get_snapshot_transfers(ctx: ssl.SSLContext, port: int) -> dict[str, float]:
+def get_snapshot_transfers(ctx: ssl.SSLContext, port: int) -> dict[str, float | None]:
     m = parse_prom_text(http_text(ctx, port, "/metrics", timeout=2.0))
+    # The Store exports outcome counters only after their first event. The
+    # two unconditional gauges distinguish an empty scrape from zero events.
     return {
+        "replication_lag": m.get("hitch_store_raft_max_replication_lag_entries"),
+        "apply_lag": m["hitch_store_raft_max_apply_lag_entries"],
+        "groups_without_leader": m["hitch_store_raft_groups_without_leader"],
         "install_count_data": m.get(
             'hitch_store_raft_checkpoint_duration_seconds_count{group="data",phase="install",outcome="ok"}',
             0.0,
@@ -776,14 +784,67 @@ def get_snapshot_transfers(ctx: ssl.SSLContext, port: int) -> dict[str, float]:
             'hitch_store_raft_checkpoint_duration_seconds_count{group="catalog",phase="install",outcome="ok"}',
             0.0,
         ),
-        "install_bytes_data": m.get(
-            'hitch_store_snapshot_size_bytes{group="data",phase="install"}',
-            0.0,
-        ),
-        "replication_lag": m.get("hitch_store_raft_max_replication_lag_entries", -1.0),
-        "apply_lag": m.get("hitch_store_raft_max_apply_lag_entries", -1.0),
-        "groups_without_leader": m.get("hitch_store_raft_groups_without_leader", -1.0),
+        "install_bytes_data": m.get('hitch_store_snapshot_size_bytes{group="data",phase="install"}'),
     }
+
+
+def catchup_plan(ctx: ssl.SSLContext, ports: list[int]) -> dict[str, Any]:
+    for port in ports:
+        try:
+            code, plan = http_json(ctx, "GET", port, "/operator/topology/balance-leaders", timeout=2.5)
+            if code == 200 and plan.get("groups") and plan.get("reason") != "incomplete_inspection":
+                return plan
+        except (OSError, ValueError):
+            continue
+    raise RuntimeError("no current leader placement available")
+
+
+def target_groups(plan: dict[str, Any], target: int) -> list[int]:
+    return sorted(g["group_id"] for g in plan["groups"] if target in (g.get("placed_stores") or []))
+
+
+def caught_up(metrics: dict[str, Any], plan: dict[str, Any], target: int, expected: list[int]) -> bool:
+    # The operator plan uses the leader's baseline commit under foreground
+    # traffic. This is a sampled admission check, not a global atomic cut.
+    return (
+        metrics.get("apply_lag") == 0
+        and metrics.get("groups_without_leader") == 0
+        and bool(expected)
+        and plan.get("reason") != "incomplete_inspection"
+        and target_groups(plan, target) == expected
+        and all(
+            target in (g.get("eligible_stores") or [])
+            for g in plan["groups"] if g["group_id"] in expected
+        )
+    )
+
+
+def validate_catchup(result: dict[str, Any], mode: str) -> None:
+    times = [
+        result.get("rto_process_metrics_ready_ms"),
+        result.get("rto_caught_up_zero_lag_ms"),
+        result.get("rto_balanced_leaders_ms"),
+    ]
+    if not all(type(t) in (float, int) and math.isfinite(t) for t in times) or not (
+        0 <= times[0] <= times[1] <= times[2] <= 120000
+    ):
+        raise ValueError(f"incomplete or out-of-order catch-up times (ms): {times}")
+    for key in ("catchup_sample", "balanced_sample"):
+        sample = result.get(key) or {}
+        if not sample.get("plan", {}).get("groups") or not caught_up(
+            sample.get("metrics", {}), sample["plan"], result["target_store"], result["target_group_ids"]
+        ):
+            raise ValueError(f"{key} lacks zero apply lag, leadership or full voter eligibility")
+    balanced = result["balanced_sample"]
+    if balanced["plan"].get("joint_leaders_balanced") is not True:
+        raise ValueError("missing evidence of joint leader balance")
+    if balanced["metrics"] != result["snapshot_metrics_after"]:
+        raise ValueError("final metrics differ from the balanced sample")
+    installs = result["snapshot_metrics_after"]["install_count_data"]
+    if (mode not in ("log-tail", "snapshot") or result["mode"] != mode.replace("-", "_")
+            or type(installs) not in (float, int) or not math.isfinite(installs) or installs < 0 or installs != int(installs)
+            or result["data_snapshot_installs_since_restart"] != installs or (installs > 0) != (mode == "snapshot")):
+        raise ValueError(f"{mode} does not match observed data snapshot installs: {installs}")
 
 
 def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
@@ -798,15 +859,18 @@ def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
     surviving_ports = [p for p in ports if p != target_port]
 
     time.sleep(args.warmup_seconds)
+    expected_groups = target_groups(catchup_plan(ctx, surviving_ports), target_store)
+    if not expected_groups:
+        raise RuntimeError("target Store has no placed groups before outage")
     before_snaps = get_snapshot_transfers(ctx, target_port)
     before_captures = get_checkpoint_captures(ctx, surviving_ports)
     before_storage = inspect_container_storage_and_rss(project, target_store) if project else {}
-    before_tarp_live = 0.0
-    before_tarp_selected = 0.0
+    before_tarp_live = None
+    before_tarp_selected = None
     try:
         bm = parse_prom_text(http_text(ctx, target_port, "/metrics", timeout=2.0))
-        before_tarp_live = bm.get("hitch_store_tarp_live_bytes", 0.0)
-        before_tarp_selected = bm.get("hitch_store_tarp_selected_bytes", 0.0)
+        before_tarp_live = bm.get("hitch_store_tarp_live_bytes")
+        before_tarp_selected = bm.get("hitch_store_tarp_selected_bytes")
     except Exception:
         pass
 
@@ -825,7 +889,7 @@ def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
         deadline = time.monotonic() + args.max_outage_seconds
         while time.monotonic() < deadline:
             cur_captures = get_checkpoint_captures(ctx, surviving_ports)
-            if cur_captures > before_captures:
+            if before_captures is not None and cur_captures is not None and cur_captures > before_captures:
                 # Give surviving leaders 2s after capture to compact Raft log past target_store match.
                 time.sleep(2.0)
                 break
@@ -833,10 +897,15 @@ def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
     else:
         time.sleep(args.outage_seconds)
 
-    outage_duration_s = round(time.monotonic() - stop_completed, 3)
-    captures_during_outage = get_checkpoint_captures(ctx, surviving_ports) - before_captures
+    final_captures = get_checkpoint_captures(ctx, surviving_ports)
+    captures_during_outage = (
+        final_captures - before_captures
+        if before_captures is not None and final_captures is not None and final_captures >= before_captures
+        else None
+    )
 
     restart_t0 = time.monotonic()
+    outage_duration_s = round(restart_t0 - stop_completed, 3)
     restart_wall = utc_now_iso()
     subprocess.run(
         ["docker", "start", target_cid],
@@ -848,80 +917,56 @@ def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
     ready_ms: float | None = None
     caught_up_ms: float | None = None
     balanced_ms: float | None = None
-    after_snaps: dict[str, float] = {}
+    after_snaps: dict[str, Any] = {}
+    catchup_sample = None
+    balanced_sample = None
     rebalance_posted = False
+    last_error = None
 
-    poll_deadline = time.monotonic() + 120.0
-    while time.monotonic() < poll_deadline:
-        now_ms = round((time.monotonic() - restart_t0) * 1000.0, 1)
+    def elapsed_ms() -> float:
+        return round((time.monotonic() - restart_t0) * 1000.0, 1)
+
+    while time.monotonic() < restart_t0 + 120:
         try:
             cur = get_snapshot_transfers(ctx, target_port)
             if ready_ms is None:
-                ready_ms = now_ms
-            # Inspect authoritative Raft leader StateReplicate + Match>=Commit eligibility via /operator/topology/balance-leaders:
-            target_eligible_everywhere = False
-            joint_balanced = False
-            for sp in surviving_ports:
-                code, plan = http_json(ctx, "GET", sp, "/operator/topology/balance-leaders", timeout=2.5)
-                if code == 200 and plan.get("groups"):
-                    placed_groups = [
-                        g for g in plan["groups"] if target_store in (g.get("placed_stores") or [])
-                    ]
-                    if placed_groups and all(
-                        target_store in (g.get("eligible_stores") or []) for g in placed_groups
-                    ):
-                        target_eligible_everywhere = True
-                        joint_balanced = bool(plan.get("joint_leaders_balanced"))
-                        break
-            if (
-                caught_up_ms is None
-                and cur["apply_lag"] <= 8
-                and cur["groups_without_leader"] == 0
-                and target_eligible_everywhere
-            ):
-                caught_up_ms = now_ms
-                after_snaps = cur
-            if caught_up_ms is not None:
-                if joint_balanced:
-                    balanced_ms = round((time.monotonic() - restart_t0) * 1000.0, 1)
-                    after_snaps = get_snapshot_transfers(ctx, target_port)
-                    break
-                layout = analyze.inspect_leader_layout(pki_dir, ports)
-                if layout.get("joint_leaders_balanced"):
-                    balanced_ms = round((time.monotonic() - restart_t0) * 1000.0, 1)
-                    after_snaps = get_snapshot_transfers(ctx, target_port)
+                ready_ms = elapsed_ms()
+            plan = catchup_plan(ctx, surviving_ports)
+            if caught_up(cur, plan, target_store, expected_groups):
+                if caught_up_ms is None:
+                    caught_up_ms = elapsed_ms()
+                    catchup_sample = {"metrics": cur, "plan": plan}
+                if plan.get("joint_leaders_balanced") is True:
+                    balanced_sample = {"metrics": cur, "plan": plan}
+                    after_snaps = cur
+                    balanced_ms = elapsed_ms()
                     break
                 if not rebalance_posted:
                     for sp in surviving_ports:
-                        code, body = http_json(
-                            ctx,
-                            "POST",
-                            sp,
-                            "/operator/topology/balance-leaders",
-                            {"timeout_ms": 8000},
-                            timeout=10.0,
+                        code, _ = http_json(
+                            ctx, "POST", sp, "/operator/topology/balance-leaders",
+                            {"timeout_ms": 8000}, timeout=10.0,
                         )
                         if code == 200:
                             rebalance_posted = True
-                            if body.get("joint_leaders_balanced"):
-                                balanced_ms = round((time.monotonic() - restart_t0) * 1000.0, 1)
-                                after_snaps = get_snapshot_transfers(ctx, target_port)
                             break
-                    if balanced_ms is not None:
-                        break
-        except Exception:
-            pass
+        except (OSError, KeyError, RuntimeError, ValueError) as exc:
+            last_error = str(exc)
         time.sleep(0.15)
 
     after_storage = inspect_container_storage_and_rss(project, target_store) if project else {}
     result = {
         "mode": "snapshot" if args.wait_for_checkpoint else "log_tail",
         "target_store": target_store,
+        "target_group_ids": expected_groups,
+        "catchup_sample": catchup_sample,
+        "balanced_sample": balanced_sample,
+        "last_poll_error": last_error,
         "dataset_before_outage": {
             "seeded_live_keys": 2560,
             "seeded_logical_payload_bytes": 2621440,
-            "tarp_live_bytes": int(before_tarp_live),
-            "tarp_selected_bytes": int(before_tarp_selected),
+            "tarp_live_bytes": before_tarp_live,
+            "tarp_selected_bytes": before_tarp_selected,
             "target_store_disk_bytes_by_path": before_storage.get("disk_bytes_by_path"),
         },
         "target_store_after_catchup": {
@@ -939,18 +984,16 @@ def cmd_sidecar_catchup(args: argparse.Namespace) -> int:
         "rebalance_operator_triggered": rebalance_posted,
         "snapshot_metrics_before": before_snaps,
         "snapshot_metrics_after": after_snaps,
-        "data_snapshot_installed_delta": (
-            after_snaps.get("install_count_data", 0.0) - before_snaps.get("install_count_data", 0.0)
-        ),
-        "catalog_snapshot_installed_delta": (
-            after_snaps.get("install_count_catalog", 0.0)
-            - before_snaps.get("install_count_catalog", 0.0)
-        ),
-        "data_snapshot_bytes": after_snaps.get("install_bytes_data", 0.0),
+        # docker start creates a new Store process. Its counters already
+        # measure events since restart, regardless of the old process totals.
+        "data_snapshot_installs_since_restart": after_snaps.get("install_count_data"),
+        "catalog_snapshot_installs_since_restart": after_snaps.get("install_count_catalog"),
+        "last_data_snapshot_bytes": after_snaps.get("install_bytes_data"),
     }
     (results_dir / "catchup-rto.json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
     )
+    validate_catchup(result, "snapshot" if args.wait_for_checkpoint else "log-tail")
     return 0
 
 

@@ -157,6 +157,22 @@ plus quiesced multi-shard backup/verify/restore RTO, while keeping
 [full single-host results](https://github.com/anaregdesign/hitch/blob/a7a25defdb3ba64e1bb04fa00f0f2d6a543c1d94/docs/capacity-regression.md#standardized-harness-qualification-57).
 Record the physical-host qualification verdict separately.
 
+Use the [capacity and placement boundaries](specification.md#capacity-and-placement-boundaries)
+to design the comparison. For a catch-up run, record the returning Store's
+nonempty group set before stopping it. Require a complete inspection with
+the same target groups, eligibility on each group, zero reported apply lag
+and zero leaderless groups. Record a later or simultaneous successful joint
+balance sample separately. These polls combine asynchronous observations.
+Eligibility includes current leaders and does not prove that every replica
+matches one common log index. Distinguish observed snapshot installs from
+log-tail replay and verify the seed and all acknowledged writes.
+
+Report accepted and excluded Prometheus windows with reasons alongside raw
+SDK windows, skipped offers and ACKs. An outage can invalidate a scrape
+while clients still complete requests. Keep the recovery observation
+separate from the duration of the offered workload and from sustained
+steady-state capacity.
+
 ## Published-artifact gate
 
 See the [v0.7.1 record](../.github/qualification/releases/v0.7.1.json)
@@ -262,6 +278,7 @@ at `81cf4d1ea8143a5d5b2cb99c3cc337981be32b20` remains separate evidence.
 
 ## Verification
 
+- `Hitch.CapacityBoundaries.sample_iff` requires a complete, nonempty catch-up observation with both gauges present.
 - `Hitch.Qualification.qualificationRequiresMatchedEvidence` requires a matching report for each planned run and the expected artifacts.
 - `Hitch.Qualification.reportChecksEveryAcknowledgedPart` requires every reported part of an acknowledged operation to survive validation.
 - `Hitch.Qualification.validCheckHasNoPartialCommit` permits only all-present or all-absent recovered effects in a valid check.

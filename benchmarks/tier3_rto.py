@@ -229,6 +229,22 @@ def inspect_backup_volume(backup_vol: str) -> dict[str, Any]:
     }
 
 
+POST_RESTORE_PROFILES = "read-hit-8,read-scan-32,mixed-80r-20w-1pc-8,mixed-80r-20w-2pc-8"
+
+
+def validate_active_windows(windows: list[dict[str, Any]], path_mode: str, profiles: str) -> int:
+    if [w.get("profile") for w in windows] != profiles.split(","):
+        raise ValueError(f"missing or unexpected {path_mode} workload profiles")
+    non_acks = 0
+    for w in windows:
+        attempted, acks = w.get("attempted"), w.get("acks")
+        if (w.get("path") != path_mode or type(attempted) is not int or type(acks) is not int
+                or attempted <= 0 or not 0 <= acks <= attempted):
+            raise ValueError(f"invalid {path_mode} workload window for {w['profile']}")
+        non_acks += attempted - acks
+    return non_acks
+
+
 def run_workload_container(
     workload_bin: pathlib.Path,
     project: str,
@@ -306,12 +322,17 @@ def run_workload_container(
     log_path.write_text((proc.stdout or "") + "\n" + (proc.stderr or ""), encoding="utf-8")
     if proc.returncode != 0:
         raise RuntimeError(f"workload failed ({suite}/{path_mode}): {(proc.stdout + proc.stderr)[-1500:]}")
-    return [extract_raw_window_stats(w) for w in parse_workloads_log_windows(log_path)]
+    windows = [extract_raw_window_stats(w) for w in parse_workloads_log_windows(log_path)]
+    if data_mode != "seed-only":
+        validate_active_windows(windows, path_mode, profiles)
+    return windows
 
 
 def cmd_backup_restore_rto(args: argparse.Namespace) -> int:
     out_dir = pathlib.Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    if any(out_dir.iterdir()):
+        raise ValueError("choose a new or empty backup/restore output directory")
     regime = args.regime
     ports = [18441, 18442, 18443]
 
@@ -544,7 +565,7 @@ def cmd_backup_restore_rto(args: argparse.Namespace) -> int:
             suite="crud",
             path_mode="direct",
             data_mode="preseeded",
-            profiles="read-hit-8,read-scan-32,mixed-80r-20w-1pc-8,mixed-80r-20w-2pc-8",
+            profiles=POST_RESTORE_PROFILES,
             duration="5s",
         )
         gateway_windows = run_workload_container(
@@ -555,7 +576,7 @@ def cmd_backup_restore_rto(args: argparse.Namespace) -> int:
             suite="crud",
             path_mode="gateway",
             data_mode="preseeded",
-            profiles="read-hit-8,read-scan-32,mixed-80r-20w-1pc-8,mixed-80r-20w-2pc-8",
+            profiles=POST_RESTORE_PROFILES,
             duration="5s",
         )
 
@@ -845,33 +866,53 @@ def parse_workloads_log_windows(log_path: pathlib.Path) -> list[dict[str, Any]]:
 
 
 def extract_raw_window_stats(w: dict[str, Any]) -> dict[str, Any]:
-    if not w:
-        return {}
-    ops = w.get("operations") or {}
-    total_succ = sum(int(v.get("successful", 0)) for v in ops.values())
+    analyze.check_offers(w)
+    ops = w["operations"]
+    total_succ = sum(v["successful"] for v in ops.values())
     outcomes_agg: dict[str, int] = {}
     for v in ops.values():
-        for ok_k, ok_v in (v.get("outcomes") or {}).items():
+        if v["successful"] != v["outcomes"].get("ok", 0):
+            raise ValueError("successful count differs from observed SDK outcomes")
+        for ok_k, ok_v in v["outcomes"].items():
             outcomes_agg[ok_k] = outcomes_agg.get(ok_k, 0) + int(ok_v)
-    elapsed_s = max(float(w.get("requested_duration_ms", 1.0)) / 1000.0, 0.001)
-    lat = w.get("successful_latency_ms") or w.get("all_latency_ms") or {}
+    elapsed_s = w["requested_duration_ms"] / 1000.0
+    if elapsed_s <= 0:
+        raise ValueError("expected a positive workload duration")
+    lat = w.get("successful_latency_ms")
     store_apply_outcomes = ((w.get("sdk_events") or {}).get("store_rpc/apply") or {}).get("outcomes") or {}
     return {
-        "profile": w.get("profile"),
-        "offered": int(w.get("offered", 0)),
-        "attempted": int(w.get("attempted", 0)),
+        "profile": w["profile"],
+        "path": w["path"],
+        "offered": w["offered"],
+        "attempted": w["attempted"],
+        "skipped_busy": w["skipped_busy"],
+        "skipped_late": w["skipped_late"],
         "acks": total_succ,
         "ack_ops_s": round(total_succ / elapsed_s, 1),
         "outcomes": outcomes_agg,
-        "busy": int(outcomes_agg.get("busy", 0) + outcomes_agg.get("resource_exhausted", 0)),
+        "busy": int(outcomes_agg.get("unavailable", 0) + outcomes_agg.get("resource_exhausted", 0)),
         "timeouts": int(outcomes_agg.get("deadline_exceeded", 0) + outcomes_agg.get("timeout", 0)),
-        "unknown": int(outcomes_agg.get("unknown", 0) + outcomes_agg.get("ambiguous", 0)),
-        "p50_ms": round(float(lat.get("p50", 0.0)), 2),
-        "p95_ms": round(float(lat.get("p95", 0.0)), 2),
-        "p99_ms": round(float(lat.get("p99", 0.0)), 2),
+        "unknown": int(outcomes_agg.get("unknown_commit", 0)),
+        **{f"{p}_ms": round(lat[p], 2) if lat else None for p in ("p50", "p95", "p99")},
         "sdk_transparent_failover_outcomes": store_apply_outcomes,
         "slices_count": len(w.get("slices") or []),
     }
+
+
+def verified_receipts(windows: list[dict[str, Any]], verification: dict[str, Any] | None) -> dict[str, Any]:
+    """Check the run-wide ordered Scan against both raw workload windows."""
+    if not verification or verification.get("intact_ordered_scan") is not True:
+        raise ValueError("missing or failed scale-out Scan verification")
+    if (verification["seeded_docs_expected"] <= 0
+            or verification["seeded_docs_verified"] != verification["seeded_docs_expected"]
+            or verification["partial_2pc_commits"] != 0):
+        raise ValueError("incomplete seed or partial 2PC commit")
+    for mode in ("1pc", "2pc"):
+        acks = sum(w["operations"].get(f"scaleout_write_{mode}", {}).get("successful", 0) for w in windows)
+        if (acks <= 0 or acks != verification[f"acked_{mode}_total"]
+                or acks != verification[f"acked_{mode}_verified"] or verification[f"lost_acked_{mode}"] != 0):
+            raise ValueError(f"missing or inconsistent {mode} receipt verification")
+    return verification
 
 
 def cmd_summarize_rto(args: argparse.Namespace) -> int:
@@ -911,8 +952,19 @@ def cmd_summarize_rto(args: argparse.Namespace) -> int:
         cjson = json.loads((src / "catchup-rto.json").read_text(encoding="utf-8"))
         sjson = json.loads((src / "crud-summary.json").read_text(encoding="utf-8"))
         raw_wins = parse_workloads_log_windows(src / "workloads.log")
-        outage_raw = raw_wins[0] if len(raw_wins) >= 1 else {}
-        post_raw = raw_wins[1] if len(raw_wins) >= 2 else {}
+        t3.validate_catchup(cjson, mode)
+        outage_profile = "scaleout-write-1pc" if mode == "snapshot" else "scaleout-live-transition"
+        if [w["profile"] for w in raw_wins] != [outage_profile, "scaleout-mixed-80r-20w"] or any(
+            w["path"] != path_mode for w in raw_wins
+        ):
+            raise ValueError(f"{name} requires both matching workload windows")
+        verification = verified_receipts(raw_wins, sjson.get("scaleout_verification"))
+        # Store downtime can invalidate Prometheus deltas while the SDK
+        # continues to report complete offers, outcomes and receipts.
+        invalid = json.loads((src / "invalid-windows.json").read_text(encoding="utf-8"))
+        measured = [w["profile"] for w in sjson["windows"]]
+        if not measured or sorted(measured + [w["profile"] for w in invalid]) != sorted(w["profile"] for w in raw_wins):
+            raise ValueError(f"{name} has incomplete Prometheus window accounting")
         catchup_records.append(
             {
                 "run_id": name,
@@ -920,8 +972,11 @@ def cmd_summarize_rto(args: argparse.Namespace) -> int:
                 "regime": regime,
                 "path": path_mode,
                 "catchup": cjson,
-                "during_outage_and_catchup_window": extract_raw_window_stats(outage_raw),
-                "post_recovery_window": extract_raw_window_stats(post_raw),
+                "first_window": extract_raw_window_stats(raw_wins[0]),
+                "second_window": extract_raw_window_stats(raw_wins[1]),
+                "receipt_verification": verification,
+                "prometheus_valid_profiles": measured,
+                "prometheus_invalid_windows": invalid,
                 "final_leader_layout": sjson.get("leader_placement"),
             }
         )
@@ -935,47 +990,61 @@ def cmd_summarize_rto(args: argparse.Namespace) -> int:
         dst = dest_dir / name
         dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src / "backup-restore-rto.json", dst / "backup-restore-rto.json")
-        backup_records.append(json.loads((src / "backup-restore-rto.json").read_text(encoding="utf-8")))
+        record = json.loads((src / "backup-restore-rto.json").read_text(encoding="utf-8"))
+        record["post_restore_non_acks"] = {
+            path: validate_active_windows(record["post_restore_verification"].get(path, []), path, POST_RESTORE_PROFILES)
+            for path in ("direct", "gateway")
+        }
+        backup_records.append(record)
 
+    if not catchup_records and not backup_records:
+        raise ValueError("no matching RTO runs")
     out_json = {
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "topology_note": (
-            "Single-host multi-Store Docker Compose (3 Stores x 1.5 vCPU + 2 Gateways x 2.0 vCPU, "
-            "isolated per-Store volumes; does NOT claim multi-host physical hardware fault-domain independence)."
-        ),
+        "topology_note": "Single-host Compose, three Stores with separate volumes. Gateway runs use two Gateways.",
         "catchup_rto_runs": catchup_records,
         "backup_restore_rto_runs": backup_records,
     }
     (dest_dir / "rto-summary.json").write_text(json.dumps(out_json, indent=2) + "\n", encoding="utf-8")
 
     md = [
-        "# Issue #57 Campaign 3 — Single-Store Catch-Up RTO & Quiesced Multi-Shard Backup/Restore RTO",
+        "# Issue #57 Campaign 3 — Single-Store Catch-Up RTO & Online Multi-Shard Backup/Restore RTO",
         "",
         f"- **Topology**: {out_json['topology_note']}",
         "",
-        "## 1. Single-Store Stop/Restart Catch-Up RTO Under Live Foreground Load (`store-3` Outage)",
+        "## 1. Single-Store Stop/Restart Catch-Up RTO with foreground workload windows (`store-3` Outage)",
         "",
-        "| Mode | Regime | Path | Outage (s) | Leader Ckpts During Outage | Data Snap Installed (`bytes`) | Metrics Ready (ms) | Caught Up `StateReplicate` (ms) | `1/1/1` Balanced RTO (ms) | Foreground ACK/s | Foreground `p50 / p95 / p99` (ms) | Lost ACKs / Unknown |",
-        "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- |",
+        "First-window workload counts and latencies come from SDK records. "
+        "A stopped Store can interrupt Prometheus scrapes. See each arm’s `invalid-windows.json` for exclusions.",
+        "",
+        "| Mode | Regime | Path | Outage (s) | Survivor checkpoint delta | Data Installs (last transfer MB) | Metrics Ready (ms) | Voter eligible + zero apply lag (ms) | Joint leader balance RTO (ms) | Valid Prometheus windows | First window skipped busy / late | First window ACK/s | First window `p50 / p95 / p99` (ms) | Run-wide lost ACKs / First window unknown |",
+        "| --- | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- |",
     ]
     for r in catchup_records:
         c = r["catchup"]
-        fg = r["during_outage_and_catchup_window"]
+        fg = r["first_window"]
+        verified = r["receipt_verification"]
+        lost = verified["lost_acked_1pc"] + verified["lost_acked_2pc"]
+        captures = c["leader_data_checkpoints_during_outage"]
+        size = c["last_data_snapshot_bytes"]
+        last_mb = f"{size/1e6:.2f}" if size is not None else "n/a"
+        latency = " / ".join(str(fg[k]) if fg[k] is not None else "n/a" for k in ("p50_ms", "p95_ms", "p99_ms"))
         md.append(
             f"| `{r['mode']}` | `{r['regime']}` | `{r['path']}` | {c['outage_duration_s']:.2f} | "
-            f"{int(c['leader_data_checkpoints_during_outage'])} | "
-            f"`{int(c['data_snapshot_installed_delta'])} ({c['data_snapshot_bytes']/1e6:.2f} MB)` | "
+            f"{int(captures) if captures is not None else 'n/a'} | "
+            f"`{int(c['data_snapshot_installs_since_restart'])} ({last_mb})` | "
             f"{c['rto_process_metrics_ready_ms']} | {c['rto_caught_up_zero_lag_ms']} | "
-            f"**{c['rto_balanced_leaders_ms']}** | {fg['ack_ops_s']} | "
-            f"`{fg['p50_ms']} / {fg['p95_ms']} / {fg['p99_ms']}` | `0 / {fg['unknown']}` |"
+            f"**{c['rto_balanced_leaders_ms']}** | {len(r['prometheus_valid_profiles'])}/2 | "
+            f"`{fg['skipped_busy']} / {fg['skipped_late']}` | {fg['ack_ops_s']} | "
+            f"`{latency}` | `{lost} / {fg['unknown']}` |"
         )
 
     md.extend(
         [
             "",
-            "## 2. Quiesced Multi-Shard Cluster Backup / Verify / Restore RTO (`hitch-cluster-backup` + `hitch-verify-restore`)",
+            "## 2. Online Multi-Shard Cluster Backup / Verify / Restore RTO (`hitch-cluster-backup` + `hitch-verify-restore`)",
             "",
-            "| Regime | Data Shards | Live Keys | Tarp Live / Store Disk / Cut Size (MB) | Quiesce+Stop (ms) | `cluster-backup` Create (ms / MB/s) | Isolated Restore Boot (ms) | `verify-restore` (Container / RPC ms, MB/s) | Reopen Ingress + `1/1/1` Balance (ms) | Total Restore->Serving RTO (ms / Disk MB/s) | Post-Restore Direct & Gateway Errors |",
+            "| Regime | Data Shards | Live Keys | Tarp Live / Store Disk / Cut Size (MB) | `cluster-backup` Create (ms / MB/s) | Isolated Restore Boot (ms) | `verify-restore` (Container / RPC ms, MB/s) | Reopen ingress + joint leader balance (ms) | Total Restore->Serving RTO (ms / Disk MB/s) | Post-restore attempts without ACK (direct / gateway) |",
             "| --- | ---: | ---: | --- | ---: | --- | ---: | --- | ---: | --- | --- |",
         ]
     )
@@ -983,20 +1052,16 @@ def cmd_summarize_rto(args: argparse.Namespace) -> int:
         ds = b["dataset"]
         tm = b["timings_ms"]
         tp = b["throughput_mb_per_s"]
-        errs = sum(
-            w["timeouts"] + w["unknown"] + w["busy"]
-            for w in (b["post_restore_verification"]["direct"] + b["post_restore_verification"]["gateway"])
-        )
+        non_acks = b["post_restore_non_acks"]
         md.append(
             f"| `{b['regime']}` | {ds['data_shards']} | {ds['total_live_keys']} | "
             f"`{ds['tarp_live_bytes_per_store']/1e6:.2f} / {ds['pre_backup_var_lib_hitch_bytes_max']/1e6:.2f} / {ds['backup_cut_total_bytes']/1e6:.2f}` | "
-            f"{tm['quiesce_fence_and_stop_ms']} | "
             f"`{tm['backup_create_ms']} ms ({tp['backup_create_cut_mb_per_s']} MB/s)` | "
             f"{tm['restore_isolated_boot_ms']} | "
             f"`{tm['backup_verify_container_ms']} / {tm['backup_verify_internal_rpc_ms']} ms ({tp['backup_verify_internal_cut_mb_per_s']} MB/s)` | "
             f"{tm['reopen_ingress_and_balance_ms']} | "
             f"**`{tm['total_restore_to_serving_rto_ms']} ms ({tp['restore_to_serving_store_disk_mb_per_s']} MB/s)`** | "
-            f"`{errs}` |"
+            f"`{non_acks['direct']} / {non_acks['gateway']}` |"
         )
 
     (dest_dir / "rto-summary.md").write_text("\n".join(md) + "\n", encoding="utf-8")

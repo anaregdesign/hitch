@@ -311,19 +311,17 @@ stateDiagram-v2
 
 ### Auto-Split and Auto-Merge Hysteresis
 
-To prevent split/merge thrashing when shard sizes hover near a boundary:
-- `HITCH_STORE_TRAFFIC_SPLIT_MODE` remains `"off"` by default
-  (`default_auto_topology_mode_is_off`); operators opt into `"size"` or
-  `"size-and-traffic"`.
-- Automatic size policies enforce at least a **`4x` hysteresis ratio**
-  (`4 * mergeBytes <= splitBytes`, e.g., `splitBytes = 512 MiB`,
-  `mergeBytes = 128 MiB`), require **both** adjacent shards to exceed a positive
-  post-transition cooldown age (`minAgeTicks <= left.ageTicks` and
-  `minAgeTicks <= right.ageTicks`) before merging, and suppress auto-merge
-  whenever either shard exhibits rising traffic (`rising_traffic_suppresses_auto_merge`).
-- Consequently, a newly split child pair (`ageTicks = 0`) or a shard pair whose
-  combined bytes have not shrunk by more than `2x` below `splitBytes` can never
-  immediately re-merge (`hysteresis_prevents_back_to_back_split_merge_oscillation`).
+Automatic execution defaults to `off`. With an enabled
+[optional size policy](../operations.md#automatic-split-execution-and-placement),
+a traffic split requires age at least `C` and measured size at least `S`.
+A merge requires both ages at least `C`, combined size at most `M` and no
+observed rising traffic. For example, `S = 512 MiB` and `M = 128 MiB`
+imply a gap of `384 MiB`. A newly observed pair starts at age zero.
+
+For the same range, every reversal consumes at least `C > 0` planning ticks
+and `S - M` of cumulative observed size variation. Even with `S = 4*M`,
+alternating sizes at the two thresholds after each cooldown can repeat
+indefinitely in this model. See the [conditions and limits](../specification.md#capacity-and-placement-boundaries).
 
 ---
 
@@ -524,6 +522,7 @@ should proceed in small, independently testable increments:
 
 ## Verification
 
+- `Hitch.CapacityBoundaries.cycles_possible` constructs arbitrarily many reversals under the minimum valid hysteresis ratio.
 - `Hitch.Operations.OnlineBackup.begin_online_backup_allocates_above_high_water` proves that `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s high-water mark with a positive lease expiry.
 - `Hitch.Operations.OnlineBackup.active_backup_pin_holds_mvcc_read_floor` proves that clamping a shard's MVCC `readFloor` against active `BackupPin` leases prevents history compaction above any active `backup_ts`.
 - `Hitch.Operations.OnlineBackup.crashed_backup_client_cannot_stall_mvcc_gc` proves deterministic expiry reclamation once a crashed backup client's lease expires.

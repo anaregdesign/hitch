@@ -12,7 +12,7 @@ usage:
   benchmarks/run-tier3.sh scaleout-arm <cut_dir> <out_dir> <regime:0ms|2ms_1ms> <path:direct|gateway> <arm:recommend-3s|split-only-3s|split-move-4s|split-move-6s>
   benchmarks/run-tier3.sh soak <out_dir> <regime:0ms|2ms_1ms> <path:direct|gateway>
   benchmarks/run-tier3.sh catchup-rto <cut_dir> <out_dir> <mode:log-tail|snapshot> <regime:0ms|2ms_1ms> <path:direct|gateway>
-  benchmarks/run-tier3.sh backup-restore-rto <out_dir>
+  benchmarks/run-tier3.sh backup-restore-rto <out_dir> <regime:0ms|2ms_1ms>
 EOF
     exit 2
 }
@@ -23,14 +23,22 @@ shift
 
 case "$subcommand" in
     preseed)
+        [[ $# -eq 1 ]] || usage
         cut_dir=$(mkdir -p "$1" && cd "$1" && pwd)
+        if [[ -n "$(find "$cut_dir" -mindepth 1 -maxdepth 1 -print)" ]]; then
+            echo 'choose a new or empty preseed directory' >&2
+            exit 2
+        fi
         fixture=$(TMPDIR="$cut_dir" go run ./deploy/compose/pki.go)
         project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
         pki=$(dirname "$fixture")
 
         cleanup_seed_fail() {
-            sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/backup.yaml" --profile '*' down --volumes >/dev/null 2>&1 || true
+            HITCH_COMPOSE_BACKUP_CUT_ID="tier3-preseed-cut" \
+                sh "$root/deploy/compose/hitch-compose.sh" "$fixture" -f "$root/deploy/compose/backup.yaml" --profile '*' down --volumes >/dev/null 2>&1 || true
             docker rmi "hitch-store-dev:$project" "hitch-gateway-dev:$project" >/dev/null 2>&1 || true
+            rm -rf -- "$pki"
+            rm -f -- "$cut_dir/hitch-workload"
         }
         trap cleanup_seed_fail ERR
 
@@ -77,12 +85,28 @@ case "$subcommand" in
         ;;
 
     cleanup-preseed)
-        cut_dir=$1
-        if [[ -f "$cut_dir/backup_volume.txt" ]]; then
-            vol=$(cat "$cut_dir/backup_volume.txt")
-            docker volume rm "$vol" >/dev/null 2>&1 || true
+        [[ $# -eq 1 && -n "$1" ]] || usage
+        cut_dir=$(cd "$1" && pwd -P)
+        vol=$(cat "$cut_dir/backup_volume.txt")
+        # Only remove the generated PKI for this exact backup project.
+        if [[ ! "$vol" =~ ^hitch-store-[[:xdigit:]]{16}_backup-data$ ]]; then
+            echo "invalid preseed volume" >&2
+            exit 2
         fi
-        rm -rf "$cut_dir"/hitch-store-* "$cut_dir/pki" "$cut_dir/benchmark.env"
+        for pki in "$cut_dir"/hitch-store-*; do
+            [[ ${pki##*/} =~ ^hitch-store-[0-9]+$ && ! -L "$pki" && -f "$pki/.env" && ! -L "$pki/.env" ]] || continue
+            # Match the canonical path and quoting used by deploy/compose/pki.go.
+            escaped_pki=$(printf '%s' "$pki" | sed "s/'/\\\\'/g")
+            if grep -Fqx "COMPOSE_PROJECT_NAME=${vol%_backup-data}" "$pki/.env" &&
+                grep -Fqx "HITCH_COMPOSE_PKI_DIR='$escaped_pki'" "$pki/.env"; then
+                docker volume rm "$vol" >/dev/null
+                rm -rf -- "$pki"
+                rm -f -- "$cut_dir/backup_volume.txt"
+                exit 0
+            fi
+        done
+        echo "missing matching preseed project" >&2
+        exit 2
         ;;
 
     scaleout-arm)
@@ -180,6 +204,8 @@ case "$subcommand" in
         if [[ "$regime" == "2ms_1ms" ]]; then
             net_rtt="2ms"
             wal_delay="1ms"
+        elif [[ "$regime" != "0ms" ]]; then
+            usage
         fi
         soak_profiles=${HITCH_TIER3_SOAK_PROFILES:-mixed-80r-20w-2pc-8,held-out-mix,overwrite-fixed,update-uniform,update-skew,ordered-queue,scan-under-write,read-hit-8,read-scan-32}
         HITCH_WORKLOAD_SUITE=capacity \
@@ -214,6 +240,8 @@ case "$subcommand" in
         if [[ "$regime" == "2ms_1ms" ]]; then
             net_rtt="2ms"
             wal_delay="1ms"
+        elif [[ "$regime" != "0ms" ]]; then
+            usage
         fi
         trans_dur="40s"
         trans_offer="400"
@@ -250,6 +278,7 @@ case "$subcommand" in
         HITCH_BENCHMARK_DRIVER_CPUS=3 \
         HITCH_BENCHMARK_NETWORK_RTT="$net_rtt" \
         HITCH_BENCHMARK_WAL_SYNC_DELAY="$wal_delay" \
+        HITCH_BENCHMARK_WAIT_SIDECAR=true \
         HITCH_BENCHMARK_SIDECAR_CMD="$sidecar" \
             bash benchmarks/run.sh "$out_dir"
         ;;

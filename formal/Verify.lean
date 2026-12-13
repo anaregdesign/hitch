@@ -1,4 +1,5 @@
 import Lean
+import Hitch.CapacityBoundaries
 import Hitch.Documentation.Client
 import Hitch.Documentation.Deployment
 import Hitch.Documentation.Evidence

@@ -55,9 +55,9 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.7.1` defaults
+## Key `HITCH_STORE_*` settings and `v0.7.2` defaults
 
-| Variable | `v0.7.1` default | Behavior |
+| Variable | `v0.7.2` default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |

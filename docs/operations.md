@@ -244,17 +244,40 @@ acknowledgments.
 
 ### Automatic split execution and placement
 
-Automatic split/merge execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`,
-`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.7.1`
-(`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as the default and requires
-explicit operator opt-in). When enabled, automatic split and merge candidates
-enforce a `4x` byte hysteresis gap (`merge_threshold * 4 <= split_threshold`),
-suppress auto-merges when rolling traffic windows show rising demand, and apply
-per-keyspace post-transition cooldowns to prevent split/merge oscillation. Use
+Automatic execution ships **off** and requires replicated operator opt-in.
+`execute`, `size` and `size-and-traffic` enable the same execution path.
+None has Tier 3 qualification. A traffic policy without `hysteresis` can
+choose a split key from sustained observations. A policy containing only
+`hysteresis` can plan merges but supplies no split key.
+
+The optional `hysteresis` object in the policy model has the following gates.
+
+- `mode` defaults to the Store mode. Execution requires an enabled mode,
+  `0 < merge_bytes_threshold <= floor(split_bytes_threshold / 4)` and
+  `min_transition_cooldown_age > 0`.
+- For a split, require sufficient age and at least the split threshold in
+  estimated range bytes in addition to the traffic checks. Recheck size
+  in the proposal window before fencing. For a merge, require adjacent
+  ranges with matching placement, both old enough, with combined size at
+  or below the merge threshold and no observed increase on either side.
+  Leaders estimate live MVCC and terminal receipt bytes at separate times.
+- Compare attempts, reads plus writes plus examined items, and bytes in the
+  last two completed windows of the same sampling epoch. Any increase counts.
+  Empty windows count as zero. An unavailable comparison yields no observed
+  increase and provides no assurance of stable load.
+- The Catalog leader starts age at zero per shard and range epoch, advances
+  it once per enabled planning pass and saturates at the unsigned 64-bit
+  limit. Repeated telemetry calls do not advance it. Term changes, restart
+  and new epochs restart the count. The separate Catalog cooldown in seconds
+  persists. The [reversal bound](specification.md#capacity-and-placement-boundaries)
+  limits frequency. Repeated growth and shrinkage can still cause cycles.
+
+An older Catalog may defer a merge when a newer Store reports no local age.
+Complete the Store rollout before relying on the revised gates. Use
 matching Store builds or follow the [protocol upgrade gate](#upgrade-cluster-protocol);
 never downgrade Store directories in place. Use the documented
 [online cut and isolated restore](#online-backup-and-isolated-restore)
-from the published format. Automatic policy, requests and cooldowns survive
+from the published format. Automatic policy, requests and Catalog cooldown deadlines survive
 restart and Raft checkpoint in the same incarnation; a logical restore to a
 new incarnation starts with automation off and does not replay old plans.
 Keep automation off during isolated restore and verification.
@@ -296,12 +319,16 @@ wins. A cooldown starts after rejection or complete child bootstrap and
 applies to the parent and child. Read-only recommendations still use the
 separate operator endpoint and are unaffected by the execute policy.
 
-When useful, the Catalog plans one actual child voter replacement on a less
-occupied eligible Store, keeping parent voters unchanged and accounting for
-in-flight automatic move reservations across `destination_stores` (`PendingAutomaticVoterDeltas`)
-so multi-Store scale-outs (for example `destination_stores: [4, 5, 6]`) spread
-child voters evenly across newly added Stores rather than piling onto a single
-destination. After both ranges
+The Catalog may plan one child voter replacement while retaining all parent
+voters. `AutomaticVoterCounts` reads placements and pending reservations
+from one Catalog revision. Promotion already contributes a voter at the
+destination, so the reservation no longer adds one there. Before publication
+the destination must be less occupied in both current and projected counts.
+When proposing the move after publication, the source must have at least
+two more voters than the destination. A one-voter gap would only swap counts.
+These checks guide proposals and leave replicated replay unchanged. Evaluate
+[payback and failure domains](specification.md#capacity-and-placement-boundaries)
+separately. After both ranges
 publish and **all** inherited child voters bootstrap, it checks the exact
 placement, both quorums, lag, and maintenance. It checks the current encoded
 child checkpoint and requires space for two maximum-sized checkpoint copies
@@ -501,10 +528,13 @@ Each Store checks for maintenance work every 30 seconds and visits one
 eligible shard at a time. The scheduler requires healthy CPU and I/O headroom,
 enough disk space, caught-up replication, and an active replica outside a
 backup or inspection fence. Idle physical key-order sorting yields immediately
-when an incoming foreground RPC arrives; once obsolete and tombstone bytes exceed
-the foreground backlog threshold (`16 MiB`), concurrent Tarp compaction proceeds
-under hard replication and free-space guards so sustained churn cannot starve
-space reclamation. An unchanged Tarp generation is skipped. Disk I/O counters
+when an incoming foreground RPC arrives. Concurrent foreground compaction
+becomes eligible when Tarp `ObsoletePutBytes + TombstoneBytes` reaches
+`16 MiB`. Verify that both categories fit in selected bytes after subtracting
+live bytes before summing them. Replication, space and pressure guards still
+apply. Reclaiming an existing backlog requires surplus service over incoming
+work as described in the [capacity model](specification.md#capacity-and-placement-boundaries).
+An unchanged Tarp generation is skipped. Disk I/O counters
 depend on platform support. The maintenance worker records deferrals and the
 outcome of each attempt for comparison with foreground latency and apply lag.
 
@@ -589,7 +619,7 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-`Hitch v0.7.1` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
+`Hitch v0.7.2` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
 (`min_storage_format = 6`, `max_storage_format = 6`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
@@ -814,6 +844,9 @@ fixture budget prescribes production sizing.
 
 ## Verification
 
+- `Hitch.CapacityBoundaries.cooldown_reached_iff` checks saturated ages and leader term changes.
+- `Hitch.CapacityBoundaries.projection_stable_across_promotion` covers conversion of a reservation to a voter.
+- `Hitch.CapacityBoundaries.compact_trigger_iff` checks inclusive admission and disjoint byte accounting.
 - `Hitch.Topology.split_never_publishes_without_quorum_and_retains_seed_for_missing_voter` gates modeled Split publication on a quorum and preserves a seed for a missing voter.
 - `Hitch.Topology.merge_preserves_one_phase_and_primary_terminal_receipts` preserves `1PC` and `2PC` Primary terminal receipts across `MergeShard`.
 - `Hitch.Topology.move_cannot_retire_before_caught_up_promotion_or_current_transfer` gates retirement on promotion, an eligible current leader, and an applied incoming no-op proof.
