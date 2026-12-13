@@ -7,7 +7,7 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.7.0` service and matching SDK
+### 1. Use the `v0.7.1` service and matching SDK
 
 Install the matching Go SDK (`sdk@v0.5.0`, which selects `pb@v0.7.0`) in your Go `1.26.11+` module:
 
@@ -15,7 +15,7 @@ Install the matching Go SDK (`sdk@v0.5.0`, which selects `pb@v0.7.0`) in your Go
 go get github.com/anaregdesign/hitch/sdk@v0.5.0
 ```
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.7.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.7.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.7.1` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.7.1`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
 ### 2. Verify standalone Go modules from source
 

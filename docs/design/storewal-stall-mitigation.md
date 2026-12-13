@@ -3,7 +3,9 @@
 [Issue #102](https://github.com/anaregdesign/hitch/issues/102) tracks
 measurements, fixtures and the acceptance decision. The [storage
 specification](../specification.md#shared-raft-journal-and-recovery) defines
-the contract. These decisions explain how the Store implements it.
+the contract. [Issue #110](https://github.com/anaregdesign/hitch/issues/110)
+collects the [decision boundaries](../specification.md#storewal-decision-boundaries)
+in [one Lean module](../../formal/Hitch/StoreWALBoundaries.lean).
 
 ## Separate replication, persistence and apply
 
@@ -25,16 +27,40 @@ On restart the recovered state index can certify an advance past the
 persisted hard state. A configuration entry in the gap still needs its Raft
 membership effect. The application marker filters out duplicate user effects.
 
+Keep the disk watermark separate from the replay cursor. For example, if
+the disk has `Applied=0, Commit=Last=1` and the application has index 1,
+the cursor can skip a normal entry at 1. A clean close must still persist
+`Applied=1`. Use the observed cursor, bounded by the effective commit, as
+the flush target. An incoming snapshot drains earlier apply work and
+publishes at its index before saving membership. Its suffix cannot have
+published while that save is outstanding.
+
 ## Bound intentional waits
 
 Each writer drains immediately available requests in order. It may wait
 once for up to the moving average of successful batch persistence time,
 clamped to 250 µs–2.5 ms. The target is the number of recently streaming
 groups clamped to 1–24. The estimator uses a 25 ms horizon and a gap limit of
-six times that average clamped to 4–15 ms. Sampling space is bounded.
-Groups outside the sample still submit on the same queue. Urgent requests
-and capacity boundaries end the wait. Keep the first request that would
-overflow the batch for the next iteration before accepting more work.
+six times that average clamped to 4–15 ms. The initial estimate is 500 µs.
+A sampled slot needs a nonzero last batchable submission within the horizon
+and a positive interarrival gap no larger than the limit. Sample the open
+group count once. Stop after finding the smaller of that count and 24
+**matching** slots. Groups outside the sample still use the same queue.
+
+An urgent write ends the wait through queue admission. A second notification
+can outlive that batch and end the next wait. Reserve the separate wake
+channel for a first read awaiting a barrier or a read awaiting apply with
+pending append-to-apply handoffs. A read wake may race with the queue.
+Keep the first request that would overflow the batch for the next iteration
+before accepting more work. When observation is enabled, expose exactly one
+sample slot per admitted request, up to the batch limit of 128.
+
+A timer is an option to combine writes, not a prediction of the next arrival.
+The two-request comparison assumes an idle writer, two fitting requests,
+target two and no competing wake. With an ideal timer, an arrival before
+expiry joins, one after expiry misses, and an exact tie can go either way.
+If joint service costs `j` instead of `s`, a lower mean requires
+`2d + 2j < 2s + max(s,d)`. Measure joint cost and tail latency independently.
 
 A single shared DB maximizes opportunities for group commit. Multiple
 writers can isolate independent queues while increasing syncs and sharing
@@ -45,6 +71,16 @@ Startup and stopped inspection validate the same layout.
 
 ## Verification
 
+- `Hitch.StoreWALBoundaries.deferral_iff` includes the response, election and commit bounds for a validated merged append.
+- `Hitch.StoreWALBoundaries.response_write_iff` distinguishes a barrier from a new write.
+- `Hitch.StoreWALBoundaries.accepted_fold_preserves_floors` proves the admitted metadata fold never clips a watermark.
+- `Hitch.StoreWALBoundaries.cursor_alias_hides_progress_iff` isolates the missed flush on restart.
+- `Hitch.StoreWALBoundaries.capped_scan_preserves_target` proves early exit preserves the threshold.
+- `Hitch.StoreWALBoundaries.streaming_iff` specifies the inclusive timestamp and gap tests.
+- `Hitch.StoreWALBoundaries.timer_limits_iff` includes the initial estimate and both clamps.
+- `Hitch.StoreWALBoundaries.redundant_wake_iff` isolates the leftover token when no other wake is consumed.
+- `Hitch.StoreWALBoundaries.variable_cost_iff` allows the joint sync to have a different cost.
+- `Hitch.StoreWALBoundaries.bounded_manifest_iff` proves one extra byte suffices to reject trailing data on a successful read.
 - `Hitch.StoreWALMitigation.responses_require_durability` excludes response-bearing appends from deferral.
 - `Hitch.StoreWALMitigation.response_barrier_covers_pending_commit` flushes the staged commit without changing term or vote.
 - `Hitch.StoreWALMitigation.piggyback_write_preserves_disk_well_formed` preserves durable and staged commit floors on admitted writes.
