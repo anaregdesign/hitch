@@ -43,8 +43,8 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 		t.Fatalf("unexpected custom HITCH_STORE_SPLITS: %+v, %v", splitCfg, splitErr)
 	}
 	delete(env, "HITCH_STORE_SPLITS")
-	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal || cfg.StoreJournalStripes != 0 {
-		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
+	if !cfg.SharedStoreJournal || cfg.StoreJournalStripes != 0 {
+		t.Fatalf("expected shared Store journal by default: %+v", cfg)
 	}
 	if cfg.CatalogTimestampWindow != 8192 || cfg.TarpMemoryBudgetBytes != DefaultTarpMemoryBudgetBytes || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
 		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
@@ -80,8 +80,8 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	delete(env, "HITCH_STORE_RECLAIM_TRANSACTIONS")
 	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "false"
 	cfg, err = Parse(nil, lookup(env))
-	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {
-		t.Fatalf("explicit false HITCH_STORE_SHARED_STORE_JOURNAL did not disable auto-detect: %+v, %v", cfg, err)
+	if err != nil || cfg.SharedStoreJournal {
+		t.Fatalf("explicit false HITCH_STORE_SHARED_STORE_JOURNAL did not select dedicated journals: %+v, %v", cfg, err)
 	}
 	env["HITCH_STORE_JOURNAL_STRIPES"] = "2"
 	if _, err := Parse(nil, lookup(env)); err == nil {

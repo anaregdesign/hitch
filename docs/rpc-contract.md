@@ -19,7 +19,7 @@ Online backup pins (`BackupAdminService`) hold each shard's MVCC `readFloor` at 
 
 ## Keyspaces, keys, and ranges
 
-The string Keyspace contract applies to `pb/v0.7.0` and service `v0.7.2` (introduced in `v0.5.0`).
+The string Keyspace contract applies to `pb/v0.7.0` and service `v0.8.0` (introduced in `v0.5.0`).
 Every public request carries one `string keyspace` at field 1. The SDK validates
 the [ASCII name grammar](specification.md#keyspaces) before interpreting a token
 or looking up a route. An authorized client can select any valid name without

@@ -263,12 +263,7 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	if err := node.bindIdentity(startup); err != nil {
 		return nil, err
 	}
-	sharedJournal, err := consensus.ResolveStoreJournalMode(cfg.DataDir, cfg.SharedStoreJournal, cfg.AutoDetectStoreJournal)
-	if err != nil {
-		return nil, err
-	}
-	node.cfg.SharedStoreJournal = sharedJournal
-	node.storeJournal, err = consensus.OpenStoreJournalStriped(cfg.DataDir, sharedJournal, cfg.StoreJournalStripes, node.tarpMetrics.Database("store", "journal"))
+	node.storeJournal, err = consensus.OpenStoreJournalStriped(cfg.DataDir, cfg.SharedStoreJournal, cfg.StoreJournalStripes, node.tarpMetrics.Database("store", "journal"))
 	if err != nil {
 		return nil, err
 	}

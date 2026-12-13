@@ -26,7 +26,7 @@ online backup, credential rotation, and isolated restore sequences.
 | `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | `recommend` collects samples and enables [read-only assessment](operations.md#traffic-based-split-recommendations). `execute`, `size` and `size-and-traffic` are aliases for [automatic execution](operations.md#automatic-split-execution-and-placement) with replicated opt-in. Optional `hysteresis` adds age and size gates to traffic splits and allows automatic merges. A size policy alone supplies no split key. No mode provides calibrated defaults or production qualification. |
 | `HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE`, `HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE` | Unset | Optional pair, only in `execute` mode. Enables reconciliation ticks using a separate client-auth leaf with URI `hitch://split-controller/<Store ID>`. Its CA bundle is `HITCH_TLS_CA_FILE`. The role cannot perform manual topology or KV calls. |
 | `HITCH_STORE_RECLAIM_TRANSACTIONS` | `true` | Enables [terminal metadata retirement](operations.md#mvcc-history-reclamation) alongside MVCC history pruning. Set to `false` across all Catalog and shard voters to pause terminal retirement; disabling maintenance does not reopen a sealed transaction start. |
-| `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Explicit `true` or `false` override for the per-Store shared Raft journal (`raft-store-wal`). When unset, new Stores create a shared journal and existing Stores preserve their layout. |
+| `HITCH_STORE_SHARED_STORE_JOURNAL` | `true` | Share one Raft journal across local groups. Use `false` for dedicated journals. Reopening requires the original mode. |
 | `HITCH_STORE_JOURNAL_STRIPES` | Auto (1 on fresh Stores) | Canonical integer in `1..8`. One writer uses `raft-store-wal/`. Multiple writers use `raft-store-wal/stripe-0` through `stripe-(K-1)` and a durable `STRIPES` file. Set multiple writers only on a fresh shared journal. Omit the setting to reuse the recorded width. An explicit mismatch rejects startup. See [restart and recovery](operations.md#shared-journal-restart-and-recovery). |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Canonical integer in `0..65536`. Reserves durable Catalog timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation. Set `0` (or `1`) to commit every timestamp individually through Catalog Raft. |
 | `HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ` | `true` | Resolves committed or rolled-back secondary 2PC intents inline on point and batch reads. Set to `false` to disable read-triggered secondary resolution. |
@@ -45,7 +45,7 @@ Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
 the form `hitch://store/1`, with its own Store ID.
 
 Size each Store's data filesystem using the [versioned capacity preflight](operations.md#store-capacity-preflight).
-Multi-chunk format-6 shard checkpoints and split/merge streams transfer in
+Multi-chunk format-7 shard checkpoints and split/merge streams transfer in
 bounded verified chunks rather than imposing a monolithic payload cap, and are
 not a data-directory size or capacity setting.
 

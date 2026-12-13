@@ -296,7 +296,7 @@ suffix for the ordered families. A bare Keyspace boundary uses just its framed
 prefix after the family byte. These bounds put earlier records on the parent
 side and every version of the boundary key on the child side.
 
-Use one storage admission policy across replicas. Budget the canonical command, the complete encoded Raft transport envelope, Tarp's per-record limit, and the whole atomic batch including the applied marker. Keep the Raft entry size below the transport ceiling with space for its wrappers, and split outgoing Raft message batches by encoded size. Bound protocol metadata such as the incarnation, coordinator ID and token lengths. Strip unknown fields when constructing canonical commands for the state machine. A primary manifest can exceed 2 MiB including framing, so configure an explicit `MaxRecordBytes` ceiling decoupled from cache capacity (`Tarp v0.22.0`). Share clean value slices and flushed read-only B+tree pages across local databases through a single node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`), keeping unflushed dirty B+tree pages strictly DB-local, and stage snapshots and split/merge generations in a single ascending pass via `tarp.CreateSorted`. Verify the largest admitted request before enabling service. [Tarp storage reference](https://github.com/anaregdesign/tarp/blob/v0.22.0/README.md)
+Use one storage admission policy across replicas. Budget the canonical command, the complete encoded Raft transport envelope, Tarp's per-record limit, and the whole atomic batch including the applied marker. Keep the Raft entry size below the transport ceiling with space for its wrappers, and split outgoing Raft message batches by encoded size. Bound protocol metadata such as the incarnation, coordinator ID and token lengths. Strip unknown fields when constructing canonical commands for the state machine. A primary manifest can exceed 2 MiB including framing, so configure an explicit `MaxRecordBytes` ceiling decoupled from cache capacity (`Tarp v0.24.0`). Share clean value slices and flushed read-only B+tree pages across local databases through a single node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`), keeping unflushed dirty B+tree pages strictly DB-local, and stage snapshots and split/merge generations in a single ascending pass via `tarp.CreateSorted`. Verify the largest admitted request before enabling service. [Tarp storage reference](https://github.com/anaregdesign/tarp/blob/v0.24.0/README.md)
 
 File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/tarp/issues) for defects, performance bottlenecks, and missing capabilities attributable to the storage engine. Link the upstream Issue from the relevant Hitch Issue. Include the affected Tarp version and the required behavior or performance target. Add a minimal reproducer or benchmark evidence, with relevant settings, when available.
 
@@ -305,6 +305,7 @@ File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/
 A Store owns one ordered append stream and one ordered apply stream per
 replica. The shared journal batches independent groups in a durable Tarp
 write. Keep the group namespace and writer assignment stable across restarts.
+Use the shared journal by default. Reopening requires the same journal mode.
 A new shared journal uses one writer by default. A fresh Store may select
 1–8 stripes. Open the recorded layout on restart and during offline
 inspection. Refuse an explicit mismatch, incomplete layout or unknown stripe
@@ -355,10 +356,23 @@ to itself misses the case `A < R ≤ H` after an ordinary restart. A stopped
 backup cut requires `Applied = Commit = Last > 0` plus the replica, term,
 snapshot and membership checks in `InspectCut`.
 
-**Scheduling.** Bound intentional waiting by a single adaptive timer per
+**Replica scheduling.** For [#116](https://github.com/anaregdesign/hitch/issues/116),
+drain the bounded FIFO of ready work before starting persistence. Stop at
+urgent work or a barrier. Do not start a timer for leader append, leader
+apply or follower entry append. Proposals awaiting a reply can already be
+in the log, and a sequential client cannot issue its next request while its
+own reply is blocked. A follower can still batch background apply and
+dedicated-journal commit-only updates. Maintain response barriers and
+per-replica ordering regardless of batch size.
+
+**Shared writer scheduling.** Bound intentional waiting by a single adaptive timer per
 batch (250 µs–2.5 ms). Flush when the active-group target is reached, when
 the next request cannot fit, or on urgent work. One active group needs no
-timer. A request that did not fit starts the next batch. An urgent write
+timer. For a single request require evidence of overlapping writers on
+this stripe within 25 ms. An initial drain of at least two requests or
+a nonempty queue at sync completion establishes overlap. A solo timeout
+clears it until new evidence arrives. Joining a timed batch never renews
+the observation. A request that did not fit starts the next batch. An urgent write
 signals through the queue exactly once. Reserve the separate wake for a
 read that needs the append worker. Preserve FIFO and return a result to
 every admitted writer, including on failure. The timer
@@ -366,6 +380,41 @@ bounds intentional coalescing. Filesystem sync, scheduler delays and queue
 backlog can extend end-to-end latency. Observe queue, coalescing, batch
 persistence and application costs separately using the
 [operator metrics](operations.md).
+
+#### Durable write path
+
+[Tarp #226](https://github.com/anaregdesign/tarp/issues/226) replaces an
+ordinary commit's private file sync with a rename of the existing empty
+marker inside `CURRENT/`. Sync DATA before rename and sync that directory
+before publishing success. Exactly one canonical marker must select the
+complete batch. Reject malformed, ambiguous and unsupported layouts. After
+an uncertain rename, stop writing. On reopen, validate the selected state
+and synchronize the directory before truncating unselected data.
+
+The [model](../formal/Hitch/DurableWrite.lean) assumes a single writer,
+crash-atomic same-directory rename, durable completed syncs, valid decoding
+and immutable committed prefixes. It covers ordinary append boundaries.
+Initial creation, rotation, error propagation and host storage behavior
+need implementation tests. Assume a three-voter path waiting for the local
+append and either follower. Let `L` be local persistence time and `F` be
+the faster follower's time without a timer. If both followers wait `W`,
+removing that delay saves `max(0, W - max(0, L - F))` on this path.
+Under equal remaining costs, add the removed journal and apply file sync
+times. Queueing and smaller batches can consume these savings. For a fixed
+workload the ordinary sync count falls only if the new batch count stays
+below 1.5 times the old count. Compare matched throughput, tails, outcome
+counts, replication and apply timings on persistent volumes.
+
+**Storage transition.** Use format 7 for Store identity, bootstrap layout,
+replica assignments, Raft transport and chunked snapshots. Check the full
+integer format before narrowing it to the capability field. Reject earlier
+formats before opening Tarp. A Store from v0.7.2 cannot reopen this layout.
+Before upgrading, quiesce writers, create and verify a logical cluster
+backup with the source version and retain the old volumes. Restore to a
+fresh incarnation on new volumes. Check values and revisions before
+cutover. There is no in-place conversion or mixed-version rollout across
+this boundary. Returning to the retained cluster loses subsequent writes
+unless separately reconciled.
 
 #### StoreWAL decision boundaries
 
@@ -376,7 +425,7 @@ comparisons are conditional. They do not set a throughput or p99 target.
 
 | Decision | Exact boundary in the model |
 | --- | --- |
-| Start the timer | After the initial drain, a nonempty batch with no urgent write or carry waits iff its count is below **each** of the sampled group count, 24 and the streaming slot count. |
+| Start the timer | After the initial drain, a batch with observed overlap and no urgent write or carry waits iff its count is below **each** of the sampled group count, 24 and the streaming slot count. |
 | Combine two writes | From idle, two fitting requests at times `0,d` actually join and immediately start sync at `d`. If each sync costs `s > 0`, mean latency improves iff `2d < s`, ties at equality and worsens above it. Last completion improves iff `d < s`. At `s=4, d=3` the last completion moves from 8 to 7 while the latency sum rises from 9 to 11. |
 | Pay for unsuccessful waits | For independent trials with `h` such pairs at `d ≤ s` and `m` solo timeouts of length `w`, mean latency improves iff `2hd + mw < hs`. At the timer deadline either event may win. |
 | Bypass append | The normal batch must satisfy all ordered-apply checks. With equal apply cost, bypass helps iff the append barrier finishes after every other prerequisite, including the same Ready's enqueue and older applies. |
@@ -513,6 +562,15 @@ The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the 
 
 ## Verification
 
+- `Hitch.DurableWrite.crash_prefix` proves that every modeled interruption selects a complete synchronized prefix covering every acknowledged batch.
+- `Hitch.DurableWrite.singleton_iff` requires one validated marker.
+- `Hitch.DurableWrite.no_data_barrier_counterexample` exhibits a marker ahead of DATA when DATA sync is omitted.
+- `Hitch.DurableWrite.no_directory_barrier_counterexample` exhibits lost progress when directory sync is omitted.
+- `Hitch.DurableWrite.sequential_cannot_join` rules out self-batching while the same client waits for a reply.
+- `Hitch.DurableWrite.payback_iff` characterizes a latency win including additional queueing costs.
+- `Hitch.DurableWrite.improvement_iff` permits unequal costs on the three replicas.
+- `Hitch.DurableWrite.fewer_syncs_iff` bounds the extra batches that preserve a reduction in sync calls.
+
 - `Hitch.CapacityBoundaries.fixed_shared_split_iff` identifies the two strict split benefit conditions.
 - `Hitch.CapacityBoundaries.payback_horizon_iff` gives the first profitable batch for a relocation.
 - `Hitch.CapacityBoundaries.backlog_bounded_iff` checks all suffixes in a variable service trace.
@@ -529,6 +587,7 @@ The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the 
 - `Hitch.StoreWALBoundaries.marker_accepted_iff` gives the complete marker bounds for a validated journal with `RecoverApplied`.
 - `Hitch.StoreWALBoundaries.install_crash_windows` admits both publication windows during installation.
 - `Hitch.StoreWALBoundaries.clean_cut_iff` characterizes index equality after close with no intervening append or membership replay and successful I/O.
+- `Hitch.StoreWALBoundaries.cold_sequential_bypasses_timer` excludes a cold single request even with many streaming groups.
 - `Hitch.StoreWALBoundaries.timer_iff` characterizes the intentional wait after draining the queue.
 - `Hitch.StoreWALBoundaries.joint_latency_trichotomy` distinguishes a faster, equal or slower two-request mean.
 - `Hitch.StoreWALBoundaries.mixed_mean_improves_iff` includes solo timeouts in that comparison.

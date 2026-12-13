@@ -42,13 +42,9 @@ const (
 	maxCoalesceEntries             = 48
 	maxFollowerCoalesceEntries     = 256
 	maxFollowerTrickleApplyEntries = 6
-	leaderAppendCoalesceWindow     = 2500 * time.Microsecond
-	leaderApplyCoalesceWindow      = 4500 * time.Microsecond
-	followerAppendCoalesceWindow   = 2000 * time.Microsecond
 	followerCommitCoalesceWindow   = 75 * time.Millisecond
 	followerApplyCoalesceWindow    = 140 * time.Millisecond
 	followerTrickleApplyWindow     = 35 * time.Millisecond
-	followerBurstHorizon           = 15 * time.Millisecond
 	followerTrickleHorizon         = 50 * time.Millisecond
 	followerStreamHorizon          = 400 * time.Millisecond
 )
@@ -178,7 +174,6 @@ type Replica struct {
 	snapshotting         atomic.Bool
 	logBytes             atomic.Int64
 	appliedLogBytes      atomic.Int64
-	inFlightProposals    atomic.Int64
 	failure              atomic.Pointer[groupFailure]
 
 	pendingMu    sync.Mutex
@@ -512,22 +507,13 @@ type OrderedCommand struct {
 
 // OrderedFuture delivers the outcome of one command submitted via EnqueueOrderedProposals.
 type OrderedFuture struct {
-	g       *Replica
-	ctx     context.Context
-	reply   chan proposalResult
-	release sync.Once
-}
-
-// Release marks the caller as no longer awaiting this proposal.
-func (f *OrderedFuture) Release() {
-	f.release.Do(func() {
-		f.g.inFlightProposals.Add(-1)
-	})
+	g     *Replica
+	ctx   context.Context
+	reply chan proposalResult
 }
 
 // Wait awaits the applied command outcome or context cancellation.
 func (f *OrderedFuture) Wait() ([]byte, error) {
-	defer f.Release()
 	select {
 	case result := <-f.reply:
 		return result.value, result.err
@@ -577,7 +563,6 @@ func (g *Replica) EnqueueOrderedProposals(ctx context.Context, commands []Ordere
 	if measure {
 		queued = time.Now()
 	}
-	g.inFlightProposals.Add(int64(len(items)))
 	work := func() {
 		failAll := func(start int, err error) {
 			for i := start; i < len(items); i++ {
@@ -621,7 +606,6 @@ func (g *Replica) EnqueueOrderedProposals(ctx context.Context, commands []Ordere
 		}
 	}
 	if err := g.enqueueProposal(ctx, work); err != nil {
-		g.inFlightProposals.Add(-int64(len(items)))
 		return nil, err
 	}
 	return futures, nil
@@ -756,10 +740,6 @@ func (g *Replica) Change(ctx context.Context, change *raftpb.ConfChangeV2) error
 func (g *Replica) propose(ctx context.Context, id proposalID, term uint64, window *ProposalWindow, rawBytes int64, enforceBusy, measure bool, submit func() error) proposalResult {
 	if enforceBusy && (g.pendingCount.Load() >= maxPendingProposals || g.pendingBytes.Load()+rawBytes > maxPendingProposalBytes) {
 		return proposalResult{err: ErrBusy}
-	}
-	if enforceBusy {
-		g.inFlightProposals.Add(1)
-		defer g.inFlightProposals.Add(-1)
 	}
 	reply := make(chan proposalResult, 1)
 	var queued time.Time
@@ -1672,96 +1652,39 @@ func (g *Replica) appendLoop() {
 				break drainImmediate
 			}
 		}
-		role := raft.StateType(g.raftState.Load())
-		if peeked == nil && g.Err() == nil && !urgent && !g.readsNeedAppend() {
-			if role == raft.StateLeader {
-				target := min(int(g.inFlightProposals.Load()), maxCoalesceEntries)
-				if target > 1 && max(appendEntriesCount, applyEntriesCount) < target {
-					timer := time.NewTimer(leaderAppendCoalesceWindow)
-				coalesceLeader:
-					for max(appendEntriesCount, applyEntriesCount) < target && !urgent && !g.readsNeedAppend() {
-						select {
-						case next, ok := <-g.appendCh:
-							if !ok {
-								break coalesceLeader
-							}
-							if requiresSeparateBatch(next) {
-								peeked = &next
-								break coalesceLeader
-							}
-							accept(next)
-						case <-g.appendWake:
-							if g.readsNeedAppend() || raft.StateType(g.raftState.Load()) != raft.StateLeader {
-								break coalesceLeader
-							}
-						case <-g.stop:
-							break coalesceLeader
-						case <-g.applyHalted:
-							break coalesceLeader
-						case <-timer.C:
-							break coalesceLeader
-						}
-					}
-					timer.Stop()
-				}
-			} else if role == raft.StateFollower && appendEntriesCount > 0 && appendEntriesCount < maxCoalesceEntries && time.Since(lastFollowerEntryAppend) < followerBurstHorizon {
-				wait := min(followerAppendCoalesceWindow, max(g.cfg.Tick/5, 500*time.Microsecond))
-				timer := time.NewTimer(wait)
-			coalesceFollowerBurst:
-				for appendEntriesCount < maxCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.readsNeedAppend() {
-					select {
-					case next, ok := <-g.appendCh:
-						if !ok {
-							break coalesceFollowerBurst
-						}
-						if requiresSeparateBatch(next) {
-							peeked = &next
-							break coalesceFollowerBurst
-						}
-						accept(next)
-					case <-g.appendWake:
-						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedAppend() {
-							break coalesceFollowerBurst
-						}
-					case <-g.stop:
-						break coalesceFollowerBurst
-					case <-g.applyHalted:
-						break coalesceFollowerBurst
-					case <-timer.C:
-						break coalesceFollowerBurst
-					}
-				}
-				timer.Stop()
-			} else if role == raft.StateFollower && !g.journal.deferCommitOnly && appendEntriesCount == 0 && len(msgs) > 0 &&
-				time.Since(lastFollowerEntryAppend) < followerStreamHorizon {
-				wait := min(followerCommitCoalesceWindow, g.cfg.Tick*3/2)
-				timer := time.NewTimer(wait)
-			coalesceFollower:
-				for appendEntriesCount == 0 && applyEntriesCount < maxFollowerCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.readsNeedAppend() {
-					select {
-					case next, ok := <-g.appendCh:
-						if !ok {
-							break coalesceFollower
-						}
-						if requiresSeparateBatch(next) {
-							peeked = &next
-							break coalesceFollower
-						}
-						accept(next)
-					case <-g.appendWake:
-						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedAppend() {
-							break coalesceFollower
-						}
-					case <-g.stop:
-						break coalesceFollower
-					case <-g.applyHalted:
-						break coalesceFollower
-					case <-timer.C:
+		// Flush queued entries immediately. A leader's outstanding proposals
+		// may already be appended, and a follower's next append may depend
+		// on this ACK. Only dedicated follower commit updates can wait.
+		if peeked == nil && g.Err() == nil && !urgent && !g.readsNeedAppend() &&
+			raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.journal.deferCommitOnly &&
+			appendEntriesCount == 0 && len(msgs) > 0 && time.Since(lastFollowerEntryAppend) < followerStreamHorizon {
+			wait := min(followerCommitCoalesceWindow, g.cfg.Tick*3/2)
+			timer := time.NewTimer(wait)
+		coalesceFollower:
+			for appendEntriesCount == 0 && applyEntriesCount < maxFollowerCoalesceEntries && !urgent && raft.StateType(g.raftState.Load()) == raft.StateFollower && !g.readsNeedAppend() {
+				select {
+				case next, ok := <-g.appendCh:
+					if !ok {
 						break coalesceFollower
 					}
+					if requiresSeparateBatch(next) {
+						peeked = &next
+						break coalesceFollower
+					}
+					accept(next)
+				case <-g.appendWake:
+					if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedAppend() {
+						break coalesceFollower
+					}
+				case <-g.stop:
+					break coalesceFollower
+				case <-g.applyHalted:
+					break coalesceFollower
+				case <-timer.C:
+					break coalesceFollower
 				}
-				timer.Stop()
 			}
+			timer.Stop()
 		}
 		rejectApplies := func() {
 			for _, a := range applies {
@@ -1770,7 +1693,7 @@ func (g *Replica) appendLoop() {
 			}
 		}
 		if len(msgs) > 0 {
-			role = raft.StateType(g.raftState.Load())
+			role := raft.StateType(g.raftState.Load())
 			followerBurst := appendEntriesCount > 1 || time.Since(lastFollowerEntryAppend) < followerStreamHorizon
 			batchable := !urgent && !g.readsNeedAppend() && appendEntriesCount > 0 &&
 				(role == raft.StateLeader || (role == raft.StateFollower && followerBurst))
@@ -1902,86 +1825,56 @@ func (g *Replica) applyLoop() {
 				break drainImmediate
 			}
 		}
-		role := raft.StateType(g.raftState.Load())
-		if peeked == nil && g.Err() == nil && g.readsNeedApply.Load() == 0 {
-			if role == raft.StateLeader {
-				target := min(int(g.inFlightProposals.Load()), maxCoalesceEntries)
-				if target > 1 && len(item.entries) < target {
-					timer := time.NewTimer(leaderApplyCoalesceWindow)
-				coalesceLeader:
-					for len(item.entries) < target && g.readsNeedApply.Load() == 0 {
-						select {
-						case next, ok := <-g.applyCh:
-							if !ok {
-								break coalesceLeader
-							}
-							if isSpecial(next) {
-								peeked = &next
-								break coalesceLeader
-							}
-							mergeApply(next)
-						case <-g.applyWake:
-							if g.readsNeedApply.Load() > 0 || raft.StateType(g.raftState.Load()) != raft.StateLeader {
-								break coalesceLeader
-							}
-						case <-g.stop:
-							break coalesceLeader
-						case <-g.applyHalted:
-							break coalesceLeader
-						case <-timer.C:
-							break coalesceLeader
-						}
-					}
-					timer.Stop()
+		// Leader replies depend on apply. Batch only work already queued
+		// there, while followers can still amortize background apply.
+		if peeked == nil && g.Err() == nil && g.readsNeedApply.Load() == 0 &&
+			raft.StateType(g.raftState.Load()) == raft.StateFollower && len(item.entries) > 0 {
+			sinceLast := time.Since(lastFollowerApply)
+			followerCap := func() int {
+				if maxBatchSeen >= 4 {
+					return maxFollowerCoalesceEntries
 				}
-			} else if role == raft.StateFollower && len(item.entries) > 0 {
-				sinceLast := time.Since(lastFollowerApply)
-				followerCap := func() int {
-					if maxBatchSeen >= 4 {
-						return maxFollowerCoalesceEntries
-					}
-					if maxBatchSeen >= 2 {
-						return maxCoalesceEntries
-					}
-					return maxFollowerTrickleApplyEntries
+				if maxBatchSeen >= 2 {
+					return maxCoalesceEntries
 				}
-				var wait time.Duration
-				switch {
-				case maxBatchSeen >= 4 && sinceLast < followerStreamHorizon:
-					wait = min(followerApplyCoalesceWindow, g.cfg.Tick*3)
-				case maxBatchSeen >= 2 && sinceLast < followerTrickleHorizon:
-					wait = min(followerCommitCoalesceWindow, g.cfg.Tick*3/2)
-				case sinceLast < followerTrickleHorizon:
-					wait = min(followerTrickleApplyWindow, g.cfg.Tick/2)
-				}
-				if wait > 0 && len(item.entries) < followerCap() {
-					timer := time.NewTimer(wait)
-				coalesceFollower:
-					for len(item.entries) < followerCap() && raft.StateType(g.raftState.Load()) == raft.StateFollower && g.readsNeedApply.Load() == 0 {
-						select {
-						case next, ok := <-g.applyCh:
-							if !ok {
-								break coalesceFollower
-							}
-							if isSpecial(next) {
-								peeked = &next
-								break coalesceFollower
-							}
-							mergeApply(next)
-						case <-g.applyWake:
-							if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedApply.Load() > 0 {
-								break coalesceFollower
-							}
-						case <-g.stop:
-							break coalesceFollower
-						case <-g.applyHalted:
-							break coalesceFollower
-						case <-timer.C:
+				return maxFollowerTrickleApplyEntries
+			}
+			var wait time.Duration
+			switch {
+			case maxBatchSeen >= 4 && sinceLast < followerStreamHorizon:
+				wait = min(followerApplyCoalesceWindow, g.cfg.Tick*3)
+			case maxBatchSeen >= 2 && sinceLast < followerTrickleHorizon:
+				wait = min(followerCommitCoalesceWindow, g.cfg.Tick*3/2)
+			case sinceLast < followerTrickleHorizon:
+				wait = min(followerTrickleApplyWindow, g.cfg.Tick/2)
+			}
+			if wait > 0 && len(item.entries) < followerCap() {
+				timer := time.NewTimer(wait)
+			coalesceFollower:
+				for len(item.entries) < followerCap() && raft.StateType(g.raftState.Load()) == raft.StateFollower && g.readsNeedApply.Load() == 0 {
+					select {
+					case next, ok := <-g.applyCh:
+						if !ok {
 							break coalesceFollower
 						}
+						if isSpecial(next) {
+							peeked = &next
+							break coalesceFollower
+						}
+						mergeApply(next)
+					case <-g.applyWake:
+						if raft.StateType(g.raftState.Load()) != raft.StateFollower || g.readsNeedApply.Load() > 0 {
+							break coalesceFollower
+						}
+					case <-g.stop:
+						break coalesceFollower
+					case <-g.applyHalted:
+						break coalesceFollower
+					case <-timer.C:
+						break coalesceFollower
 					}
-					timer.Stop()
 				}
+				timer.Stop()
 			}
 		}
 		if len(item.entries) == 0 {

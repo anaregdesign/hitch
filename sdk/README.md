@@ -3,7 +3,7 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.7.2` uses `sdk@v0.5.0` with the tagged
+cluster over Connect. Hitch `v0.8.0` uses `sdk@v0.5.0` with the tagged
 [Protobuf module](../pb/README.md) `pb@v0.7.0`.
 
 ```sh

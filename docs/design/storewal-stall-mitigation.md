@@ -47,6 +47,14 @@ and a positive interarrival gap no larger than the limit. Sample the open
 group count once. Stop after finding the smaller of that count and 24
 **matching** slots. Groups outside the sample still use the same queue.
 
+A single request can wait only with recent evidence of contention on its
+own stripe. An initial drain of at least two requests or queued work at
+sync completion supplies that evidence for 25 ms. Requests arriving during
+a timer cannot renew the observation by joining that batch. A timeout with
+a single request clears it. Queued work at the following sync completion
+can establish a fresh observation. This prevents a sequential stream that
+alternates groups from continually paying for a batch it cannot fill.
+
 An urgent write ends the wait through queue admission. A second notification
 can outlive that batch and end the next wait. Reserve the separate wake
 channel for a first read awaiting a barrier or a read awaiting apply with
@@ -57,7 +65,7 @@ sample slot per admitted request, up to the batch limit of 128.
 
 A timer is an option to combine writes, not a prediction of the next arrival.
 The two-request comparison assumes an idle writer, two fitting requests,
-target two and no competing wake. With an ideal timer, an arrival before
+recent contention, target two and no competing wake. With an ideal timer, an arrival before
 expiry joins, one after expiry misses, and an exact tie can go either way.
 If joint service costs `j` instead of `s`, a lower mean requires
 `2d + 2j < 2s + max(s,d)`. Measure joint cost and tail latency independently.
@@ -77,6 +85,8 @@ Startup and stopped inspection validate the same layout.
 - `Hitch.StoreWALBoundaries.cursor_alias_hides_progress_iff` isolates the missed flush on restart.
 - `Hitch.StoreWALBoundaries.capped_scan_preserves_target` proves early exit preserves the threshold.
 - `Hitch.StoreWALBoundaries.streaming_iff` specifies the inclusive timestamp and gap tests.
+- `Hitch.StoreWALBoundaries.timer_alone_cannot_refresh` prevents a timer from renewing its own contention evidence.
+- `Hitch.StoreWALBoundaries.single_miss_resets` clears a failed wait until new queueing occurs.
 - `Hitch.StoreWALBoundaries.timer_limits_iff` includes the initial estimate and both clamps.
 - `Hitch.StoreWALBoundaries.redundant_wake_iff` isolates the leftover token when no other wake is consumed.
 - `Hitch.StoreWALBoundaries.variable_cost_iff` allows the joint sync to have a different cost.

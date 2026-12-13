@@ -55,15 +55,15 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.7.2` defaults
+## Key `HITCH_STORE_*` settings and `v0.8.0` defaults
 
-| Variable | `v0.7.2` default | Behavior |
+| Variable | `v0.8.0` default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |
 | `HITCH_STORE_BOOTSTRAP`, `HITCH_CLUSTER_INCARNATION` | `false` / bootstrap-only | Set `HITCH_STORE_BOOTSTRAP=true` with a shared 32-hex-digit incarnation on the three initial `Catalog` voters; omit incarnation on joining Stores (`store-4+`). |
 | `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` initial shard boundaries in strictly ascending physical key order above `0\x00` (empty hex suffix `<keyspace>:` splits at `<keyspace>\x00`). |
-| `HITCH_STORE_SHARED_STORE_JOURNAL` | Auto (`true` on new Stores) | Coalesces Raft Ready persistence across local groups into one `raft-store-wal` `StoreJournal`; preserves existing layout when reopening older directories. |
+| `HITCH_STORE_SHARED_STORE_JOURNAL` | `true` | Share one Raft journal across local groups. Use `false` for dedicated journals. Reopening requires the original mode. |
 | `HITCH_STORE_JOURNAL_STRIPES` | Auto (1 on a new Store) | Select 1–8 shared writers on a fresh Store. Omit to reopen the recorded layout. See [durability and routing](../docs/specification.md#shared-raft-journal-and-recovery). |
 | `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW` | `8192` | Reserves contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation (`0` disables windowing). |
 | `HITCH_STORE_CHECK_BEFORE_PROPOSE` | `true` | Evaluates 1PC `Apply` preconditions and absent unconditional deletes at a quorum `ReadIndex` cut before TSO/Raft proposal (`0` WAL writes on violated checks or absent deletes). |

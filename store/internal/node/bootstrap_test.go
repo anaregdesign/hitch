@@ -102,7 +102,7 @@ func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
 }
 
 func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
-	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`} {
+	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`, `{"Format":6,"StoreID":1}`, `{"Format":4294967303,"StoreID":1}`} {
 		cfg := testBootstrapConfig(t, nil)
 		path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
 		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {

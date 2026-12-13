@@ -2,7 +2,7 @@
 
 `github.com/anaregdesign/hitch/pb` defines Hitch's wire-level Protocol Buffers schemas and generated Go + [Connect](https://connectrpc.com/) bindings. Both the public client surface and internal cluster protocols are versioned in this standalone Go module so `sdk`, `gateway`, and `store` share exact, checksummed message definitions without circular dependencies.
 
-Hitch `v0.7.2` uses Protobuf module `v0.7.0`.
+Hitch `v0.8.0` uses Protobuf module `v0.7.0`.
 
 ## Schema packages
 

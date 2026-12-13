@@ -3,6 +3,7 @@ import Hitch.CapacityBoundaries
 import Hitch.Documentation.Client
 import Hitch.Documentation.Deployment
 import Hitch.Documentation.Evidence
+import Hitch.DurableWrite
 import Hitch.KeyspaceConfig
 import Hitch.KV
 import Hitch.Namespace

@@ -91,46 +91,6 @@ func (w *StoreJournal) SetObserver(obs StoreWALObserver) {
 	w.observer.Store(&obs)
 }
 
-// ResolveStoreJournalMode inspects dir to select shared vs per-replica journal
-// mode. When autoDetect is true, fresh Stores and Stores that already contain
-// raft-store-wal return preferred (or true for existing raft-store-wal), while
-// pre-existing Stores with dedicated raft-* directories return false so
-// rolling upgrades reopen without migration errors.
-func ResolveStoreJournalMode(dir string, preferred, autoDetect bool) (bool, error) {
-	if !autoDetect {
-		return preferred, nil
-	}
-	root, err := filepath.Abs(dir)
-	if err != nil {
-		return false, err
-	}
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return preferred, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	var shared, hasRaft bool
-	for _, entry := range entries {
-		if entry.Name() == storeJournalName {
-			if !entry.IsDir() {
-				return false, errors.New("Store journal path is not a directory")
-			}
-			shared = true
-		} else if strings.HasPrefix(entry.Name(), "raft-") {
-			hasRaft = true
-		}
-	}
-	if shared {
-		return true, nil
-	}
-	if hasRaft {
-		return false, nil
-	}
-	return preferred, nil
-}
-
 func OpenStoreJournal(dir string, enabled bool, metrics telemetry.TarpDatabase) (*StoreJournal, error) {
 	return OpenStoreJournalStriped(dir, enabled, 0, metrics)
 }
@@ -484,9 +444,33 @@ func (s *storeJournalStripe) coalesceParams() (window, streamGap time.Duration) 
 	return window, streamGap
 }
 
-func (s *storeJournalStripe) coalesceTarget(groups int, nowNano int64, streamGap time.Duration) int {
+// Only the stripe writer observes overlap. A sequential caller alternating
+// groups can keep multiple slots active without ever having two writes ready.
+type journalOverlap struct {
+	last time.Time
+}
+
+func (o *journalOverlap) afterDrain(now time.Time, count int) bool {
+	if count > 1 {
+		o.last = now
+	}
+	age := now.Sub(o.last)
+	return !o.last.IsZero() && age >= 0 && age <= storeJournalStreamHorizon
+}
+
+func (o *journalOverlap) afterSync(now time.Time, queued int, trigger StoreWALTrigger, count int) {
+	// Arrivals collected during a timer cannot renew their own wait. A
+	// request queued during the sync is fresh evidence even after a miss.
+	if queued > 0 {
+		o.last = now
+	} else if trigger == StoreWALTriggerTimer && count == 1 {
+		o.last = time.Time{}
+	}
+}
+
+func (s *storeJournalStripe) coalesceTarget(groups int, nowNano int64, streamGap time.Duration, overlap bool) int {
 	limit := min(groups, storeJournalMaxCoalesce)
-	if limit <= 1 {
+	if !overlap || limit <= 1 {
 		return 1
 	}
 	cutoff := nowNano - int64(storeJournalStreamHorizon)
@@ -509,6 +493,7 @@ func (s *storeJournalStripe) run() {
 	defer close(s.done)
 	var carry journalWrite
 	var failed error
+	var overlap journalOverlap
 	for {
 		first := carry
 		carry = journalWrite{}
@@ -576,12 +561,14 @@ func (s *storeJournalStripe) run() {
 			}
 		}
 		drain()
+		drainedAt := time.Now()
+		contended := overlap.afterDrain(drainedAt, count)
 		trigger := StoreWALTriggerImmediate
 		if urgent {
 			trigger = StoreWALTriggerUrgent
 		} else if groups := s.groupCount.Load(); carry.done == nil && groups > 0 {
 			window, streamGap := s.coalesceParams()
-			target := s.coalesceTarget(int(groups), time.Now().UnixNano(), streamGap)
+			target := s.coalesceTarget(int(groups), drainedAt.UnixNano(), streamGap, contended)
 			if count >= target {
 				trigger = StoreWALTriggerTarget
 			} else {
@@ -614,8 +601,10 @@ func (s *storeJournalStripe) run() {
 		}
 		syncStart := time.Now()
 		failed = s.metrics.Apply(s.db, &batch)
-		syncElapsed := max(time.Duration(0), time.Since(syncStart))
+		syncedAt := time.Now()
+		syncElapsed := max(time.Duration(0), syncedAt.Sub(syncStart))
 		if failed == nil {
+			overlap.afterSync(syncedAt, len(s.queue), trigger, count)
 			prev := s.emaSyncNs.Load()
 			if prev <= 0 {
 				s.emaSyncNs.Store(int64(syncElapsed))

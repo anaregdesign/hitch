@@ -97,29 +97,13 @@ func TestSharedStoreJournalRejectsInitializedDedicatedStore(t *testing.T) {
 	}
 }
 
-func TestResolveStoreJournalModeAutoDetectsExistingLayouts(t *testing.T) {
-	fresh := t.TempDir()
-	if shared, err := ResolveStoreJournalMode(fresh, true, true); err != nil || !shared {
-		t.Fatalf("fresh directory resolved (%v, %v), want (true, nil)", shared, err)
-	}
-	if shared, err := ResolveStoreJournalMode(fresh, false, false); err != nil || shared {
-		t.Fatalf("explicit disabled resolved (%v, %v), want (false, nil)", shared, err)
-	}
-
-	legacy := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(legacy, "raft-1", "log"), 0o700); err != nil {
+func TestDedicatedModeRejectsSharedJournal(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, storeJournalName), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if shared, err := ResolveStoreJournalMode(legacy, true, true); err != nil || shared {
-		t.Fatalf("existing dedicated directory resolved (%v, %v), want (false, nil)", shared, err)
-	}
-
-	sharedRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(sharedRoot, storeJournalName), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if shared, err := ResolveStoreJournalMode(sharedRoot, false, true); err != nil || !shared {
-		t.Fatalf("existing shared journal resolved (%v, %v), want (true, nil)", shared, err)
+	if _, err := OpenStoreJournal(root, false, telemetry.TarpDatabase{}); err == nil {
+		t.Fatal("disabling shared mode ignored existing Raft data")
 	}
 }
 
@@ -243,11 +227,46 @@ func TestStoreJournalCoalesceTargetMatchesFullScan(t *testing.T) {
 		}
 		for _, groups := range []int{1, 2, storeJournalMaxCoalesce - 1, storeJournalMaxCoalesce, maxJournalGroup + 1} {
 			want := min(storeJournalMaxCoalesce, max(1, min(active, groups)))
-			if got := s.coalesceTarget(groups, now, gap); got != want {
+			if got := s.coalesceTarget(groups, now, gap, true); got != want {
 				t.Fatalf("%d groups, %d active: target = %d, want %d", groups, active, got, want)
+			}
+			if got := s.coalesceTarget(groups, now, gap, false); got != 1 {
+				t.Fatalf("%d groups, %d active without overlap: target = %d, want 1", groups, active, got)
 			}
 		}
 	}
+}
+
+func TestStoreJournalTimerRequiresRecentOverlap(t *testing.T) {
+	const horizon = 25 * time.Millisecond
+	start := time.Unix(100, 0)
+	var overlap journalOverlap
+	check := func(elapsed time.Duration, drained int, want bool) {
+		t.Helper()
+		if got := overlap.afterDrain(start.Add(elapsed), drained); got != want {
+			t.Fatalf("at %s, drained %d: overlap = %t, want %t", elapsed, drained, got, want)
+		}
+	}
+	check(0, 1, false)
+	check(time.Millisecond, 2, true)
+	// A second arrival during the wait met the target. It must not move
+	// the expiry from the last immediate drain to this later sync.
+	overlap.afterSync(start.Add(3*time.Millisecond), 0, StoreWALTriggerTarget, 2)
+	check(time.Millisecond+horizon, 1, true)
+	check(time.Millisecond+horizon+time.Nanosecond, 1, false)
+
+	// A queued successor after sync proves overlap even if the initial
+	// batch contained only one request. One solo timeout disarms it.
+	overlap.afterSync(start.Add(30*time.Millisecond), 1, StoreWALTriggerTarget, 1)
+	check(31*time.Millisecond, 1, true)
+	overlap.afterSync(start.Add(32*time.Millisecond), 0, StoreWALTriggerTimer, 1)
+	check(33*time.Millisecond, 1, false)
+	check(34*time.Millisecond, 2, true)
+	overlap.afterSync(start.Add(35*time.Millisecond), 0, StoreWALTriggerTimer, 2)
+	check(36*time.Millisecond, 1, true)
+	overlap.afterSync(start.Add(37*time.Millisecond), 1, StoreWALTriggerTimer, 1)
+	check(37*time.Millisecond+horizon, 1, true)
+	check(37*time.Millisecond+horizon+time.Nanosecond, 1, false)
 }
 
 func TestStoreJournalActiveGroupTargetIgnoresIdleGroups(t *testing.T) {
@@ -510,12 +529,12 @@ func TestStoreJournalCarriesOverflowInOrder(t *testing.T) {
 	defer db.Close()
 	s := storeJournalStripe{
 		owner: &StoreJournal{}, db: db,
-		queue: make(chan journalWrite, 4), done: make(chan struct{}),
+		queue: make(chan journalWrite, 5), done: make(chan struct{}),
 	}
-	s.groupCount.Store(4)
+	s.groupCount.Store(5)
 	now := time.Now().UnixNano()
-	var replies [4]chan error
-	for i, size := range []int{1, 512, 512, 2} {
+	var replies [5]chan error
+	for i, size := range []int{1, 1, 512, 512, 2} {
 		s.slotActiveAt[i].Store(now)
 		s.slotGapNs[i].Store(1)
 		replies[i] = make(chan error, 1)
@@ -529,7 +548,7 @@ func TestStoreJournalCarriesOverflowInOrder(t *testing.T) {
 	for i, reply := range replies {
 		select {
 		case err := <-reply:
-			if (err != nil) != (i == 1 || i == 2) {
+			if (err != nil) != (i == 2 || i == 3) {
 				t.Errorf("request %d returned %v", i, err)
 			}
 		default:

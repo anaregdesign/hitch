@@ -19,7 +19,7 @@ import (
 )
 
 func supportsStorageFormat(cfg *config.Config, format int) bool {
-	if format <= 0 {
+	if format <= 0 || uint64(format) > uint64(^uint32(0)) {
 		return false
 	}
 	var minCfg, maxCfg uint32
@@ -45,7 +45,7 @@ func writeStorageFormat(cfg *config.Config) int {
 }
 
 const (
-	storeCompatibility    = 6
+	storeCompatibility    = 7
 	bootstrapLayoutName   = "BOOTSTRAP-LAYOUT.json"
 	bootstrapLayoutFormat = storeCompatibility
 	replicaFormatName     = "REPLICA-FORMAT"
