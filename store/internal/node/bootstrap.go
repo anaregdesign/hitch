@@ -11,38 +11,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/anaregdesign/hitch/store/internal/backup"
 	"github.com/anaregdesign/hitch/store/internal/config"
 )
-
-func supportsStorageFormat(cfg *config.Config, format int) bool {
-	if format <= 0 || uint64(format) > uint64(^uint32(0)) {
-		return false
-	}
-	var minCfg, maxCfg uint32
-	if cfg != nil {
-		minCfg, maxCfg = cfg.MinStorageFormat, cfg.MaxStorageFormat
-	}
-	minFmt := cmp.Or(minCfg, uint32(storeCompatibility))
-	maxFmt := cmp.Or(maxCfg, uint32(storeCompatibility))
-	return minFmt <= maxFmt && uint32(format) >= minFmt && uint32(format) <= maxFmt
-}
-
-func writeStorageFormat(cfg *config.Config) int {
-	var minCfg, maxCfg uint32
-	if cfg != nil {
-		minCfg, maxCfg = cfg.MinStorageFormat, cfg.MaxStorageFormat
-	}
-	minFmt := cmp.Or(minCfg, uint32(storeCompatibility))
-	maxFmt := cmp.Or(maxCfg, uint32(storeCompatibility))
-	if uint32(storeCompatibility) >= minFmt && uint32(storeCompatibility) <= maxFmt {
-		return storeCompatibility
-	}
-	return int(maxFmt)
-}
 
 const (
 	storeCompatibility    = 7
@@ -66,14 +39,11 @@ type restoreLayout = backup.RestoreLayout
 // prepareBootstrap checks the local startup contract before any Tarp database
 // is opened or a stopped Store's backup seal is cleared.
 func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified, error) {
-	if minFmt, maxFmt := cmp.Or(cfg.MinStorageFormat, uint32(storeCompatibility)), cmp.Or(cfg.MaxStorageFormat, uint32(storeCompatibility)); minFmt == 0 || minFmt > maxFmt {
-		return nil, errors.New("invalid Store storage format window")
-	}
 	if minProto, maxProto := cmp.Or(cfg.MinProtocolVersion, defaultMinProtocolVersion), cmp.Or(cfg.MaxProtocolVersion, defaultMaxProtocolVersion); minProto == 0 || minProto > maxProto {
 		return nil, errors.New("invalid Store protocol version window")
 	}
 	path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
-	prior, err := readBootstrapLayout(cfg, path)
+	prior, err := readBootstrapLayout(path)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +51,7 @@ func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified
 		if err := checkUnmarkedDirectory(cfg); err != nil {
 			// A competing process may have pinned the plan just before opening data.
 			var readErr error
-			prior, readErr = readBootstrapLayout(cfg, path)
+			prior, readErr = readBootstrapLayout(path)
 			if readErr != nil {
 				return nil, readErr
 			}
@@ -94,7 +64,7 @@ func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified
 		return nil, errBootstrapLayout
 	}
 	if !cfg.Bootstrap {
-		return nil, prepareReplicaFormat(cfg, cfg.DataDir)
+		return nil, prepareReplicaFormat(cfg.DataDir)
 	}
 
 	restored, verified, err := restoreBootstrap(ctx, cfg, prior)
@@ -111,8 +81,8 @@ func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified
 		return nil, errors.New("restore requires a fresh cluster incarnation")
 	}
 	if prior == nil {
-		prior, err = pinBootstrapLayout(cfg, path, bootstrapLayout{
-			Format: writeStorageFormat(cfg), StoreID: cfg.StoreID, Digest: digest, Restore: restored,
+		prior, err = pinBootstrapLayout(path, bootstrapLayout{
+			Format: storeCompatibility, StoreID: cfg.StoreID, Digest: digest, Restore: restored,
 		})
 		if err != nil {
 			return nil, err
@@ -130,17 +100,11 @@ func prepareBootstrap(ctx context.Context, cfg *config.Config) (*backup.Verified
 	return verified, nil
 }
 
-func prepareReplicaFormat(cfg *config.Config, dir string) error {
+func prepareReplicaFormat(dir string) error {
 	path := filepath.Join(dir, replicaFormatName)
-	expected := fmt.Sprintf("hitch-store/%d\n", writeStorageFormat(cfg))
+	expected := fmt.Sprintf("hitch-store/%d\n", storeCompatibility)
 	check := func(body []byte) error {
-		text := string(body)
-		const prefix = "hitch-store/"
-		if !strings.HasPrefix(text, prefix) || !strings.HasSuffix(text, "\n") {
-			return errors.New("unsupported non-bootstrap Store directory format")
-		}
-		fmtVer, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(text, prefix), "\n"))
-		if err != nil || !supportsStorageFormat(cfg, fmtVer) {
+		if string(body) != expected {
 			return errors.New("unsupported non-bootstrap Store directory format")
 		}
 		return syncDir(dir)
@@ -194,7 +158,7 @@ func checkUnmarkedDirectory(cfg *config.Config) error {
 	return nil
 }
 
-func readBootstrapLayout(cfg *config.Config, path string) (*bootstrapLayout, error) {
+func readBootstrapLayout(path string) (*bootstrapLayout, error) {
 	body, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -206,13 +170,13 @@ func readBootstrapLayout(cfg *config.Config, path string) (*bootstrapLayout, err
 	if err := json.Unmarshal(body, &layout); err != nil {
 		return nil, fmt.Errorf("read bootstrap layout: %w", err)
 	}
-	if !supportsStorageFormat(cfg, layout.Format) {
+	if layout.Format != bootstrapLayoutFormat {
 		return nil, errors.New("unsupported Store bootstrap layout format")
 	}
 	return &layout, nil
 }
 
-func pinBootstrapLayout(cfg *config.Config, path string, layout bootstrapLayout) (*bootstrapLayout, error) {
+func pinBootstrapLayout(path string, layout bootstrapLayout) (*bootstrapLayout, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -222,7 +186,7 @@ func pinBootstrapLayout(cfg *config.Config, path string, layout bootstrapLayout)
 	}
 	if err := publishFile(path, body, os.Link); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			prior, readErr := readBootstrapLayout(cfg, path)
+			prior, readErr := readBootstrapLayout(path)
 			if readErr != nil || prior != nil {
 				return prior, readErr
 			}

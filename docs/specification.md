@@ -406,13 +406,13 @@ below 1.5 times the old count. Compare matched throughput, tails, outcome
 counts, replication and apply timings on persistent volumes.
 
 **Storage transition.** Use format 7 for Store identity, bootstrap layout,
-replica assignments, Raft transport and chunked snapshots. Check the full
-integer format before narrowing it to the capability field. Reject earlier
-formats before opening Tarp. A Store from v0.7.2 cannot reopen this layout.
+replica assignments, Raft transport and chunked snapshots. Reject incompatible
+formats before opening Tarp. Advertise only format 7. ReconcileStore requires
+the exact range [7, 7] before recording contact or assigning work. A Store from v0.7.2 cannot reopen this layout.
 Before upgrading, quiesce writers, create and verify a logical cluster
 backup with the source version and retain the old volumes. Restore to a
-fresh incarnation on new volumes. Check values and revisions before
-cutover. There is no in-place conversion or mixed-version rollout across
+fresh incarnation on new volumes. Verify restored values and perform a guarded write
+with a revision from the new incarnation before cutover. There is no in-place conversion or mixed-version rollout across
 this boundary. Returning to the retained cluster loses subsequent writes
 unless separately reconciled.
 

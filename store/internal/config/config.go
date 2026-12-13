@@ -58,11 +58,9 @@ type Config struct {
 	BenchmarkNetworkRTT          time.Duration
 	BenchmarkWALSyncDelay        time.Duration
 
-	// Optional protocol and storage capability overrides for rolling-upgrade qualification.
+	// Optional protocol capability overrides for rolling-upgrade qualification.
 	MinProtocolVersion uint32
 	MaxProtocolVersion uint32
-	MinStorageFormat   uint32
-	MaxStorageFormat   uint32
 	BuildVersion       string
 }
 

@@ -736,8 +736,9 @@ need measurement.
 1. Check [Store headroom](#store-capacity-preflight) and destination disk
    capacity. Foreground Direct SDK and Gateway reads/writes, `1PC` and `2PC`
    transactions, and online `SplitShard` / `MergeShard` operations stay open
-   throughout online backup; **do not** stop source Stores or fence client
-   traffic.
+   throughout routine online backup. For a format transition, keep the
+   source Stores online but drain and fence application writes from
+   before the final cut through cutover.
 2. Run [`hitch-cluster-backup`](configuration.md#cluster-backup-command) over
    operator mTLS against `HITCH_STORE_SEEDS` with a fresh `HITCH_BACKUP_DEST_DIR`
    and `HITCH_BACKUP_CUT_ID`. The coordinator calls

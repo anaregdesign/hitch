@@ -128,14 +128,17 @@ See [#51](https://github.com/anaregdesign/hitch/issues/51),
 [#88](https://github.com/anaregdesign/hitch/issues/88), and
 [#99](https://github.com/anaregdesign/hitch/issues/99).
 
-For [#102](https://github.com/anaregdesign/hitch/issues/102), compare matched
-persistent-volume runs against v0.6.0. Record placement, worker counts,
+For a format transition, verify that old volumes are rejected and restore
+an old-release logical backup into a fresh incarnation. Test guarded writes
+and readback after removing access to the cut and restarting the new Stores.
+The v0.6.0 same-volume comparison in [#102](https://github.com/anaregdesign/hitch/issues/102)
+applied only to releases sharing format 6. For [#116](https://github.com/anaregdesign/hitch/issues/116)
+compare fresh persistent-volume runs against v0.7.2. Record placement, worker counts,
 offered rates and the exact revision of each arm. Compare data and Catalog
 commit times, WAL sync counts per proposal, goodput, tail latency and
 outcomes. The benchmark delay setting bounds successful instrumented Tarp
 Apply duration from below across multiple DBs. Gate 2 exercises the actual
-journal-specific sync stall. Include a restart on v0.6.0 volumes and a
-crash after an acknowledged write while commit metadata is deferred.
+journal-specific sync stall. Include a crash after an acknowledged write while commit metadata is deferred.
 
 ### Tier 3: independent-domain production capacity and `execute`
 
