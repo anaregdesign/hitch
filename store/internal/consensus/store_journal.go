@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 const (
 	storeJournalName              = "raft-store-wal"
+	stripeManifest                = "STRIPES"
 	maxJournalGroup               = 128
 	maxStoreJournalStripes        = 8
 	storeJournalQueueCap          = 512
@@ -65,7 +67,6 @@ type storeJournalStripe struct {
 // waits for the complete durable batch before sending or applying entries.
 type StoreJournal struct {
 	root     string
-	db       *tarp.DB
 	stripes  []*storeJournalStripe
 	metrics  telemetry.TarpDatabase
 	observer atomic.Pointer[StoreWALObserver]
@@ -142,24 +143,58 @@ func stripeIndex(stripeCount int, groupName string) int {
 	return int(h.Sum32() % uint32(stripeCount))
 }
 
+// Only multi-writer layouts have a STRIPES file. Inferring the width from
+// surviving directories can silently remap every group after a lost stripe.
 func detectExistingStripes(sharedPath string) (int, error) {
 	entries, err := os.ReadDir(sharedPath)
 	if err != nil {
 		return 0, err
 	}
+	hasManifest := false
 	stripeDirs := 0
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "stripe-") && entry.IsDir() {
+		switch {
+		case entry.Name() == stripeManifest:
+			if !entry.Type().IsRegular() {
+				return 0, errors.New("invalid Store journal stripe manifest")
+			}
+			hasManifest = true
+		case strings.HasPrefix(entry.Name(), "stripe-"):
+			expected := fmt.Sprintf("stripe-%d", stripeDirs)
+			if !entry.IsDir() || entry.Name() != expected {
+				return 0, errors.New("noncanonical or incomplete Store journal stripe layout")
+			}
 			stripeDirs++
 		}
 	}
-	for i := range stripeDirs {
-		info, err := os.Stat(filepath.Join(sharedPath, fmt.Sprintf("stripe-%d", i)))
-		if err != nil || !info.IsDir() {
-			return 0, errors.New("Store shared Raft journal stripes are incomplete")
-		}
+	if !hasManifest && stripeDirs == 0 {
+		return 1, nil
+	}
+	if !hasManifest || stripeDirs < 2 || stripeDirs > maxStoreJournalStripes || len(entries) != stripeDirs+1 {
+		return 0, errors.New("incomplete or mixed Store journal stripe layout")
+	}
+	body, err := os.ReadFile(filepath.Join(sharedPath, stripeManifest))
+	if err != nil {
+		return 0, err
+	}
+	if string(body) != strconv.Itoa(stripeDirs)+"\n" {
+		return 0, errors.New("Store journal stripe count disagrees with its manifest")
 	}
 	return stripeDirs, nil
+}
+
+// Publish the fixed width before opening any writer to replica traffic.
+// An interrupted creation is rejected on reopen, never reinterpreted.
+func writeStripeManifest(dir string, count int) error {
+	file, err := os.OpenFile(filepath.Join(dir, stripeManifest), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(file, count)
+	if err == nil {
+		err = file.Sync()
+	}
+	return errors.Join(err, file.Close())
 }
 
 func resolveSharedJournalDBPath(sharedPath, groupName string) (string, error) {
@@ -167,7 +202,7 @@ func resolveSharedJournalDBPath(sharedPath, groupName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if detected == 0 {
+	if detected == 1 {
 		return sharedPath, nil
 	}
 	return filepath.Join(sharedPath, fmt.Sprintf("stripe-%d", stripeIndex(detected, groupName))), nil
@@ -197,6 +232,9 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 		}
 	}
 	if !enabled {
+		if stripes > 1 {
+			return nil, errors.New("multiple stripes require a shared Store journal")
+		}
 		if shared {
 			return nil, errors.New("Store has a shared Raft journal; use the same journal mode or restore into a fresh Store")
 		}
@@ -206,18 +244,14 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 	opts := metrics.Options(journalOptions())
 	stripeCount := stripes
 	if shared {
-		detected, err := detectExistingStripes(path)
+		existingCount, err := detectExistingStripes(path)
 		if err != nil {
 			return nil, err
 		}
-		existingCount := max(1, detected)
 		if stripeCount == 0 {
 			stripeCount = existingCount
 		} else if stripeCount != existingCount {
 			return nil, fmt.Errorf("Store shared Raft journal has %d stripe(s), cannot open with %d", existingCount, stripeCount)
-		}
-		if detected == 0 && stripeCount > 1 {
-			return nil, errors.New("Store shared Raft journal uses single-stripe layout")
 		}
 	} else {
 		if hasRaft {
@@ -227,7 +261,7 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 			stripeCount = 1
 		}
 		if stripeCount > 1 {
-			if err := os.MkdirAll(path, 0o700); err != nil {
+			if err := os.Mkdir(path, 0o700); err != nil {
 				return nil, err
 			}
 		}
@@ -270,9 +304,11 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 		stripe.emaSyncNs.Store(int64(storeJournalDefaultSync))
 		w.stripes = append(w.stripes, stripe)
 	}
-	w.db = w.stripes[0].db
 	if !shared {
 		if stripeCount > 1 {
+			if err := writeStripeManifest(path, stripeCount); err != nil {
+				return closeOpened(err)
+			}
 			if err := syncDirectory(path); err != nil {
 				return closeOpened(err)
 			}
@@ -323,9 +359,8 @@ func (w *StoreJournal) claim(dir string) (string, *storeJournalStripe, int, erro
 			break
 		}
 	}
-	if slot < 0 {
-		return "", nil, -1, errors.New("shared Raft journal exceeded maximum open replica groups")
-	}
+	// The activity sample is bounded independently of the number of replicas.
+	// Additional groups share the writer with an unsampled slot (-1).
 	w.groups[name] = journalGroupClaim{stripe: sIdx, slot: slot}
 	stripe.groupCount.Add(1)
 	return name, stripe, slot, nil
@@ -357,31 +392,11 @@ func requireNoLocalJournal(dir string) error {
 	return nil
 }
 
-func (w *StoreJournal) commit(ops []journalOp) error {
-	sIdx := 0
-	if len(ops) > 0 {
-		if sep := strings.IndexByte(string(ops[0].key), 0); sep > 0 {
-			sIdx = stripeIndex(len(w.stripes), string(ops[0].key[:sep]))
-		}
-	}
-	return w.commitStripe(w.stripes[sIdx], -1, ops, false)
-}
-
-func (w *StoreJournal) wakeUrgent() {
-	for _, s := range w.stripes {
-		s.wakeUrgent()
-	}
-}
-
 func (s *storeJournalStripe) wakeUrgent() {
 	select {
 	case s.urgentWake <- struct{}{}:
 	default:
 	}
-}
-
-func (w *StoreJournal) commitBatchable(ops []journalOp, batchable bool) error {
-	return w.commitStripe(w.stripes[0], -1, ops, batchable)
 }
 
 func (w *StoreJournal) commitStripe(s *storeJournalStripe, slot int, ops []journalOp, batchable bool) error {
@@ -517,90 +532,66 @@ func (s *storeJournalStripe) run() {
 		}
 		count := 1
 		urgent := !first.batchable
-		trigger := StoreWALTriggerImmediate
-	drainImmediate:
-		for count < len(replies) {
-			select {
-			case next, ok := <-s.queue:
-				if !ok {
-					break drainImmediate
+		// One path admits both immediately available writes and timer arrivals.
+		// A request that does not fit must head the next batch. Once carried,
+		// never read another request from the queue in this iteration.
+		admit := func(next journalWrite) bool {
+			if err := addJournalOps(&plan, &batch, next.ops); err != nil {
+				carry = next
+				return false
+			}
+			replies[count] = next.done
+			if track {
+				enqueuedAt[count] = next.enqueuedAt
+				admittedAt[count] = time.Now()
+				batchable[count] = next.batchable
+			}
+			count++
+			urgent = urgent || !next.batchable
+			return true
+		}
+		drain := func() {
+			for count < len(replies) {
+				select {
+				case next, ok := <-s.queue:
+					if !ok || !admit(next) {
+						return
+					}
+				default:
+					return
 				}
-				if addJournalOps(&plan, &batch, next.ops) != nil {
-					carry = next
-					break drainImmediate
-				}
-				replies[count] = next.done
-				if track {
-					enqueuedAt[count] = next.enqueuedAt
-					admittedAt[count] = time.Now()
-					batchable[count] = next.batchable
-				}
-				count++
-				if !next.batchable {
-					urgent = true
-				}
-			default:
-				break drainImmediate
 			}
 		}
-		if !urgent && s.groupCount.Load() > 0 {
+		drain()
+		trigger := StoreWALTriggerImmediate
+		if urgent {
+			trigger = StoreWALTriggerUrgent
+		} else if carry.done == nil && s.groupCount.Load() > 0 {
 			window, streamGap := s.coalesceParams()
 			active := s.activeGroups(time.Now().UnixNano(), streamGap)
 			target := min(storeJournalMaxCoalesce, max(1, active))
 			if count >= target {
 				trigger = StoreWALTriggerTarget
 			} else {
-				trigger = StoreWALTriggerTimer
 				timer := time.NewTimer(window)
 			coalesce:
-				for count < target && count < len(replies) {
+				for count < target {
 					select {
 					case next, ok := <-s.queue:
-						if !ok {
+						if !ok || !admit(next) {
 							break coalesce
 						}
-						if addJournalOps(&plan, &batch, next.ops) != nil {
-							carry = next
-							break coalesce
-						}
-						replies[count] = next.done
-						if track {
-							enqueuedAt[count] = next.enqueuedAt
-							admittedAt[count] = time.Now()
-							batchable[count] = next.batchable
-						}
-						count++
-						if !next.batchable {
+						if urgent {
 							trigger = StoreWALTriggerUrgent
 							break coalesce
 						}
 						if count >= target {
 							trigger = StoreWALTriggerTarget
-							break coalesce
 						}
 					case <-s.urgentWake:
 						trigger = StoreWALTriggerUrgent
-						for count < len(replies) {
-							select {
-							case next, ok := <-s.queue:
-								if !ok {
-									break coalesce
-								}
-								if addJournalOps(&plan, &batch, next.ops) != nil {
-									carry = next
-									break coalesce
-								}
-								replies[count] = next.done
-								if track {
-									enqueuedAt[count] = next.enqueuedAt
-									admittedAt[count] = time.Now()
-									batchable[count] = next.batchable
-								}
-								count++
-							default:
-								break coalesce
-							}
-						}
+						drain()
+						break coalesce
 					case <-timer.C:
 						trigger = StoreWALTriggerTimer
 						break coalesce

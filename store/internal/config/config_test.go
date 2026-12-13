@@ -43,7 +43,7 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 		t.Fatalf("unexpected custom HITCH_STORE_SPLITS: %+v, %v", splitCfg, splitErr)
 	}
 	delete(env, "HITCH_STORE_SPLITS")
-	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal {
+	if !cfg.SharedStoreJournal || !cfg.AutoDetectStoreJournal || cfg.StoreJournalStripes != 0 {
 		t.Fatalf("expected shared Store journal with auto-detection by default: %+v", cfg)
 	}
 	if cfg.CatalogTimestampWindow != 8192 || cfg.TarpMemoryBudgetBytes != DefaultTarpMemoryBudgetBytes || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
@@ -83,6 +83,11 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if err != nil || cfg.SharedStoreJournal || cfg.AutoDetectStoreJournal {
 		t.Fatalf("explicit false HITCH_STORE_SHARED_STORE_JOURNAL did not disable auto-detect: %+v, %v", cfg, err)
 	}
+	env["HITCH_STORE_JOURNAL_STRIPES"] = "2"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("accepted multiple stripes for a dedicated journal")
+	}
+	delete(env, "HITCH_STORE_JOURNAL_STRIPES")
 	env["HITCH_STORE_SHARED_STORE_JOURNAL"] = "invalid"
 	if _, err := Parse(nil, lookup(env)); err == nil {
 		t.Fatal("accepted invalid HITCH_STORE_SHARED_STORE_JOURNAL")

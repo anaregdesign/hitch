@@ -162,24 +162,24 @@ type Replica struct {
 	reportMu sync.Mutex
 	reports  map[uint64]transportReport
 
-	leader            atomic.Uint64
-	term              atomic.Uint64
-	raftState         atomic.Uint32
-	stateLeader       atomic.Bool
+	leader               atomic.Uint64
+	term                 atomic.Uint64
+	raftState            atomic.Uint32
+	stateLeader          atomic.Bool
 	durableTerm          atomic.Uint64
 	durableVote          atomic.Uint64
 	durableLastIndex     atomic.Uint64
 	pendingAppendApplies atomic.Int64
 	committed            atomic.Uint64
-	applied           atomic.Uint64
-	elections         atomic.Uint64
-	leaderLosses      atomic.Uint64
-	replicaLag        atomic.Uint64
-	snapshotting      atomic.Bool
-	logBytes          atomic.Int64
-	appliedLogBytes   atomic.Int64
-	inFlightProposals atomic.Int64
-	failure           atomic.Pointer[groupFailure]
+	applied              atomic.Uint64
+	elections            atomic.Uint64
+	leaderLosses         atomic.Uint64
+	replicaLag           atomic.Uint64
+	snapshotting         atomic.Bool
+	logBytes             atomic.Int64
+	appliedLogBytes      atomic.Int64
+	inFlightProposals    atomic.Int64
+	failure              atomic.Pointer[groupFailure]
 
 	pendingMu    sync.Mutex
 	pending      map[proposalID]pendingProposal
@@ -366,7 +366,7 @@ func Open(cfg Config) (_ *Replica, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("recover application applied index: %w", err)
 		}
-		if g.recovered > j.state.Last {
+		if g.recovered > j.state.Last || (!j.deferCommitOnly && g.recovered > hard.GetCommit()) {
 			return nil, errors.New("application applied index disagrees with durable Raft state")
 		}
 		if g.snapshotAt <= j.state.Applied && (g.recovered < g.snapshotAt || g.recovered < j.state.Applied) {
@@ -379,18 +379,30 @@ func Open(cfg Config) (_ *Replica, err error) {
 				return nil, err
 			}
 			hard = reconciled
-			j.reconcileRecoveredCommit(g.recovered)
-		}
-		if g.recovered > j.state.Applied {
-			j.state.Applied = g.recovered
+			j.stagePendingCommit(g.recovered)
 		}
 	}
-	j.noteApplied(j.state.Applied)
 	if g.snapshotAt > j.state.Applied {
 		if err := g.restore(snapshot, nil); err != nil {
 			return nil, err
 		}
 	}
+	if g.recovered > j.state.Applied {
+		recoveredEntries, err := storage.Entries(j.state.Applied+1, g.recovered+1, math.MaxUint64)
+		if err != nil {
+			return nil, err
+		}
+		// The application can persist an index before the journal records the
+		// corresponding membership. Replay from the first such configuration
+		// change. Already durable application mutations still get skipped.
+		for _, entry := range recoveredEntries {
+			if entry.GetType() != raftpb.EntryNormal {
+				break
+			}
+			j.state.Applied = entry.GetIndex()
+		}
+	}
+	j.noteApplied(j.state.Applied)
 	if g.snapshotAt < j.state.Applied {
 		entries, err := storage.Entries(g.snapshotAt+1, j.state.Applied+1, math.MaxUint64)
 		if err != nil {
@@ -1331,8 +1343,10 @@ func (g *Replica) run() {
 		g.shutdownAppend()
 		g.shutdownApply()
 		g.stopCheckpoint()
-		if err := g.journal.flushApplied(); err != nil && g.Err() == nil {
-			g.fail(err)
+		if g.Err() == nil {
+			if err := g.journal.flushApplied(); err != nil {
+				g.fail(err)
+			}
 		}
 		g.failAllPending(ErrOutcomeUnknown)
 		g.failAllReads(errors.Join(ErrClosed, g.Err()))
@@ -1628,18 +1642,19 @@ func (g *Replica) appendLoop() {
 				applyEntriesCount += len(t.apply.entries)
 			}
 		}
-		isSpecial := func(t appendTask) bool {
-			return t.barrier != nil || (t.msg != nil && !raft.IsEmptySnap(t.msg.GetSnapshot()))
+		requiresSeparateBatch := func(t appendTask) bool {
+			return t.barrier != nil || !raft.IsEmptySnap(t.msg.GetSnapshot()) ||
+				isUrgentAppendMsg(t.msg, curTerm, curVote)
 		}
 		accept(first)
 	drainImmediate:
-		for max(appendEntriesCount, applyEntriesCount) < maxFollowerCoalesceEntries {
+		for !urgent && max(appendEntriesCount, applyEntriesCount) < maxFollowerCoalesceEntries {
 			select {
 			case next, ok := <-g.appendCh:
 				if !ok {
 					break drainImmediate
 				}
-				if isSpecial(next) {
+				if requiresSeparateBatch(next) {
 					peeked = &next
 					break drainImmediate
 				}
@@ -1661,7 +1676,7 @@ func (g *Replica) appendLoop() {
 							if !ok {
 								break coalesceLeader
 							}
-							if isSpecial(next) {
+							if requiresSeparateBatch(next) {
 								peeked = &next
 								break coalesceLeader
 							}
@@ -1690,7 +1705,7 @@ func (g *Replica) appendLoop() {
 						if !ok {
 							break coalesceFollowerBurst
 						}
-						if isSpecial(next) {
+						if requiresSeparateBatch(next) {
 							peeked = &next
 							break coalesceFollowerBurst
 						}
@@ -1719,7 +1734,7 @@ func (g *Replica) appendLoop() {
 						if !ok {
 							break coalesceFollower
 						}
-						if isSpecial(next) {
+						if requiresSeparateBatch(next) {
 							peeked = &next
 							break coalesceFollower
 						}
@@ -2461,9 +2476,6 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 			switch message.GetTo() {
 			case raft.LocalAppendThread:
 				appendMsg = message
-				if hs := extractAppendHardState(message); hs != nil && len(message.GetEntries()) == 0 {
-					g.journal.stagePendingCommit(min(hs.GetCommit(), g.durableLastIndex.Load()))
-				}
 			case raft.LocalApplyThread:
 				applyMsg = message
 			default:
@@ -2531,7 +2543,9 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 				item.committed = now
 				item.durable = now
 			}
-			if lastApplyIndex <= g.durableLastIndex.Load() && g.pendingAppendApplies.Load() == 0 {
+			// AsyncStorageWrites exposes only committed entries from Raft's stable
+			// prefix. Publish after older append-routed apply work reaches applyCh.
+			if g.journal.deferCommitOnly && lastApplyIndex <= g.durableLastIndex.Load() && g.pendingAppendApplies.Load() == 0 {
 				if appendMsg != nil {
 					if err := g.sendAppend(appendTask{msg: appendMsg}); err != nil {
 						g.rejectApplyItem(*item)

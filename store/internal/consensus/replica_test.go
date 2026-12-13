@@ -1121,6 +1121,12 @@ func TestWorkerSplitReadWakeupAndUncleanLaggingJournalAppliedReconcile(t *testin
 		t.Fatalf("QuorumReadBarrier after ApplyBatch wakeup failed: %v", err)
 	}
 
+	if err := group.Change(ctx, &raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	membershipApplied := group.Applied()
 	const concurrent = 16
 	var wg sync.WaitGroup
 	errs := make(chan error, concurrent)
@@ -1139,24 +1145,20 @@ func TestWorkerSplitReadWakeupAndUncleanLaggingJournalAppliedReconcile(t *testin
 			t.Fatal(err)
 		}
 	}
-	if err := group.Change(ctx, &raftpb.ConfChangeV2{
-		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	finalApplied := group.Applied()
 	if err := group.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate an unclean crash before clean shutdown's saveApplied by rewinding
-	// journal diskState.Applied back to the initial value while state DB holds finalApplied.
+	// journal diskState.Applied to the last persisted membership while the state DB
+	// holds finalApplied. ConfState and Applied are stored in the same record.
 	j, _, _, err := openJournal(Config{ID: 1, Dir: cfg.Dir, RequireExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rewound := j.state
-	rewound.Applied = 1
+	rewound.Applied = membershipApplied
 	batch := j.newBatch()
 	if err := j.write(batch, rewound); err != nil {
 		_ = j.close()
@@ -1615,15 +1617,15 @@ func TestCrashReopenReconcilesDeferredCommitAndCompactsCleanly(t *testing.T) {
 
 	sj := openShared()
 	cfg := Config{
-		ID:            1,
-		Dir:           repDir,
-		StoreJournal:  sj,
-		InitialVoters: []uint64{1},
-		Tick:          10 * time.Millisecond,
-		SnapshotEvery: 8,
-		Apply:         app.apply,
-		Snapshot:      app.snapshot,
-		Restore:       app.restore,
+		ID:             1,
+		Dir:            repDir,
+		StoreJournal:   sj,
+		InitialVoters:  []uint64{1},
+		Tick:           10 * time.Millisecond,
+		SnapshotEvery:  8,
+		Apply:          app.apply,
+		Snapshot:       app.snapshot,
+		Restore:        app.restore,
 		RecoverApplied: app.applied,
 		JournalWriteTiming: func(kind JournalWriteKind, synced bool) {
 			if kind == JournalWriteHardStateCommitOnly && !synced {
@@ -1783,3 +1785,138 @@ func TestCrashReopenReconcilesDeferredCommitAndCompactsCleanly(t *testing.T) {
 	}
 }
 
+func TestSharedReplicaReplaysMembershipAfterApplicationRecovery(t *testing.T) {
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.db.Close()
+	shared, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	cfg := Config{
+		ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
+		StoreJournal: shared, RecoverApplied: app.applied, Apply: app.apply,
+	}
+	j, _, _, err := openJournal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := proto.Marshal(&raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := j.saveAppendBatch([]*raftpb.Message{{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1)),
+		Entries: []*raftpb.Entry{
+			{Term: new(uint64(1)), Index: new(uint64(1))},
+			{Term: new(uint64(1)), Index: new(uint64(2)), Type: raftpb.EntryConfChangeV2.Enum(), Data: change},
+		},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := j.saveAppendBatch([]*raftpb.Message{{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(2)),
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Application publication preceded the WAL write combining its index and
+	// new ConfState. The successful app mutations cannot run again.
+	for index := uint64(1); index <= 2; index++ {
+		if _, err := app.apply(index, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RequireExisting = true
+	group, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	waitForTest(t, ctx, "replayed configuration to apply", func() bool { return group.Applied() == 2 })
+	status, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := status.Config.Learners[2]; !ok {
+		t.Fatalf("replay did not restore learner 2: %v", status.Config)
+	}
+	if got := app.applyCount.Load(); got != 2 {
+		t.Fatalf("application executed %d entries, want 2", got)
+	}
+}
+
+func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
+	const index = uint64(3)
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("application-published=%t", published), func(t *testing.T) {
+			root := t.TempDir()
+			app, err := openTestApp(filepath.Join(root, "app"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.db.Close()
+			shared, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer shared.Close()
+			cfg := Config{
+				ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
+				StoreJournal: shared, RecoverApplied: app.applied, Apply: app.apply,
+				Snapshot: app.snapshot, Restore: app.restore,
+			}
+			j, _, _, err := openJournal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("new snapshot")
+			if _, err := j.saveAppendSnapshot(&raftpb.Message{
+				Term: new(uint64(2)), Commit: new(index),
+				Snapshot: &raftpb.Snapshot{
+					Data: data,
+					Metadata: &raftpb.SnapshotMetadata{
+						Index: new(index), Term: new(uint64(2)),
+						ConfState: &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if published {
+				if err := app.restore(index, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := j.close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.RequireExisting = true
+			group, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer group.Close()
+			if group.Applied() != index || app.value() != string(data) || app.restores.Load() != 1 {
+				t.Fatalf("recovered applied=%d value=%q restores=%d", group.Applied(), app.value(), app.restores.Load())
+			}
+			status, err := group.Status(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := status.Config.Learners[2]; !ok {
+				t.Fatalf("snapshot did not restore learner 2: %v", status.Config)
+			}
+		})
+	}
+}

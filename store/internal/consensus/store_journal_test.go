@@ -73,7 +73,7 @@ func TestSharedStoreJournalNamespacesAndReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := w.commit([]journalOp{{key: prefixedKey(storeJournalPrefix(b), journalKey), remove: true}}); err != nil {
+	if err := w.commitStripe(w.stripes[0], -1, []journalOp{{key: prefixedKey(storeJournalPrefix(b), journalKey), remove: true}}, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := openJournal(Config{ID: 1, Dir: b, StoreJournal: w, RequireExisting: true}); err == nil {
@@ -380,3 +380,54 @@ func TestOpenStoreJournalStripedReopenAndInspectCut(t *testing.T) {
 	}
 }
 
+func TestStripedJournalRejectsMissingLastStripe(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenStoreJournalStriped(root, true, 3, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, storeJournalName)
+	if err := os.Rename(filepath.Join(dir, "stripe-2"), filepath.Join(root, "lost")); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{}); err == nil {
+		reopened.Close()
+		t.Fatal("remaining directories changed the routing modulus")
+	}
+	if _, err := resolveSharedJournalDBPath(dir, "raft-1"); err == nil {
+		t.Fatal("offline inspection accepted an incomplete journal")
+	}
+	if err := os.Remove(filepath.Join(dir, stripeManifest)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := detectExistingStripes(dir); err == nil {
+		t.Fatal("accepted striped journal without its manifest")
+	}
+}
+
+func TestJournalActivitySampleDoesNotLimitReplicaCount(t *testing.T) {
+	root := t.TempDir()
+	w, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i := range maxJournalGroup + 1 {
+		name, stripe, slot, err := w.claim(filepath.Join(root, fmt.Sprintf("raft-%d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.release(name)
+		if i == maxJournalGroup {
+			if slot != -1 {
+				t.Fatalf("overflow sample slot = %d", slot)
+			}
+			if err := w.commitStripe(stripe, slot, []journalOp{{key: []byte("overflow"), value: []byte("ok")}}, true); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

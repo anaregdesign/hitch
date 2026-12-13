@@ -8,9 +8,9 @@ import "time"
 //     locally stabilized entry on the RawNode loop;
 //   - PostQuorumPersist: Ready.CommittedEntries surfacing until applyCh dispatch
 //     (captures appendCh queueing and post-quorum journal persistence when coupled);
-//   - Commit: Quorum + PostQuorumPersist (totalaccepted-to-applyCh duration);
+//   - Commit: Quorum + PostQuorumPersist (total accepted-to-applyCh duration);
 //   - Apply: applyCh dispatch until state-machine batch completion;
-//   - ApplySync: execution time inside ApplyBatch / Apply (state DB durable commit).
+//   - ApplySync: elapsed time inside ApplyBatch / Apply, including state persistence.
 type ProposalTimings struct {
 	Queue             time.Duration
 	Quorum            time.Duration

@@ -45,7 +45,8 @@ type diskState struct {
 	EverMember  bool
 }
 
-// Only the group loop reads or changes the journal after recovery.
+// The append worker owns ordinary writes. The group loop drains the worker
+// before snapshot and membership writes.
 type journal struct {
 	db              *tarp.DB
 	metrics         telemetry.TarpDatabase
@@ -100,7 +101,7 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	j := &journal{
 		snapshotDir:     snapshotDir,
 		slot:            -1,
-		deferCommitOnly: cfg.RecoverApplied != nil,
+		deferCommitOnly: cfg.StoreJournal != nil && cfg.RecoverApplied != nil,
 		version:         journalVersion,
 		timing:          cfg.ReadyPersistTiming,
 		writeTiming:     cfg.JournalWriteTiming,
@@ -238,10 +239,6 @@ func (j *journal) stagePendingCommit(commit uint64) {
 	}
 }
 
-func (j *journal) reconcileRecoveredCommit(commit uint64) {
-	j.stagePendingCommit(commit)
-}
-
 func (j *journal) snapshotSumEquals(sum []byte) bool {
 	j.stateMu.RLock()
 	defer j.stateMu.RUnlock()
@@ -269,8 +266,6 @@ func (j *journal) lastIndex() uint64 {
 func (j *journal) wakeUrgent() {
 	if j.stripe != nil {
 		j.stripe.wakeUrgent()
-	} else if j.shared != nil {
-		j.shared.wakeUrgent()
 	}
 }
 
@@ -360,24 +355,22 @@ func (j *journal) foldMetadata(
 	exactApplied bool,
 	explicitHard *raftpb.HardState,
 ) (persistedCommit uint64, err error) {
-	if exactApplied {
-		next.Applied = min(targetApplied, next.Last)
-	} else {
-		candidate := min(targetApplied, next.Last)
-		if candidate > next.Applied {
-			next.Applied = candidate
-		}
-		if next.Applied > next.Last {
-			next.Applied = next.Last
-		}
+	if targetApplied > next.Last || next.Applied > next.Last {
+		return 0, errors.New("Raft applied index exceeds the end of the durable log")
 	}
+	if exactApplied && targetApplied < next.Applied {
+		return 0, errors.New("Raft applied index would regress")
+	}
+	next.Applied = max(next.Applied, targetApplied)
 	var explicitCommit uint64
 	if explicitHard != nil {
 		explicitCommit = explicitHard.GetCommit()
 	}
 	floor := max(snapIndex, next.Applied)
-	wanted := max(max(explicitCommit, j.pendingCommit.Load()), max(durableCommit, floor))
-	persistedCommit = min(wanted, next.Last)
+	persistedCommit = max(explicitCommit, j.pendingCommit.Load(), durableCommit, floor)
+	if persistedCommit > next.Last {
+		return 0, errors.New("Raft commit index exceeds the end of the durable log")
+	}
 	if explicitHard != nil {
 		hs := proto.CloneOf(explicitHard)
 		if persistedCommit != explicitHard.GetCommit() {
@@ -522,23 +515,24 @@ func (j *journal) saveAppendSnapshot(msg *raftpb.Message) (_ *raftpb.HardState, 
 	j.stateMu.RLock()
 	next := j.state
 	durableCommit := j.durableCommit
+	base := j.snapIndex
 	j.stateMu.RUnlock()
-	batch := j.newBatch()
-	base, err := j.snapshotIndex()
-	if err != nil {
-		return nil, err
-	}
-	if err := j.setSnapshot(&next, snap, false); err != nil {
-		return nil, err
-	}
 	snapIdx := snap.GetMetadata().GetIndex()
+	if snapIdx <= max(durableCommit, j.pendingCommit.Load(), next.Applied) {
+		return nil, fmt.Errorf("Raft snapshot index %d does not advance the committed log", snapIdx)
+	}
+	hard := extractAppendHardState(msg)
+	if hard != nil && hard.GetCommit() < snapIdx {
+		return nil, errors.New("Raft snapshot is ahead of its commit index")
+	}
+	batch := j.newBatch()
 	deleteEntries(batch, base+1, next.Last)
 	next.Last = snapIdx
 	next.EverMember = next.EverMember || containsPeer(snap.GetMetadata().GetConfState(), next.ID)
 	if entries := msg.GetEntries(); len(entries) > 0 {
 		first := entries[0].GetIndex()
 		last := entries[len(entries)-1].GetIndex()
-		if first == 0 || first > next.Last+1 {
+		if first != snapIdx+1 {
 			return nil, fmt.Errorf("Raft entries start at %d after durable index %d", first, next.Last)
 		}
 		for pos, entry := range entries {
@@ -554,9 +548,11 @@ func (j *journal) saveAppendSnapshot(msg *raftpb.Message) (_ *raftpb.HardState, 
 		deleteEntries(batch, last+1, next.Last)
 		next.Last = last
 	}
-	hard := extractAppendHardState(msg)
 	persistedCommit, err := j.foldMetadata(&next, snapIdx, durableCommit, next.Applied, false, hard)
 	if err != nil {
+		return nil, err
+	}
+	if err := j.setSnapshot(&next, snap, false); err != nil {
 		return nil, err
 	}
 	if err := j.write(batch, next); err != nil {
@@ -588,17 +584,25 @@ func (j *journal) saveAppendBatch(msgs []*raftpb.Message, batchable bool) (merge
 	snapIdx := j.snapIndex
 	j.stateMu.RUnlock()
 	simLast := next.Last
-	hasEntries := false
+	simCommit := max(durableCommit, j.pendingCommit.Load())
+	hasEntries, hasResponses := false, false
 	for _, msg := range msgs {
 		if msg == nil {
 			continue
 		}
+		if !raft.IsEmptySnap(msg.GetSnapshot()) {
+			return nil, nil, errors.New("Raft snapshot must drain the append and apply queues")
+		}
+		hasResponses = hasResponses || len(msg.GetResponses()) != 0
 		if entries := msg.GetEntries(); len(entries) > 0 {
 			hasEntries = true
 			first := entries[0].GetIndex()
 			last := entries[len(entries)-1].GetIndex()
 			if first == 0 || first > simLast+1 {
 				return nil, nil, fmt.Errorf("Raft entries start at %d after durable index %d", first, simLast)
+			}
+			if first <= simCommit {
+				return nil, nil, fmt.Errorf("Raft append at index %d would replace committed entries through %d", first, simCommit)
 			}
 			for pos, entry := range entries {
 				if entry.GetIndex() != first+uint64(pos) {
@@ -620,15 +624,19 @@ func (j *journal) saveAppendBatch(msgs []*raftpb.Message, batchable bool) (merge
 			simLast = last
 		}
 		if h := extractAppendHardState(msg); h != nil {
+			if h.GetCommit() < simCommit || h.GetCommit() > simLast {
+				return nil, nil, fmt.Errorf("Raft commit index %d is outside [%d, %d]", h.GetCommit(), simCommit, simLast)
+			}
+			simCommit = h.GetCommit()
 			hard = h
 		}
 	}
-	if !hasEntries && hard == nil {
+	if !hasEntries && hard == nil && (!hasResponses || simCommit == durableCommit) {
 		return nil, nil, nil
 	}
 	mustSyncHard := hard != nil && j.isMustSyncHardState(hard, durableTerm, durableVote)
-	if !hasEntries && !mustSyncHard && j.deferCommitOnly {
-		j.stagePendingCommit(min(hard.GetCommit(), next.Last))
+	if !hasEntries && !hasResponses && !mustSyncHard && j.deferCommitOnly {
+		j.stagePendingCommit(simCommit)
 		j.observeWrite(JournalWriteHardStateCommitOnly, false)
 		return nil, hard, nil
 	}
@@ -659,12 +667,7 @@ func (j *journal) saveAppendBatch(msgs []*raftpb.Message, batchable bool) (merge
 		deleteEntries(batch, simLast+1, next.Last)
 		next.Last = simLast
 	}
-	explicitCommit := uint64(0)
-	if hard != nil {
-		explicitCommit = hard.GetCommit()
-	}
-	effectiveCommit := min(max(max(explicitCommit, j.pendingCommit.Load()), durableCommit), next.Last)
-	targetApplied := min(j.observedApplied.Load(), effectiveCommit)
+	targetApplied := min(j.observedApplied.Load(), simCommit)
 	persistedCommit, err := j.foldMetadata(&next, snapIdx, durableCommit, targetApplied, false, hard)
 	if err != nil {
 		return nil, nil, err
@@ -694,7 +697,7 @@ func (j *journal) flushApplied() error {
 	durableCommit := j.durableCommit
 	snapIdx := j.snapIndex
 	j.stateMu.RUnlock()
-	effectiveCommit := min(max(j.pendingCommit.Load(), durableCommit), next.Last)
+	effectiveCommit := max(j.pendingCommit.Load(), durableCommit)
 	applied := min(j.observedApplied.Load(), effectiveCommit)
 	if applied <= next.Applied && effectiveCommit <= durableCommit {
 		return nil
@@ -721,7 +724,6 @@ func (j *journal) saveApplied(index uint64, conf *raftpb.ConfState) error {
 	snapIdx := j.snapIndex
 	j.stateMu.RUnlock()
 	j.noteApplied(index)
-	j.stagePendingCommit(min(index, next.Last))
 	persistedCommit, err := j.foldMetadata(&next, snapIdx, durableCommit, index, true, nil)
 	if err != nil {
 		return err
@@ -753,14 +755,10 @@ func containsPeer(conf *raftpb.ConfState, id uint64) bool {
 }
 
 func (j *journal) compact(snapshot *raftpb.Snapshot) error {
-	return j.compactBatchable(snapshot, false, true)
+	return j.compactWithStage(snapshot, false)
 }
 
 func (j *journal) compactWithStage(snapshot *raftpb.Snapshot, preStaged bool) error {
-	return j.compactBatchable(snapshot, preStaged, false)
-}
-
-func (j *journal) compactBatchable(snapshot *raftpb.Snapshot, preStaged, batchable bool) error {
 	j.stateMu.RLock()
 	next := j.state
 	durableCommit := j.durableCommit
@@ -773,14 +771,16 @@ func (j *journal) compactBatchable(snapshot *raftpb.Snapshot, preStaged, batchab
 		return err
 	}
 	snapIndex := snapshot.GetMetadata().GetIndex()
-	applied := min(max(snapIndex, j.observedApplied.Load()), next.Last)
+	applied := max(snapIndex, j.observedApplied.Load())
 	persistedCommit, err := j.foldMetadata(&next, snapIndex, durableCommit, applied, false, nil)
 	if err != nil {
 		return err
 	}
 	batch := j.newBatch()
 	deleteEntries(batch, base+1, snapIndex)
-	if err := j.writeBatchable(batch, next, batchable); err != nil {
+	// This is local compaction of an already-applied prefix. The incoming
+	// snapshot path has its own synchronous append and apply barriers.
+	if err := j.writeBatchable(batch, next, true); err != nil {
 		return err
 	}
 	j.stateMu.Lock()
@@ -822,8 +822,6 @@ func (j *journal) writeBatchable(batch *journalBatch, next diskState, batchable 
 	batch.Put(journalKey, append([]byte{j.version}, data...))
 	if j.stripe != nil {
 		err = j.shared.commitStripe(j.stripe, j.slot, batch.ops, batchable)
-	} else if j.shared != nil {
-		err = j.shared.commitBatchable(batch.ops, batchable)
 	} else {
 		err = j.metrics.Apply(j.db, batch.dedicated)
 	}
