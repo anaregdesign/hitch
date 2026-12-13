@@ -69,6 +69,7 @@ runtime=$(mktemp -d -t hitch-workloads)
 fixture=''
 stats_pid=''
 sidecar_pid=''
+driver_cpus=${HITCH_BENCHMARK_DRIVER_CPUS:-2}
 export HITCH_BENCHMARK_PROMETHEUS_CONFIG="$runtime/prometheus.yaml"
 extra_compose_args=()
 if [[ -n "${HITCH_BENCHMARK_EXTRA_COMPOSE:-}" ]]; then
@@ -150,9 +151,9 @@ PY
     docker version --format 'Docker Engine {{.Server.Version}}'
     docker info --format '{{.OperatingSystem}} | {{.Architecture}} | {{.NCPU}} CPUs | {{.MemTotal}} bytes'
     docker compose version
-    printf 'suite=%s path=%s stores=%s traffic_split_mode=%s balance_leaders=%s network_rtt=%s wal_sync_delay=%s driver_cpus=2 driver_memory=2g driver_timeout=%s\n' \
+    printf 'suite=%s path=%s stores=%s traffic_split_mode=%s balance_leaders=%s network_rtt=%s wal_sync_delay=%s driver_cpus=%s driver_memory=2g driver_timeout=%s\n' \
         "$HITCH_WORKLOAD_SUITE" "$HITCH_WORKLOAD_PATH" "$store_count" "${HITCH_STORE_TRAFFIC_SPLIT_MODE:-off}" "$balance_leaders" \
-        "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}" "$timeout"
+        "${HITCH_BENCHMARK_NETWORK_RTT:-0s}" "${HITCH_BENCHMARK_WAL_SYNC_DELAY:-0s}" "$driver_cpus" "$timeout"
 } >"$results/environment.txt"
 
 images=(store-1)
@@ -275,7 +276,6 @@ if [[ -n "${HITCH_BENCHMARK_SIDECAR_CMD:-}" ]]; then
     sidecar_pid=$!
 fi
 
-driver_cpus=${HITCH_BENCHMARK_DRIVER_CPUS:-2}
 docker run --rm --network "${project}_default" --cpus "$driver_cpus" --memory 2g \
     --read-only --cap-drop ALL --security-opt no-new-privileges --user 0:0 \
     -v "$runtime/hitch-workload:/hitch-workload:ro" -v "$pki/ca.pem:/fixture/ca.pem:ro" \
@@ -290,9 +290,18 @@ docker run --rm --network "${project}_default" --cpus "$driver_cpus" --memory 2g
     --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
     -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
 if [[ -n "$sidecar_pid" ]]; then
-    kill "$sidecar_pid" 2>/dev/null || true
-    wait "$sidecar_pid" 2>/dev/null || true
+    # Catch-up is a finite measurement. A timeout or rejected sample must fail
+    # the arm. Scale-out and soak samplers run until the workload is complete.
+    if [[ "${HITCH_BENCHMARK_WAIT_SIDECAR:-false}" != true ]]; then
+        kill "$sidecar_pid" 2>/dev/null || true
+    fi
+    sidecar_rc=0
+    wait "$sidecar_pid" || sidecar_rc=$?
     sidecar_pid=''
+    if (( sidecar_rc != 0 )) && [[ "${HITCH_BENCHMARK_WAIT_SIDECAR:-false}" == true || "$sidecar_rc" != 143 ]]; then
+        tail -20 "$results/sidecar.log" >&2
+        exit "$sidecar_rc"
+    fi
 fi
 sleep 3
 after_layout=$(wait_store_layout)

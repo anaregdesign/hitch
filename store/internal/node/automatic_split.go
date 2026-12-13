@@ -380,7 +380,10 @@ func (n *Node) automaticTick(ctx context.Context, term uint64) (string, error) {
 
 func automaticInput(model, body json.RawMessage, target *cluster.ShardTarget) (splitAssessmentInput, error) {
 	input := splitAssessmentInput{Target: target}
-	if !validSplitProbeTarget(target) || json.Unmarshal(model, &input.Policy) != nil || !input.Policy.valid() {
+	// A hysteresis-only policy may evaluate merges but cannot supply the
+	// traffic model needed to choose and recheck a split boundary.
+	if !validSplitProbeTarget(target) || json.Unmarshal(model, &input.Policy) != nil ||
+		!input.Policy.valid() || input.Policy.Trigger == 0 {
 		return input, errors.New("missing or invalid measured automatic split policy")
 	}
 	if json.Unmarshal(body, &input.Evidence) != nil || !input.Evidence.fresh(time.Now(), splitWindowDuration) {
@@ -417,6 +420,14 @@ func (n *Node) planAutomaticSplit(ctx context.Context, term uint64, policy *cata
 			return "", err
 		}
 	}
+	if h := input.Policy.Hysteresis; h != nil {
+		if !h.withDefaultMode(n.cfg.TrafficSplitMode).executeEnabled() {
+			return "off", nil
+		}
+		if n.automaticAges.age(input.Target) < h.MinTransitionCooldownAge {
+			return "cooldown_or_oversized_seed", nil
+		}
+	}
 	probe := n.splitCatalogProbe(ctx, splitProbeInput{Target: input.Target, Catalog: true, MaxLag: input.Policy.MaxReplicaLag})
 	if probe.Reason != splitRecommended {
 		return splitReasonNames[probe.Reason], nil
@@ -434,6 +445,18 @@ func (n *Node) planAutomaticSplit(ctx context.Context, term uint64, policy *cata
 	}
 	if !proto.Equal(rec.Target, input.Target) || !mvcc.InteriorSplitBoundary(probe.Route.Range, rec.Boundary) {
 		return "", catalog.ErrStale
+	}
+	if h := input.Policy.Hysteresis; h != nil {
+		// EstimateRangeBytes stops strictly above its cutoff. The split
+		// threshold is inclusive and the size policy requires at least 4 bytes.
+		obs, ok := n.queryLeaderMergeTelemetry(ctx, probe.Route, h.SplitBytesThreshold-1)
+		if !ok {
+			return "serving_leader_unavailable", nil
+		}
+		obs.AgeSinceLastTransition = n.automaticAges.age(input.Target)
+		if !h.withDefaultMode(n.cfg.TrafficSplitMode).MayAutoSplit(obs) {
+			return "below_split_threshold", nil
+		}
 	}
 	from, to := n.planAutomaticPlacement(ctx, policy, probe.Route, input.Policy.MaxReplicaLag)
 	now := time.Now()
@@ -570,15 +593,7 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 	if len(policy.Destinations) == 0 {
 		return 0, 0
 	}
-	voters := make(map[uint64]int)
-	for _, shard := range n.catalog.Routes() {
-		for _, replica := range shard.Replicas {
-			if !replica.Learner {
-				voters[replica.Store.StoreId]++
-			}
-		}
-	}
-	effectiveVoters := mapsCloneWithDeltas(voters, n.catalog.PendingAutomaticVoterDeltas())
+	voters, effectiveVoters := n.catalog.AutomaticVoterCounts()
 	assigned := make(map[uint64]bool)
 	from := uint64(0)
 	for _, replica := range route.Replicas {
@@ -615,17 +630,6 @@ func (n *Node) planAutomaticPlacement(ctx context.Context, policy *catalog.Autom
 		}
 	}
 	return 0, 0
-}
-
-func mapsCloneWithDeltas(base, deltas map[uint64]int) map[uint64]int {
-	out := make(map[uint64]int, len(base)+len(deltas))
-	for k, v := range base {
-		out[k] = v
-	}
-	for k, d := range deltas {
-		out[k] += d
-	}
-	return out
 }
 
 func (n *Node) placementDestination(ctx context.Context, id, lag uint64) splitReason {
@@ -681,6 +685,9 @@ func (n *Node) checkAutomaticPlacement(ctx context.Context, p *catalog.Automatic
 	}
 	if !enabled || !slices.Contains(p.Destinations, entry.Placement.Destination) {
 		return catalog.PlacementDisabled
+	}
+	if !n.catalog.AutomaticMoveReducesPeak(entry.Placement.SourceStore, entry.Placement.Destination) {
+		return catalog.PlacementNoBenefit
 	}
 	var policy splitPolicy
 	if json.Unmarshal(p.Model, &policy) != nil || !policy.valid() {
@@ -805,6 +812,7 @@ type splitFenceGuard struct {
 	revision uint64
 	lag      uint64
 	maxSeed  uint64
+	minBytes uint64
 	freshTil time.Time
 	epoch    splitSampleEpoch
 }
@@ -846,6 +854,12 @@ func (n *Node) prepareAutomaticFence(ctx context.Context, parent *raftReplica, s
 	if _, reason = evaluateSplit(step.GetChild().GetRange().GetStart(), models, input.Policy, input.Evidence,
 		n.cfg.StoreID, splitWindowDuration.Seconds()); reason != splitRecommended {
 		return nil, fmt.Errorf("automatic fence boundary: %s", splitReasonNames[reason])
+	}
+	if h := input.Policy.Hysteresis; h != nil {
+		if !h.withDefaultMode(n.cfg.TrafficSplitMode).executeEnabled() {
+			return nil, errors.New("automatic size policy is disabled")
+		}
+		guard.minBytes = h.SplitBytesThreshold
 	}
 	guard.lag, guard.maxSeed = input.Policy.MaxReplicaLag, input.Policy.MaxSeedBytes
 	guard.epoch = epoch

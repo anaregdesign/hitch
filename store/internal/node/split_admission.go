@@ -126,6 +126,15 @@ func (n *Node) admitSplit(parent *raftReplica, step *cluster.TopologyStep,
 				if current, serving := localSplitEpoch(parent, check.Target); !serving || current != guard.epoch {
 					return errors.New("automatic split sample leadership changed")
 				}
+				if guard.minBytes > 0 {
+					size, err := parent.shardState.EstimateRangeBytes(ctx, check.Target, guard.minBytes-1)
+					if err != nil {
+						return err
+					}
+					if size < guard.minBytes {
+						return errors.New("shard is below the automatic split threshold")
+					}
+				}
 			}
 			var err error
 			proof, err = parent.shardState.ProveSplit(ctx, step)

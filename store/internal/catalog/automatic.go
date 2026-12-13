@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 
@@ -583,25 +584,51 @@ func (c *Machine) CanPlanAutomaticPlacement(target *cluster.ShardTarget, from, t
 		c.topology.checkAutomaticHeadroom(2, maxMoveReservation) == nil
 }
 
-func (c *Machine) PendingAutomaticVoterDeltas() map[uint64]int {
+// AutomaticVoterCounts reads current placement and pending move reservations
+// from one immutable Catalog revision. Promotion must not fall between reads.
+func (c *Machine) AutomaticVoterCounts() (current, projected map[uint64]int) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.topology == nil {
-		return nil
+	t := c.topology
+	c.mu.Unlock()
+	if t == nil {
+		return nil, nil
 	}
-	deltas := make(map[uint64]int)
-	for _, op := range c.topology.operations {
+	current = make(map[uint64]int)
+	for _, route := range t.routes {
+		for _, replica := range route.Replicas {
+			if !replica.Learner {
+				current[replica.Store.StoreId]++
+			}
+		}
+	}
+	projected = maps.Clone(current)
+	for _, op := range t.operations {
 		if op.automatic == nil || op.automatic.Move == nil || op.status.State == failed ||
 			op.automatic.Note == PlacementSuperseded {
 			continue
 		}
-		moveOp := c.topology.operations[op.automatic.Move.ID]
-		if moveOp == nil || moveOp.status.State == inProgress {
-			deltas[op.automatic.Move.SourceStore]--
-			deltas[op.automatic.Move.Destination]++
+		plan := op.automatic.Move
+		move := t.operations[plan.ID]
+		if move != nil && move.status.State != inProgress {
+			continue
+		}
+		projected[plan.SourceStore]--
+		// After promotion the incoming voter is already counted in the
+		// published route. Only removal is still pending.
+		if move == nil || move.step.GetReplacement().GetIncoming().GetLearner() {
+			projected[plan.Destination]++
 		}
 	}
-	return deltas
+	return current, projected
+}
+
+// AutomaticMoveReducesPeak is a proposal-time check after child publication.
+// At a gap of one, relocating a voter only swaps the two counts.
+func (c *Machine) AutomaticMoveReducesPeak(from, to uint64) bool {
+	c.mu.Lock()
+	t := c.topology
+	c.mu.Unlock()
+	return t != nil && t.voterCount(to)+1 < t.voterCount(from)
 }
 
 func (t *topology) applyAutomatic(input AutomaticCommandInput) (*topology, AutomaticCommandResult, error) {

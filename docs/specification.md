@@ -201,8 +201,9 @@ assignment after publication under the placement contract.
 If there is no useful eligible destination, omit the move. A deferral or an
 intervening operator change does not undo the committed split. Neither split
 nor relocation guarantees leader placement, host independence, or lower
-shared load. General rebalancing, moving the Catalog group, merge and
-provisioning are out of scope.
+shared load. Split-bound placement excludes general rebalancing, moving the
+Catalog group and provisioning. Automatic merge uses the separate size
+and traffic gates in [operations](operations.md#automatic-split-execution-and-placement).
 
 Production support and deployment thresholds require
 [bounded transfer](https://github.com/anaregdesign/hitch/issues/54),
@@ -214,6 +215,37 @@ Use the comparison to verify release-ready behavior and thresholds and
 identify needed improvements, not to decide whether automatic splitting is
 required. A dry run is not that evidence. No workload-specific defaults or
 unmeasured SLOs ship with the feature.
+
+### Capacity and placement boundaries
+
+[Issue #113](https://github.com/anaregdesign/hitch/issues/113) collects the
+[Lean proofs](../formal/Hitch/CapacityBoundaries.lean) for interpreting
+[matched Tier 3 trials](release-qualification.md#tier-3-independent-domain-production-capacity-and-execute).
+Use nonnegative integer units, the same amount of useful work and the same
+observation horizon in both arms. These are conditional tests. The traffic policy estimates pressure per resource and can charge spanning work
+to both sides. The split cost formula below evaluates a matched batch, independently
+of candidate admission. Store IDs do not establish physical failure domains.
+
+| Decision | Assumptions and exact boundary |
+| --- | --- |
+| Split | Left and right work `L,R` runs serially before and independently after. Shared work overlaps local work. Compare `max(H,L+R)` with `max(H',L,R)+E`, including new non-overlapping coordination cost `E`. At unchanged shared time `H`, a strict win requires and suffices that `E < min(L,R)` and `H+E < L+R`. With completions capped by demand, completions rise only when both demand and new capacity exceed old capacity. |
+| Relocate | For one-time cost `K` and constant cost per batch falling from `A` to `B`, the first strict win is batch `floor(K/(A-B))+1`. There is no payback for `A <= B`. Moving one voter from Store count `x` to count `y` lowers their peak iff `x > y+1` after child publication, or `x > y` before adding the inherited child voter. This count alone cannot predict latency. |
+| Catch up | With initial lag `D`, arrivals `W` and capacity `S` per interval, lag at interval `n` is `max(0,D+n*W-n*S)`. Positive lag clears iff `S > W`. If snapshot installation takes `t` intervals without replay, zero lag at observation `N >= t` requires and suffices that `D+N*W <= (N-t)*S`, where `D` is the tail at install start. |
+| Compact | Use physical work units. Reserve foreground work `F` within total capacity `T`. With constant writes `W` and compaction work per write `a`, backlog stays bounded iff `F+W*a <= T`. Clearing existing positive debt requires strict inequality. The foreground compaction trigger is independent of this service budget. |
+| Reverse a split or merge | For the same range, let split threshold `S >= 4*M`, merge threshold `M > 0` and minimum age `C > 0`. With age reset on transition, `k` reversals require at least `k*C` ticks and `k*(S-M)` total absolute variation in observed bytes. Variation below one gap excludes reversal. Arbitrarily many alternating transitions satisfy both gates if size repeatedly crosses both thresholds and sufficient time elapses. |
+| Lose one domain | In each configuration with `n` voters, majority survives any one domain loss iff every affected voter count `d` satisfies `2*d < n`. Learner addition preserves three voters, promotion and transfer have four, removal returns to three. Four distinct domains across the two retained voters, outgoing voter and incoming voter are necessary and sufficient throughout this move. Check each correlated host or storage failure separately. This proves quorum arithmetic only. |
+
+For variable service use `next = max(0, debt + arrivals - service)` per
+interval. Terminal debt is at most `B` iff initial debt plus all arrivals
+fits total service plus `B` **and** arrivals on every suffix fit that suffix's
+service plus `B`. Evaluate each prefix for a bound throughout a run. Idle
+capacity cannot be saved for a later burst. Measure actual arrivals and
+service in matching units. Client ACKs alone do not measure replay work.
+
+For a move, the promotion check uses the leader's replication progress
+through the learner addition index. A [zero-lag recovery sample](release-qualification.md#tier-3-independent-domain-production-capacity-and-execute)
+is a stronger observation with separate eligibility and coverage checks.
+Neither a promotion nor one zero-lag poll proves sustained convergence.
 
 ### Timestamp ordering
 
@@ -481,6 +513,14 @@ The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the 
 
 ## Verification
 
+- `Hitch.CapacityBoundaries.fixed_shared_split_iff` identifies the two strict split benefit conditions.
+- `Hitch.CapacityBoundaries.payback_horizon_iff` gives the first profitable batch for a relocation.
+- `Hitch.CapacityBoundaries.backlog_bounded_iff` checks all suffixes in a variable service trace.
+- `Hitch.CapacityBoundaries.catch_up_within_budget_iff` accounts for writes during snapshot installation.
+- `Hitch.CapacityBoundaries.catch_up_by_deadline_iff` relates first recovery to terminal lag for a positive backlog.
+- `Hitch.CapacityBoundaries.compaction_bounded_iff` characterizes bounded compaction debt after reserving foreground service.
+- `Hitch.CapacityBoundaries.reversal_budget` bounds reversals by observed variation and elapsed ticks.
+- `Hitch.CapacityBoundaries.move_survives_one_domain_iff` checks the changing voter set during a move.
 - `Hitch.KV.failed_condition_changes_nothing` proves that a failed modeled Apply condition leaves the database unchanged.
 - `Hitch.KV.one_phase_stale_command_has_no_effect` covers an unrecorded attempt whose proposed commit timestamp is at or below the applied read fence.
 - `Hitch.KV.committed_transaction_reads_as_atomic_write_set` covers the visibility of a committed modeled 2PC write set.

@@ -892,7 +892,7 @@ inductive MovePhase where
 
 inductive MoveEvent where
   | addLearner (registered outsideGroup freshId : Bool)
-  | promote (appliedThroughCommittedIndex : Bool)
+  | promote (replicatedThroughAddLearnerIndex : Bool)
   | retire (currentEligibleLeader incomingNoopCommittedAndApplied : Bool)
   deriving DecidableEq, Repr
 

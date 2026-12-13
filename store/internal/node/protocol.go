@@ -14,7 +14,7 @@ import (
 const (
 	defaultMinProtocolVersion uint32 = 1
 	defaultMaxProtocolVersion uint32 = 2
-	defaultBuildVersion              = "v0.7.1"
+	defaultBuildVersion              = "v0.7.2"
 	storeLivenessWindow              = 5 * time.Second
 )
 

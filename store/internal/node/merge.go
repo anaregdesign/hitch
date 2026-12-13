@@ -282,7 +282,6 @@ func (n *Node) absorbMergeSource(ctx context.Context, left *raftReplica, step *c
 		return nil
 	}
 	_ = n.ObserveRoute(merge.MergedRoute)
-	n.markShardTransition(merge.MergedRoute.Target.ShardId, time.Now())
 	return step.Id
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +131,17 @@ func TestSplitChecksAllVotersBeforeFenceAndRetainsFrozenSeedOnDiskFailure(t *tes
 		return result.GetResponse().GetApplied().GetRevision()
 	}
 	write(1, []byte("before deferral"))
+	// A fresh preflight can become stale before the drained proposal window.
+	// Recheck the actual size before proving or publishing the fence.
+	prepare := func(context.Context, *raftReplica, *cluster.TopologyStep) (*splitFenceGuard, error) {
+		epoch, _ := localSplitEpoch(replica, target)
+		deadline := time.Now().Add(time.Minute)
+		return &splitFenceGuard{epoch: epoch, freshTil: deadline, until: deadline.Unix(), minBytes: 1 << 20}, nil
+	}
+	if kind, err := n.admitSplit(replica, step, prepare); kind != cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_WINDOW ||
+		err == nil || !strings.Contains(err.Error(), "below the automatic split threshold") || !proto.Equal(machine.Target(), target) {
+		t.Fatalf("an undersized shard did not defer the automatic fence: %v, %v", kind, err)
+	}
 	started := time.Now()
 	if kind, err := n.admitSplit(replica, step, nil); kind != cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_CAPACITY || err == nil ||
 		!proto.Equal(machine.Target(), target) || !proto.Equal(machine.Bounds(), route.Range) {

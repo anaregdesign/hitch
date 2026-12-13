@@ -15,7 +15,6 @@ func (n *Node) moveReplica(ctx context.Context, step *cluster.TopologyStep, loca
 	if move.GetIncoming().GetStore() == nil {
 		return false
 	}
-	shardID := step.Source.Target.ShardId
 	incomingReplicaID := move.Incoming.ReplicaId
 	stage := step.Id.Kind
 	planned := proto.CloneOf(step.Source)
@@ -26,12 +25,20 @@ func (n *Node) moveReplica(ctx context.Context, step *cluster.TopologyStep, loca
 		if err := n.updateRoutePeers(planned); err != nil {
 			return false
 		}
-		if local == nil && learner.Store.StoreId == n.cfg.StoreID {
-			_, err := n.assignShardReplica(planned, nil, true)
-			if err != nil {
-				return false
-			}
-			local = n.localReplica(shardID)
+	}
+	// The existing voters can finish ADD_LEARNER before the destination
+	// polls Catalog. At promotion the published route already includes the
+	// learner. Only bootstrap the exact assigned learner, never a voter.
+	if local == nil && move.Incoming.Store.StoreId == n.cfg.StoreID &&
+		(stage == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER ||
+			stage == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_PROMOTE_LEARNER) {
+		if !move.Incoming.Learner || !proto.Equal(findReplicaAssignment(planned, n.cfg.StoreID), move.Incoming) {
+			return false
+		}
+		var err error
+		local, err = n.assignShardReplica(planned, nil, true)
+		if err != nil {
+			return false
 		}
 	}
 	if local == nil || !local.raft.IsLeader() {
@@ -56,6 +63,11 @@ func (n *Node) moveReplica(ctx context.Context, step *cluster.TopologyStep, loca
 	switch stage {
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ADD_LEARNER:
 		if _, ok := membership.Learners[incomingReplicaID]; !ok {
+			// A delayed add can arrive after promotion or removal. Raft
+			// would demote a voter or re-add a retired learner.
+			if _, voter := voters[incomingReplicaID]; voter || !proto.Equal(local.shardState.Target(), step.Source.Target) {
+				return false
+			}
 			if !proposeMembership(ctx, local, incomingReplicaID, raftpb.ConfChangeAddLearnerNode) {
 				return false
 			}

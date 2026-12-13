@@ -18,6 +18,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"github.com/anaregdesign/tarp"
 )
 
 type conditionFailureStore struct {
@@ -178,5 +179,28 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	if err != nil || string(got.GetResponse().GetRecord().GetValue()) != "\x03" ||
 		ops.localReadFallbacks[rpcMetricKey{"get", "history_floor"}] != 1 {
 		t.Fatalf("delayed read did not return the retained version: %v, %v", got, err)
+	}
+}
+
+func TestForegroundCompactionThreshold(t *testing.T) {
+	const limit = defaultForegroundCompactBytes
+	const maxBytes = ^uint64(0)
+	for _, tc := range []struct {
+		name                                 string
+		selected, live, obsolete, tombstones uint64
+		want                                 bool
+	}{
+		{"headers do not count", limit + 128, 1, limit - 2, 1, false},
+		{"inclusive limit", limit + 128, 1, limit - 1, 1, true},
+		{"tombstones", limit + 128, 1, 0, limit, true},
+		{"live past selected", 1, 2, limit, 0, false},
+		{"overlapping counters", limit + 10, 11, limit - 1, 1, false},
+		{"sum would overflow", maxBytes, 0, maxBytes, limit + 1, false},
+		{"large coherent counters", maxBytes, maxBytes - limit, limit - 1, 1, true},
+	} {
+		s := tarp.Stats{SelectedDataBytes: tc.selected, LiveRecordBytes: tc.live, ObsoletePutBytes: tc.obsolete, TombstoneBytes: tc.tombstones}
+		if got := foregroundCompactionDue(s, limit); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }
