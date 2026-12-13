@@ -175,24 +175,29 @@ steady-state capacity.
 
 ## Published-artifact gate
 
-See the [v0.7.1 record](../.github/qualification/releases/v0.7.1.json)
+See the [v0.7.2 record](../.github/qualification/releases/v0.7.2.json)
 for the service revision, both image platforms and the reused SDK and PB
-module pins. The [release assets](https://github.com/anaregdesign/hitch/releases/tag/v0.7.1)
-contain the measurements and instructions for replaying the comparison.
-For [#110](https://github.com/anaregdesign/hitch/issues/110), compare the
-[decision boundaries](specification.md#storewal-decision-boundaries) with
-matched v0.7.0 workloads. Record syncs per proposal, total syncs, ACK rate,
-tail latency and skipped offers separately. Keep unsuccessful gate attempts
-with the passing evidence. Use the [v0.7.0 record](../.github/qualification/releases/v0.7.0.json)
-to rehearse a rolling upgrade on existing volumes.
+module pins. The [release assets](https://github.com/anaregdesign/hitch/releases/tag/v0.7.2)
+include provenance, gate results and single-host recovery observations with
+replay instructions for [#113](https://github.com/anaregdesign/hitch/issues/113).
+Use the [v0.7.1 record](../.github/qualification/releases/v0.7.1.json)
+to rehearse a rolling upgrade on existing volumes. Verify acknowledged 1PC
+and 2PC writes after leader replacement and full restart.
+
+The [v0.7.1 release](https://github.com/anaregdesign/hitch/releases/tag/v0.7.1)
+retains the [#110](https://github.com/anaregdesign/hitch/issues/110)
+[StoreWAL comparison](specification.md#storewal-decision-boundaries) against
+[v0.7.0](../.github/qualification/releases/v0.7.0.json). Record syncs per
+proposal, total syncs, ACK rate, tail latency and skipped offers separately.
+Keep unsuccessful gate attempts with the passing evidence.
 
 ### Prepare the release record
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`
-named for the exact service tag (for example `v0.7.1.json`) with its tag
+named for the exact service tag (for example `v0.7.2.json`) with its tag
 revision, actual Store/Gateway index and platform digests, and actual SDK/PB
-versions, revisions and checksums (`sdk@v0.5.0` and `pb@v0.7.0` for `v0.7.1`).
+versions, revisions and checksums (`sdk@v0.5.0` and `pb@v0.7.0` for `v0.7.2`).
 Require fresh public cache verification of the SDK and PB archives and `go.mod`
 files, and exact revision and digest matches for both Linux platforms. The
 workflow binds the fixture to those verified pins. Do not add a placeholder
@@ -212,11 +217,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.7.1
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.7.2
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.7.1`. It runs only when dispatched or called; it cannot
+with `release: v0.7.2`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
@@ -255,7 +260,7 @@ Use a Go toolchain that satisfies the selected SDK's `go.mod`:
 ```sh
 bash .github/qualification/test-release-record.sh
 bash .github/qualification/verify-published.sh \
-  .github/qualification/releases/v0.7.1.json /path/to/new-private-scratch
+  .github/qualification/releases/v0.7.2.json /path/to/new-private-scratch
 ```
 
 The verifier builds `hitch-smoke` for the host OS and architecture. A
