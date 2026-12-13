@@ -4,7 +4,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`.
+This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102).
 
 | Question | Read |
 | --- | --- |
@@ -264,11 +264,58 @@ suffix for the ordered families. A bare Keyspace boundary uses just its framed
 prefix after the family byte. These bounds put earlier records on the parent
 side and every version of the boundary key on the child side.
 
-Persist the Raft log, hard state and snapshot metadata before sending dependent peer acknowledgements. Apply each committed command in index order. Publish its user records, transaction metadata and applied index in one durable Tarp batch. If Tarp reports an uncertain write, stop serving that replica, reopen storage and use the recovered applied index to decide whether to replay. A committed log entry must remain applicable on every replica. Verify that snapshot installation survives interruption with either the prior state or the fully installed new state.
-
 Use one storage admission policy across replicas. Budget the canonical command, the complete encoded Raft transport envelope, Tarp's per-record limit, and the whole atomic batch including the applied marker. Keep the Raft entry size below the transport ceiling with space for its wrappers, and split outgoing Raft message batches by encoded size. Bound protocol metadata such as the incarnation, coordinator ID and token lengths. Strip unknown fields when constructing canonical commands for the state machine. A primary manifest can exceed 2 MiB including framing, so configure an explicit `MaxRecordBytes` ceiling decoupled from cache capacity (`Tarp v0.22.0`). Share clean value slices and flushed read-only B+tree pages across local databases through a single node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`), keeping unflushed dirty B+tree pages strictly DB-local, and stage snapshots and split/merge generations in a single ascending pass via `tarp.CreateSorted`. Verify the largest admitted request before enabling service. [Tarp storage reference](https://github.com/anaregdesign/tarp/blob/v0.22.0/README.md)
 
 File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/tarp/issues) for defects, performance bottlenecks, and missing capabilities attributable to the storage engine. Link the upstream Issue from the relevant Hitch Issue. Include the affected Tarp version and the required behavior or performance target. Add a minimal reproducer or benchmark evidence, with relevant settings, when available.
+
+### Shared Raft journal and recovery
+
+A Store owns one ordered append stream and one ordered apply stream per
+replica. The shared journal batches independent groups in a durable Tarp
+write. Keep the group namespace and writer assignment stable across restarts.
+A new shared journal uses one writer by default. A fresh Store may select
+1–8 stripes. Open the recorded layout on restart and during offline
+inspection. Refuse an explicit mismatch, incomplete layout or unknown stripe
+metadata before serving any replica. Dedicated journals retain their own
+append and apply ordering. See [Store configuration](configuration.md).
+
+**Durability before response.** Persist entries, snapshot metadata, membership,
+term and vote changes before releasing dependent responses. For an async
+append carrying responses, make its writes and preceding deferred journal
+updates durable before delivery. Only a recoverable shared journal may stage
+a response-free, commit-only advance within its durable log. Fold this
+watermark into the next journal write and flush it on healthy shutdown.
+Reject attempts to rewrite the committed prefix or advance past the available
+log. A storage error stops the affected replica. Reopen and reconcile its
+durable state before serving again.
+
+**Ordered apply.** A normal committed batch may bypass the append queue
+only when the entire batch is in the stable local prefix, the Store can
+recover the applied index, and no older apply is waiting for append handoff.
+Otherwise queue the batch behind earlier work. Drain the queues at snapshot
+and membership barriers. Publish user effects, transaction metadata and the
+applied index together in a durable Tarp batch. Complete successful 1PC and
+2PC requests only at the [specified transaction boundaries](#storage-and-routing).
+
+**Reopen.** Validate the persisted snapshot and applied indices against
+the persisted commit and the commit against the WAL tail. Reject application
+state ahead of the tail or behind the journal's applied index after snapshot
+installation. Complete an interrupted snapshot installation before replay.
+For a recoverable shared journal, the application index certifies a committed
+prefix of this replica. Recover the maximum of that index and the persisted
+commit. Replay any missing membership change even when its application
+marker is durable. Skip previously persisted user effects. A stopped backup
+cut still requires identical applied, committed and last indices.
+
+**Scheduling.** Bound intentional waiting by a single adaptive timer per
+batch (250 µs–2.5 ms). Flush when the active-group target is reached, when
+the next request cannot fit, or on urgent work. One active group needs no
+timer. A request that did not fit starts the next batch. Preserve FIFO and
+return a result to every admitted writer, including on failure. The timer
+bounds intentional coalescing. Filesystem sync, scheduler delays and queue
+backlog can extend end-to-end latency. Observe queue, coalescing, batch
+persistence and application costs separately using the
+[operator metrics](operations.md).
 
 ## Minimum deployments and availability
 
@@ -387,9 +434,10 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 | #9 | Let A and B publish a child while C has missed its bootstrap assignment. Compact the parent's Raft log through the fence using a parent snapshot. Stop A, then restart C. | C obtains the assignment after publication and recovers the seed through the parent before the child has a leader. B and C can form a child quorum without A. |
 | #7, #9 | Drop an InstallSnapshot reply after durable installation, then retry. Also deliver an older snapshot while appending newer state. | A repeated stream or an older snapshot cannot regress the applied index or reopen a retired peer. |
 | #7 | Admit a public Apply near 4 MiB with up to 128 maximum-length keys. Include an all-zero key and reopen the Store after apply. | The canonical command fits transport, each local record and its atomic batch fit Tarp, and replay preserves the exact revision and applied index. |
-| #10 | Begin backup with an in-flight transaction and a topology operation. Restart one Store during maintenance and restore a completed cut elsewhere. | No new client work crosses the cut. The restored logical digest matches and RPCs from the previous incarnation are fenced. |
+| #10 | Begin an online backup during a transaction and a topology change. Restore the completed cut elsewhere. | Foreground writes may continue. The restored digest matches the pinned cut and RPCs from the previous incarnation are fenced. |
+| #102 | Stall a shared WAL, crash after durable apply, restart the voter and elect a leader. | Dependent responses respect persistence. No lost acknowledged writes, partial 2PC decisions or duplicate state mutations. |
 
-The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. Two capabilities need additional protocol work if they enter scope. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
+The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
 
 ## Verification
 
@@ -398,6 +446,9 @@ The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the 
 - `Hitch.KV.committed_transaction_reads_as_atomic_write_set` covers the visibility of a committed modeled 2PC write set.
 - `Hitch.Namespace.splitPreservesNamespaceScan` shows that a split preserves the results of a Keyspace-scoped scan in the routing model.
 - `Hitch.Topology.split_catalog_publication_preserves_partition` covers routing ownership after an accepted split.
+- `Hitch.StoreWALMitigation.responses_require_durability` and `Hitch.StoreWALMitigation.committed_prefix_cannot_be_replaced` cover response and overwrite barriers.
+- `Hitch.StoreWALMitigation.dispatch_preserves_entire_fifo` and `Hitch.StoreWALMitigation.membership_replay_stops_before_missing_change` cover application order and membership replay.
+- `Hitch.StoreWALMitigation.reopen_preserves_stripe_routing` covers writer assignment after restart.
 - `Hitch.Storage.snapshotCannotRewind` covers monotone installation of a modeled snapshot.
 - `Hitch.Storage.cachePoolStaysWithinNodeBudget` bounds the node-shared `Tarp` cache pool across co-located shard databases while keeping single-record admission decoupled.
 - `Hitch.Storage.createSortedRejectsNonAscendingKeys` rejects duplicate or out-of-order keys during single-pass `CreateSorted` snapshot staging.

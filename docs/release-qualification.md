@@ -3,7 +3,7 @@
 | Decision | Evidence to review |
 | --- | --- |
 | Evaluate a change to the shipping defaults | [Tier 1 integration and controlled comparisons](#tier-1-main-integration-and-causal-performance), followed by the Tier 2 safety checks. |
-| Qualify a service release | [Tier 2 safety and resilience](#tier-2-distributed-kvs-safety-and-v060-release) and the [published-artifact gate](#published-artifact-gate) for the exact release pins. |
+| Qualify a service release | [Tier 2 safety and resilience](#tier-2-distributed-kvs-safety-and-release) and the [published-artifact gate](#published-artifact-gate) for the exact release pins. |
 | Claim physical-host HA, production capacity or automatic `execute` support | [Tier 3 independent-host qualification](#tier-3-independent-domain-production-capacity-and-execute). |
 | Look up a prior release | [Hosted v0.3.0 evidence](#hosted-evidence), [v0.4.0 qualification](#hitch-v040-qualification), or [v0.1.0 qualification](#hitch-v010-qualification). |
 
@@ -47,11 +47,17 @@ batch applies; a run with no batches does not qualify the mechanism.
 Sample storage footprint outside the timed windows. Compare the actual
 parsed Store and SDK defaults against explicit All-OFF overrides in the
 same binary. Verify all-voter stopped cuts and a majority restore for each
-accepted window. Rerun the Tier 2 gates and the full regressions on the
+accepted window. After online backup releases its pin, wait for every Store
+to reconcile the released hold with Catalog before taking the final quorum
+barriers. Check all stopped replicas against the same recorded indices,
+terms and voters. Keep reconciliation and restore outside timed windows.
+Rerun the Tier 2 gates and the full regressions on the
 resulting shipping configuration, and check storage and mixed-version
 compatibility separately from equal-version performance.
 
-### Tier 2: distributed-KVS safety and v0.6.0 release
+<a id="tier-2-distributed-kvs-safety-and-v060-release"></a>
+
+### Tier 2: distributed-KVS safety and release
 
 After Tier 1, run these five gates on the exact `main` revision in a
 disposable, real multi-voter mTLS fixture:
@@ -113,7 +119,7 @@ checks cross-shard 2PC with a committed-pair ledger, observations bracketed
 by reads on one participant, and a real two-shard revision guard. It does
 not assume a public cross-shard snapshot token or order opaque Read Views.
 
-After these gates pass and publication is approved, stage matching v0.6.0
+After these gates pass and publication is approved, stage matching service
 artifacts and qualify the exact artifacts below before announcing a GitHub
 Release. State that automatic split/merge and voter relocation default to `off`,
 require explicit operator opt-in, and are not yet Tier 3 qualified.
@@ -122,9 +128,18 @@ See [#51](https://github.com/anaregdesign/hitch/issues/51),
 [#88](https://github.com/anaregdesign/hitch/issues/88), and
 [#99](https://github.com/anaregdesign/hitch/issues/99).
 
+For [#102](https://github.com/anaregdesign/hitch/issues/102), compare matched
+persistent-volume runs against v0.6.0. Record placement, worker counts,
+offered rates and the exact revision of each arm. Compare data and Catalog
+commit times, WAL sync counts per proposal, goodput, tail latency and
+outcomes. The benchmark delay setting bounds successful instrumented Tarp
+Apply duration from below across multiple DBs. Gate 2 exercises the actual
+journal-specific sync stall. Include a restart on v0.6.0 volumes and a
+crash after an acknowledged write while commit metadata is deferred.
+
 ### Tier 3: independent-domain production capacity and `execute`
 
-Do not require this campaign for the v0.6.0 tag or release announcement.
+Do not require this campaign for the service tag or release announcement.
 Require four approved independent host and durable-storage failure domains
 before claiming one-host HA during the temporary four-voter `MoveReplica`
 transition. Run each representative mix for at least one hour, observe real
@@ -155,6 +170,11 @@ Require fresh public cache verification of the SDK and PB archives and `go.mod`
 files, and exact revision and digest matches for both Linux platforms. The
 workflow binds the fixture to those verified pins. Do not add a placeholder
 target record.
+
+Service-only releases may reuse the existing SDK and PB tags when the Go
+modules and wire contract are unchanged. Verify their original source
+revisions and checksums in the new record. Use the service tag revision
+for both images. Retain earlier qualification records for reproducibility.
 
 ### Run the gate
 
@@ -243,7 +263,7 @@ runs and measured recovery times.
 
 - Service release **`v0.4.0`** (`ghcr.io/anaregdesign/hitch-store:v0.4.0` and `ghcr.io/anaregdesign/hitch-gateway:v0.4.0`, `linux/amd64` + `linux/arm64`) pairs with Go SDK **`github.com/anaregdesign/hitch/sdk@v0.3.0`** and Protobuf contract **`github.com/anaregdesign/hitch/pb@v0.5.0`** (`cecf4f04c7681910e2c18e652d707ca3c7ab82d7`), built on `Tarp v0.18.0` and `go.etcd.io/raft/v3 v3.7.0`.
 - Qualified `v0.4.0` runtime defaults ([`docs/configuration.md`](configuration.md)):
-  - `HITCH_STORE_SHARED_STORE_JOURNAL`: auto-`true` on new Stores (multi-group `raft-wal` group-commit; preserves legacy layout on existing directories).
+  - `HITCH_STORE_SHARED_STORE_JOURNAL`: auto-`true` on new Stores (multi-group `raft-store-wal` group-commit; preserves legacy layout on existing directories).
   - `HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`: durable contiguous `Catalog` timestamp windows with proactive background refill (`<= 25%` remaining) and singleflight quorum leader confirmation, paired with Shard-Leader batch-ordered `1PC` timestamping.
   - `HITCH_STORE_CHECK_BEFORE_PROPOSE=true`: linearizable quorum `ReadIndex` pre-proposal check for `1PC` `Apply` preconditions and absent unconditional deletes (`0` TSO/Raft/WAL writes on violated checks or absent deletes).
   - `HITCH_STORE_RECLAIM_TRANSACTIONS=true`: foreground-paced terminal transaction metadata retirement below the Catalog-certified `phaseFloor` alongside MVCC version history pruning (`4` pages/tick with `5 ms` pacing under active foreground load) and `512 KiB` paced snapshot/seed streaming.
@@ -278,7 +298,7 @@ require [Tier 3 qualification](#tier-3-independent-domain-production-capacity-an
 
 ### `v0.3.0 -> v0.4.0` migration procedure
 
-Upgrading from published `v0.3.0` (`5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec`) to `v0.4.0` requires a [quiesced format-1 cluster backup and isolated restore](operations.md#move-from-v030-to-v040) into fresh `v0.4.0` Store directories under a new `HITCH_CLUSTER_INCARNATION`. Mixed-version rolling upgrades and reusing `v0.3.0` data directories in place are not supported. On hosted Linux `amd64`, `.github/workflows/qualify-published-artifacts.yml` (`release=v0.4.0`, `.github/qualification/releases/v0.4.0.json` with `"migration": {"tag": "v0.3.0"}`) verifies digest-pinned Compose write/restart/readback, both Kind `v1.37.0` profiles (`store-only` and `gateway`), and isolated stopped-volume `v0.3.0 -> v0.4.0` migration (`TestPublishedClusterMigrationCompose`) before publishing the GitHub Release ([#65](https://github.com/anaregdesign/hitch/issues/65)).
+Upgrading from published `v0.3.0` (`5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec`) to `v0.4.0` requires a [quiesced format-1 cluster backup and isolated restore](https://github.com/anaregdesign/hitch/blob/f179a58f29749ae3bec14d6c60bd235849ab3123/docs/operations.md#move-from-v030-to-v040) into fresh `v0.4.0` Store directories under a new `HITCH_CLUSTER_INCARNATION`. Mixed-version rolling upgrades and reusing `v0.3.0` data directories in place are not supported. The [v0.4.0 qualification workflow](https://github.com/anaregdesign/hitch/blob/e269e56ccd1d9c0138f2f7e650ca92ccd5182030/.github/workflows/qualify-published-artifacts.yml) used a [migration record](https://github.com/anaregdesign/hitch/blob/e269e56ccd1d9c0138f2f7e650ca92ccd5182030/.github/qualification/releases/v0.4.0.json) for digest-pinned Compose restart and readback, both Kind profiles and the stopped-volume migration on Linux `amd64` ([#65](https://github.com/anaregdesign/hitch/issues/65)). Current service records use the [published-artifact gate](#published-artifact-gate).
 
 ## Hitch v0.1.0 qualification
 

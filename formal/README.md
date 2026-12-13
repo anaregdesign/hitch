@@ -64,6 +64,7 @@ The remaining implementation and operational checks are described below.
 | Local integration tests | The [deployment model](Hitch/Operations/Deployment.lean) defines the profiles. The [Compose fixtures](../deploy/compose/README.md) exercise mTLS, recovery and actual container builds. |
 | Release qualification | [Qualification](Hitch/Qualification.lean) checks the required reports against the tested fixture and artifacts and verifies accounting of recorded outcomes. The [release qualification procedure](../docs/release-qualification.md) identifies the required runtime checks and links to supporting evidence. |
 | v1 lifecycle, shard scale, and 2PC target design ([#99](https://github.com/anaregdesign/hitch/issues/99)) | [OnlineBackup](Hitch/Operations/OnlineBackup.lean) verifies pinned `backup_ts` leases, non-blocking `ReadFence` export, and cursor assembly across live splits and merges. [Upgrade](Hitch/Operations/Upgrade.lean) verifies local compatibility windows, unanimous-voter `active_protocol_version` activation, and mixed-quorum command/snapshot safety. [Storage](Hitch/Storage.lean), [Topology](Hitch/Topology.lean), and [Namespace](Hitch/Namespace.lean) verify `format = 6` multi-GiB chunked checkpoints with resume, `CreateSorted` ordered bulk ingest, node-shared `CachePool` budget/isolation and decoupled `MaxRecordBytes`, bidirectional `MergeShard` receipt/MVCC/scan preservation, and `4x` + cooldown hysteresis. [KV](Hitch/KV.lean) verifies `readSetGuard` cross-shard write-skew prevention, batched `AllocateTimestamp(count, min_after_ts)`, and Primary-pushed `BatchResolveLocks`. See the [target design specification](../docs/design/v1-lifecycle-and-2pc-design.md). |
+| Shared `StoreWAL` stall mitigation ([#102](https://github.com/anaregdesign/hitch/issues/102)) | [StoreWALMitigation](Hitch/StoreWALMitigation.lean) models the [shared journal contract](../docs/specification.md#shared-raft-journal-and-recovery), including response barriers, deferred commit floors, ordered apply, membership replay, adaptive coalescing and stripe layout validation. See the [StoreWAL stall mitigation design](../docs/design/storewal-stall-mitigation.md). |
 | v0.1 implementation checks | The fault-history mapping below links each scenario to its Lean checks and to the implementation boundary. |
 
 ## Fault histories
@@ -111,6 +112,7 @@ the deployment conditions in the specification.
 - `Hitch.Topology.merge_preserves_one_phase_and_primary_terminal_receipts` covers `1PC` and `2PC` Primary receipt preservation across `MergeShard`.
 - `Hitch.Storage.cachePoolStaysWithinNodeBudget` covers the node-shared `Tarp` memory budget invariant across co-located shard databases.
 - `Hitch.KV.read_set_prevents_cross_shard_write_skew` covers point-key cross-shard write-skew elimination via `readSetGuard`.
+- `Hitch.StoreWALMitigation.required_sync_never_deferred` covers `MustSync` durability preservation on the shared `StoreWAL` write path.
 
 Run the proof and document checks above to verify this guide's references.
 Use the Go and integration suites and the release qualification procedure

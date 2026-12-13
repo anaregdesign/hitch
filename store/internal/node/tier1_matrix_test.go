@@ -552,6 +552,36 @@ func tier1CutAndRestore(f *qualificationCluster, row *tier1Trial, expected map[s
 		t.Fatalf("backup record population mismatch: %d != %d", total, len(expected))
 	}
 
+	// CaptureOnline requests pin release before returning. A Store may
+	// still have a ReconcileStore call in flight with its previous hold. Let
+	// every voter complete two fresh polls before recording the exact cut.
+	catalogLeader := f.stores[tier1Leaders[0]].node
+	pollBoundary := time.Now()
+	for poll := 1; poll <= 2; poll++ {
+		f.wait(fmt.Sprintf("post-backup Store reconciliation poll %d", poll), func() bool {
+			catalogLeader.storeContactsMu.RLock()
+			defer catalogLeader.storeContactsMu.RUnlock()
+			for _, p := range f.stores[1:4] {
+				if !catalogLeader.storeContacts[p.ID].After(pollBoundary) {
+					return false
+				}
+			}
+			return true
+		})
+		pollBoundary = time.Now()
+	}
+	f.wait("all Store backup holds durably released", func() bool {
+		if catalogLeader.catalog.MinActiveBackupTs(0) != 0 {
+			return false
+		}
+		for _, p := range f.stores[1:4] {
+			if p.node.appliedBackupHoldTs.Load() != 0 || catalogLeader.catalog.AppliedBackupHoldChanged(p.ID, 0) {
+				return false
+			}
+		}
+		return true
+	})
+
 	var indexes [5]uint64
 	for i, store := range tier1Leaders {
 		group := uint64(i + 1)

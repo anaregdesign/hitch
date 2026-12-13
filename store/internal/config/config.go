@@ -52,6 +52,7 @@ type Config struct {
 	// directory auto-detection unless HITCH_STORE_SHARED_STORE_JOURNAL overrides it.
 	SharedStoreJournal           bool
 	AutoDetectStoreJournal       bool
+	StoreJournalStripes          int // Zero preserves an existing layout and selects one writer on fresh Stores.
 	ResolveTerminalIntentsOnRead bool
 	BatchTerminalResolution      bool
 	CheckBeforePropose           bool
@@ -100,6 +101,16 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		default:
 			return Config{}, errors.New("HITCH_STORE_SHARED_STORE_JOURNAL must be true or false")
 		}
+	}
+	if stripesText, explicit := lookup("HITCH_STORE_JOURNAL_STRIPES"); explicit {
+		stripes, err := strconv.Atoi(stripesText)
+		if err != nil || stripes < 1 || stripes > 8 || strconv.Itoa(stripes) != stripesText {
+			return Config{}, errors.New("HITCH_STORE_JOURNAL_STRIPES must be a canonical integer in 1..8")
+		}
+		if !cfg.SharedStoreJournal && stripes > 1 {
+			return Config{}, errors.New("HITCH_STORE_JOURNAL_STRIPES > 1 requires the shared Store journal")
+		}
+		cfg.StoreJournalStripes = stripes
 	}
 	if windowText, explicit := lookup("HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"); explicit {
 		window, err := strconv.ParseUint(windowText, 10, 64)

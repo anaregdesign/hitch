@@ -1121,6 +1121,12 @@ func TestWorkerSplitReadWakeupAndUncleanLaggingJournalAppliedReconcile(t *testin
 		t.Fatalf("QuorumReadBarrier after ApplyBatch wakeup failed: %v", err)
 	}
 
+	if err := group.Change(ctx, &raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	membershipApplied := group.Applied()
 	const concurrent = 16
 	var wg sync.WaitGroup
 	errs := make(chan error, concurrent)
@@ -1139,24 +1145,20 @@ func TestWorkerSplitReadWakeupAndUncleanLaggingJournalAppliedReconcile(t *testin
 			t.Fatal(err)
 		}
 	}
-	if err := group.Change(ctx, &raftpb.ConfChangeV2{
-		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	finalApplied := group.Applied()
 	if err := group.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	// Simulate an unclean crash before clean shutdown's saveApplied by rewinding
-	// journal diskState.Applied back to the initial value while state DB holds finalApplied.
+	// journal diskState.Applied to the last persisted membership while the state DB
+	// holds finalApplied. ConfState and Applied are stored in the same record.
 	j, _, _, err := openJournal(Config{ID: 1, Dir: cfg.Dir, RequireExisting: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rewound := j.state
-	rewound.Applied = 1
+	rewound.Applied = membershipApplied
 	batch := j.newBatch()
 	if err := j.write(batch, rewound); err != nil {
 		_ = j.close()
@@ -1584,5 +1586,337 @@ func TestAsyncStorageWritesCoalescesConcurrentProposalsAndPreservesBackupCut(t *
 		if cut.Index != expected {
 			t.Fatalf("InspectCut replica %d index = %d, want %d", id, cut.Index, expected)
 		}
+	}
+}
+
+func TestCrashReopenReconcilesDeferredCommitAndCompactsCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	repDir := filepath.Join(root, "raft-1")
+
+	app, err := openTestApp(appDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.db.Close()
+
+	var (
+		deferredCommits atomic.Int64
+		postQuorumMaxNs atomic.Int64
+	)
+	openShared := func() *StoreJournal {
+		t.Helper()
+		sj, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sj
+	}
+
+	sj := openShared()
+	cfg := Config{
+		ID:             1,
+		Dir:            repDir,
+		StoreJournal:   sj,
+		InitialVoters:  []uint64{1},
+		Tick:           10 * time.Millisecond,
+		SnapshotEvery:  8,
+		Apply:          app.apply,
+		Snapshot:       app.snapshot,
+		Restore:        app.restore,
+		RecoverApplied: app.applied,
+		JournalWriteTiming: func(kind JournalWriteKind, synced bool) {
+			if kind == JournalWriteHardStateCommitOnly && !synced {
+				deferredCommits.Add(1)
+			}
+		},
+		ProposalTiming: func(sample ProposalTimings) {
+			ns := sample.PostQuorumPersist.Nanoseconds()
+			for {
+				cur := postQuorumMaxNs.Load()
+				if ns <= cur || postQuorumMaxNs.CompareAndSwap(cur, ns) {
+					break
+				}
+			}
+		},
+	}
+	group, err := Open(cfg)
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := group.Campaign(ctx); err != nil {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "single-voter leader", group.IsLeader)
+
+	for i := range 5 {
+		if _, err := group.Propose(ctx, []byte(fmt.Sprintf("v-%d", i))); err != nil {
+			_ = group.Close()
+			_ = sj.Close()
+			t.Fatal(err)
+		}
+	}
+	if deferredCommits.Load() == 0 {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatal("expected Commit-only HardState writes to be deferred")
+	}
+	if postQuorumMaxNs.Load() != 0 {
+		_ = group.Close()
+		_ = sj.Close()
+		t.Fatalf("expected direct post-quorum apply dispatch (post_quorum_persist=0), got %dns", postQuorumMaxNs.Load())
+	}
+
+	finalApplied := group.Applied()
+	if err := group.Close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+
+	// Simulate an abrupt SIGKILL before flushApplied where durable state DB holds
+	// finalApplied while StoreJournal HardState.Commit and Applied still sit at 1.
+	j, _, _, err := openJournal(Config{ID: 1, Dir: repDir, StoreJournal: sj, RequireExisting: true})
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	rewound := j.state
+	rewound.Applied = 1
+	rewoundHard, err := proto.Marshal(&raftpb.HardState{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1)),
+	})
+	if err != nil {
+		_ = j.close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	rewound.HardState = rewoundHard
+	if err := j.write(j.newBatch(), rewound); err != nil {
+		_ = j.close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := j.close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+
+	// Reopening must reconcile Commit from RecoverApplied without re-applying entries.
+	beforeApplies := app.applyCount.Load()
+	cfg.RequireExisting = true
+	reopened, err := Open(cfg)
+	if err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if reopened.Applied() != finalApplied || reopened.committed.Load() != finalApplied {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatalf("reopened Applied=%d Committed=%d, want %d", reopened.Applied(), reopened.committed.Load(), finalApplied)
+	}
+	if app.applyCount.Load() != beforeApplies {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatalf("reopen re-executed already-applied entries (%d -> %d)", beforeApplies, app.applyCount.Load())
+	}
+
+	// Drive proposals past SnapshotEvery to verify compaction folds the reconciled Commit cleanly.
+	if err := reopened.Campaign(ctx); err != nil {
+		_ = reopened.Close()
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	waitForTest(t, ctx, "reopened leader", reopened.IsLeader)
+	for i := range 10 {
+		if _, err := reopened.Propose(ctx, []byte(fmt.Sprintf("post-crash-%d", i))); err != nil {
+			_ = reopened.Close()
+			_ = sj.Close()
+			t.Fatal(err)
+		}
+	}
+	afterCompaction := reopened.Applied()
+	if err := reopened.Close(); err != nil {
+		_ = sj.Close()
+		t.Fatal(err)
+	}
+	if err := sj.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cut, err := InspectCut(ctx, repDir, 1)
+	if err != nil || cut.Index != afterCompaction {
+		t.Fatalf("InspectCut after reconciled compaction = (%+v, %v), want index %d", cut, err, afterCompaction)
+	}
+
+	// Verify corruption guard: if state DB applied index exceeds StoreJournal Last, Open must reject.
+	sj2 := openShared()
+	defer sj2.Close()
+	j2, _, _, err := openJournal(Config{ID: 1, Dir: repDir, StoreJournal: sj2, RequireExisting: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := j2.state
+	corrupt.Last = afterCompaction - 1
+	corrupt.Applied = min(corrupt.Applied, corrupt.Last)
+	corruptHard, err := proto.Marshal(&raftpb.HardState{
+		Term: new(uint64(2)), Vote: new(uint64(1)), Commit: new(corrupt.Last),
+	})
+	if err != nil {
+		_ = j2.close()
+		t.Fatal(err)
+	}
+	corrupt.HardState = corruptHard
+	if err := j2.write(j2.newBatch(), corrupt); err != nil {
+		_ = j2.close()
+		t.Fatal(err)
+	}
+	if err := j2.close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.StoreJournal = sj2
+	if bad, err := Open(cfg); err == nil {
+		_ = bad.Close()
+		t.Fatal("Open accepted state DB applied index ahead of durable StoreJournal Last")
+	}
+}
+
+func TestSharedReplicaReplaysMembershipAfterApplicationRecovery(t *testing.T) {
+	root := t.TempDir()
+	app, err := openTestApp(filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.db.Close()
+	shared, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shared.Close()
+	cfg := Config{
+		ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
+		StoreJournal: shared, RecoverApplied: app.applied, Apply: app.apply,
+	}
+	j, _, _, err := openJournal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := proto.Marshal(&raftpb.ConfChangeV2{
+		Changes: []*raftpb.ConfChangeSingle{{Type: raftpb.ConfChangeAddLearnerNode.Enum(), NodeId: new(uint64(2))}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := j.saveAppendBatch([]*raftpb.Message{{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(1)),
+		Entries: []*raftpb.Entry{
+			{Term: new(uint64(1)), Index: new(uint64(1))},
+			{Term: new(uint64(1)), Index: new(uint64(2)), Type: raftpb.EntryConfChangeV2.Enum(), Data: change},
+		},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := j.saveAppendBatch([]*raftpb.Message{{
+		Term: new(uint64(1)), Vote: new(uint64(1)), Commit: new(uint64(2)),
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Application publication preceded the WAL write combining its index and
+	// new ConfState. The successful app mutations cannot run again.
+	for index := uint64(1); index <= 2; index++ {
+		if _, err := app.apply(index, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := j.close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RequireExisting = true
+	group, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	waitForTest(t, ctx, "replayed configuration to apply", func() bool { return group.Applied() == 2 })
+	status, err := group.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := status.Config.Learners[2]; !ok {
+		t.Fatalf("replay did not restore learner 2: %v", status.Config)
+	}
+	if got := app.applyCount.Load(); got != 2 {
+		t.Fatalf("application executed %d entries, want 2", got)
+	}
+}
+
+func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
+	const index = uint64(3)
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("application-published=%t", published), func(t *testing.T) {
+			root := t.TempDir()
+			app, err := openTestApp(filepath.Join(root, "app"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.db.Close()
+			shared, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer shared.Close()
+			cfg := Config{
+				ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
+				StoreJournal: shared, RecoverApplied: app.applied, Apply: app.apply,
+				Snapshot: app.snapshot, Restore: app.restore,
+			}
+			j, _, _, err := openJournal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("new snapshot")
+			if _, err := j.saveAppendSnapshot(&raftpb.Message{
+				Term: new(uint64(2)), Commit: new(index),
+				Snapshot: &raftpb.Snapshot{
+					Data: data,
+					Metadata: &raftpb.SnapshotMetadata{
+						Index: new(index), Term: new(uint64(2)),
+						ConfState: &raftpb.ConfState{Voters: []uint64{1}, Learners: []uint64{2}},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if published {
+				if err := app.restore(index, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := j.close(); err != nil {
+				t.Fatal(err)
+			}
+			cfg.RequireExisting = true
+			group, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer group.Close()
+			if group.Applied() != index || app.value() != string(data) || app.restores.Load() != 1 {
+				t.Fatalf("recovered applied=%d value=%q restores=%d", group.Applied(), app.value(), app.restores.Load())
+			}
+			status, err := group.Status(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := status.Config.Learners[2]; !ok {
+				t.Fatalf("snapshot did not restore learner 2: %v", status.Config)
+			}
+		})
 	}
 }

@@ -213,3 +213,25 @@ func mustReadBootstrapFile(t *testing.T, path string) []byte {
 	}
 	return body
 }
+
+func TestStoreReopensRecordedStripeCountWhenOmitted(t *testing.T) {
+	ensureTestPKI(t)
+	f := newQualificationCluster(t, "off", false, "default:6d")
+	peer := f.stores[1]
+	original := peer.cfg
+	explicit := testBootstrapConfig(t, map[string]string{"HITCH_STORE_JOURNAL_STRIPES": "3"})
+	peer.cfg.StoreJournalStripes = explicit.StoreJournalStripes
+	f.start(1)
+	f.stop(peer)
+	peer.cfg = original
+	f.start(1)
+	f.stop(peer)
+	mismatch := original
+	mismatch.StoreJournalStripes = 1
+	if n, err := OpenContext(f.ctx, mismatch, peer.credentials); err == nil {
+		n.Close()
+		t.Fatal("accepted explicit single writer on a three-stripe Store")
+	} else if !strings.Contains(err.Error(), "cannot open with 1") {
+		t.Fatalf("expected layout mismatch, got %v", err)
+	}
+}

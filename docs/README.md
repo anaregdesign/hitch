@@ -16,11 +16,12 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 ## Architecture designs
 
-Core guides above describe `v0.6.0` behavior (`pb@v0.7.0`, `sdk@v0.5.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
+Core guides above describe `v0.7.0` behavior (`pb@v0.7.0`, `sdk@v0.5.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
 
 | Issue | Design specification | Scope |
 | --- | --- | --- |
 | [#99](https://github.com/anaregdesign/hitch/issues/99) | [v1 lifecycle, shard scale, shared Tarp memory, and zero-tradeoff 2PC design](design/v1-lifecycle-and-2pc-design.md) | Online non-quiesced cluster backup at pinned `backup_ts`, rolling upgrades via `active_protocol_version`, chunked checkpoints with `MergeShard` and hysteresis, node-shared `tarp.CachePool`, and `sdk.ReadSet` / batched timestamps / Primary-pushed `ResolveLocks`. |
+| [#102](https://github.com/anaregdesign/hitch/issues/102) | [Bounding shared StoreWAL sync stalls on the durable Raft write path](design/storewal-stall-mitigation.md) | Bounded `StoreWAL` and Raft phase Prometheus telemetry, direct post-quorum `applyCh` dispatch, `Commit`-only `HardState` deferral with crash/reopen reconciliation, and sync-adaptive streaming-group `StoreJournal` coalescing. |
 
 ## Benchmarks
 
@@ -36,6 +37,7 @@ theorems and runtime checks relevant to that page.
 - `Hitch.KV.namespace_isolation` covers the Keyspace contract shared by the adopter guide and RPC reference.
 - `Hitch.Qualification.qualificationRequiresMatchedEvidence` covers the relationship between qualification criteria and recorded evidence.
 - `Hitch.Operations.OnlineBackup.dynamic_split_merge_assembly_exact_ordered_rows` covers the proposed online backup cut assembly linked under `docs/design/`.
+- `Hitch.StoreWALMitigation.direct_apply_preserves_durable_bound_and_fifo_order` covers the shared `StoreWAL` stall mitigation design linked under `docs/design/`.
 
 Use the runtime instructions in each guide to verify the implementation,
 deployment configuration, and measured outcomes.

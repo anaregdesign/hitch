@@ -31,7 +31,11 @@ func InspectCut(ctx context.Context, dir string, replicaID uint64) (_ CutPositio
 		if err := requireNoLocalJournal(dir); err != nil {
 			return CutPosition{}, err
 		}
-		path, prefix = sharedPath, storeJournalPrefix(dir)
+		resolvedPath, err := resolveSharedJournalDBPath(sharedPath, filepath.Base(dir))
+		if err != nil {
+			return CutPosition{}, err
+		}
+		path, prefix = resolvedPath, storeJournalPrefix(dir)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return CutPosition{}, err
 	}

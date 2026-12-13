@@ -17,6 +17,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"go.etcd.io/raft/v3/tracker"
 )
 
 func TestPrewriteSortedKeyLatchesPreventDeadlock(t *testing.T) {
@@ -317,7 +318,7 @@ func TestBeginShutdownEvacuatesLeadership(t *testing.T) {
 			}
 			for _, peerID := range []uint64{2, 3} {
 				pr, ok := st.Progress[peerID]
-				if !ok || !pr.RecentActive {
+				if !ok || !pr.RecentActive || pr.State != tracker.StateReplicate {
 					return false
 				}
 			}

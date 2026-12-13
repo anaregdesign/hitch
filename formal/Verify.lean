@@ -8,6 +8,7 @@ import Hitch.Namespace
 import Hitch.Operations
 import Hitch.Qualification
 import Hitch.Storage
+import Hitch.StoreWALMitigation
 import Hitch.Topology
 
 open Lean Elab Command System

@@ -554,6 +554,8 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	o.node.raftMetrics.write(&output)
 	o.node.raftReadyPersist.write(&output)
+	o.node.raftJournalWrites.write(&output)
+	o.node.storeWALMetrics.write(&output)
 	o.node.raftCheckpoint.write(&output)
 	o.node.raftTransport.write(&output)
 	writeTarpCommitMetrics(&output, o.node.tarpMetrics.Snapshot())
