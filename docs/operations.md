@@ -245,7 +245,7 @@ acknowledgments.
 ### Automatic split execution and placement
 
 Automatic split/merge execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`,
-`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.7.0`
+`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.7.1`
 (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as the default and requires
 explicit operator opt-in). When enabled, automatic split and merge candidates
 enforce a `4x` byte hysteresis gap (`merge_threshold * 4 <= split_threshold`),
@@ -589,7 +589,7 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-`Hitch v0.7.0` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
+`Hitch v0.7.1` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
 (`min_storage_format = 6`, `max_storage_format = 6`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`

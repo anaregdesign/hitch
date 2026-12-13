@@ -361,6 +361,7 @@ func Open(cfg Config) (_ *Replica, err error) {
 	if err != nil {
 		return nil, err
 	}
+	pendingSnapshot := g.snapshotAt > j.state.Applied
 	if cfg.RecoverApplied != nil {
 		g.recovered, err = cfg.RecoverApplied()
 		if err != nil {
@@ -369,8 +370,13 @@ func Open(cfg Config) (_ *Replica, err error) {
 		if g.recovered > j.state.Last || (!j.deferCommitOnly && g.recovered > hard.GetCommit()) {
 			return nil, errors.New("application applied index disagrees with durable Raft state")
 		}
-		if g.snapshotAt <= j.state.Applied && (g.recovered < g.snapshotAt || g.recovered < j.state.Applied) {
-			return nil, errors.New("application applied index disagrees with durable Raft state")
+		// Snapshot publication can precede saveApplied, but the suffix cannot
+		// run until saveApplied has persisted the snapshot's membership.
+		if pendingSnapshot && g.recovered > g.snapshotAt {
+			return nil, errors.New("application applied index exceeds the pending Raft snapshot")
+		}
+		if !pendingSnapshot && g.recovered < j.state.Applied {
+			return nil, errors.New("application applied index is behind the durable Raft applied index")
 		}
 		if g.recovered > hard.GetCommit() {
 			reconciled := proto.CloneOf(hard)
@@ -382,13 +388,16 @@ func Open(cfg Config) (_ *Replica, err error) {
 			j.stagePendingCommit(g.recovered)
 		}
 	}
-	if g.snapshotAt > j.state.Applied {
+	if pendingSnapshot {
 		if err := g.restore(snapshot, nil); err != nil {
 			return nil, err
 		}
 	}
-	if g.recovered > j.state.Applied {
-		recoveredEntries, err := storage.Entries(j.state.Applied+1, g.recovered+1, math.MaxUint64)
+	// Keep the replay cursor separate from the on-disk Applied index so a
+	// clean shutdown can flush recovered progress even without another append.
+	replayApplied := j.state.Applied
+	if g.recovered > replayApplied {
+		recoveredEntries, err := storage.Entries(replayApplied+1, g.recovered+1, math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
@@ -399,12 +408,12 @@ func Open(cfg Config) (_ *Replica, err error) {
 			if entry.GetType() != raftpb.EntryNormal {
 				break
 			}
-			j.state.Applied = entry.GetIndex()
+			replayApplied = entry.GetIndex()
 		}
 	}
-	j.noteApplied(j.state.Applied)
-	if g.snapshotAt < j.state.Applied {
-		entries, err := storage.Entries(g.snapshotAt+1, j.state.Applied+1, math.MaxUint64)
+	j.noteApplied(replayApplied)
+	if g.snapshotAt < replayApplied {
+		entries, err := storage.Entries(g.snapshotAt+1, replayApplied+1, math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
@@ -415,8 +424,8 @@ func Open(cfg Config) (_ *Replica, err error) {
 		g.logBytes.Store(initialBytes)
 		g.appliedLogBytes.Store(initialBytes)
 	}
-	if j.state.Applied < j.state.Last {
-		unapplied, err := storage.Entries(j.state.Applied+1, j.state.Last+1, math.MaxUint64)
+	if replayApplied < j.state.Last {
+		unapplied, err := storage.Entries(replayApplied+1, j.state.Last+1, math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
@@ -426,15 +435,15 @@ func Open(cfg Config) (_ *Replica, err error) {
 			}
 		}
 	}
-	g.scheduledApplied = j.state.Applied
-	g.applied.Store(j.state.Applied)
+	g.scheduledApplied = replayApplied
+	g.applied.Store(replayApplied)
 	g.committed.Store(hard.GetCommit())
 	g.durableLastIndex.Store(j.state.Last)
 	g.term.Store(hard.GetTerm())
 	g.durableTerm.Store(hard.GetTerm())
 	g.durableVote.Store(hard.GetVote())
 	g.raw, err = raft.NewRawNode(&raft.Config{
-		ID: cfg.ID, Storage: storage, Applied: j.state.Applied,
+		ID: cfg.ID, Storage: storage, Applied: replayApplied,
 		ElectionTick: cfg.ElectionTicks, HeartbeatTick: cfg.HeartbeatTicks,
 		MaxSizePerMsg: MaxCommandBytes + 4096, MaxCommittedSizePerReady: 32 << 20,
 		MaxUncommittedEntriesSize: 32 << 20, MaxInflightMsgs: 64, MaxInflightBytes: 32 << 20,

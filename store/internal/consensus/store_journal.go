@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -173,14 +174,28 @@ func detectExistingStripes(sharedPath string) (int, error) {
 	if !hasManifest || stripeDirs < 2 || stripeDirs > maxStoreJournalStripes || len(entries) != stripeDirs+1 {
 		return 0, errors.New("incomplete or mixed Store journal stripe layout")
 	}
-	body, err := os.ReadFile(filepath.Join(sharedPath, stripeManifest))
+	file, err := os.Open(filepath.Join(sharedPath, stripeManifest))
 	if err != nil {
 		return 0, err
 	}
-	if string(body) != strconv.Itoa(stripeDirs)+"\n" {
-		return 0, errors.New("Store journal stripe count disagrees with its manifest")
+	defer file.Close()
+	if err := checkStripeManifest(file, stripeDirs); err != nil {
+		return 0, err
 	}
 	return stripeDirs, nil
+}
+
+func checkStripeManifest(r io.Reader, stripeDirs int) error {
+	want := strconv.Itoa(stripeDirs) + "\n"
+	// One extra byte detects trailing data even for a very large corrupt file.
+	body, err := io.ReadAll(io.LimitReader(r, int64(len(want)+1)))
+	if err != nil {
+		return err
+	}
+	if string(body) != want {
+		return errors.New("Store journal stripe count disagrees with its manifest")
+	}
+	return nil
 }
 
 // Publish the fixed width before opening any writer to replica traffic.
@@ -418,10 +433,9 @@ func (w *StoreJournal) commitStripe(s *storeJournalStripe, slot int, ops []journ
 		w.mu.RUnlock()
 		return ErrClosed
 	}
+	// The coalescer selects on queue and stops on an urgent request. A
+	// separate wake can outlive this batch. Reserve it for read barriers.
 	s.queue <- request
-	if !batchable {
-		s.wakeUrgent()
-	}
 	w.mu.RUnlock()
 	return <-request.done
 }
@@ -470,10 +484,10 @@ func (s *storeJournalStripe) coalesceParams() (window, streamGap time.Duration) 
 	return window, streamGap
 }
 
-func (s *storeJournalStripe) activeGroups(nowNano int64, streamGap time.Duration) int {
-	total := int(s.groupCount.Load())
-	if total <= 1 {
-		return max(0, total)
+func (s *storeJournalStripe) coalesceTarget(groups int, nowNano int64, streamGap time.Duration) int {
+	limit := min(groups, storeJournalMaxCoalesce)
+	if limit <= 1 {
+		return 1
 	}
 	cutoff := nowNano - int64(storeJournalStreamHorizon)
 	maxGap := int64(streamGap)
@@ -483,8 +497,8 @@ func (s *storeJournalStripe) activeGroups(nowNano int64, streamGap time.Duration
 		gap := s.slotGapNs[i].Load()
 		if ts != 0 && ts >= cutoff && gap > 0 && gap <= maxGap {
 			active++
-			if active >= total {
-				return total
+			if active >= limit {
+				return limit
 			}
 		}
 	}
@@ -520,7 +534,6 @@ func (s *storeJournalStripe) run() {
 			enqueuedAt [maxJournalGroup]time.Time
 			admittedAt [maxJournalGroup]time.Time
 			batchable  [maxJournalGroup]bool
-			samples    [maxJournalGroup]StoreWALRequestSample
 		)
 		obsPtr := s.owner.observer.Load()
 		track := obsPtr != nil && *obsPtr != nil
@@ -566,10 +579,9 @@ func (s *storeJournalStripe) run() {
 		trigger := StoreWALTriggerImmediate
 		if urgent {
 			trigger = StoreWALTriggerUrgent
-		} else if carry.done == nil && s.groupCount.Load() > 0 {
+		} else if groups := s.groupCount.Load(); carry.done == nil && groups > 0 {
 			window, streamGap := s.coalesceParams()
-			active := s.activeGroups(time.Now().UnixNano(), streamGap)
-			target := min(storeJournalMaxCoalesce, max(1, active))
+			target := s.coalesceTarget(int(groups), time.Now().UnixNano(), streamGap)
 			if count >= target {
 				trigger = StoreWALTriggerTarget
 			} else {
@@ -612,6 +624,7 @@ func (s *storeJournalStripe) run() {
 			}
 		}
 		if track {
+			samples := make([]StoreWALRequestSample, count)
 			for i := 0; i < count; i++ {
 				var qWait, cWait time.Duration
 				if !enqueuedAt[i].IsZero() && !admittedAt[i].IsZero() {
@@ -629,7 +642,7 @@ func (s *storeJournalStripe) run() {
 			}
 			(*obsPtr)(StoreWALBatchSample{
 				Trigger:  trigger,
-				Requests: samples[:count],
+				Requests: samples,
 				Sync:     syncElapsed,
 				OK:       failed == nil,
 			})

@@ -4,7 +4,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102).
+This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
@@ -276,7 +276,9 @@ write. Keep the group namespace and writer assignment stable across restarts.
 A new shared journal uses one writer by default. A fresh Store may select
 1–8 stripes. Open the recorded layout on restart and during offline
 inspection. Refuse an explicit mismatch, incomplete layout or unknown stripe
-metadata before serving any replica. Dedicated journals retain their own
+metadata before serving any replica. For 2–8 stripes, require the exact
+ASCII width followed by LF in `STRIPES`. Read at most three bytes to detect
+trailing data. Dedicated journals retain their own
 append and apply ordering. See [Store configuration](configuration.md).
 
 **Durability before response.** Persist entries, snapshot metadata, membership,
@@ -285,6 +287,8 @@ append carrying responses, make its writes and preceding deferred journal
 updates durable before delivery. Only a recoverable shared journal may stage
 a response-free, commit-only advance within its durable log. Fold this
 watermark into the next journal write and flush it on healthy shutdown.
+A response with neither entries nor a new hard state requires a write
+exactly when the staged commit exceeds the persisted commit.
 Reject attempts to rewrite the committed prefix or advance past the available
 log. A storage error stops the affected replica. Reopen and reconcile its
 durable state before serving again.
@@ -297,25 +301,60 @@ and membership barriers. Publish user effects, transaction metadata and the
 applied index together in a durable Tarp batch. Complete successful 1PC and
 2PC requests only at the [specified transaction boundaries](#storage-and-routing).
 
-**Reopen.** Validate the persisted snapshot and applied indices against
-the persisted commit and the commit against the WAL tail. Reject application
-state ahead of the tail or behind the journal's applied index after snapshot
-installation. Complete an interrupted snapshot installation before replay.
-For a recoverable shared journal, the application index certifies a committed
-prefix of this replica. Recover the maximum of that index and the persisted
-commit. Replay any missing membership change even when its application
-marker is durable. Skip previously persisted user effects. A stopped backup
-cut still requires identical applied, committed and last indices.
+**Reopen.** Let `S`, `A`, `H` and `L` be the persisted snapshot, applied,
+commit and last indices. Require `max(S,A) ≤ H ≤ L`. When `RecoverApplied`
+returns a marker `R` from this replica's durable state, apply all these checks
+before trusting it as evidence of a committed prefix.
+
+| State | Required marker bound | Action |
+| --- | --- | --- |
+| Any journal | `R ≤ L` | Reject application effects beyond the log. |
+| Dedicated journal | `R ≤ H` | Only a recoverable shared journal can recover a deferred commit as `max(H,R)`. |
+| Installation finished (`S ≤ A`) | `A ≤ R` | Reject a regression. |
+| Installation interrupted (`A < S`) | `R ≤ S` | Finish installation at `S`. A marker at `S` already covers publication. Suffix effects require persisted snapshot membership. |
+
+After installation let `A₀ = max(A,S)`. Keep the journal's durable applied
+index at `A₀` until a successful write. Advance the in-memory replay cursor
+through already published normal entries up to `max(A₀,R)`, stopping just
+before the first missing membership change. Replay that change and skip
+duplicate user effects. On a healthy close, flush any newer commit or
+applied progress even if there has been no new append. Comparing the cursor
+to itself misses the case `A < R ≤ H` after an ordinary restart. A stopped
+backup cut requires `Applied = Commit = Last > 0` plus the replica, term,
+snapshot and membership checks in `InspectCut`.
 
 **Scheduling.** Bound intentional waiting by a single adaptive timer per
 batch (250 µs–2.5 ms). Flush when the active-group target is reached, when
 the next request cannot fit, or on urgent work. One active group needs no
-timer. A request that did not fit starts the next batch. Preserve FIFO and
-return a result to every admitted writer, including on failure. The timer
+timer. A request that did not fit starts the next batch. An urgent write
+signals through the queue exactly once. Reserve the separate wake for a
+read that needs the append worker. Preserve FIFO and return a result to
+every admitted writer, including on failure. The timer
 bounds intentional coalescing. Filesystem sync, scheduler delays and queue
 backlog can extend end-to-end latency. Observe queue, coalescing, batch
 persistence and application costs separately using the
 [operator metrics](operations.md).
+
+#### StoreWAL decision boundaries
+
+[StoreWALBoundaries.lean](../formal/Hitch/StoreWALBoundaries.lean) collects
+the proofs for [#110](https://github.com/anaregdesign/hitch/issues/110).
+The admission and recovery checks above are mandatory. The following cost
+comparisons are conditional. They do not set a throughput or p99 target.
+
+| Decision | Exact boundary in the model |
+| --- | --- |
+| Start the timer | After the initial drain, a nonempty batch with no urgent write or carry waits iff its count is below **each** of the sampled group count, 24 and the streaming slot count. |
+| Combine two writes | From idle, two fitting requests at times `0,d` actually join and immediately start sync at `d`. If each sync costs `s > 0`, mean latency improves iff `2d < s`, ties at equality and worsens above it. Last completion improves iff `d < s`. At `s=4, d=3` the last completion moves from 8 to 7 while the latency sum rises from 9 to 11. |
+| Pay for unsuccessful waits | For independent trials with `h` such pairs at `d ≤ s` and `m` solo timeouts of length `w`, mean latency improves iff `2hd + mw < hs`. At the timer deadline either event may win. |
+| Bypass append | The normal batch must satisfy all ordered-apply checks. With equal apply cost, bypass helps iff the append barrier finishes after every other prerequisite, including the same Ready's enqueue and older applies. |
+| Delay one voter | In a fixed three-voter group, other arrival times `a ≤ b` give a majority at `min(b,max(a,x))` for arrival `x`. Moving `x` to `y` delays it iff `a < b`, `x < y`, `x < b` and `a < y`. A later local durability requirement can hide this delay. |
+| Isolate a writer | With FIFO backlog `q`, service time `s` and arrival gap `g`, the next delay is `max(0,q+s−g)`. A separate empty writer with extra service cost `e` helps iff `g+e < q+s`. A stripe collision gives no isolation. |
+| Compare physical work | Sum syncs `S` and proposals `P` over matched windows. For positive denominators, B has lower syncs per proposal iff `S_B × P_A < S_A × P_B`. Report total syncs, outcomes and latency alongside the ratio. |
+
+Use the [writer design](design/storewal-stall-mitigation.md) for estimator
+bounds and [release qualification](release-qualification.md) for measured
+comparisons. A lower sync count alone cannot establish a latency benefit.
 
 ## Minimum deployments and availability
 
@@ -325,7 +364,7 @@ persistence and application costs separately using the
 | Single Gateway | 3 | 1 | A Store failure leaves a quorum. A Gateway failure interrupts access through the Gateway. |
 | Redundant Gateway | 3 | 2 | A Store failure leaves a quorum. Clients can use a healthy Gateway after a Gateway failure. |
 
-Each shard has three voters on separate Stores by default. The quorum is two. Place voting replicas on separate hosts. Place the two high-availability Gateways on separate hosts and route requests automatically to a healthy Gateway through client failover or a redundant endpoint. Shard elections can briefly interrupt requests to the affected shards.
+Each shard has three voters on separate Stores by default. The quorum is two. In one fixed membership of `n` voters, the survivors can form a strict majority exactly when `2f < n` for `f` unavailable voters. This counts voters only. Reachability, a valid leader and storage progress are still required. Place voting replicas on separate hosts. Place the two high-availability Gateways on separate hosts and route requests automatically to a healthy Gateway through client failover or a redundant endpoint. Shard elections can briefly interrupt requests to the affected shards.
 
 At three Stores, every Store hosts a replica of the catalog Raft group and of every shard Raft group. A minority partition cannot commit a new write or serve a fresh linearizable read for a group whose quorum it cannot reach. Verify recovery through the majority, then rejoin the isolated Store and compare the committed contents. At four Stores, verify redistribution with measured traffic on the new leader and replicated data on the new Store.
 
@@ -435,6 +474,7 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 | #7, #9 | Drop an InstallSnapshot reply after durable installation, then retry. Also deliver an older snapshot while appending newer state. | A repeated stream or an older snapshot cannot regress the applied index or reopen a retired peer. |
 | #7 | Admit a public Apply near 4 MiB with up to 128 maximum-length keys. Include an all-zero key and reopen the Store after apply. | The canonical command fits transport, each local record and its atomic batch fit Tarp, and replay preserves the exact revision and applied index. |
 | #10 | Begin an online backup during a transaction and a topology change. Restore the completed cut elsewhere. | Foreground writes may continue. The restored digest matches the pinned cut and RPCs from the previous incarnation are fenced. |
+| #110 | Crash after application publication with `Applied < Commit = Last`. Reopen and close without appends in both layouts. Also interrupt snapshot installation before and after publication. | No duplicate effect. A fully applied normal prefix passes `InspectCut`. Installation can resume on either side of publication and rejects a marker beyond the pending snapshot. |
 | #102 | Stall a shared WAL, crash after durable apply, restart the voter and elect a leader. | Dependent responses respect persistence. No lost acknowledged writes, partial 2PC decisions or duplicate state mutations. |
 
 The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
@@ -446,6 +486,18 @@ The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the 
 - `Hitch.KV.committed_transaction_reads_as_atomic_write_set` covers the visibility of a committed modeled 2PC write set.
 - `Hitch.Namespace.splitPreservesNamespaceScan` shows that a split preserves the results of a Keyspace-scoped scan in the routing model.
 - `Hitch.Topology.split_catalog_publication_preserves_partition` covers routing ownership after an accepted split.
+- `Hitch.StoreWALBoundaries.marker_accepted_iff` gives the complete marker bounds for a validated journal with `RecoverApplied`.
+- `Hitch.StoreWALBoundaries.install_crash_windows` admits both publication windows during installation.
+- `Hitch.StoreWALBoundaries.clean_cut_iff` characterizes index equality after close with no intervening append or membership replay and successful I/O.
+- `Hitch.StoreWALBoundaries.timer_iff` characterizes the intentional wait after draining the queue.
+- `Hitch.StoreWALBoundaries.joint_latency_trichotomy` distinguishes a faster, equal or slower two-request mean.
+- `Hitch.StoreWALBoundaries.mixed_mean_improves_iff` includes solo timeouts in that comparison.
+- `Hitch.StoreWALBoundaries.bypass_faster_iff` separates direct dispatch eligibility from a critical append barrier.
+- `Hitch.StoreWALBoundaries.voter_delay_matters_iff` identifies decisive changes in one acknowledgement time.
+- `Hitch.StoreWALBoundaries.isolation_pays_iff` compares avoided queue delay with extra service.
+- `Hitch.StoreWALBoundaries.rate_lower_iff` accounts for requests, deferral, merging and extra syncs per proposal.
+- `Hitch.StoreWALBoundaries.majority_available_iff` counts survivors in one fixed membership.
+- `Hitch.StoreWALBoundaries.majorities_intersect` proves two strict majorities in that membership share a voter.
 - `Hitch.StoreWALMitigation.responses_require_durability` and `Hitch.StoreWALMitigation.committed_prefix_cannot_be_replaced` cover response and overwrite barriers.
 - `Hitch.StoreWALMitigation.dispatch_preserves_entire_fifo` and `Hitch.StoreWALMitigation.membership_replay_stops_before_missing_change` cover application order and membership replay.
 - `Hitch.StoreWALMitigation.reopen_preserves_stripe_routing` covers writer assignment after restart.

@@ -289,13 +289,16 @@ theorem handoff_preserves_entire_fifo (ready transferred rest : List Nat) :
     snapshot installation or membership replay (see `replayCursor` below).
     1. Rejects corruption if `recovered > disk.lastIndex` (state ahead of durable WAL);
     2. Rejects regression if `disk.snapshotIndex <= disk.applied` and `recovered` lags;
-    3. Reconciles `effectiveCommit = max(disk.hard.commit, recovered)` and
+    3. Rejects an application suffix beyond an unfinished snapshot install;
+    4. Reconciles `effectiveCommit = max(disk.hard.commit, recovered)` and
        `applied = max(disk.applied, recovered)` when `Commit`-only `HardState` was deferred. -/
 def reopenReconcile (disk : JournalDiskState) (recovered : Nat) : Option JournalDiskState :=
   if disk.lastIndex < recovered then
     none
   else if disk.snapshotIndex ≤ disk.applied &&
       (recovered < disk.snapshotIndex || recovered < disk.applied) then
+    none
+  else if disk.applied < disk.snapshotIndex ∧ disk.snapshotIndex < recovered then
     none
   else
     let effectiveCommit := max disk.hard.commit recovered
@@ -333,6 +336,7 @@ theorem reopen_reconciles_deferred_commit_safely
     (diskCommitLeCluster : disk.hard.commit ≤ clusterCommitted)
     (recoveredLeCluster : recovered ≤ clusterCommitted)
     (recoveredLeLast : recovered ≤ disk.lastIndex)
+    (installBound : disk.applied < disk.snapshotIndex → recovered ≤ disk.snapshotIndex)
     (noRegression : disk.snapshotIndex ≤ disk.applied →
       disk.snapshotIndex ≤ recovered ∧ disk.applied ≤ recovered) :
     ∃ reconciled,
@@ -354,7 +358,8 @@ theorem reopen_reconciles_deferred_commit_safely
     hard := { disk.hard with commit := max disk.hard.commit recovered }
   }, ?_, ?_, rfl, rfl, ?_⟩
   · unfold reopenReconcile
-    simp [notAhead, notRegressed]
+    have installOK : ¬ (disk.applied < disk.snapshotIndex ∧ disk.snapshotIndex < recovered) := by omega
+    simp [notAhead, notRegressed, installOK]
   · rcases wf with ⟨snapLeCommit, appLeCommit, commitLeLast⟩
     refine ⟨?_, ?_, ?_⟩
     · exact Nat.le_trans snapLeCommit (Nat.le_max_left _ _)
@@ -493,7 +498,7 @@ theorem adaptive_coalesce_window_bounded
   unfold adaptiveCoalesceWindow
   omega
 
-/-- Per-slot streaming classification (`activeGroups` in `store_journal.go`):
+/-- Per-slot streaming classification (`coalesceTarget` in `store_journal.go`):
     a group slot counts toward `activeGroups` iff it submitted within `horizon`
     and its inter-batch arrival gap (`gap`) is positive and within `streamGap`. -/
 def isStreamingSlot (horizon streamGap now lastAt gap : Nat) : Bool :=
