@@ -4,7 +4,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The current SDK is `sdk/v0.6.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
@@ -407,13 +407,20 @@ counts, replication and apply timings on persistent volumes.
 
 **Storage transition.** Use format 7 for Store identity, bootstrap layout,
 replica assignments, Raft transport and chunked snapshots. Reject incompatible
-formats before opening Tarp. Advertise only format 7. ReconcileStore requires
-the exact range [7, 7] before recording contact or assigning work. A Store from v0.7.2 cannot reopen this layout.
+formats before opening Tarp. Advertise only format 7. Every `ReconcileStore`
+request must include capabilities with the exact range [7, 7] before
+recording contact or assigning work. A Store
+from v0.7.2 cannot reopen this layout. Reject the retired Catalog barrier
+and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10)
+and MVCC state v1.
+Keep retired opcode numbers unassigned. Use timestamp reservation for pairs
+and require a generation-bound proof for a split.
 Before upgrading, quiesce writers, create and verify a logical cluster
 backup with the source version and retain the old volumes. Restore to a
-fresh incarnation on new volumes. Verify restored values and perform a guarded write
-with a revision from the new incarnation before cutover. There is no in-place conversion or mixed-version rollout across
-this boundary. Returning to the retained cluster loses subsequent writes
+fresh incarnation on new volumes. Verify restored values and perform a
+guarded write with a revision from the new incarnation before cutover.
+There is no in-place conversion or mixed-version rollout across this
+boundary. Returning to the retained cluster loses subsequent writes
 unless separately reconciled.
 
 #### StoreWAL decision boundaries

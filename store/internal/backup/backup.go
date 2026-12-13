@@ -701,7 +701,7 @@ func Load(ctx context.Context, directory string) (*Verified, error) {
 	if err := readJSON(filepath.Join(directory, manifestName), m); err != nil {
 		return nil, err
 	}
-	if m.Format != formatVersion || len(m.Incarnation) != 16 || (len(m.BackupID) != 0 && len(m.BackupID) != 16) ||
+	if m.Format != formatVersion || len(m.Incarnation) != 16 || len(m.BackupID) != 16 ||
 		m.CreatedAt.IsZero() || m.Timestamp == 0 || m.Timestamp >= math.MaxUint64-1 || !validCutID(m.CutID) || len(m.Shards) == 0 {
 		return nil, errors.New("unsupported or incomplete cluster backup manifest")
 	}

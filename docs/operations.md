@@ -618,7 +618,7 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-`Hitch v0.8.0` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 7
+`Hitch v0.8.0` (`pb@v0.7.0`, `sdk@v0.6.0`) uses storage compatibility format 7
 (`min_storage_format = 7`, `max_storage_format = 7`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
@@ -754,7 +754,8 @@ need measurement.
    `lowerBound <= backup_ts`, and streams its clipped `[shard_start, shard_end)`
    records and SHA-256 digest via `StoreBackupService.ExportBackupRange` while
    the coordinator advances its physical cursor seamlessly across concurrent
-   splits and merges. Capture publishes `manifest.json` last after all images
+   splits and merges. Restore requires a 16-byte `BackupID` in the manifest.
+   Capture publishes `manifest.json` last after all images
    and directory entries are durable; if capture is interrupted, retain the
    previous completed cut and retry to a new destination directory.
 3. Restore to a new, isolated network using fresh Store directories. Give all

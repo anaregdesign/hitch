@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"bytes"
 	"errors"
 	"math"
 	"path/filepath"
@@ -9,7 +10,7 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
-func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
+func TestTwoTimestampReservationReplayAndRestoreHighWaterMark(t *testing.T) {
 	identity := []byte("pair replay fixture")
 	open := func(dir string, existing bool) *Machine {
 		t.Helper()
@@ -19,9 +20,9 @@ func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
 		}
 		return machine
 	}
-	apply := func(machine *Machine, index uint64, command byte) []byte {
+	apply := func(machine *Machine, index uint64, command []byte) []byte {
 		t.Helper()
-		result, err := machine.Apply(index, []byte{command})
+		result, err := machine.Apply(index, command)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -29,14 +30,14 @@ func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
 	}
 	checkPair := func(machine *Machine, index, first uint64) {
 		t.Helper()
-		start, commit, err := OnePhaseTimestamps(apply(machine, index, AllocateOnePhaseCommand))
+		start, commit, err := TimestampReservation(apply(machine, index, TimestampReservationCommand(2)), 2)
 		if err != nil || start != first || commit != first+1 {
 			t.Fatalf("pair at %d was (%d,%d), %v, expected (%d,%d)", index, start, commit, err, first, first+1)
 		}
 	}
 	old := open(filepath.Join(t.TempDir(), "scalar-only"), false)
 	defer old.Close()
-	if previous, err := Timestamp(apply(old, 1, AllocateCommand)); err != nil || previous != 1 {
+	if previous, err := Timestamp(apply(old, 1, []byte{AllocateCommand})); err != nil || previous != 1 {
 		t.Fatalf("initial scalar allocation = %d, %v", previous, err)
 	}
 	oldSnapshot, err := old.Snapshot(1)
@@ -65,13 +66,13 @@ func TestOnePhaseTimestampsReplayAndRestoreHighWaterMark(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPair(replica, 2, 2)
-	if next, err := Timestamp(apply(replica, 3, AllocateCommand)); err != nil || next != 4 {
+	if next, err := Timestamp(apply(replica, 3, []byte{AllocateCommand})); err != nil || next != 4 {
 		t.Fatalf("scalar after restore reused part of the pair: %d, %v", next, err)
 	}
 	checkPair(replica, 4, 5)
 }
 
-func TestOnePhaseTimestampsRejectExhaustionWithoutSpendingLastScalar(t *testing.T) {
+func TestTwoTimestampReservationRejectsExhaustionWithoutSpendingLastScalar(t *testing.T) {
 	for _, scenario := range []struct {
 		name  string
 		floor uint64
@@ -90,11 +91,11 @@ func TestOnePhaseTimestampsRejectExhaustionWithoutSpendingLastScalar(t *testing.
 			if err := machine.persist(0, scenario.floor, 0, nil, nil, false); err != nil {
 				t.Fatal(err)
 			}
-			pair, err := machine.Apply(1, []byte{AllocateOnePhaseCommand})
+			pair, err := machine.Apply(1, TimestampReservationCommand(2))
 			if err != nil {
 				t.Fatal(err)
 			}
-			start, commit, err := OnePhaseTimestamps(pair)
+			start, commit, err := TimestampReservation(pair, 2)
 			if scenario.fits {
 				if err != nil || start != math.MaxUint64-2 || commit != math.MaxUint64-1 || machine.timestampHighWater != commit {
 					t.Fatalf("last valid pair = (%d,%d), %v, high-water=%d", start, commit, err, machine.timestampHighWater)
@@ -181,13 +182,12 @@ func TestApplyBatchCoalescesIntoSingleSyncAndReplaysIdempotently(t *testing.T) {
 		}].Count
 	}
 	beforeSyncs := syncCount()
-	reserve := []byte{ReserveTimestampsCommand, 0, 0, 0, 0, 0, 0, 0, 4}
 	entries := []BatchEntry{
 		{Index: 1, Data: []byte{AllocateCommand}},
-		{Index: 2, Data: []byte{AllocateOnePhaseCommand}},
-		{Index: 3, Data: reserve},
-		{Index: 4, Data: []byte{BarrierCommand}},
-		{Index: 5, Data: []byte{AllocateOnePhaseCommand}},
+		{Index: 2, Data: TimestampReservationCommand(2)},
+		{Index: 3, Data: TimestampReservationCommand(4)},
+		{Index: 4},
+		{Index: 5, Data: TimestampReservationCommand(2)},
 		{Index: 6, Data: []byte{AllocateCommand}},
 	}
 	outcomes, err := machine.ApplyBatch(entries)
@@ -200,16 +200,16 @@ func TestApplyBatchCoalescesIntoSingleSyncAndReplaysIdempotently(t *testing.T) {
 	if ts, err := Timestamp(outcomes[0]); err != nil || ts != 1 {
 		t.Fatalf("entry 1 = %d, %v, want 1", ts, err)
 	}
-	if s, c, err := OnePhaseTimestamps(outcomes[1]); err != nil || s != 2 || c != 3 {
+	if s, c, err := TimestampReservation(outcomes[1], 2); err != nil || s != 2 || c != 3 {
 		t.Fatalf("entry 2 = (%d,%d), %v, want (2,3)", s, c, err)
 	}
 	if first, last, err := TimestampReservation(outcomes[2], 4); err != nil || first != 4 || last != 7 {
 		t.Fatalf("entry 3 = [%d,%d], %v, want [4,7]", first, last, err)
 	}
 	if len(outcomes[3]) != 0 {
-		t.Fatalf("barrier returned %x", outcomes[3])
+		t.Fatalf("no-op returned %x", outcomes[3])
 	}
-	if s, c, err := OnePhaseTimestamps(outcomes[4]); err != nil || s != 8 || c != 9 {
+	if s, c, err := TimestampReservation(outcomes[4], 2); err != nil || s != 8 || c != 9 {
 		t.Fatalf("entry 5 = (%d,%d), %v, want (8,9)", s, c, err)
 	}
 	if ts, err := Timestamp(outcomes[5]); err != nil || ts != 10 {
@@ -228,7 +228,7 @@ func TestApplyBatchCoalescesIntoSingleSyncAndReplaysIdempotently(t *testing.T) {
 	}
 	replayed, err := reopened.ApplyBatch([]BatchEntry{
 		{Index: 6, Data: []byte{AllocateCommand}},
-		{Index: 7, Data: []byte{AllocateOnePhaseCommand}},
+		{Index: 7, Data: TimestampReservationCommand(2)},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -236,7 +236,33 @@ func TestApplyBatchCoalescesIntoSingleSyncAndReplaysIdempotently(t *testing.T) {
 	if ts, err := Timestamp(replayed[0]); err != nil || ts != 10 {
 		t.Fatalf("replayed entry 6 = %d, %v, want 10", ts, err)
 	}
-	if s, c, err := OnePhaseTimestamps(replayed[1]); err != nil || s != 11 || c != 12 {
+	if s, c, err := TimestampReservation(replayed[1], 2); err != nil || s != 11 || c != 12 {
 		t.Fatalf("entry 7 = (%d,%d), %v, want (11,12)", s, c, err)
+	}
+}
+
+func TestCatalogRejectsRetiredCommandTags(t *testing.T) {
+	dir := t.TempDir()
+	identity := []byte("retired commands")
+	m, err := Open(dir, identity, false, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, tag := range []byte{1, 5} {
+		if _, err := m.ApplyBatch([]BatchEntry{
+			{Index: 1, Data: []byte{AllocateCommand}},
+			{Index: 2, Data: []byte{tag}},
+		}); err == nil {
+			t.Fatalf("accepted retired command %d", tag)
+		}
+		state := encodeState(2, 1, tag)
+		snapshot := appendField(append(bytes.Clone(format), state...), nil)
+		if err := m.Restore(2, snapshot); err == nil {
+			t.Fatalf("restored retired command %d", tag)
+		}
+		if m.applied != 0 || m.timestampHighWater != 0 {
+			t.Fatalf("rejected command %d advanced the catalog", tag)
+		}
 	}
 }

@@ -74,7 +74,9 @@ func (f *testCatalog) submit(req *cluster.SubmitTopologyChangeRequest) (*cluster
 
 func (f *testCatalog) report(store uint64, id *cluster.TopologyStepId) (*cluster.TopologyStep, error) {
 	f.t.Helper()
-	command, err := ReconcileCommand(&cluster.ReconcileStoreRequest{StoreId: store, ClusterIncarnation: testIncarnation, Completed: id})
+	command, err := ReconcileCommand(&cluster.ReconcileStoreRequest{
+		StoreId: store, ClusterIncarnation: testIncarnation, Completed: id, Capabilities: testStoreCapabilities(),
+	})
 	if err != nil {
 		return nil, err
 	}

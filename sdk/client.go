@@ -48,11 +48,6 @@ type Config struct {
 	// negative) retain serial prewrites. Values above eight are capped at eight.
 	ParallelSecondaryPrewriteLimit int
 
-	// CachedPrimaryFinishRoute is retained for source compatibility; cached
-	// primary finish routing is enabled by default unless
-	// DisableCachedPrimaryFinishRoute is true.
-	CachedPrimaryFinishRoute bool
-
 	// DisableCachedPrimaryFinishRoute forces a fresh Catalog lookup before
 	// FinishPrimary on two-phase commit and coordinator rollback instead of
 	// consulting the cached primary owner first.

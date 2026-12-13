@@ -16,7 +16,7 @@ for manifest generation and Pod or node failover drills.
 
 - [`compose/`](compose/README.md) contains `pki.go` and `hitch-compose.sh` for isolated projects with disposable role-specific credentials and a cluster incarnation. Compose overlays cover local tests, online backup and isolated restore, benchmarks, and release smoke tests. `qualify-faults.sh` records matched Direct and Gateway fault histories. `qualify-tier2.sh` runs the five resilience gates.
 - [`kubernetes/`](kubernetes/README.md) contains `render.sh` for the `store-only` and two-Gateway profiles and `--seeds` discovery, `verify.sh` for offline manifest checks, and `kind-smoke.sh` for scheduling, PVC restart, Gateway readiness, and worker-node drills in a disposable cluster.
-- [`smoke.go`](smoke.go) is the shared standalone Go probe for 1PC/2PC writes and post-restart Direct and Gateway readback. `release-smoke.sh`, `online-backup-smoke.sh`, and the release workflow use digest-pinned images and checksummed public Go modules (`sdk@v0.5.0` and `pb@v0.7.0` for `v0.8.0`).
+- [`smoke.go`](smoke.go) is the shared standalone Go probe for 1PC/2PC writes and post-restart Direct and Gateway readback. `release-smoke.sh`, `online-backup-smoke.sh`, and the release workflow use digest-pinned images and checksummed public Go modules (`sdk@v0.6.0` and `pb@v0.7.0` for `v0.8.0`).
 
 ## Verification
 

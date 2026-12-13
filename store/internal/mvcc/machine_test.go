@@ -17,6 +17,31 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestStateWithoutReadFloorRejectedOnReopenAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	m := openTestMachine(t, dir)
+	route := m.Route()
+	_, err := m.Apply(1, nil)
+	requireNoError(t, err)
+	// A v1 outcome can make the row as long as v2. Its bytes are not a floor.
+	raw := (state{applied: 1}).encode()
+	raw[0] = 1
+	requireNoError(t, m.db.Put(stateKey, raw))
+	image, err := m.Snapshot(1)
+	requireNoError(t, err)
+	requireNoError(t, m.Close())
+	if reopened, err := Open(dir, route.Target, route.Range, telemetry.TarpDatabase{}); !errors.Is(err, errCorrupt) {
+		if reopened != nil {
+			_ = reopened.Close()
+		}
+		t.Fatalf("open with unsupported state: %v", err)
+	}
+	dst := openTestMachine(t, t.TempDir())
+	if err := dst.Restore(1, image); !errors.Is(err, errCorrupt) || dst.Applied() != 0 {
+		t.Fatalf("restore with unsupported state: applied=%d, err=%v", dst.Applied(), err)
+	}
+}
+
 func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "machine")
 	machine := openTestMachine(t, dir)

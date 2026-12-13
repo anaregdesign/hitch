@@ -20,7 +20,7 @@ const (
 	prewrite
 	finish
 	resolve
-	fenceSplit
+	_ // Opcode 10 is retired. Never reinterpret its Raft entries.
 	setTarget
 	recoveryComplete
 	provedFenceSplit
