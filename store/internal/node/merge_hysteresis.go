@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"math"
 	"net/http"
 	"time"
 
@@ -30,9 +31,16 @@ type SizeHysteresisPolicy struct {
 // ShardAutoTelemetry captures per-shard size, age (in automatic reconciliation
 // ticks since the shard's last split/merge transition), and traffic trend.
 type ShardAutoTelemetry struct {
-	EstimatedBytes          uint64 `json:"estimated_bytes"`
-	AgeSinceLastTransition  uint64 `json:"age_since_last_transition"`
-	TrafficRising           bool   `json:"traffic_rising"`
+	EstimatedBytes         uint64 `json:"estimated_bytes"`
+	AgeSinceLastTransition uint64 `json:"age_since_last_transition"`
+	TrafficRising          bool   `json:"traffic_rising"`
+}
+
+func (p SizeHysteresisPolicy) withDefaultMode(mode string) SizeHysteresisPolicy {
+	if p.Mode == "" {
+		p.Mode = mode
+	}
+	return p
 }
 
 func (p SizeHysteresisPolicy) executeEnabled() bool {
@@ -89,39 +97,66 @@ func TrafficRisingFromWindows(windows []splitWorkWindow) bool {
 	if len(windows) < 2 {
 		return false
 	}
-	prev := windows[len(windows)-2].work[splitFirst]
-	last := windows[len(windows)-1].work[splitFirst]
-	prevOps := prev.Reads + prev.Writes + prev.Examined
-	lastOps := last.Reads + last.Writes + last.Examined
-	return lastOps > prevOps || last.Bytes > prev.Bytes
+	pressure := func(w *splitWorkWindow) (attempts, ops, bytes uint64) {
+		for i, work := range w.work {
+			attempts += w.attempts[i]
+			ops += work.Reads + work.Writes + work.Examined
+			bytes += work.Bytes
+		}
+		return attempts, ops, bytes
+	}
+	prevN, prevOps, prevBytes := pressure(&windows[len(windows)-2])
+	lastN, lastOps, lastBytes := pressure(&windows[len(windows)-1])
+	return lastN > prevN || lastOps > prevOps || lastBytes > prevBytes
 }
 
-func (n *Node) markShardTransition(shardID uint64, _ time.Time) {
-	if shardID <= catalogGroupID {
-		return
+// A merge needs two completed windows, not the three populated reservoirs
+// required to choose a split key. A quiet prior window counts as zero.
+func (s *splitSampler) trafficRising(shardID uint64, epoch splitSampleEpoch) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	last := s.windowNumber(s.now()) - 1
+	shard := s.shards[shardID]
+	if last < 1 || shard == nil || shard.epoch != epoch {
+		return false
 	}
-	n.shardTransitionsMu.Lock()
-	for k := range n.shardEpochTicks {
-		if k[0] == shardID {
-			delete(n.shardEpochTicks, k)
+	var windows [2]splitWorkWindow
+	for i := range windows {
+		number := last - 1 + int64(i)
+		if w := &shard.windows[number%int64(len(shard.windows))]; w.number == number {
+			windows[i].attempts = w.attempts
+			windows[i].work = w.work
 		}
 	}
-	n.shardTransitionsMu.Unlock()
+	return TrafficRisingFromWindows(windows[:])
 }
 
-func (n *Node) observeShardEpochAge(target *cluster.ShardTarget) uint64 {
-	if target == nil || target.ShardId <= catalogGroupID {
-		return 0
+// Only the Catalog leader advances ages, once per enabled reconciliation
+// under automaticBusy. Neither repeated RPCs nor adjacent pairs sharing a
+// shard may consume cooldown ticks. A new term or range epoch starts at zero.
+type automaticAges struct {
+	term  uint64
+	ticks map[[2]uint64]uint64
+}
+
+func (a *automaticAges) advance(term uint64, routes []*cluster.ShardRoute) {
+	next := make(map[[2]uint64]uint64, len(routes))
+	for _, route := range routes {
+		key := [2]uint64{route.Target.ShardId, route.Target.RangeEpoch}
+		if age, seen := a.ticks[key]; seen && a.term == term {
+			if age < math.MaxUint64 {
+				age++
+			}
+			next[key] = age
+		} else {
+			next[key] = 0
+		}
 	}
-	key := [2]uint64{target.ShardId, target.RangeEpoch}
-	n.shardTransitionsMu.Lock()
-	if n.shardEpochTicks == nil {
-		n.shardEpochTicks = make(map[[2]uint64]uint64)
-	}
-	age := n.shardEpochTicks[key]
-	n.shardEpochTicks[key] = age + 1
-	n.shardTransitionsMu.Unlock()
-	return age
+	a.term, a.ticks = term, next
+}
+
+func (a *automaticAges) age(target *cluster.ShardTarget) uint64 {
+	return a.ticks[[2]uint64{target.ShardId, target.RangeEpoch}]
 }
 
 type automaticMergeTelemetryRequest struct {
@@ -158,26 +193,25 @@ func (n *Node) serveAutomaticMergeTelemetry(w http.ResponseWriter, r *http.Reque
 
 func (n *Node) localMergeTelemetry(ctx context.Context, req automaticMergeTelemetryRequest) automaticMergeTelemetryResponse {
 	local := n.localReplica(req.Target.GetShardId())
-	if local == nil || !local.raft.IsLeader() {
+	if !n.cfg.ExecuteSplits || n.splitSampler == nil || local == nil || !local.raft.IsLeader() {
+		return automaticMergeTelemetryResponse{}
+	}
+	epoch, serving := localSplitEpoch(local, req.Target)
+	if !serving {
 		return automaticMergeTelemetryResponse{}
 	}
 	est, err := local.shardState.EstimateRangeBytes(ctx, req.Target, req.CutoffBytes)
 	if err != nil {
 		return automaticMergeTelemetryResponse{}
 	}
-	var rising bool
-	if n.splitSampler != nil {
-		if epoch, serving := localSplitEpoch(local, req.Target); serving {
-			windows, _ := n.splitSampler.recent(req.Target.ShardId, epoch)
-			rising = TrafficRisingFromWindows(windows)
-		}
+	if current, ok := localSplitEpoch(local, req.Target); !ok || current != epoch {
+		return automaticMergeTelemetryResponse{}
 	}
 	return automaticMergeTelemetryResponse{
 		Serving: true,
 		Telemetry: ShardAutoTelemetry{
-			EstimatedBytes:         est,
-			AgeSinceLastTransition: n.observeShardEpochAge(req.Target),
-			TrafficRising:          rising,
+			EstimatedBytes: est,
+			TrafficRising:  n.splitSampler.trafficRising(req.Target.ShardId, epoch),
 		},
 	}
 }
@@ -232,6 +266,7 @@ func sameVoterPlacement(left, right *cluster.ShardRoute) bool {
 		if r.Learner || !stores[r.GetStore().GetStoreId()] {
 			return false
 		}
+		delete(stores, r.Store.StoreId)
 	}
 	return true
 }
@@ -245,17 +280,19 @@ func (n *Node) planAutomaticMergeTick(
 	if json.Unmarshal(policy.Model, &sp) != nil || sp.Hysteresis == nil {
 		return "", false, nil
 	}
-	hyst := *sp.Hysteresis
-	if hyst.Mode == "" {
-		hyst.Mode = n.cfg.TrafficSplitMode
-	}
+	hyst := sp.Hysteresis.withDefaultMode(n.cfg.TrafficSplitMode)
 	if !hyst.Valid() || !hyst.executeEnabled() {
 		return "", false, nil
 	}
 	routes := n.catalog.Routes()
+	n.automaticAges.advance(term, routes)
 	now := time.Now().Unix()
 	for i := 0; i+1 < len(routes); i++ {
 		left, right := routes[i], routes[i+1]
+		leftAge, rightAge := n.automaticAges.age(left.Target), n.automaticAges.age(right.Target)
+		if min(leftAge, rightAge) < hyst.MinTransitionCooldownAge {
+			continue
+		}
 		if len(left.Range.End) == 0 || !bytes.Equal(left.Range.End, right.Range.Start) || !sameVoterPlacement(left, right) {
 			continue
 		}
@@ -270,8 +307,12 @@ func (n *Node) planAutomaticMergeTick(
 			continue
 		}
 		leftObs, okL := n.queryLeaderMergeTelemetry(ctx, left, hyst.MergeBytesThreshold)
+		if !okL || leftObs.TrafficRising || leftObs.EstimatedBytes > hyst.MergeBytesThreshold {
+			continue
+		}
 		rightObs, okR := n.queryLeaderMergeTelemetry(ctx, right, hyst.MergeBytesThreshold)
-		if !okL || !okR || !hyst.MayAutoMergePair(leftObs, rightObs) {
+		leftObs.AgeSinceLastTransition, rightObs.AgeSinceLastTransition = leftAge, rightAge
+		if !okR || !hyst.MayAutoMergePair(leftObs, rightObs) {
 			continue
 		}
 		if n.splitMaintenanceActive() {

@@ -147,8 +147,7 @@ type Node struct {
 
 	mergeQuiesceMu        sync.Mutex
 	mergeQuiesceDeadlines map[string]time.Time
-	shardTransitionsMu    sync.Mutex
-	shardEpochTicks       map[[2]uint64]uint64
+	automaticAges         automaticAges
 
 	storeContactsMu sync.RWMutex
 	storeContacts   map[uint64]time.Time

@@ -309,11 +309,7 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 		if parent == nil || !parent.raft.IsLeader() {
 			return nil
 		}
-		out := n.splitFence(parent, step)
-		if out != nil && out.Kind == cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_PARENT {
-			n.markShardTransition(step.Source.Target.ShardId, time.Now())
-		}
-		return out
+		return n.splitFence(parent, step)
 	case cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_BOOTSTRAP_CHILD:
 		childRoute := step.GetChild()
 		if parent == nil || childRoute == nil {
@@ -328,7 +324,6 @@ func (n *Node) executeTopology(ctx context.Context, step *cluster.TopologyStep) 
 				report.Kind = cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_DEFER_SPLIT_BOOTSTRAP
 				return report
 			}
-			n.markShardTransition(childRoute.Target.ShardId, time.Now())
 		}
 		call, cancel := context.WithTimeout(n.ctx, 4*time.Second)
 		err := child.raft.QuorumReadBarrier(call)

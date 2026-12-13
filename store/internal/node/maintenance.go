@@ -47,7 +47,7 @@ type MaintenanceOptions struct {
 	MinFreeBytes uint64
 	// ForegroundPace bounds inter-page sleep when pruning history/terminal rows under active foreground load.
 	ForegroundPace time.Duration
-	// ForegroundCompactBytes triggers background compaction even under foreground load once obsolete+tombstone bytes exceed this threshold.
+	// ForegroundCompactBytes permits concurrent compaction when obsolete and tombstone bytes reach this threshold.
 	ForegroundCompactBytes uint64
 	// SnapshotChunkPace bounds sleep per 512 KiB of snapshot/seed I/O while foreground work is active.
 	SnapshotChunkPace time.Duration
@@ -263,13 +263,25 @@ func (o *Operations) runMaintenance() {
 			o.recordDeferral(reason)
 			continue
 		}
-		deadBytes := stats.Storage.ObsoletePutBytes + stats.Storage.TombstoneBytes
-		backlogCompact := deadBytes >= o.options.ForegroundCompactBytes &&
-			stats.Storage.SelectedDataBytes > stats.Storage.LiveRecordBytes+deadBytes/2
+		backlogCompact := foregroundCompactionDue(stats.Storage, o.options.ForegroundCompactBytes)
 		if o.sortShardMode(machine, backlogCompact) {
 			completed[machine] = checkpoint
 		}
 	}
+}
+
+// Obsolete Puts and tombstones are disjoint subsets of non-live DATA.
+// Check that accounting before adding the counters. For coherent stats
+// and a positive threshold the old half-dead-byte test was redundant.
+func foregroundCompactionDue(s tarp.Stats, threshold uint64) bool {
+	if s.LiveRecordBytes > s.SelectedDataBytes {
+		return false
+	}
+	nonLive := s.SelectedDataBytes - s.LiveRecordBytes
+	if s.ObsoletePutBytes > nonLive || s.TombstoneBytes > nonLive-s.ObsoletePutBytes {
+		return false
+	}
+	return s.ObsoletePutBytes+s.TombstoneBytes >= threshold
 }
 
 func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStats, sweep historySweep) (historySweep, error) {

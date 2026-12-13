@@ -40,6 +40,11 @@ func TestAutomaticPlacementSurvivesPublicationDisableAndCatalogRestore(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The extra child voter at the source is not yet in the counts.
+	// A gap of one suffices to plan, but not to move after publication.
+	if f.machine.AutomaticMoveReducesPeak(1, 4) {
+		t.Fatal("moving a single voter would only swap counts")
+	}
 	policy := automaticFixturePolicy(target)
 	policy.Destinations = []uint64{4}
 	result, err := f.automatic(AutomaticCommandInput{Action: ConfigureAutomatic, Policy: policy})
@@ -111,6 +116,9 @@ func TestAutomaticPlacementSurvivesPublicationDisableAndCatalogRestore(t *testin
 		t.Fatal(err)
 	}
 	move.Revision = enabled.Revision
+	if !f.machine.AutomaticMoveReducesPeak(1, 4) {
+		t.Fatal("moving the published child should balance two voters across two Stores")
+	}
 	if _, err := f.automatic(move); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +131,14 @@ func TestAutomaticPlacementSurvivesPublicationDisableAndCatalogRestore(t *testin
 	}{{1, addLearner}, {1, promoteLearner}, {4, transferLeader}, {4, removeVoter}} {
 		if _, err := f.report(step.store, &cluster.TopologyStepId{Change: moveChange, Kind: step.kind}); err != nil {
 			t.Fatal(err)
+		}
+		// Current placement plus pending reservations must count each
+		// eventual voter once, even between promotion and removal.
+		_, projected := f.machine.AutomaticVoterCounts()
+		for _, id := range []uint64{1, 4} {
+			if got := projected[id]; got != 1 {
+				t.Fatalf("after %s projected %d voters on Store %d, want 1", step.kind, got, id)
+			}
 		}
 	}
 	result, err = f.automatic(move)
