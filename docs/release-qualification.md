@@ -47,7 +47,11 @@ batch applies; a run with no batches does not qualify the mechanism.
 Sample storage footprint outside the timed windows. Compare the actual
 parsed Store and SDK defaults against explicit All-OFF overrides in the
 same binary. Verify all-voter stopped cuts and a majority restore for each
-accepted window. Rerun the Tier 2 gates and the full regressions on the
+accepted window. After online backup releases its pin, wait for every Store
+to reconcile the released hold with Catalog before taking the final quorum
+barriers. Check all stopped replicas against the same recorded indices,
+terms and voters. Keep reconciliation and restore outside timed windows.
+Rerun the Tier 2 gates and the full regressions on the
 resulting shipping configuration, and check storage and mixed-version
 compatibility separately from equal-version performance.
 
@@ -294,7 +298,7 @@ require [Tier 3 qualification](#tier-3-independent-domain-production-capacity-an
 
 ### `v0.3.0 -> v0.4.0` migration procedure
 
-Upgrading from published `v0.3.0` (`5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec`) to `v0.4.0` requires a [quiesced format-1 cluster backup and isolated restore](operations.md#move-from-v030-to-v040) into fresh `v0.4.0` Store directories under a new `HITCH_CLUSTER_INCARNATION`. Mixed-version rolling upgrades and reusing `v0.3.0` data directories in place are not supported. On hosted Linux `amd64`, `.github/workflows/qualify-published-artifacts.yml` (`release=v0.4.0`, `.github/qualification/releases/v0.4.0.json` with `"migration": {"tag": "v0.3.0"}`) verifies digest-pinned Compose write/restart/readback, both Kind `v1.37.0` profiles (`store-only` and `gateway`), and isolated stopped-volume `v0.3.0 -> v0.4.0` migration (`TestPublishedClusterMigrationCompose`) before publishing the GitHub Release ([#65](https://github.com/anaregdesign/hitch/issues/65)).
+Upgrading from published `v0.3.0` (`5453d2e524dcd0bd750ce8a8bffc799e6a42b8ec`) to `v0.4.0` requires a [quiesced format-1 cluster backup and isolated restore](https://github.com/anaregdesign/hitch/blob/f179a58f29749ae3bec14d6c60bd235849ab3123/docs/operations.md#move-from-v030-to-v040) into fresh `v0.4.0` Store directories under a new `HITCH_CLUSTER_INCARNATION`. Mixed-version rolling upgrades and reusing `v0.3.0` data directories in place are not supported. The [v0.4.0 qualification workflow](https://github.com/anaregdesign/hitch/blob/e269e56ccd1d9c0138f2f7e650ca92ccd5182030/.github/workflows/qualify-published-artifacts.yml) used a [migration record](https://github.com/anaregdesign/hitch/blob/e269e56ccd1d9c0138f2f7e650ca92ccd5182030/.github/qualification/releases/v0.4.0.json) for digest-pinned Compose restart and readback, both Kind profiles and the stopped-volume migration on Linux `amd64` ([#65](https://github.com/anaregdesign/hitch/issues/65)). Current service records use the [published-artifact gate](#published-artifact-gate).
 
 ## Hitch v0.1.0 qualification
 
