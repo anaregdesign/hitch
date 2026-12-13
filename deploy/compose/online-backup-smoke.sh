@@ -27,6 +27,11 @@ cleanup() {
         fi
     fi
     if ((cleanup_status == 0)); then
+        # A downloaded Go toolchain can leave read-only directories even
+        # with -modcacherw. Only touch the fixture's private module cache.
+        if [[ -d "$dir/modules" ]]; then
+            find "$dir/modules" -type d -exec chmod u+w {} + || cleanup_status=$?
+        fi
         rm -rf -- "$dir" || cleanup_status=$?
     else
         echo "Online backup Compose fixture cleanup failed; retained $dir for cleanup" >&2
