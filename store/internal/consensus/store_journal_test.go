@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -429,5 +430,47 @@ func TestJournalActivitySampleDoesNotLimitReplicaCount(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+// Force the immediate drain to hit a capacity boundary while the adaptive
+// timer would otherwise be armed. A second rejected request must never
+// overwrite the first carry or leave its replica waiting forever.
+func TestStoreJournalCarriesOverflowInOrder(t *testing.T) {
+	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := storeJournalStripe{
+		owner: &StoreJournal{}, db: db,
+		queue: make(chan journalWrite, 4), done: make(chan struct{}),
+	}
+	s.groupCount.Store(4)
+	now := time.Now().UnixNano()
+	var replies [4]chan error
+	for i, size := range []int{1, 512, 512, 2} {
+		s.slotActiveAt[i].Store(now)
+		s.slotGapNs[i].Store(1)
+		replies[i] = make(chan error, 1)
+		s.queue <- journalWrite{
+			ops:  []journalOp{{key: []byte("key"), value: make([]byte, size)}},
+			done: replies[i], batchable: true,
+		}
+	}
+	close(s.queue)
+	s.run()
+	for i, reply := range replies {
+		select {
+		case err := <-reply:
+			if (err != nil) != (i == 1 || i == 2) {
+				t.Errorf("request %d returned %v", i, err)
+			}
+		default:
+			t.Errorf("request %d lost its reply", i)
+		}
+	}
+	if v, err := db.Get([]byte("key")); err != nil || len(v) != 2 {
+		t.Fatalf("last write missing: got %d bytes, %v", len(v), err)
 	}
 }

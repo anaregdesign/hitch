@@ -1,14 +1,14 @@
 /-! Formal model and safety proofs for Issue #102 (`StoreWAL` stall mitigation):
     1. Raft `MustSync` durability preservation when deferring/piggybacking
        `Commit`-only `HardState` updates (`Term` and `Vote` unchanged, zero new
-       entries/snapshots/membership changes);
-    2. Direct post-quorum `applyCh` dispatch under `AsyncStorageWrites` when
+       entries, snapshots, membership changes or dependent responses);
+    2. Direct post-quorum `applyCh` dispatch on recoverable shared journals when
        `lastApplyIndex <= durableLastIndex` and `pendingAppendApplies == 0`;
     3. Crash/reopen reconciliation (`effectiveCommit = max(hard.Commit, recovered)`)
        preserving `openJournal` disk invariants, corruption detection when
        `recovered > lastIndex`, and exact-once state-machine mutation;
     4. `StoreJournal` active-group pigeonhole coalescing (`target = min(maxCoalesce, max(1, activeGroups))`)
-       eliminating unreachable timer stalls while bounding stripe open-DB footprint. -/
+       bounding the intentional delay and the number of open stripe DBs. -/
 
 set_option autoImplicit false
 
@@ -26,10 +26,11 @@ structure AppendBatch where
   hasEntries : Bool
   hasSnapshot : Bool
   hasConfChange : Bool
+  hasResponses : Bool
   hard : Option HardState
   deriving DecidableEq, Repr
 
-/-- On-disk metadata invariant checked by `openJournal` (`journal.go:184`). -/
+/-- On-disk metadata invariant checked by `openJournal` on journal open. -/
 structure JournalDiskState where
   snapshotIndex : Nat
   applied : Nat
@@ -50,9 +51,10 @@ structure JournalRuntime where
   pendingCommit : Nat
   observedApplied : Nat
   hasRecoverApplied : Bool
+  shared : Bool
   deriving DecidableEq, Repr
 
-/--Runtime invariant relating in-memory `pendingCommit` to durable `disk`. -/
+/-- Runtime invariant relating in-memory `pendingCommit` to durable `disk`. -/
 def RuntimeWellFormed (rt : JournalRuntime) : Prop :=
   DiskWellFormed rt.disk ∧
     rt.disk.hard.commit ≤ rt.pendingCommit ∧
@@ -62,10 +64,10 @@ def RuntimeWellFormed (rt : JournalRuntime) : Prop :=
 def mustSyncHardState (durable next : HardState) : Bool :=
   durable.term != next.term || durable.vote != next.vote
 
-/-- True whenever Raft Election Safety, Log Matching, or Membership durability
-    requires a synchronous `StoreWAL` `fdatasync` before acknowledging the batch. -/
+/-- Persistence barrier. A response alone requires all pending work to be durable.
+    If the disk is already up to date this requires no additional write. -/
 def requiresSync (durable : HardState) (b : AppendBatch) : Bool :=
-  b.hasEntries || b.hasSnapshot || b.hasConfChange ||
+  b.hasEntries || b.hasSnapshot || b.hasConfChange || b.hasResponses ||
     match b.hard with
     | none => false
     | some h => mustSyncHardState durable h
@@ -73,11 +75,11 @@ def requiresSync (durable : HardState) (b : AppendBatch) : Bool :=
 /-- Predicate permitting `saveAppendBatch` to stage a `Commit`-only `HardState`
     update in memory and piggyback its persistence onto the next real journal write. -/
 def canDeferCommitOnly (rt : JournalRuntime) (b : AppendBatch) : Bool :=
-  rt.hasRecoverApplied &&
+  rt.shared && rt.hasRecoverApplied &&
     !requiresSync rt.disk.hard b &&
     match b.hard with
     | none => false
-    | some h => decide (rt.disk.hard.commit ≤ h.commit ∧ h.commit ≤ rt.disk.lastIndex)
+    | some h => decide (rt.pendingCommit ≤ h.commit ∧ h.commit ≤ rt.disk.lastIndex)
 
 /-- In-memory staging transition for a deferred `Commit`-only `HardState` batch. -/
 def stageCommitOnly (rt : JournalRuntime) (b : AppendBatch) : JournalRuntime :=
@@ -94,6 +96,17 @@ theorem required_sync_never_deferred (rt : JournalRuntime) (b : AppendBatch)
     (must : requiresSync rt.disk.hard b = true) :
     canDeferCommitOnly rt b = false := by
   simp [canDeferCommitOnly, must]
+
+/-- Even an entry-free, same-term update must respect the async append response barrier. -/
+theorem responses_require_durability (rt : JournalRuntime) (b : AppendBatch)
+    (responses : b.hasResponses = true) : canDeferCommitOnly rt b = false := by
+  apply required_sync_never_deferred
+  simp [requiresSync, responses]
+
+theorem dedicated_or_unrecoverable_never_defers (rt : JournalRuntime) (b : AppendBatch)
+    (legacy : rt.shared = false ∨ rt.hasRecoverApplied = false) :
+    canDeferCommitOnly rt b = false := by
+  rcases legacy with h | h <;> simp [canDeferCommitOnly, h]
 
 /-- Staging a `Commit`-only `HardState` update never mutates on-disk metadata,
     never allows `Term` or `Vote` to diverge from durable `HardState`, and
@@ -114,7 +127,7 @@ theorem defer_commit_only_preserves_election_and_disk_invariants
   rcases conds with ⟨⟨_, noReq⟩, ⟨commitGe, commitLe⟩⟩
   simp only [requiresSync, hardEq, Bool.or_eq_false_iff, mustSyncHardState,
     bne_eq_false_iff_eq] at noReq
-  rcases noReq with ⟨⟨⟨_, _⟩, _⟩, ⟨termEq, voteEq⟩⟩
+  rcases noReq with ⟨_, ⟨termEq, voteEq⟩⟩
   have stageEq : stageCommitOnly rt b = { rt with pendingCommit := max rt.pendingCommit h.commit } := by
     simp [stageCommitOnly, canDefer, hardEq]
   dsimp only
@@ -145,45 +158,42 @@ def foldJournalWrite (rt : JournalRuntime) (newSnap newLast : Nat)
   }
   { rt with disk := disk', pendingCommit := commit' }
 
-/-- Every real journal write (`Entries`, `MustSync` `HardState`, `ConfChange`,
-    `Compact`, `saveApplied`, or `flushApplied`) atomically folds `pendingCommit`
-    and preserves `openJournal`'s `DiskWellFormed` invariant on disk. -/
+/-- Only an uncommitted suffix can be replaced. Both an in-memory advance and
+    a persisted decision protect the corresponding prefix. -/
+def validSuffix (rt : JournalRuntime) (first newLast : Nat) : Prop :=
+  max rt.disk.hard.commit rt.pendingCommit < first ∧ first ≤ newLast
+
+theorem committed_prefix_cannot_be_replaced (rt : JournalRuntime) (first last : Nat)
+    (accepted : validSuffix rt first last) :
+    rt.disk.hard.commit < first ∧ rt.pendingCommit < first := by
+  unfold validSuffix at accepted
+  omega
+
+/-- Once an append is admitted, the commit floor must survive the fold.
+    Structural consistency alone would allow a shorter suffix to lower it. -/
 theorem piggyback_write_preserves_disk_well_formed
     (rt : JournalRuntime) (newSnap newLast newTerm newVote : Nat)
     (explicitCommit : Option Nat) (targetApplied : Nat)
-    (snapLeLast : newSnap ≤ newLast)
-    (_appliedLeLast : rt.disk.applied ≤ newLast) :
+    (wf : RuntimeWellFormed rt) (snapLeLast : newSnap ≤ newLast)
+    (preserve : rt.pendingCommit ≤ newLast) :
     let rt' := foldJournalWrite rt newSnap newLast newTerm newVote explicitCommit targetApplied
-    RuntimeWellFormed rt' ∧
-      min rt.pendingCommit newLast ≤ rt'.disk.hard.commit := by
-  unfold foldJournalWrite
-  dsimp only
-  let applied' := min (max rt.disk.applied targetApplied) newLast
-  let rawCommit := match explicitCommit with | some c => max c rt.pendingCommit | none => rt.pendingCommit
-  let commitFloor := max rt.disk.hard.commit (max newSnap applied')
-  let commit' := min (max rawCommit commitFloor) newLast
-  have snapLeFloor : newSnap ≤ max rawCommit commitFloor := by
-    have h1 : newSnap ≤ max newSnap applied' := Nat.le_max_left _ _
-    have h2 : max newSnap applied' ≤ commitFloor := Nat.le_max_right _ _
-    exact Nat.le_trans (Nat.le_trans h1 h2) (Nat.le_max_right _ _)
-  have appLeFloor : applied' ≤ max rawCommit commitFloor := by
-    have h1 : applied' ≤ max newSnap applied' := Nat.le_max_right _ _
-    have h2 : max newSnap applied' ≤ commitFloor := Nat.le_max_right _ _
-    exact Nat.le_trans (Nat.le_trans h1 h2) (Nat.le_max_right _ _)
-  have appLeLast : applied' ≤ newLast := Nat.min_le_right _ _
-  have snapLeCommit : newSnap ≤ commit' := Nat.le_min.mpr ⟨snapLeFloor, snapLeLast⟩
-  have appLeCommit : applied' ≤ commit' := Nat.le_min.mpr ⟨appLeFloor, appLeLast⟩
-  have commitLeLast : commit' ≤ newLast := Nat.min_le_right _ _
-  have pendLeRaw : rt.pendingCommit ≤ rawCommit := by
-    cases explicitCommit with
-    | none => exact Nat.le_refl _
-    | some c => exact Nat.le_max_right _ _
-  have minPendLeCommit : min rt.pendingCommit newLast ≤ commit' := by
-    apply Nat.le_min.mpr
-    constructor
-    · exact Nat.le_trans (Nat.min_le_left _ _) (Nat.le_trans pendLeRaw (Nat.le_max_left _ _))
-    · exact Nat.min_le_right _ _
-  exact ⟨⟨⟨snapLeCommit, appLeCommit, commitLeLast⟩, Nat.le_refl _, commitLeLast⟩, minPendLeCommit⟩
+    RuntimeWellFormed rt' ∧ rt.pendingCommit ≤ rt'.disk.hard.commit ∧
+      rt.disk.hard.commit ≤ rt'.disk.hard.commit ∧ rt.disk.applied ≤ rt'.disk.applied := by
+  rcases wf with ⟨⟨_, applied, _⟩, pending, _⟩
+  cases explicitCommit <;> simp only [foldJournalWrite, RuntimeWellFormed, DiskWellFormed] <;> omega
+
+/-- A response-bearing append with no new `HardState` must flush all staged
+    progress before releasing the response and must preserve election state. -/
+theorem response_barrier_covers_pending_commit (rt : JournalRuntime)
+    (wf : RuntimeWellFormed rt) :
+    let d := (foldJournalWrite rt rt.disk.snapshotIndex rt.disk.lastIndex
+      rt.disk.hard.term rt.disk.hard.vote none rt.disk.applied).disk
+    d.hard.commit = rt.pendingCommit ∧ d.hard.term = rt.disk.hard.term ∧
+      d.hard.vote = rt.disk.hard.vote := by
+  rcases wf with ⟨⟨snap, applied, _⟩, pending, bound⟩
+  refine ⟨?_, rfl, rfl⟩
+  simp only [foldJournalWrite]
+  omega
 
 /-! ## Part 2: Post-Quorum Direct `applyCh` Dispatch under `AsyncStorageWrites` -/
 
@@ -205,11 +215,12 @@ theorem async_storage_writes_appliable_already_durable
 
 /-- Guard controlling direct dispatch from `processReadyWithRestore` to `applyCh`,
     bypassing `appendCh` and `StoreJournal` head-of-line stalls. -/
-def canDirectApply (pendingAppendApplies lastApplyIndex durableLastIndex : Nat) : Bool :=
-  pendingAppendApplies == 0 && decide (lastApplyIndex ≤ durableLastIndex)
+def canDirectApply (recoverableShared : Bool) (pendingAppendApplies lastApplyIndex durableLastIndex : Nat) : Bool :=
+  recoverableShared && (pendingAppendApplies == 0 && decide (lastApplyIndex ≤ durableLastIndex))
 
 /-- Pipeline state tracking entries queued behind `appendLoop` vs already on `applyCh`. -/
 structure ApplyPipeline where
+  recoverableShared : Bool
   appendQueued : List Nat
   applyQueued : List Nat
   durableLastIndex : Nat
@@ -217,16 +228,22 @@ structure ApplyPipeline where
 
 /-- Dispatch transition in `processReadyWithRestore` for a committed normal batch. -/
 def dispatchApplyBatch (p : ApplyPipeline) (batch : List Nat) (lastIdx : Nat) : ApplyPipeline :=
-  if canDirectApply p.appendQueued.length lastIdx p.durableLastIndex then
+  if canDirectApply p.recoverableShared p.appendQueued.length lastIdx p.durableLastIndex then
     { p with applyQueued := p.applyQueued ++ batch }
   else
     { p with appendQueued := p.appendQueued ++ batch }
 
+theorem dedicated_or_unrecoverable_queues_apply (p : ApplyPipeline) (batch : List Nat)
+    (last : Nat) (disabled : p.recoverableShared = false) :
+    dispatchApplyBatch p batch last = { p with appendQueued := p.appendQueued ++ batch } := by
+  simp [dispatchApplyBatch, canDirectApply, disabled]
+
 /-- Direct `applyCh` dispatch fires whenever `appendQueued` is empty and
-    `lastIdx <= durableLastIndex`, preserving strict FIFO order (`appendQueued ++ applyQueued`)
+    `lastIdx <= durableLastIndex`, preserving strict FIFO order (`applyQueued ++ appendQueued`)
     and guaranteeing every entry on `applyCh` is already durable (`<= durableLastIndex`). -/
 theorem direct_apply_preserves_durable_bound_and_fifo_order
     (p : ApplyPipeline) (batch : List Nat) (lastIdx : Nat)
+    (eligible : p.recoverableShared = true)
     (noPendingAppend : p.appendQueued = [])
     (batchBounded : ∀ idx ∈ batch, idx ≤ lastIdx)
     (durableOk : lastIdx ≤ p.durableLastIndex)
@@ -236,8 +253,8 @@ theorem direct_apply_preserves_durable_bound_and_fifo_order
       p'.applyQueued = p.applyQueued ++ batch ∧
       p'.applyQueued ++ p'.appendQueued = (p.applyQueued ++ p.appendQueued) ++ batch ∧
       (∀ idx ∈ p'.applyQueued, idx ≤ p'.durableLastIndex) := by
-  have canDirect : canDirectApply p.appendQueued.length lastIdx p.durableLastIndex = true := by
-    simp [canDirectApply, noPendingAppend, durableOk]
+  have canDirect : canDirectApply p.recoverableShared p.appendQueued.length lastIdx p.durableLastIndex = true := by
+    simp [canDirectApply, eligible, noPendingAppend, durableOk]
   have dispEq : dispatchApplyBatch p batch lastIdx = { p with applyQueued := p.applyQueued ++ batch } := by
     simp [dispatchApplyBatch, canDirect]
   dsimp only
@@ -248,9 +265,28 @@ theorem direct_apply_preserves_durable_bound_and_fifo_order
   · exact existingDurable idx inOld
   · exact Nat.le_trans (batchBounded idx inNew) durableOk
 
+/-- A new committed batch never overtakes a pending writer handoff, even if
+    the new batch is already durable. Draining the earlier handoff preserves FIFO. -/
+theorem dispatch_preserves_entire_fifo (p : ApplyPipeline) (batch : List Nat) (last : Nat) :
+    let q := dispatchApplyBatch p batch last
+    q.applyQueued ++ q.appendQueued = (p.applyQueued ++ p.appendQueued) ++ batch := by
+  unfold dispatchApplyBatch
+  split
+  · rename_i direct
+    have empty : p.appendQueued = [] := by
+      simp [canDirectApply] at direct
+      exact direct.2.1
+    simp [empty]
+  · simp
+
+theorem handoff_preserves_entire_fifo (ready transferred rest : List Nat) :
+    (ready ++ transferred) ++ rest = ready ++ (transferred ++ rest) := List.append_assoc ..
+
 /-! ## Part 3: Crash / Reopen Reconciliation & Exact-Once State-Machine Idempotence -/
 
-/-- Reopen reconciliation in `Replica.Open` (`replica.go:362`):
+/-- Reconciliation of state-machine watermarks in a recoverable shared journal.
+    This projection tracks durable user effects. The Raft cursor can lag during
+    snapshot installation or membership replay (see `replayCursor` below).
     1. Rejects corruption if `recovered > disk.lastIndex` (state ahead of durable WAL);
     2. Rejects regression if `disk.snapshotIndex <= disk.applied` and `recovered` lags;
     3. Reconciles `effectiveCommit = max(disk.hard.commit, recovered)` and
@@ -327,6 +363,31 @@ theorem reopen_reconciles_deferred_commit_safely
         Nat.le_max_right _ _⟩
     · exact Nat.max_le.mpr ⟨commitLeLast, recoveredLeLast⟩
   · exact Nat.max_le.mpr ⟨diskCommitLeCluster, recoveredLeCluster⟩
+
+/-- After any pending snapshot is installed, replay from the first missing
+    configuration entry. Preceding durable normal entries can be skipped. -/
+def replayCursor (applied recovered : Nat) (firstMissingConf : Option Nat) : Nat :=
+  match firstMissingConf with
+  | some i => max applied (min recovered (i - 1))
+  | none => max applied recovered
+
+theorem membership_replay_stops_before_missing_change (applied recovered i : Nat)
+    (gap : applied < i) (persisted : i ≤ recovered) :
+    replayCursor applied recovered (some i) + 1 = i ∧
+    applied ≤ replayCursor applied recovered (some i) ∧
+    replayCursor applied recovered (some i) ≤ recovered := by
+  simp only [replayCursor]
+  omega
+
+/-- Reopening a legacy binary directly is unsafe when the state marker advanced
+    ahead of the last flushed hard state. A successful fold removes this gap. -/
+theorem clean_fold_covers_durable_state (rt : JournalRuntime) (recovered : Nat)
+    (withinLog : recovered ≤ rt.disk.lastIndex) :
+    let d := (foldJournalWrite rt rt.disk.snapshotIndex rt.disk.lastIndex
+      rt.disk.hard.term rt.disk.hard.vote none recovered).disk
+    recovered ≤ d.hard.commit ∧ d.applied ≤ d.hard.commit := by
+  simp only [foldJournalWrite]
+  omega
 
 /-- Idempotent state-machine apply filter (`MVCC` / `Catalog` `entry.Index > recovered`). -/
 def filterUnapplied (recovered : Nat) (entries : List Nat) : List Nat :=
@@ -481,8 +542,8 @@ def stripeIndex (stripeCount : Nat) (groupHash : Nat) (pos : 0 < stripeCount) : 
   ⟨groupHash % stripeCount, Nat.mod_lt groupHash pos⟩
 
 /-- Across arbitrarily many Raft shards, deterministic `K`-striping maps every
-    group into `Fin K` and isolates any group on stripe `s₁` from head-of-line
-    queueing behind groups mapped to any distinct stripe `s₂ ≠ s₁`. -/
+    group into `Fin K`. Distinct buckets select separate logical writer queues.
+    Physical device contention and scheduler latency require runtime evidence. -/
 theorem stripe_routing_bounds_handles_and_isolates_distinct_stripes
     (stripeCount g1 g2 : Nat) (pos : 0 < stripeCount)
     (differentBucket : g1 % stripeCount ≠ g2 % stripeCount) :
@@ -493,5 +554,28 @@ theorem stripe_routing_bounds_handles_and_isolates_distinct_stripes
   refine ⟨Nat.mod_lt g1 pos, Nat.mod_lt g2 pos, ?_⟩
   intro eqFin
   exact differentBucket (congrArg Fin.val eqFin)
+
+/-- An omitted setting selects the recorded width, never the number of remaining
+    directories. A complete layout contains exactly the canonical indices 0..K-1. -/
+def reopenWidth (recorded : Nat) (requested : Option Nat) (indices : List Nat) : Option Nat :=
+  if 1 ≤ recorded ∧ recorded ≤ 8 ∧ requested.getD recorded = recorded ∧
+     indices = List.range recorded then some recorded else none
+
+theorem reopen_preserves_stripe_routing (k width hash : Nat) (request : Option Nat)
+    (indices : List Nat) (accepted : reopenWidth k request indices = some width) :
+    width = k ∧ hash % width = hash % k ∧ indices = List.range k ∧ 1 ≤ width ∧ width ≤ 8 := by
+  unfold reopenWidth at accepted
+  split at accepted
+  · simp only [Option.some.injEq] at accepted
+    subst width
+    simp_all
+  · contradiction
+
+theorem missing_stripe_fails_closed (k : Nat) (request : Option Nat) (indices : List Nat)
+    (missing : indices.length < k) : reopenWidth k request indices = none := by
+  have incomplete : indices ≠ List.range k := by
+    intro eq
+    simp [eq] at missing
+  simp [reopenWidth, incomplete]
 
 end Hitch.StoreWALMitigation

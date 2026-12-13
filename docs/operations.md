@@ -245,7 +245,7 @@ acknowledgments.
 ### Automatic split execution and placement
 
 Automatic split/merge execution (`HITCH_STORE_TRAFFIC_SPLIT_MODE=execute`,
-`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.6.0`
+`size`, or `size-and-traffic`) is **not Tier 3 qualified** in `v0.7.0`
 (`HITCH_STORE_TRAFFIC_SPLIT_MODE=off` ships as the default and requires
 explicit operator opt-in). When enabled, automatic split and merge candidates
 enforce a `4x` byte hysteresis gap (`merge_threshold * 4 <= split_threshold`),
@@ -421,11 +421,15 @@ read fence and MVCC read snapshot capture. The snapshot phase includes MVCC proc
 and any primary status lookup needed by a visible intent. Raft proposal phases
 cover queueing until admission (`phase="queue"`), quorum replication until the
 committed entry is ready for local application (`phase="quorum"`), any
-post-quorum `appendLoop` persistence wait before `applyCh` admission
+post-quorum wait on the ordered append path before dispatch
 (`phase="post_quorum_persist"`), their combined commit duration
-(`phase="commit"`, equal to `quorum + post_quorum_persist`), and state-machine
-application (`phase="apply"`), with `phase="apply_sync"` isolating the durable
-`MVCC` or `Catalog` state `Tarp` commit inside `apply`.
+(`phase="commit"`, equal to `quorum + post_quorum_persist` per observation),
+and the time from dispatch to completion (`phase="apply"`). The quorum
+observation includes local stabilization and Ready processing. Direct
+dispatch records zero additional persistence wait. The `apply_sync` sample
+covers the entire state-machine Apply or ApplyBatch call, including encoding
+and durable storage. Use the Tarp `data_sync` series for actual syncs.
+A batch duration may contribute to several proposal samples.
 The histogram records completed local proposals. Raft Ready journal timings
 record one observation per nonempty synchronous persistence attempt, on leaders and
 followers, by `group`, `kind`, and `outcome`, while `hitch_store_raft_journal_writes_total`
@@ -434,7 +438,9 @@ counts `synced` and `deferred` replica journal updates across `entries`,
 `snapshot`, and `compact`. On the shared `StoreJournal` (`StoreWAL`),
 `hitch_store_wal_request_duration_seconds` separates per-request writer
 admission (`phase="queue"`), group-commit waiting (`phase="coalesce"`), and
-durable `Tarp` batch commit (`phase="sync"`), alongside batch flush triggers
+Tarp batch Apply time (`phase="sync"`, shared by every request in the
+batch). For a single sample per batch use `hitch_store_wal_sync_duration_seconds`.
+Correlate these distributions with batch flush triggers
 (`hitch_store_wal_batches_total` by `immediate`, `target`, `timer`, or `urgent`)
 and batch size (`hitch_store_wal_batch_requests`). A Ready with a snapshot uses
 `kind="snapshot"`; otherwise one with entries uses `kind="entries"` even
@@ -442,7 +448,7 @@ when it also changes hard state. `kind="hard_state"` covers hard-state-only
 writes, including commit-index, term or vote updates. The timer includes
 journal encoding and writes but not separate applied-index writes,
 checkpoint staging outside the journal, peer delivery, or state machine
-application. Message-only and read-only Ready batches do not count.
+application. A response-only append can flush a pending commit. Read-only Ready batches without journal writes produce no persistence sample.
 Use these counts and durations alongside the proposal commit phase,
 outbound peer queue residence by message, capacity rejections, and
 the elapsed `SendMessages` RPC by batch. The RPC includes peer processing,
@@ -466,7 +472,7 @@ Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
 
-New v0.4.0 Stores enable the shared per-Store Raft journal (`raft-wal`,
+New Stores enable the shared per-Store Raft journal (`raft-store-wal`,
 `HITCH_STORE_SHARED_STORE_JOURNAL` auto-`true`) by default, reporting
 `group="store",database="journal"`; reopened legacy per-replica journals (or
 explicit `HITCH_STORE_SHARED_STORE_JOURNAL=false`) report `group="catalog"` or
@@ -583,7 +589,7 @@ must understand compact terminal rows.
   discarded to relieve pressure. This bounds retained work; physical
   journal bytes depend on Tarp compaction and may be larger.
 
-`Hitch v0.6.0` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
+`Hitch v0.7.0` (`pb@v0.7.0`, `sdk@v0.5.0`) uses storage compatibility format 6
 (`min_storage_format = 6`, `max_storage_format = 6`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
@@ -592,6 +598,32 @@ Restore into fresh volumes and a new incarnation on isolated networking, then
 verify every range and a guarded write before opening ingress; never downgrade
 volumes in place or resume the old incarnation after the destination has
 accepted writes.
+
+## Shared journal restart and recovery
+
+Keep the Store ID, incarnation and complete data directory together. For
+a rolling update from v0.6.0, keep the existing journal layout. Replace
+one voter at a time, wait for it to catch up, and verify successful guarded
+writes and receipts before advancing. With the default single writer the
+Tarp DB remains at `raft-store-wal/`. On a new striped Store, retain the
+`STRIPES` marker and all `stripe-N` directories as one unit. Omit
+`HITCH_STORE_JOURNAL_STRIPES` on restart to use the recorded width. To
+change the width, restore a verified logical backup into fresh volumes.
+
+After an unclean stop, use a binary that knows how to reconcile the
+application marker and pending commit. A v0.6.0 binary can reject a newer
+Store whose application marker advanced past its last persisted commit,
+even on a single writer. Use forward recovery. For rollback, retain a
+verified pre-upgrade backup and its matching binary and restore into a
+fresh, isolated incarnation. Account for writes since that cut before
+reopening ingress. A graceful shutdown flushes pending metadata. Keep the
+same recovery procedure for uncertain writes and failed shutdowns.
+
+On layout or index disagreement, keep the affected Store offline. Check
+its identity, mount and configured width. Recover the complete original
+volume or replace the voter from a healthy quorum. Recreating a missing
+stripe, changing the marker or truncating a suffix can destroy the only
+copy of a committed entry on that voter.
 
 ## Store capacity preflight
 
