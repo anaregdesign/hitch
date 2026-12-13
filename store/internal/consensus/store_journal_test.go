@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -199,6 +200,56 @@ func TestStoreJournalGroupCommitsConcurrentReplicaBatches(t *testing.T) {
 	}
 }
 
+func TestStoreJournalUrgentWriteDoesNotWakeNextBatch(t *testing.T) {
+	w, err := OpenStoreJournal(t.TempDir(), true, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	s := w.stripes[0]
+	var batch StoreWALBatchSample
+	w.SetObserver(func(sample StoreWALBatchSample) { batch = sample })
+	if err := w.commitStripe(s, -1, []journalOp{{key: []byte("k"), value: []byte("v")}}, false); err != nil {
+		t.Fatal(err)
+	}
+	// The observer runs before the writer replies. No other requests can
+	// consume a stale wake or change the sample in this test.
+	if !batch.OK || batch.Trigger != StoreWALTriggerUrgent || len(batch.Requests) != 1 || batch.Requests[0].Batchable {
+		t.Fatalf("unexpected urgent batch: %+v", batch)
+	}
+	if cap(batch.Requests) != len(batch.Requests) {
+		t.Errorf("sample capacity = %d for %d requests", cap(batch.Requests), len(batch.Requests))
+	}
+	select {
+	case <-s.urgentWake:
+		t.Error("completed write left an urgent wake for an unrelated batch")
+	default:
+	}
+}
+
+func TestStoreJournalCoalesceTargetMatchesFullScan(t *testing.T) {
+	var s storeJournalStripe
+	const now = int64(time.Second)
+	const cutoff = now - int64(storeJournalStreamHorizon)
+	const gap = storeJournalMinStreamGap
+	for i := range s.slotActiveAt {
+		s.slotActiveAt[i].Store(cutoff - 1)
+		s.slotGapNs[i].Store(int64(gap))
+	}
+	// Activate slots from the end. The cap applies to matches, not slots visited.
+	for active := 0; active <= maxJournalGroup; active++ {
+		if active > 0 {
+			s.slotActiveAt[maxJournalGroup-active].Store(cutoff)
+		}
+		for _, groups := range []int{1, 2, storeJournalMaxCoalesce - 1, storeJournalMaxCoalesce, maxJournalGroup + 1} {
+			want := min(storeJournalMaxCoalesce, max(1, min(active, groups)))
+			if got := s.coalesceTarget(groups, now, gap); got != want {
+				t.Fatalf("%d groups, %d active: target = %d, want %d", groups, active, got, want)
+			}
+		}
+	}
+}
+
 func TestStoreJournalActiveGroupTargetIgnoresIdleGroups(t *testing.T) {
 	root := t.TempDir()
 	w, err := OpenStoreJournal(root, true, telemetry.TarpDatabase{})
@@ -377,6 +428,21 @@ func TestOpenStoreJournalStripedReopenAndInspectCut(t *testing.T) {
 		cut, err := InspectCut(t.Context(), dir, 1)
 		if err != nil || cut.Index != 1 || cut.Term != 1 {
 			t.Fatalf("InspectCut(%s) = (%+v, %v), want index=1 term=1", dir, cut, err)
+		}
+	}
+}
+
+func TestStripedJournalManifestReadIsBounded(t *testing.T) {
+	for width := 2; width <= maxStoreJournalStripes; width++ {
+		want := fmt.Sprintf("%d\n", width)
+		for _, input := range []string{want, "", want[:1], "0" + want, "1\n", want + "trailing data"} {
+			r := strings.NewReader(input)
+			if err := checkStripeManifest(r, width); (err == nil) != (input == want) {
+				t.Errorf("width %d, manifest %q: %v", width, input, err)
+			}
+			if n := len(input) - r.Len(); n > 3 {
+				t.Errorf("read %d bytes for a two-byte manifest", n)
+			}
 		}
 	}
 }

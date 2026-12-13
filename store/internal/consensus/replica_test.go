@@ -1856,10 +1856,76 @@ func TestSharedReplicaReplaysMembershipAfterApplicationRecovery(t *testing.T) {
 	}
 }
 
+func TestRestartFlushesRecoveredAppliedForInspectCut(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared=%t", shared), func(t *testing.T) {
+			root := t.TempDir()
+			app, err := openTestApp(filepath.Join(root, "app"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.db.Close()
+			store, err := OpenStoreJournal(root, shared, telemetry.TarpDatabase{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store != nil {
+				defer store.Close()
+			}
+			cfg := Config{
+				ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
+				StoreJournal: store, RecoverApplied: app.applied, Apply: app.apply, Tick: time.Hour,
+			}
+			j, _, _, err := openJournal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const value = "committed before crash"
+			_, data := encodeProposal([]byte(value))
+			if _, _, err := j.saveAppendBatch([]*raftpb.Message{{
+				Term: new(uint64(1)), Commit: new(uint64(1)),
+				Entries: []*raftpb.Entry{{Term: new(uint64(1)), Index: new(uint64(1)), Data: data}},
+			}}, false); err != nil {
+				_ = j.close()
+				t.Fatal(err)
+			}
+			// The application published index 1 before the crash. The WAL
+			// already has Commit = Last = 1, but still has Applied = 0.
+			_, err = app.apply(1, []byte(value))
+			if err := errors.Join(err, j.close()); err != nil {
+				t.Fatal(err)
+			}
+			cfg.RequireExisting = true
+			group, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := group.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if store != nil {
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if group.Applied() != 1 || app.applyCount.Load() != 1 || app.value() != value {
+				t.Fatalf("applied=%d calls=%d value=%q", group.Applied(), app.applyCount.Load(), app.value())
+			}
+			cut, err := InspectCut(t.Context(), cfg.Dir, cfg.ID)
+			if err != nil || cut.Index != 1 || cut.Term != 1 {
+				t.Fatalf("cut after restart without further writes = %+v, %v", cut, err)
+			}
+		})
+	}
+}
+
 func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
 	const index = uint64(3)
-	for _, published := range []bool{false, true} {
-		t.Run(fmt.Sprintf("application-published=%t", published), func(t *testing.T) {
+	for _, tc := range []struct{ recovered, commit uint64 }{
+		{0, index}, {index, index},
+		{index + 1, index}, {index + 1, index + 1},
+	} {
+		t.Run(fmt.Sprintf("recovered=%d/commit=%d", tc.recovered, tc.commit), func(t *testing.T) {
 			root := t.TempDir()
 			app, err := openTestApp(filepath.Join(root, "app"))
 			if err != nil {
@@ -1874,7 +1940,7 @@ func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
 			cfg := Config{
 				ID: 1, Dir: filepath.Join(root, "raft-1"), InitialVoters: []uint64{1},
 				StoreJournal: shared, RecoverApplied: app.applied, Apply: app.apply,
-				Snapshot: app.snapshot, Restore: app.restore,
+				Snapshot: app.snapshot, Restore: app.restore, Tick: time.Hour,
 			}
 			j, _, _, err := openJournal(cfg)
 			if err != nil {
@@ -1882,7 +1948,8 @@ func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
 			}
 			data := []byte("new snapshot")
 			if _, err := j.saveAppendSnapshot(&raftpb.Message{
-				Term: new(uint64(2)), Commit: new(index),
+				Term: new(uint64(2)), Commit: new(tc.commit),
+				Entries: []*raftpb.Entry{{Term: new(uint64(2)), Index: new(index + 1)}},
 				Snapshot: &raftpb.Snapshot{
 					Data: data,
 					Metadata: &raftpb.SnapshotMetadata{
@@ -1893,8 +1960,13 @@ func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if published {
+			if tc.recovered >= index {
 				if err := app.restore(index, data); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.recovered > index {
+				if _, err := app.apply(tc.recovered, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1903,6 +1975,13 @@ func TestSharedReplicaFinishesInterruptedSnapshot(t *testing.T) {
 			}
 			cfg.RequireExisting = true
 			group, err := Open(cfg)
+			if tc.recovered > index {
+				if err == nil {
+					_ = group.Close()
+					t.Fatal("an unfinished snapshot accepted a marker in its suffix")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
