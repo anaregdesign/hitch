@@ -31,6 +31,12 @@ func (t *Topic) OpenForUpdate(topic *cluster.TopicPartition, raw []byte, now int
 	}
 	size := len(s.History)
 	s.NowMillis = max(s.NowMillis, now)
+	if t.RetainUntilAck {
+		if t.ackFloor(s) != s.Next-uint64(size) {
+			return nil, false, ErrInvalid
+		}
+		return s, false, nil
+	}
 	for len(s.History) > 0 && s.History[0].AcceptedUnixMillis <= s.NowMillis-t.RetentionMillis {
 		s.History = s.History[1:]
 	}
@@ -68,15 +74,19 @@ func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, re
 	if size > t.RetentionBytes {
 		return 0, ErrFull
 	}
-	s.PendingEventId, s.PendingDigest, s.PendingKey = e.EventId, digest, e.Publication.Key
 	first := len(s.History)
 	for first > 0 {
 		size += proto.Size(s.History[first-1])
 		if size > t.RetentionBytes {
+			if t.RetainUntilAck {
+				// Leave the source head and the previous receipt intact.
+				return 0, ErrFull
+			}
 			break
 		}
 		first--
 	}
+	s.PendingEventId, s.PendingDigest, s.PendingKey = event.EventId, digest, event.Publication.Key
 	s.History = append(s.History[first:], event)
 	s.Next++
 	return event.Offset, nil
@@ -98,6 +108,9 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 	low := s.Next - uint64(len(s.History))
 	g := findGroup(s, in.Group)
 	if g == nil {
+		if t.RetainUntilAck && in.GetStartOffset() != 0 {
+			return nil, ErrInvalid
+		}
 		next := low
 		if in.StartOffset != nil {
 			next = *in.StartOffset
@@ -172,6 +185,19 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 	return out, nil
 }
 
+// Each authorized Group gets a single durable position on its first poll.
+// Until all Groups have polled the missing positions pin offset zero.
+func (t *Topic) ackFloor(s *cluster.TopicPartitionState) uint64 {
+	if len(s.Groups) < len(t.Groups) {
+		return 0
+	}
+	floor := s.Next
+	for _, g := range s.Groups {
+		floor = min(floor, g.Next)
+	}
+	return floor
+}
+
 func (t *Topic) Ack(s *cluster.TopicPartitionState, in *cluster.AckRequest, principal string) (*cluster.AckResponse, error) {
 	g := findGroup(s, in.Group)
 	if g == nil || g.Owner != in.Consumer || g.Principal != principal || len(in.AckToken) != 32 ||
@@ -185,5 +211,11 @@ func (t *Topic) Ack(s *cluster.TopicPartitionState, in *cluster.AckRequest, prin
 		return nil, ErrFenced
 	}
 	g.Next, g.LastAck, g.Token = g.Sent, g.Token, nil
+	if t.RetainUntilAck {
+		// Commit the common prefix removal with the ACK. A source may
+		// still need the last append receipt after the history empties.
+		low := s.Next - uint64(len(s.History))
+		s.History = s.History[t.ackFloor(s)-low:]
+	}
 	return &cluster.AckResponse{NextOffset: g.Next}, nil
 }
