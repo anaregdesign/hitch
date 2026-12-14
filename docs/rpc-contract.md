@@ -19,7 +19,7 @@ Online backup pins (`BackupAdminService`) hold each shard's MVCC `readFloor` at 
 
 ## Keyspaces, keys, and ranges
 
-The string Keyspace contract applies to `pb/v0.7.0` and service `v0.8.0` (introduced in `v0.5.0`).
+The string Keyspace contract applies to `pb/v0.8.0` and service `v0.9.0` (introduced in `v0.5.0`).
 Every public request carries one `string keyspace` at field 1. The SDK validates
 the [ASCII name grammar](specification.md#keyspaces) before interpreting a token
 or looking up a route. An authorized client can select any valid name without
@@ -308,7 +308,7 @@ fresh-route retry. An ambiguous decision still uses authoritative routing for
 before `FinishPrimary` commits or rolls back, and aged orphan secondary intents
 whose primary never prepared expire deterministically after the primary lease.
 
-`TransactionService.GetTerminalPrimaryStatus` and batch-capable `TransactionService.ResolveLocks` (`repeated ResolveLocksEntry`) are part of the canonical `pb/v0.7.0` wire contract. After `FinishPrimary` commits or rolls back, the authenticated coordinator pushes `pushed_primary_status` inside batched `ResolveLocks` entries per secondary shard so secondary locks resolve in one RPC and one Raft batch without pulling back from the Primary shard; each secondary validates incarnation, `start_ts`, and `commit_ts` bounds before materializing, and falls back to `GetTerminalPrimaryStatus` when `pushed_primary_status` is omitted (such as Store-driven crash recovery). A missing terminal record does not prove rollback. Only an exact durable outcome permits resolution; pending and protected Read View reads retain their normal fence behavior. Store startup enables shared journaling on new Stores, terminal resolution on reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default.
+`TransactionService.GetTerminalPrimaryStatus` and batch-capable `TransactionService.ResolveLocks` (`repeated ResolveLocksEntry`) are part of the canonical `pb/v0.8.0` wire contract. After `FinishPrimary` commits or rolls back, the authenticated coordinator pushes `pushed_primary_status` inside batched `ResolveLocks` entries per secondary shard so secondary locks resolve in one RPC and one Raft batch without pulling back from the Primary shard; each secondary validates incarnation, `start_ts`, and `commit_ts` bounds before materializing, and falls back to `GetTerminalPrimaryStatus` when `pushed_primary_status` is omitted (such as Store-driven crash recovery). A missing terminal record does not prove rollback. Only an exact durable outcome permits resolution; pending and protected Read View reads retain their normal fence behavior. Store startup enables shared journaling on new Stores, terminal resolution on reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default.
 
 With opt-in transaction retirement, a replicated allocator seal prevents an
 old start from creating new work once the shard has drained. An unknown

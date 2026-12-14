@@ -1,7 +1,7 @@
 # Durable decisions and bounded state
 
 [Issue #119](https://github.com/anaregdesign/hitch/issues/119) adopts this
-contract for the next release. It supersedes the old synchronous data-apply,
+contract for the v0.9.0 beta. It supersedes the old synchronous data-apply,
 indefinite replay and single-shard public BatchGet requirements. The [release gates](../release-qualification.md#independent-performance-evidence)
 separate service beta checks from independent-host qualification. A model or a green build alone does not
 qualify an implementation.
