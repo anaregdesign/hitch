@@ -31,6 +31,9 @@ message TopicEvent {
   hitch.kv.v1.Mutation change = 5;
   uint64 offset = 6;
   int64 accepted_unix_millis = 7;
+  // Replicated wall clock at source admission (prewrite for 2PC).
+  // This observability timestamp never determines visibility or ordering.
+  uint64 source_unix_millis = 8;
 }
 
 message SubscribeRequest {
@@ -50,6 +53,9 @@ message SubscribeResponse {
   uint64 next_offset = 3;
   uint64 oldest_offset = 4;
   bool offset_expired = 5;
+  // Exclusive high-water mark and byte credit held by this delivery.
+  uint64 end_offset = 6;
+  uint32 outstanding_bytes = 7;
 }
 
 message AckRequest {

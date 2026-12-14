@@ -92,8 +92,11 @@ type TopicEvent struct {
 	Change             *v1.Mutation `protobuf:"bytes,5,opt,name=change,proto3" json:"change,omitempty"`
 	Offset             uint64       `protobuf:"varint,6,opt,name=offset,proto3" json:"offset,omitempty"`
 	AcceptedUnixMillis int64        `protobuf:"varint,7,opt,name=accepted_unix_millis,json=acceptedUnixMillis,proto3" json:"accepted_unix_millis,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Replicated wall clock at source admission (prewrite for 2PC).
+	// This observability timestamp never determines visibility or ordering.
+	SourceUnixMillis uint64 `protobuf:"varint,8,opt,name=source_unix_millis,json=sourceUnixMillis,proto3" json:"source_unix_millis,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *TopicEvent) Reset() {
@@ -171,6 +174,13 @@ func (x *TopicEvent) GetOffset() uint64 {
 func (x *TopicEvent) GetAcceptedUnixMillis() int64 {
 	if x != nil {
 		return x.AcceptedUnixMillis
+	}
+	return 0
+}
+
+func (x *TopicEvent) GetSourceUnixMillis() uint64 {
+	if x != nil {
+		return x.SourceUnixMillis
 	}
 	return 0
 }
@@ -275,8 +285,11 @@ type SubscribeResponse struct {
 	NextOffset    uint64                 `protobuf:"varint,3,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
 	OldestOffset  uint64                 `protobuf:"varint,4,opt,name=oldest_offset,json=oldestOffset,proto3" json:"oldest_offset,omitempty"`
 	OffsetExpired bool                   `protobuf:"varint,5,opt,name=offset_expired,json=offsetExpired,proto3" json:"offset_expired,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Exclusive high-water mark and byte credit held by this delivery.
+	EndOffset        uint64 `protobuf:"varint,6,opt,name=end_offset,json=endOffset,proto3" json:"end_offset,omitempty"`
+	OutstandingBytes uint32 `protobuf:"varint,7,opt,name=outstanding_bytes,json=outstandingBytes,proto3" json:"outstanding_bytes,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *SubscribeResponse) Reset() {
@@ -342,6 +355,20 @@ func (x *SubscribeResponse) GetOffsetExpired() bool {
 		return x.OffsetExpired
 	}
 	return false
+}
+
+func (x *SubscribeResponse) GetEndOffset() uint64 {
+	if x != nil {
+		return x.EndOffset
+	}
+	return 0
+}
+
+func (x *SubscribeResponse) GetOutstandingBytes() uint32 {
+	if x != nil {
+		return x.OutstandingBytes
+	}
+	return 0
 }
 
 type AckRequest struct {
@@ -1123,7 +1150,7 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x0eTopicPartition\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x19\n" +
 	"\btopic_id\x18\x02 \x01(\tR\atopicId\x12\x1c\n" +
-	"\tpartition\x18\x03 \x01(\rR\tpartition\"\xa0\x02\n" +
+	"\tpartition\x18\x03 \x01(\rR\tpartition\"\xce\x02\n" +
 	"\n" +
 	"TopicEvent\x12\x19\n" +
 	"\bevent_id\x18\x01 \x01(\fR\aeventId\x12%\n" +
@@ -1132,7 +1159,8 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\tcommit_ts\x18\x04 \x01(\x04R\bcommitTs\x12-\n" +
 	"\x06change\x18\x05 \x01(\v2\x15.hitch.kv.v1.MutationR\x06change\x12\x16\n" +
 	"\x06offset\x18\x06 \x01(\x04R\x06offset\x120\n" +
-	"\x14accepted_unix_millis\x18\a \x01(\x03R\x12acceptedUnixMillis\"\xa8\x02\n" +
+	"\x14accepted_unix_millis\x18\a \x01(\x03R\x12acceptedUnixMillis\x12,\n" +
+	"\x12source_unix_millis\x18\b \x01(\x04R\x10sourceUnixMillis\"\xa8\x02\n" +
 	"\x10SubscribeRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
 	"\x05topic\x18\x02 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
@@ -1142,14 +1170,17 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\n" +
 	"max_events\x18\x06 \x01(\rR\tmaxEvents\x12\x1b\n" +
 	"\tmax_bytes\x18\a \x01(\rR\bmaxBytesB\x0f\n" +
-	"\r_start_offset\"\xd3\x01\n" +
+	"\r_start_offset\"\x9f\x02\n" +
 	"\x11SubscribeResponse\x124\n" +
 	"\x06events\x18\x01 \x03(\v2\x1c.hitch.cluster.v1.TopicEventR\x06events\x12\x1b\n" +
 	"\tack_token\x18\x02 \x01(\fR\backToken\x12\x1f\n" +
 	"\vnext_offset\x18\x03 \x01(\x04R\n" +
 	"nextOffset\x12#\n" +
 	"\roldest_offset\x18\x04 \x01(\x04R\foldestOffset\x12%\n" +
-	"\x0eoffset_expired\x18\x05 \x01(\bR\roffsetExpired\"\xca\x01\n" +
+	"\x0eoffset_expired\x18\x05 \x01(\bR\roffsetExpired\x12\x1d\n" +
+	"\n" +
+	"end_offset\x18\x06 \x01(\x04R\tendOffset\x12+\n" +
+	"\x11outstanding_bytes\x18\a \x01(\rR\x10outstandingBytes\"\xca\x01\n" +
 	"\n" +
 	"AckRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +

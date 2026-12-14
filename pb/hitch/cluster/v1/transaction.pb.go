@@ -1111,7 +1111,9 @@ func (x *RolledBack) GetConditionFailed() *v1.ConditionFailed {
 }
 
 type Unknown struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The replicated admission floor has passed. No prior outcome is implied.
+	Expired       bool `protobuf:"varint,1,opt,name=expired,proto3" json:"expired,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1144,6 +1146,13 @@ func (x *Unknown) ProtoReflect() protoreflect.Message {
 // Deprecated: Use Unknown.ProtoReflect.Descriptor instead.
 func (*Unknown) Descriptor() ([]byte, []int) {
 	return file_hitch_cluster_v1_transaction_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *Unknown) GetExpired() bool {
+	if x != nil {
+		return x.Expired
+	}
+	return false
 }
 
 type GetTerminalPrimaryStatusRequest struct {
@@ -1509,8 +1518,9 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"U\n" +
 	"\n" +
 	"RolledBack\x12G\n" +
-	"\x10condition_failed\x18\x01 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\"\t\n" +
-	"\aUnknown\"\x96\x01\n" +
+	"\x10condition_failed\x18\x01 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\"#\n" +
+	"\aUnknown\x12\x18\n" +
+	"\aexpired\x18\x01 \x01(\bR\aexpired\"\x96\x01\n" +
 	"\x1fGetTerminalPrimaryStatusRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12<\n" +
 	"\ftransactions\x18\x02 \x03(\v2\x18.hitch.cluster.v1.TxnRefR\ftransactions\"P\n" +

@@ -758,7 +758,10 @@ type Check struct {
 	//
 	//	*Check_Existence
 	//	*Check_Revision
-	Condition     isCheck_Condition `protobuf_oneof:"condition"`
+	Condition isCheck_Condition `protobuf_oneof:"condition"`
+	// A Scan observation protects the containing shard, including absences.
+	// May be combined with a condition at the same routing key.
+	ReadView      []byte `protobuf:"bytes,4,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -821,6 +824,13 @@ func (x *Check) GetRevision() []byte {
 		if x, ok := x.Condition.(*Check_Revision); ok {
 			return x.Revision
 		}
+	}
+	return nil
+}
+
+func (x *Check) GetReadView() []byte {
+	if x != nil {
+		return x.ReadView
 	}
 	return nil
 }
@@ -1364,11 +1374,12 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\x06checks\x18\x02 \x03(\v2\x12.hitch.kv.v1.CheckR\x06checks\x123\n" +
 	"\tmutations\x18\x03 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\x12<\n" +
 	"\fpublications\x18\x04 \x03(\v2\x18.hitch.kv.v1.PublicationR\fpublications\x12!\n" +
-	"\foperation_id\x18\x05 \x01(\fR\voperationId\"|\n" +
+	"\foperation_id\x18\x05 \x01(\fR\voperationId\"\x99\x01\n" +
 	"\x05Check\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x126\n" +
 	"\texistence\x18\x02 \x01(\x0e2\x16.hitch.kv.v1.ExistenceH\x00R\texistence\x12\x1c\n" +
-	"\brevision\x18\x03 \x01(\fH\x00R\brevisionB\v\n" +
+	"\brevision\x18\x03 \x01(\fH\x00R\brevision\x12\x1b\n" +
+	"\tread_view\x18\x04 \x01(\fR\breadViewB\v\n" +
 	"\tcondition\"\xf4\x01\n" +
 	"\bMutation\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1d\n" +

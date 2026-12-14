@@ -149,7 +149,10 @@ message RolledBack {
   hitch.kv.v1.ConditionFailed condition_failed = 1;
 }
 
-message Unknown {}
+message Unknown {
+  // The replicated admission floor has passed. No prior outcome is implied.
+  bool expired = 1;
+}
 
 message GetTerminalPrimaryStatusRequest {
   ShardTarget target = 1;

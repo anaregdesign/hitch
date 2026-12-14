@@ -107,6 +107,9 @@ message Check {
     Existence existence = 2;
     bytes revision = 3;
   }
+  // A Scan observation protects the containing shard, including absences.
+  // May be combined with a condition at the same routing key.
+  bytes read_view = 4;
 }
 
 enum Existence {
