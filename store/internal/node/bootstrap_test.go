@@ -121,7 +121,7 @@ func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
 }
 
 func TestReplicaRejectsOtherFormatsWithoutMutation(t *testing.T) {
-	for _, text := range []string{"hitch-store/7\n", "hitch-store/9\n", "hitch-store/08\n", "hitch-store/4294967304\n"} {
+	for _, text := range []string{"hitch-store/8\n", "hitch-store/10\n", "hitch-store/09\n", "hitch-store/4294967305\n"} {
 		dir := t.TempDir()
 		marker := filepath.Join(dir, replicaFormatName)
 		if err := os.WriteFile(marker, []byte(text), 0600); err != nil {
