@@ -74,7 +74,37 @@ func TestMessagingPipelineAckRecoveryAcrossLeaderTransfer(t *testing.T) {
 		p.cfg.Messaging = policy
 		f.start(p.ID)
 	}
-	leader := f.leader(2)
+	// These clients connect to a single Store without SDK rediscovery.
+	// Establish both the timestamp authority and the partition leader
+	// before opening either stream. Only transfer leadership after ACK.
+	readyLeader := func(group uint64) *qualificationStore {
+		var id uint64
+		for _, p := range f.stores[1:] {
+			r := p.node.localReplica(group)
+			if r == nil {
+				return nil
+			}
+			current := r.raft.Leader()
+			if current == 0 || id != 0 && current != id {
+				return nil
+			}
+			id = current
+		}
+		ctx, cancel := context.WithTimeout(f.ctx, time.Second)
+		defer cancel()
+		if err := f.stores[id].node.localReplica(group).raft.QuorumReadBarrier(ctx); err != nil {
+			return nil
+		}
+		return f.stores[id]
+	}
+	var leader *qualificationStore
+	f.wait("Catalog and messaging quorums before Subscribe", func() bool {
+		if readyLeader(catalogGroupID) == nil {
+			return false
+		}
+		leader = readyLeader(2)
+		return leader != nil
+	})
 	target := leader.node.localReplica(2).shardState.Target()
 	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
 	sub := &cluster.SubscribeRequest{Target: target, Topic: topic, Group: "workers", Consumer: "worker", MaxEvents: 8, MaxBytes: 4096, MaxInFlight: 4}
