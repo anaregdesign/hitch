@@ -34,6 +34,8 @@ type transactionKey struct {
 }
 
 type prewriteResult struct {
+	receipt            *cluster.SecondaryReceipt
+	decision           *cluster.PrimaryStatus
 	count              int
 	minCommitTimestamp uint64
 	condition          *pb.ConditionFailed
@@ -97,6 +99,11 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 	}
 	remainingKeys := transactionKeys(input, keys)
 	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
+	if !primaryFirst {
+		if secondary := h.combinedRoute(ref, primaryRoute, remainingKeys); secondary != nil {
+			return h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primaryRoute, secondary, retry, electionWait)
+		}
+	}
 	wave, err := h.prewriteWaveMode(prewriteCtx, ref, remainingKeys, manifest, primaryRoute, retry, primaryFirst)
 	if err != nil || wave.condition != nil {
 		if err != nil && retryableTwoPhaseConflict(err) {
@@ -314,11 +321,19 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspace string, primar
 
 func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey,
 	manifest *cluster.PrimaryPrewrite, retry bool, initial *cluster.ShardRoute,
+) (prewriteResult, error) {
+	return h.prewriteParticipant(ctx, ref, remainingKeys, manifest, retry, initial, nil)
+}
+
+func (h *Coordinator) prewriteParticipant(ctx context.Context, ref *cluster.TxnRef, remainingKeys []transactionKey,
+	manifest *cluster.PrimaryPrewrite, retry bool, initial *cluster.ShardRoute, primaryDigest []byte,
 ) (result prewriteResult, err error) {
 	start := time.Now()
 	defer func() {
 		phase := "prewrite_secondary"
-		if manifest != nil {
+		if manifest.GetCombined() != nil {
+			phase = "combined_primary"
+		} else if manifest != nil {
 			phase = "prewrite_primary"
 		}
 		outcome := ""
@@ -356,7 +371,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 		if err == nil && validTransactionRoute(route, physicalKey, ref) {
 			count, set := writeSetForRoute(remainingKeys, route.Range, ref.Keyspace)
 			request := &cluster.PrewriteRequest{
-				Target: route.Target, Transaction: ref, WriteSet: set, Primary: manifest,
+				Target: route.Target, Transaction: ref, WriteSet: set, Primary: manifest, PrimaryPutDigest: primaryDigest,
 			}
 			for _, replica := range candidateReplicas(route) {
 				store, err := h.routes.Replica(replica)
@@ -373,8 +388,19 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
+					if combined := manifest.GetCombined(); combined != nil {
+						d := response.GetDecision()
+						if d.GetCommitted().GetCommitTs() != combined.CommitTs && d.GetRolledBack() == nil {
+							return prewriteResult{}, status(CodeInternal, "missing combined primary decision")
+						}
+						return prewriteResult{count: count, decision: d, retried: retry, dispatched: dispatched}, nil
+					}
 					if minCommit := response.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
-						return prewriteResult{count: count, minCommitTimestamp: minCommit, retried: retry, dispatched: dispatched}, nil
+						r, err := secondaryReceipt(request, response.GetPrepared())
+						if err != nil {
+							return prewriteResult{}, err
+						}
+						return prewriteResult{count: count, minCommitTimestamp: minCommit, retried: retry, dispatched: dispatched, receipt: r}, nil
 					}
 					if condition := response.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
 						return prewriteResult{condition: condition, dispatched: dispatched}, nil
