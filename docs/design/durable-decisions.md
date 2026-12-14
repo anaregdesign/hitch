@@ -2,8 +2,8 @@
 
 [Issue #119](https://github.com/anaregdesign/hitch/issues/119) adopts this
 contract for the next release. It supersedes the old synchronous data-apply,
-indefinite replay and single-shard public BatchGet requirements. Release
-requires the runtime checks below. A model or a green build alone does not
+indefinite replay and single-shard public BatchGet requirements. The [release gates](../release-qualification.md#independent-performance-evidence)
+separate service beta checks from independent-host qualification. A model or a green build alone does not
 qualify an implementation.
 
 ## Failure model and publication
@@ -216,7 +216,7 @@ when an earlier call completes, at 64 turns or after 100 microseconds.
 Allocate only for requests already waiting and discard cancelled assignments.
 There is no speculative per-shard lease. An isolated turn still contacts
 Catalog. The bounded clock profile assigns each 1PC turn locally.
-See [two-shard commit](atomic-commit.md) for the combined primary command
+See [cross-shard commit](atomic-commit.md) for the durable primary decision
 and [replication](replication.md) for dispatch and image transfer.
 The implementation uses the durable primary route for 2PC because
 prewrites are provisional. Removing either quorum check requires a separate
@@ -255,8 +255,10 @@ completes. These failures motivate distinct progress, vote and expiry rules.
 the four development targets below from the release decision. Preserve
 and report misses. Require [independent workload evidence](../../benchmarks/README.md#independent-workloads)
 for any performance claim or change to shipping defaults. Keep the
-healthy-run safety rules, integration, sustained and failure tests below
-and [artifact qualification](../release-qualification.md). A downstream
+healthy-run safety rules, integration, failure, overload and
+[artifact qualification](../release-qualification.md) checks for every beta.
+Require the full independent-host endurance campaign below before a
+non-beta release or production capacity claim. A downstream
 client has its own adoption test and cannot substitute for Hitch workloads.
 
 Run the short profiles on the same three-Store, two-data-shard, one-Catalog

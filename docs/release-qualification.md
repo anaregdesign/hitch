@@ -9,15 +9,31 @@
 
 ## Independent performance evidence
 
-For [#122](https://github.com/anaregdesign/hitch/issues/122), keep the
+Apply the [optimization policy](specification.md#optimization-policy)
+from [#123](https://github.com/anaregdesign/hitch/issues/123). Keep the
 four short [development targets](design/durable-decisions.md) as engineering
-objectives. Require independent [workloads](../benchmarks/README.md#independent-workloads)
-before accepting an optimization. Failure to establish a general gain
-restricts the claim to the tested cases. Block a default change on
-unresolved regressions, untested affected controls or unknown outcomes.
-The next release also retains the sustained, overload, messaging and
-fault requirements of #119. Record downstream compatibility separately.
-An earlier candidate cannot qualify retroactively under a new workload plan.
+objectives. Record misses and investigate regressions at comparable input.
+Report results for the tested cases when broader gains are unproven.
+Require [independent workloads](../benchmarks/README.md#independent-workloads)
+before adopting a specialization. Record the decision, measured cost and
+affected workloads in the tracking Issue. An unexplained correctness
+failure, lost ACK or incomplete commit can never be a performance tradeoff.
+
+### Beta scope
+
+Use the existing v0 minor tag sequence for service betas. Require Tier 1
+integration, Tier 2 safety, overload, recovery and bounded churn, messaging
+tests, applicable migration checks and verification of the exact public
+artifacts. Report unqualified behavior and known performance limits with
+the beta. Keep downstream evaluation separate.
+
+Require [the three-host 24-hour campaign](design/durable-decisions.md#acceptance-and-counterexamples)
+from [#119](https://github.com/anaregdesign/hitch/issues/119) before a
+non-beta release or production capacity claim. A local run on a shared
+host does not establish that result. The independent-domain Tier 3
+requirements for physical-host HA and automatic execution also remain
+in force. Do not reuse measurements from a different build as release
+evidence.
 
 ## Qualification tiers
 

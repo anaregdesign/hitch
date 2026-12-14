@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
-	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -88,8 +87,8 @@ func TestExplicitSnapshotAndBackupFenceBeforeReply(t *testing.T) {
 			}
 			return response.Msg.Pin.BackupTs, nil
 		}
-		// Obtain timestamps and a real secondary reservation first. Withhold
-		// both writes until the open has returned, before the first page.
+		// Prepare the secondary first. Delay the 1PC write and the 2PC
+		// primary until after the cut is published, before the first page.
 		p := cat.node.catalog.Lookup(mvcc.PhysicalPosition("default", a)).Target
 		s := cat.node.catalog.Lookup(mvcc.PhysicalPosition("default", z)).Target
 		primary, secondary := f.leader(p.ShardId), f.leader(s.ShardId)
@@ -105,15 +104,14 @@ func TestExplicitSnapshotAndBackupFenceBeforeReply(t *testing.T) {
 		ref := &cluster.TxnRef{Keyspace: "default", ClusterIncarnation: inc, PrimaryKey: a, CoordinatorId: "test-coordinator", StartTs: alloc(early)}
 		left, right := f.onePhase(p, a, nil).Request.Mutations[0], f.onePhase(s, z, nil).Request.Mutations[0]
 		rpc := clusterv1connect.NewTransactionServiceClient(f.client(secondary, f.writer), secondary.origin)
-		pw, err := rpc.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{Target: s, Transaction: ref, PrimaryPutDigest: contract.PutDigest(left),
+		pw, err := rpc.Prewrite(f.ctx, connect.NewRequest(&cluster.PrewriteRequest{Target: s, Transaction: ref,
 			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{right}}}))
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || pw.Msg.GetPrepared().GetMinCommitTs() <= ref.StartTs {
+			t.Fatalf("secondary prewrite: %v %v", pw, err)
 		}
-		receipt := pw.Msg.GetPrepared().GetReceipt()
-		commit := alloc(receipt.GetMinCommitTs())
+		commit := alloc(pw.Msg.GetPrepared().MinCommitTs)
 		proposal, err := mvcc.PrewriteCommand(&cluster.PrewriteRequest{Target: p, Transaction: ref,
-			Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{a, z}, Combined: &cluster.CombinedDecision{Receipt: receipt, CommitTs: commit}},
+			Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{a, z}},
 			WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{left}}})
 		if err != nil {
 			t.Fatal(err)
@@ -136,8 +134,21 @@ func TestExplicitSnapshotAndBackupFenceBeforeReply(t *testing.T) {
 			t.Fatalf("late 1PC: %v %v", mvcc.CheckOutcome(out), err)
 		}
 		out, err = local.raft.Propose(f.ctx, proposal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := mvcc.DecodePrewrite(out)
+		if err != nil || prepared.GetPrepared().GetMinCommitTs() <= cut {
+			t.Fatalf("primary must advance beyond cut %d: %v %v", cut, prepared, err)
+		}
+		stale, err := mvcc.FinishPrimaryCommand(&cluster.FinishPrimaryRequest{Target: p, Transaction: ref,
+			Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: commit}}}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err = local.raft.Propose(f.ctx, stale)
 		if err != nil || !errors.Is(mvcc.CheckOutcome(out), mvcc.ErrTxnConflict) {
-			t.Fatalf("late 2PC: %v %v", mvcc.CheckOutcome(out), err)
+			t.Fatalf("late 2PC decision: %v %v", mvcc.CheckOutcome(out), err)
 		}
 		txn := clusterv1connect.NewTransactionServiceClient(f.client(primary, f.writer), primary.origin)
 		abort, err := txn.FinishPrimary(f.ctx, connect.NewRequest(&cluster.FinishPrimaryRequest{Target: p, Transaction: ref,

@@ -66,9 +66,8 @@ Partial fences remain safe and a pending hold expires under its own lease.
 For example, an already allocated write can pause before its Raft proposal.
 If the open returned before fencing that shard, an ordinary Get could
 observe the old value after the open and a later Snapshot.Get could include
-the delayed write. At ordered apply, reject delayed 1PC and combined
-primary timestamps at or below the fence. A future prepare must also
-choose a higher minimum. A previously prepared intent can still belong to
+the delayed write. At ordered apply, reject delayed 1PC timestamps at or below
+the fence. A future prepare must also choose a higher minimum. A previously prepared intent can still belong to
 the cut. Keep it protected and resolve its exact primary decision before
 exposing the affected data. Waiting for a timestamp bucket alone cannot
 close this race.

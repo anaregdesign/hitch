@@ -11,6 +11,7 @@ define the behavior shared by the SDK, Gateway, and Store.
 | Deploy Hitch | [Deployment profiles](../deploy/README.md) and [configuration](configuration.md) | Select Compose or Kubernetes, set identities and endpoints, and choose configuration for the Store and Gateway. |
 | Operate a cluster | [Operations](operations.md) | Split or merge shards, relocate voters, upgrade cluster protocol versions, balance leaders, interpret metrics, rotate credentials, back up online, and restore. |
 | Implement or change behavior | [Specification](specification.md) and [RPC contract](rpc-contract.md) | Find architecture and invariants, then look up wire behavior, limits, scopes, and retries. |
+| Review a performance change | [Optimization policy](specification.md#optimization-policy) and [independent workloads](../benchmarks/README.md#independent-workloads) | Evaluate shared work, tradeoffs and the cost of keeping an additional execution path. |
 | Qualify a release | [Release qualification](release-qualification.md) | Follow the source, safety, independent-host, and published-artifact gates. |
 | Look up a term | [Glossary](glossary.md) | Find the exact names used for placement, transactions, reads, and storage. |
 

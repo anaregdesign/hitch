@@ -55,7 +55,8 @@ splits the default Keyspace at multiples of `256 / G` in the leading key
 byte. The two-group prefixes `0x24` and `0xa4`, and each midpoint for
 four or eight groups, lie inside their intended intervals. Verify the
 split boundaries, byte encoding, all actual leaders, route mapping,
-observed contention and fast path counts on the running cluster. A skew parameter alone cannot attest contention.
+observed contention and commit paths on the running cluster. A skew
+parameter alone cannot attest contention.
 
 ## Checking the paired measurements
 
@@ -100,46 +101,14 @@ add a read barrier to a successful write. A change to the default can
 therefore improve the common success path while making rejected
 operations more expensive. Treat both outcomes as workloads.
 
-The following **proposed control** has no runtime switch. An eligible
-1PC request may use a bounded local hint to choose whether to invoke
-the existing leader precheck. Accept arbitrary false positives, false
-negatives and stale hints. A hint must never supply the reply, the
-confirmed index or a cached check result. Require the same authenticated
-request, leadership, ownership, applied index and MVCC checks at the
-confirmed cut. Preserve the existing exclusions for operation IDs,
-publications and read views. Preserve errors from the barrier and
-validation. On a bypass or a valid fallthrough, propose the original
-request with every check intact. Recheck all conditions in order.
-No scan, unbounded per-key history or per-client policy is required.
-
-For a fixed trace of eligible operations, use one cost unit. Let H be
-the total hint cost, B the barrier cost per selected request and P the
-avoidable proposal cost per early result. Classify requests by whether
-the hint selected them and whether a confirmed check could finish them.
-
-| | Early result possible | Ordinary proposal required |
-|---|---|---|
-| Selected | hits | extra |
-| Bypassed | misses | ordinary |
-
-In this additive model, the control beats both fixed policies precisely
-when both inequalities hold.
-
-```text
-H + (hits + extra) × B < hits × P
-H + misses × P < (misses + ordinary) × B
-```
-
-This assumes fixed costs and the same opportunities on each trace.
-Contention, batching and a different read cut can change those inputs.
-Do not infer throughput or tune a threshold from this inequality alone.
-Before implementing a policy, compare both fixed settings on one build
-with fresh fixtures in both orders. Vary condition success, delete
+[Issue #123](https://github.com/anaregdesign/hitch/issues/123) keeps
+the choice fixed per deployment. Benchmark both settings on one build,
+using fresh fixtures in both orders. Vary condition success, delete
 presence, contention, load and value size. Separate failed-check latency
-from ACK and Get latency, and count precheck outcomes, timestamp requests,
-data quorum events and missed offers. A subsequent prototype must repeat
-these tests on unseen shapes and verify leadership changes, read floors,
-unresolved intents, terminal receipts and stale hints.
+from ACK and Get latency. Count precheck outcomes, timestamp requests,
+data quorum events and missed offers. Record the tradeoff for operators.
+Require a quorum-confirmed read for early results. Every request that
+proceeds to ordered apply retains its checks.
 
 ## Verification
 
@@ -162,5 +131,3 @@ unresolved intents, terminal receipts and stale hints.
 - `Hitch.Benchmark.missingArm` rejects absent baseline or candidate evidence.
 - `Hitch.Benchmark.fasterSurvivors` shows how discarding slow requests can make the remaining samples appear faster.
 - `Hitch.Benchmark.shorterArm` rejects a truncated pair list that would pass a naive zip comparison.
-- `Hitch.Benchmark.hintAuthority` restricts an early reply to an eligible, selected and applied leader cut with unchanged state and a verified precheck result.
-- `Hitch.Benchmark.precheckBreakEven` gives the necessary and sufficient cost inequalities under the fixed-trace assumptions.

@@ -124,9 +124,8 @@ If an ordered command's timestamp falls behind a fence or a prior commit, the co
 
 ### Percolator two-phase commit
 
-For two eligible ordinary puts, [combined primary commit](design/atomic-commit.md)
-can request the commit timestamp in parallel with secondary prepare and
-combine the primary prewrite and decision. Other attempts follow these steps.
+Every cross-shard request follows the [same commit protocol](design/atomic-commit.md).
+A route cache hit may avoid a lookup. It cannot change the authority of a prewrite.
 
 1. Allocate a transaction start timestamp and choose a logical primary key from the transaction's keys. The SDK sends one prewrite for the primary and the other participating keys in its current shard. The Store records the complete list of keys and the authenticated coordinator identity with that prewrite so recovery can track outstanding work.
 2. Prewrite each remaining participating shard. The SDK may overlap these prewrites with the primary request, and may wait for the primary shard first under contention. Through its Raft group, persist the checked-key locks and any provisional values along with the applied index. A successful prewrite prepares all its submitted keys. Retry by logical key after refreshing placement. Repeating a prepared key with the same condition, original index and mutation preserves its original intent and timestamp bound. Reject conflicting reuses of the same identity. On a failed check or conflict, confirm rollback at the primary before returning a definite failure or removing secondary intents.

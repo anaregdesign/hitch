@@ -305,6 +305,112 @@ func TestUnpreparedPrimaryExpiryFencesLatePrewriteAndScansOrphanSecondaries(t *t
 	}
 }
 
+func TestRetiredDecisionOpcodeCannotPrepare(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	key := []byte("a")
+	raw, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target: m.Target(), Transaction: transaction(m, "default", key, 10),
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(key, nil)}},
+		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{key, []byte("z")}},
+	})
+	requireNoError(t, err)
+	raw[1] = 25
+	if _, err := m.Apply(1, raw); !errors.Is(err, errCorrupt) {
+		t.Fatalf("retired command accepted during replay: %v", err)
+	}
+	if _, err := m.ApplyBatch([]BatchEntry{{Index: 1, Data: raw}}); !errors.Is(err, errCorrupt) {
+		t.Fatalf("retired command accepted in a batch: %v", err)
+	}
+	if m.Applied() != 0 || m.AppliedIntents() != 0 {
+		t.Fatal("retired command advanced state")
+	}
+}
+
+func TestTwoPutPrepareRequiresFinishAndRecovers(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "primary")
+	p := openTestMachine(t, dir)
+	target := proto.CloneOf(p.Target())
+	target.ShardId++
+	s := openPhaseTestMachine(t, target, &cluster.PhysicalKeyRange{Start: PhysicalPosition("default", []byte("ca"))})
+	messagesForTest(t, p)
+	messagesForTest(t, s)
+	left, right := put([]byte("c"), []byte("primary")), put([]byte("cz"), []byte("secondary"))
+	txn := transaction(p, "default", left.Key, 10)
+	prepareTest(t, s, 1, txn, nil, &cluster.TxnWriteSet{Mutations: []*kv.Mutation{right}})
+	raw, err := PrewriteCommand(&cluster.PrewriteRequest{
+		Target: p.Target(), Transaction: txn,
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{left}},
+		Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{left.Key, right.Key}},
+	})
+	requireNoError(t, err)
+	p.EnablePersistence()
+	results, err := p.ApplyBatch([]BatchEntry{{Index: 1, Data: raw}, {Index: 2, Data: raw}})
+	requireNoError(t, err)
+	for _, out := range results {
+		reply, err := DecodePrewrite(out)
+		requireNoError(t, err)
+		if reply.GetPrepared().GetMinCommitTs() <= txn.StartTs {
+			t.Fatalf("prewrite failed to prepare: %v", reply)
+		}
+	}
+	status, err := p.TerminalPrimary(ctx, p.Target(), txn)
+	requireNoError(t, err)
+	if status != nil || p.AppliedIntents() != 1 || s.AppliedIntents() != 1 {
+		t.Fatalf("prewrite must leave both changes pending: %v", status)
+	}
+	req := getRequest(s, "default", right.Key)
+	pin := pinTestRead(t, s, 2, 30, req)
+	defer pin.Close()
+	if _, err := pin.Get(ctx, req); !errors.Is(err, ErrPending) {
+		t.Fatalf("provisional read: %v", err)
+	}
+	finishTest(t, p, 3, &cluster.FinishPrimaryRequest{
+		Target: p.Target(), Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 20}},
+	}, false)
+	// Lose the coordinator and restart the primary before secondary resolution.
+	requireNoError(t, p.Close())
+	p = openTestMachine(t, dir)
+	messagesForTest(t, p)
+	work, err := p.FindRecoveryWork(ctx, p.Target(), txn)
+	requireNoError(t, err)
+	if work == nil || work.Status.GetCommitted().GetCommitTs() != 20 || len(work.Keys) != 1 || !bytes.Equal(work.Keys[0], right.Key) {
+		t.Fatalf("missing primary decision or secondary recovery work: %v", work)
+	}
+	visible := WithPrimaryResolver(ctx, func(_ context.Context, tx *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+		return p.TerminalPrimary(ctx, p.Target(), tx)
+	})
+	got, err := pin.Get(visible, req)
+	requireNoError(t, err)
+	if !bytes.Equal(got.GetResponse().GetRecord().GetRevision(), Revision(txn.ClusterIncarnation, 20)) {
+		t.Fatalf("late secondary was invisible: %v", got)
+	}
+	requireNoError(t, pin.Close())
+	resolve, err := ResolveCommand(SingleResolveRequest(s.Target(), txn, work.Keys), work.Status)
+	requireNoError(t, err)
+	for range 2 {
+		requireNoError(t, CheckOutcome(applyHistoryTest(t, s, resolve)))
+	}
+	for owner, mutation := range map[*Machine]*kv.Mutation{p: left, s: right} {
+		key := mutation.Key
+		r := getRequest(owner, "default", key)
+		point, err := owner.PinCurrentRead(ctx, r)
+		requireNoError(t, err)
+		reply, err := point.Get(ctx, r)
+		requireNoError(t, err)
+		requireNoError(t, point.Close())
+		record := reply.GetResponse().GetRecord()
+		if !bytes.Equal(record.GetRevision(), Revision(txn.ClusterIncarnation, 20)) || !bytes.Equal(record.GetValue(), mutation.GetPutValue()) {
+			t.Fatalf("wrong durable record: %v", record)
+		}
+		q, _ := queued(t, owner, key)
+		if owner.AppliedIntents() != 0 || len(q.Events) != 1 {
+			t.Fatalf("expected resolved intent and one CDC event for %q", key)
+		}
+	}
+}
+
 func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 	ctx := t.Context()
 	primary := openTestMachine(t, filepath.Join(t.TempDir(), "primary"))
@@ -379,5 +485,3 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 		t.Fatalf("expected fresh read to observe committed wave value, got %v", fresh)
 	}
 }
-
-

@@ -467,9 +467,9 @@ func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, paylo
 		}
 		result, err := m.applyOnePhase(batch, next, request, commitTs)
 		return result, 0, err
-	case prewrite, combinedPrewrite:
+	case prewrite:
 		request := new(cluster.PrewriteRequest)
-		if err := decodePrewriteCommand(kind, payload, request); err != nil {
+		if err := unmarshalCommand(payload, request); err != nil {
 			return nil, 0, err
 		}
 		result, err := m.applyPrewrite(batch, next, request)

@@ -175,7 +175,7 @@ func isBatchableKind(raw []byte) bool {
 		return true
 	}
 	switch raw[1] {
-	case onePhase, prewrite, combinedPrewrite, finish, resolve, recoveryComplete, batchResolve, batchRecoveryComplete, advanceReadFloor:
+	case onePhase, prewrite, finish, resolve, recoveryComplete, batchResolve, batchRecoveryComplete, advanceReadFloor:
 		return true
 	default:
 		return false
@@ -346,9 +346,9 @@ func (m *Machine) evaluateBatched(batch txnWrites, next *state, view mvccReader,
 			return nil, err
 		}
 		return m.applyOnePhaseWithView(batch, next, view, request, commitTs)
-	case prewrite, combinedPrewrite:
+	case prewrite:
 		request := new(cluster.PrewriteRequest)
-		if err := decodePrewriteCommand(kind, payload, request); err != nil {
+		if err := unmarshalCommand(payload, request); err != nil {
 			return nil, err
 		}
 		return m.applyPrewriteWithView(batch, next, view, request)

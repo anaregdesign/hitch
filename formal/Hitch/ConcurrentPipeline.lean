@@ -1,7 +1,7 @@
 import Hitch.Replication
 import Hitch.AtomicCommit
 
-/-! Issue #121. Bucket time is relative to a common externally bounded clock.
+/-! Issues #121 and #123. Bucket time is relative to a common externally bounded clock.
 Indices below refer to one fixed incarnation and generation. The Journal
 supplies the committed suffix after the selected checkpoint. -/
 namespace Hitch.ConcurrentPipeline
@@ -97,34 +97,56 @@ theorem interleaving {a s} (h : Trace a s) : Safe a s := by
   | start => exact initial a
   | next _ step ih => exact preserve ih step
 
-/-- One 1PC command between secondary and primary, one group sync,
-a verified cut, followed by reclamation, with secondary still held.
-The immutable checkpoint transfer reuses chunk 1 from the previous base. -/
+theorem participantTrace {a s} (history : Trace a s) :
+    AtomicCommit.Trace a AtomicCommit.initial s.txn := by
+  induction history with
+  | start => exact .refl _
+  | next _ step ih =>
+    cases step with
+    | background => exact ih
+    | participant _ _ _ _ change => exact .next ih change
+
+/-- The third key is a guard. The secondary orders the guard and a write
+in a single group. Both groups must prepare before FinishPrimary. -/
+def exampleAttempt : AtomicCommit.Attempt :=
+  let space : KV.Keyspace := ⟨[65], by decide⟩
+  ⟨⟨space, [⟨[165], .absent⟩], [⟨[36], .put [1]⟩, ⟨[164], .put [2]⟩]⟩,
+   ⟨1, 1, 1, space, [36]⟩, stamp 2 0⟩
+
+/-- One 1PC command interleaves with the two prepares and primary
+decision. The selected prefix includes all four events before trimming. -/
 theorem simultaneous :
-    let a : AtomicCommit.Attempt := ⟨1, 2, stamp 2 0⟩
-    let r : AtomicCommit.Receipt := ⟨a, stamp 2 1⟩
+    let a := exampleAttempt
     let ts := stamp 4 0
-    ∃ s, Trace a s ∧ Safe a s ∧ s.log.trimmed = 3 ∧
-      s.txn.slot = some (.commit ts) ∧ s.txn.secondary = .held r ∧
+    ∃ s, Trace a s ∧ Safe a s ∧ s.log.trimmed = 4 ∧
+      AtomicCommit.lookup s.txn = some (.committed ts) ∧ s.txn.settled = false ∧
       a.start < stamp 3 (lane 1 0) ∧ stamp 3 (lane 1 0) < ts ∧
       Replication.expand (fun _ => some (8 : Nat)) 0 [.payload 3, .reuse] = some [3,8] := by
-  intro a r ts
+  intro a ts
   obtain ⟨sound, sent, replied⟩ := Replication.overlapped
   have ok := Replication.traceSound (Replication.traceSound sound sent) replied
+  let primary : KV.PreparedKey := ⟨[36], a.start + 1, true⟩
+  let secondary : KV.PreparedKey := ⟨[164], a.start + 1, false⟩
+  let guard : KV.PreparedKey := ⟨[165], a.start + 1, false⟩
+  let db : KV.Database := fun _ => none
+  let unlocked : KV.Key → Bool := fun _ => false
   have h1 := Trace.next (.start (a := a))
-    (.participant _ _ _ ok rfl (.prepare _ r rfl rfl rfl (by simp [r, stamp, a])))
+    (.participant _ _ _ ok rfl (.prepare _ db [⟨[36], 0, 0⟩] unlocked true [primary]
+      rfl (by simp) rfl))
   have h2 := Trace.next h1 (.background _ _ (.decide _ _ ok rfl))
-  let v : AtomicCommit.Validation := ⟨true, true, 0, 0, 0, 0⟩
-  have valid : AtomicCommit.Permits a r v ts := by
-    simp [AtomicCommit.Permits, a, r, ts, v, stamp]
-  have h3 := Trace.next h2 (.participant _ _ _ ok rfl (.finish _ r v ts rfl rfl valid))
-  have h4 := Trace.next h3 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))
+  have h3 := Trace.next h2 (.participant _ _ _ ok rfl
+    (.prepare _ db [⟨[164], 0, 0⟩, ⟨[165], 0, 0⟩] unlocked false
+      [guard, secondary, primary] rfl (by simp) rfl))
+  have h4 := Trace.next h3 (.participant _ _ _ ok rfl (.finish _ ts rfl rfl))
   have h5 := Trace.next h4 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))
   have h6 := Trace.next h5 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))
-  have h7 := Trace.next h6 (.background _ _ (.sync _ 3 (by dsimp <;> decide) (by dsimp <;> decide)))
-  have h8 := Trace.next h7 (.background _ _ (.cut _ 3 (by dsimp <;> decide) (by dsimp <;> decide)))
-  have h9 := Trace.next h8 (.background _ _ (.gc _ 3 (by dsimp <;> decide) (by dsimp <;> decide)))
-  exact ⟨_, h9, interleaving h9, rfl, rfl, rfl, by simp [a, lane, stamp], by simp [lane, stamp, ts], rfl⟩
+  have h7 := Trace.next h6 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))
+  have h8 := Trace.next h7 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))
+  have h9 := Trace.next h8 (.background _ _ (.sync _ 4 (by dsimp <;> decide) (by dsimp <;> decide)))
+  have h10 := Trace.next h9 (.background _ _ (.cut _ 4 (by dsimp <;> decide) (by dsimp <;> decide)))
+  have h11 := Trace.next h10 (.background _ _ (.gc _ 4 (by dsimp <;> decide) (by dsimp <;> decide)))
+  exact ⟨_, h11, interleaving h11, rfl, rfl, rfl,
+    by simp [a, exampleAttempt, lane, stamp], by simp [lane, stamp, ts], rfl⟩
 
 /-- Model the cursor budget on an otherwise eligible shard. -/
 def pageBudget (debt pressure foreground : Bool) : Nat :=
@@ -144,36 +166,6 @@ theorem grantHandoff (a b high slot : Nat) (inGrant : a ≤ high)
 theorem catalogCut (b c slot : Nat) (burned : b < c) (fits : slot < 262144) :
     stamp b slot < stamp c 1 ∧ stamp c 1 < stamp c (lane 1 0) := by
   unfold stamp lane
-  omega
-
-
-/-- Assign a width of two only to transactions taking a tentative
-commit timestamp with their start. Cancellations burn their width. -/
-def slots (pair : Bool) : Nat := if pair then 2 else 1
-
-theorem noPairOverlap (offset i j gap : Nat) (left right : Bool)
-    (l : i < slots left) (r : j < slots right) :
-    offset + i < offset + slots left + gap + j ∧
-    offset + slots left + gap + j < offset + slots left + gap + slots right := by
-  omega
-
-theorem pairedCommit (a : AtomicCommit.Attempt) (r : AtomicCommit.Receipt)
-    (v : AtomicCommit.Validation) (same : r.attempt = a)
-    (owner : v.currentOwner = true) (writable : v.writable = true)
-    (fresh : v.phaseFloor < a.start) (version : v.latest ≤ a.start)
-    (read : v.readFence ≤ a.start) (source : v.sourceFloor ≤ a.start)
-    (minimum : r.minimum = a.start + 1) :
-    ∃ s t, AtomicCommit.Step a AtomicCommit.initial s ∧ AtomicCommit.Step a s t ∧
-      AtomicCommit.lookup t = some (.commit (a.start + 1)) ∧ t.secondary = .held r := by
-  exact AtomicCommit.two_commands (v := v)
-    ⟨same, owner, writable, fresh, version, by omega, by omega, by omega, by omega⟩
-    (by omega)
-
-theorem mustRefresh (a : AtomicCommit.Attempt) (r : AtomicCommit.Receipt)
-    (v : AtomicCommit.Validation)
-    (higher : a.start + 1 < r.minimum ∨ a.start < v.readFence ∨ a.start < v.sourceFloor) :
-    ¬ AtomicCommit.Permits a r v (a.start + 1) := by
-  unfold AtomicCommit.Permits
   omega
 
 end Hitch.ConcurrentPipeline

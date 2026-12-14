@@ -77,7 +77,6 @@ def stage_counts(item):
                                           group='data', phase='quorum'),
                 store_rpc_retries=sum(e['outcomes'].get('retry', 0) for k, e in events.items()
                             if k.startswith('store_rpc/')),
-                combined=events.get('phase/combined_primary', {}).get('outcomes', {}),
                 route_cache=events.get('route_cache/', {}).get('outcomes', {}))
 
 

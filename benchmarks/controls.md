@@ -11,7 +11,6 @@ ship an overlay build or add its timing to the release baseline.
 |---|---|---|
 | Timestamp authority | Start a fresh cluster without `HITCH_STORE_CLOCK_UNCERTAINTY_US` on any Store. | Record grants, Catalog traffic, 1PC completions and clock policy. |
 | Journal submission | Use the `replication` overlay on the Store. | Return to peer send before normal local append dispatch. Peer and local I/O may still overlap. Check the proposal quorum and WAL time per completed operation. |
-| Two-shard coordinator | Use the `combined` overlay on the SDK caller. | Skip both tentative pair allocation and combined primary dispatch. Verify zero combined calls and count separate commit timestamp allocations. |
 | Persistence scheduling | Use the `persistence` overlay on the Store. | Restore 8 frames and 3 ms, omit the quarter-entry trigger and unbind maintenance debt callbacks. The producer limits and foreground pressure gate stay in force. Record backlog, flush, maintenance and rejection counters. |
 | Snapshot transfer | Use the `transfer` overlay on the receiving Store or the controlled absent-base experiment below. | Omit the previous-image advertisement. Retain interrupted same-image resume and complete validation. Compare literal bytes, base hints, verified content and CPU. |
 | Tarp publication | Leave `TARP_SINGLE_SYNC_MEDIA` unset on all Stores in the same tagged build, using fresh volumes. | Record actual media contract, build tags, synchronization count and latency. |
@@ -29,7 +28,7 @@ same flags in the paired builds, including any experimental build tags.
 
 ```sh
 D=$(mktemp -d)
-for mode in replication combined persistence transfer; do
+for mode in replication persistence transfer; do
   python3 benchmarks/controls.py --disable "$mode" --out "$D/$mode"
 done
 go build -o "$D/store" ./store/cmd/store
@@ -37,16 +36,14 @@ for mode in replication persistence transfer; do
   go build -overlay "$D/$mode/overlay.json" -o "$D/store-$mode" ./store/cmd/store
 done
 go test -c -o "$D/driver" ./sdk/integration
-go test -c -overlay "$D/combined/overlay.json" -o "$D/driver-combined" ./sdk/integration
 ```
 
 Each overlay targets one revision. Regenerate it after any source change.
 `control.json` records both hashes of each source file. For a container build,
 use `--source` for the snapshot on the host, and `--build-root` and
 `--build-out` for the absolute container paths of that snapshot and its
-overlay. Mount both at exactly those locations. Compare the direct SDK
-drivers above. For a Gateway path, build the Gateway with the same SDK
-overlay too. Running ordinary Compose builds without those executables
+overlay. Mount both at exactly those locations. Use the same SDK driver for both arms.
+Verify the Store binary hash in each fixture. Using an unmodified Compose build
 would silently test the same arm twice.
 
 ## Isolated controls

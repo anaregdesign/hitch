@@ -26,16 +26,13 @@ func TrialAppliedCommand(raw []byte) (kind string, count int, err error) {
 		return "fence_primary_status", 1, nil
 	case onePhase:
 		return "one_phase", 1, nil
-	case prewrite, combinedPrewrite:
+	case prewrite:
 		if len(raw) < 10 {
 			return "", 0, errCorrupt
 		}
 		req := new(cluster.PrewriteRequest)
-		if err := decodePrewriteCommand(raw[1], raw[10:], req); err != nil {
+		if err := unmarshalCommand(raw[10:], req); err != nil {
 			return "", 0, err
-		}
-		if req.GetPrimary().GetCombined() != nil {
-			return "combined_primary", 1, nil
 		}
 		if req.Primary != nil {
 			return "prewrite_primary", 1, nil
@@ -61,17 +58,6 @@ func TrialAppliedCommand(raw []byte) (kind string, count int, err error) {
 }
 
 func TrialPrimaryDecision(raw, result []byte) (start, commit uint64, err error) {
-	if len(raw) >= 10 && raw[1] == combinedPrewrite {
-		req := new(cluster.PrewriteRequest)
-		if err := decodePrewriteCommand(raw[1], raw[10:], req); err != nil {
-			return 0, 0, err
-		}
-		resp, err := DecodePrewrite(result)
-		if err != nil || resp.GetDecision().GetCommitted() == nil {
-			return 0, 0, err
-		}
-		return req.Transaction.GetStartTs(), resp.GetDecision().GetCommitted().GetCommitTs(), nil
-	}
 	resp, err := DecodeFinishPrimary(result)
 	if err != nil || resp.GetStatus().GetCommitted() == nil {
 		return 0, 0, err

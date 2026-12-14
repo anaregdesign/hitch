@@ -18,24 +18,6 @@ EDITS = {
 """, ""),
         ],
     },
-    "combined": {
-        "sdk/internal/kv/two_phase.go": [
-            ("""\tif !primaryFirst && len(input.OperationId) == 0 && len(keys) == 2 {
-\t\tif ref, primary, secondary, err := h.beginCachedPair(prewriteCtx, input.Keyspace, remainingKeys); err != nil {
-\t\t\treturn nil, false, err
-\t\t} else if ref != nil {
-\t\t\treturn h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primary, secondary, retry, electionWait, ref.StartTs+1)
-\t\t}
-\t}
-""", ""),
-            ("""\tif !primaryFirst {
-\t\tif secondary := h.combinedRoute(ref, primaryRoute, remainingKeys); secondary != nil {
-\t\t\treturn h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primaryRoute, secondary, retry, electionWait, 0)
-\t\t}
-\t}
-""", ""),
-        ],
-    },
     "persistence": {
         "store/internal/mvcc/persistence.go": [
             ("targetPersistFrames = 16", "targetPersistFrames = 8"),

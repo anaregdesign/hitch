@@ -16,7 +16,7 @@ question, review the comparison and retain its evidence.
 ## Independent workloads
 
 [Issue #122](https://github.com/anaregdesign/hitch/issues/122) measures
-Hitch independently of application request shapes. Before measurements,
+Hitch independently of application request shapes. Follow the [optimization policy](../docs/specification.md#optimization-policy) when using these results. Before measurements,
 freeze the candidate, baseline, workload generator, comparison rules,
 conditions, order and trial count. Keep inputs and results outside Git.
 Use a single persistent exposure registry across candidates. Treat missing
@@ -107,7 +107,7 @@ local accounting mechanism, with no protection against deliberate tampering.
 
 | Plan | What varies |
 | --- | --- |
-| `development` | Three controls for the [six mechanisms](controls.md). |
+| `development` | Three controls for the [mechanism controls](controls.md). |
 | `regression` | Twelve fixed cases, including Check success/failure, shared CAS, mixed operations, scans and 64 KiB writes. |
 | `pairwise` | Greedy coverage of every feasible pair of values in the seven declared axes in [matrix.py](matrix.py). The (keys, shards) tuple is one axis. |
 | `fanout` | Eight keys across 1, 2, 3, 4 or 8 participants. Use placement `3,1,2,3,1,2,3,1,2` for eight data groups. |
@@ -436,7 +436,7 @@ Key environment variables:
 - `HITCH_WORKLOAD_PROFILES`: optional comma-separated profile subset across any registered suite.
 - `HITCH_WORKLOAD_BALANCE_LEADERS`: defaults to `true` when `HITCH_WORKLOAD_SUITE` is `crud`, `crud-mixed`, or `crud-openloop`, invoking `POST /operator/topology/balance-leaders` so Catalog and Data Shard leaders converge to joint `1 / 1 / 1` placement before Prometheus starts scraping (`leader-layout.json` records `before`, `after`, and `joint_leaders_balanced`).
 - `HITCH_BENCHMARK_NETWORK_RTT` & `HITCH_BENCHMARK_WAL_SYNC_DELAY`: optional simulated Store-to-Store network RTT (e.g. `2ms`) and durable WAL sync floor (e.g. `1ms`) forwarded only by `deploy/compose/benchmark.yaml` (`0` overhead when unset).
-- Service runtime tuning (`docs/configuration.md`): Stores enable shared Raft journaling (`HITCH_STORE_SHARED_STORE_JOURNAL`), windowed Catalog timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`, `0` to disable), linearizable pre-proposal precondition/absent-delete filtering (`HITCH_STORE_CHECK_BEFORE_PROPOSE=true`), foreground-paced transaction history reclamation (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), read-triggered terminal intent resolution (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), and batched terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`) by default; Gateway and Direct SDK enable concurrent 2PC shard prewrites (`HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=8`) and cached primary finish routing (`HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=true`) by default, with explicit `false` / `0` / `1` overrides retained for tests.
+- Service runtime tuning (`docs/configuration.md`): Stores enable shared Raft journaling (`HITCH_STORE_SHARED_STORE_JOURNAL`), windowed Catalog timestamp allocation (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`, `0` to disable), foreground-paced transaction history reclamation (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), read-triggered terminal intent resolution (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), and batched terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`) by default; Gateway and Direct SDK enable concurrent 2PC shard prewrites (`HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT=8`) and cached primary finish routing (`HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=true`) by default, with explicit `false` / `0` / `1` overrides retained for tests. Quorum prechecks for conditional requests and absent deletes default to off. Compare both settings with the same binary and report the effective value of `HITCH_STORE_CHECK_BEFORE_PROPOSE`.
 
 #### CRUD profiles (30 total)
 

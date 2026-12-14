@@ -1,6 +1,6 @@
 # Hitch Specification
 
-[Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, the combined primary command, Journal scheduling, persistence budgets and incremental transfer.
+[Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
 The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the next release. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 
@@ -16,6 +16,37 @@ This specification includes the string Keyspace contract ([#88](https://github.c
 | What preserves ordering, ownership, and durability? | [Storage and routing](#storage-and-routing), [topology changes](#bootstrap-placement-and-scale-out), [timestamp ordering](#timestamp-ordering), and [storage engine boundary](#storage-engine-boundary) |
 | What does a deployment need to serve and recover? | [Availability](#minimum-deployments-and-availability), [startup](#startup-configuration), [identity](#transport-and-identity), and [backup and restore](#cluster-backup-and-restore) |
 | How are changes verified? | [Verification](#verification), [release qualification](#release-qualification), and the [fault histories](#v01-implementation-checks) |
+
+## Optimization policy
+
+[Issue #123](https://github.com/anaregdesign/hitch/issues/123) sets the
+following policy for the Store, SDK and Gateway.
+
+1. Prefer reducing work shared by many requests. Start with coordination
+   round trips, synchronization, copies, batching and bounded background
+   work. Preserve ownership, consistency, durability, replay and recovery
+   guarantees through every change.
+2. Keep one protocol per correctness requirement. Use 1PC for a single
+   participant and ordinary 2PC across shards. Key count, mutation mix,
+   cache hits and benchmark names do not select a separate commit protocol.
+   Resource limits and safety checks still apply to every path.
+3. A specialized path needs a repeatable, material benefit on independent
+   workloads that justifies its additional code, proofs, failure handling,
+   tests and operator burden. Compare with the simplest correct path on
+   the same build. Remove the specialization and its controls when that
+   case cannot be made. Never keep compatibility-only paths for discarded
+   pre-release designs.
+4. Where a real deployment tradeoff remains, prefer an explicit, stable
+   choice over a workload classifier. For instance, a quorum precheck can
+   avoid a proposal on a failed condition but adds work to a passing one.
+   Choose it at deployment time. Local timestamp assignment requires a
+   verified clock bound regardless of the workload.
+5. Use [benchmarks](../benchmarks/README.md#independent-workloads) to find
+   regressions and quantify tradeoffs. Report the workload, attempts,
+   missed offers, outcomes, resource costs and per-operation tails.
+   Document an accepted downside and its affected users. Do not add a
+   branch just to make every row faster. Separate engineering targets
+   from the [release criteria](release-qualification.md).
 
 ## First integration
 
@@ -104,7 +135,7 @@ Validate both formats and reject obsolete tokens. See the
 | `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or client restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply publishes the user effects and terminal receipt atomically. The committed log can reconstruct both before local materialization finishes. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For [eligible pairs](design/atomic-commit.md), the primary verifies forwarded secondary evidence and decides with its own put. The SDK may reserve the start and tentative commit together. For general Percolator 2PC, the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. The Direct SDK can prepare and save a scoped operation before dispatch for subsequent lookup. Applications can extend the replay horizon with their own receipt. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply publishes the user effects and terminal receipt atomically. The committed log can reconstruct both before local materialization finishes. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For [cross-shard Percolator 2PC](design/atomic-commit.md), the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. The Direct SDK can prepare and save a scoped operation before dispatch for subsequent lookup. Applications can extend the replay horizon with their own receipt. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
@@ -460,8 +491,8 @@ recording contact or assigning work. A Store
 from an earlier format cannot reopen this layout. Reject the retired Catalog barrier
 and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10)
 and every unsupported MVCC state encoding.
-Keep retired opcode numbers unassigned. Use timestamp reservation for pairs
-and require a generation-bound proof for a split.
+Keep retired opcode numbers unassigned. Require a generation-bound proof
+for a split.
 Before upgrading, quiesce writers, create and verify a logical cluster
 backup with the source version and retain the old volumes. Restore to a
 fresh incarnation on new volumes. Verify restored values and perform a

@@ -97,7 +97,7 @@ def Complete {K : Type} (b : Barrier K) (route : K → Nat) (active : Bool) :=
   active = true ∧ ∀ k, route k = b.target k ∧ b.cut ≤ b.floor k
 
 /-- A previously prepared intent remains a protected obligation. A new
-1PC, combined decision or new prepare must respect the applied fence. -/
+1PC or a new prepare must respect the applied fence. -/
 inductive Arrives {K : Type} (b : Barrier K) (k : K) (ts : Nat) : Prop where
   | direct (allowed : b.floor k < ts)
   | prepare (minimum : Nat) (promised : b.floor k < minimum) (enforced : minimum ≤ ts)

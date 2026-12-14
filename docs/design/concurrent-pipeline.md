@@ -60,13 +60,16 @@ prior quorum check supplies authority.
 
 ## Joint execution
 
-1. Allocate the single-shard turn locally. For the eligible two-shard
-   case use [secondary evidence and the primary decision](atomic-commit.md).
-   The primary and secondary continue to use the Catalog timestamp domain.
+1. Under the bounded clock contract, allocate the single-shard turn
+   locally. The default profile uses Catalog. For all cross-shard writes,
+   follow [prewrites and primary decision](atomic-commit.md) under
+   [Issue #123](https://github.com/anaregdesign/hitch/issues/123).
+   Both start and commit timestamps come from Catalog. Request the
+   commit timestamp only after every key has a durable prewrite.
 2. [Overlap local Journal and peer replication](replication.md). Each
-   participant certifies only its own command. A secondary receipt is
-   insufficient for transaction success. A reply can precede Tarp
-   materialization because the committed suffix is retained.
+   participant certifies only its own command. Require an applied primary
+   commit for cross-shard success. A reply can precede Tarp materialization
+   because the committed suffix is retained.
 3. Coalesce state frames up to 16 frames, 256 KiB, a quarter of the
    entry budget or 6 ms from the oldest enqueue. A fence or blocked
    producer interrupts the wait. At half of any queue budget or age
@@ -89,15 +92,16 @@ prior quorum check supplies authority.
 
 The composition abstracts participant commands at their completed
 replication boundary and counts persistence work in frames on a single
-ordered stream. The witness interleaves a 1PC command with two participant
-commands, groups their abstract effects, selects a checkpoint and reuses
-a chunk. Separate physical groups have separate prefixes. The proof
+ordered stream. The witness includes a primary prewrite, a 1PC command,
+a secondary prewrite covering a write and a check-only key, and the
+primary decision. It groups their abstract effects, selects a checkpoint
+and reuses a chunk. Separate physical groups have separate prefixes. The proof
 assumes the Raft, clock, media and digest contracts. It establishes
 compatibility and safety in the model. It does not establish Go refinement,
 a machine's time or storage guarantees, or a latency or throughput target.
 Keep the [release gates](durable-decisions.md) for the actual binaries.
 
-## Running the combined profile
+## Evaluating bounded clocks and ordered storage
 
 Use a fresh cluster. Pin [Tarp](https://github.com/anaregdesign/tarp/blob/v0.26.0/docs/single-sync.md)
 and follow its storage assumptions for **every** Tarp database on each
@@ -128,9 +132,10 @@ progress together. The proof also verifies a nonempty cost region.
 * For 1PC the local clock wait is shorter than a Catalog round trip.
 * For a strict dispatch gain, message preparation takes positive time
   and local journal sync takes longer than the subsequent peer round trip.
-* On the uncontended paired path, any extra cost of the combined primary
-  over ordinary finish fits inside the removed timestamp round. This
-  comparison holds start and secondary costs fixed.
+* When the primary and secondary prewrites can proceed independently,
+  the cost of scheduling them concurrently is smaller than the shorter
+  of the two prewrite durations. Compare to serial prewrites with the
+  same timestamp RPCs and final primary decision.
 * Eligible service exceeds new work in the same interval and a backlog
   exists. This implies falling debt, without quantifying the service of
   an actual disk or guaranteeing foreground latency.
@@ -144,10 +149,6 @@ stalls, changed batching and timestamp refill can reverse a measured gain.
 
 ## Verification
 
-- `Hitch.ConcurrentPipeline.noPairOverlap` checks mixed scalar and paired grants.
-- `Hitch.ConcurrentPipeline.pairedCommit` constructs the adjacent timestamp case.
-- `Hitch.ConcurrentPipeline.mustRefresh` rejects a stale speculative candidate.
-
 - `Hitch.ConcurrentPipeline.disjoint` separates Store lanes and ordinary grants.
 - `Hitch.ConcurrentPipeline.externalOrder` orders completed and later allocations.
 - `Hitch.ConcurrentPipeline.staleBlock` exhibits reversed cached intervals.
@@ -157,6 +158,7 @@ stalls, changed batching and timestamp refill can reverse a measured gain.
 - `Hitch.ConcurrentPipeline.fairSlice` bounds each eligible cursor's service.
 - `Hitch.ConcurrentPipeline.drains` gives the strict service condition.
 - `Hitch.ConcurrentPipeline.interleaving` preserves decision and prefix invariants.
+- `Hitch.ConcurrentPipeline.participantTrace` projects an interleaved execution onto the general 2PC protocol.
 - `Hitch.ConcurrentPipeline.simultaneous` constructs a joint successful trace.
 
 Run clock-boundary, election, duplicate, interrupted transfer, pressure,
