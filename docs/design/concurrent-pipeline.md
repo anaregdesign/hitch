@@ -39,15 +39,24 @@ ordered apply. A delayed command loses to a later read fence.
 
 Catalog confirms authority for each ordinary allocation. Give each call
 a fresh bucket, using at most 65536 offsets. The term may reserve up to
-128 buckets ahead with a quorum high-water update. Discard all unused
+512 buckets ahead with a quorum high-water update. Discard all unused
 buckets on a new term. A Catalog high-water mark covers its own grants
 and can lag 1PC. To open a snapshot or backup, exclude other Catalog
 grants, burn the reserved tail and durably reserve a new aligned bucket
 past current upper time. Wait before publishing the pin at the next
-offset. Retries keep the original pin. Finish authority checks in the
+offset. [Order a fence on each owner](snapshot.md#scope-and-ordering)
+before returning the cut to the caller. Delayed lower timestamps do not
+become fresh decisions after open. Retries keep the original pin. Finish authority checks in the
 same term. A retirement round takes a fresh time-ordered cut and still
 requires all participant acknowledgements. The cut alone cannot remove
 a record. Existing snapshot, backup and intent holds remain binding.
+
+The reservation spans at most 32.768 ms. This reduces Catalog writes
+at the cost of waiting for the previous leader's grant or an unused tail
+during acquisition of a global cut. Reject a required floor more than
+50 ms ahead of the current upper bucket. Never wrap the scalar counter.
+Ordinary timestamp handout rechecks local term after the wait. Only the
+prior quorum check supplies authority.
 
 ## Joint execution
 
@@ -88,7 +97,30 @@ compatibility and safety in the model. It does not establish Go refinement,
 a machine's time or storage guarantees, or a latency or throughput target.
 Keep the [release gates](durable-decisions.md) for the actual binaries.
 
+## Running the combined profile
+
+Use a fresh cluster. Pin [Tarp](https://github.com/anaregdesign/tarp/blob/v0.26.0/docs/single-sync.md)
+and follow its storage assumptions for **every** Tarp database on each
+Store. For isolated Linux evaluation build the Store with
+`go -C store build -tags tarpsinglesync ./cmd/store` and set
+`TARP_SINGLE_SYNC_MEDIA=ordered-xattr` before opening any database.
+Also set the clock bound on all Stores. Use a matching SDK and matching
+cluster bindings. The distributed protocol does not infer media ordering
+or clock health from configuration. The default Store image retains
+portable Tarp publication. Clock mode and storage mode can be tested
+independently. An anchored database cannot reopen with the ordinary
+binary. Transfer it via a verified logical backup and fresh volumes.
+
+Observe `hitch_store_one_phase_local_timestamps_total` for handed out
+positions including retries. Compare that with successful writes, the
+peer timestamp counter and Catalog RPCs. Background GC and 2PC can
+continue using Catalog when the 1PC counter increases.
+
 ## Verification
+
+- `Hitch.ConcurrentPipeline.noPairOverlap` checks mixed scalar and paired grants.
+- `Hitch.ConcurrentPipeline.pairedCommit` constructs the adjacent timestamp case.
+- `Hitch.ConcurrentPipeline.mustRefresh` rejects a stale speculative candidate.
 
 - `Hitch.ConcurrentPipeline.disjoint` separates Store lanes and ordinary grants.
 - `Hitch.ConcurrentPipeline.externalOrder` orders completed and later allocations.

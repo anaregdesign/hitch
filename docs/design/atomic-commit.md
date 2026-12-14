@@ -24,8 +24,12 @@ switch protocols for that attempt.
 | Secondary prepare, then combined primary decision | 2 | 2 |
 
 Both paths still establish a start timestamp, obtain a commit timestamp
-and subsequently resolve secondary work. Overlap the commit timestamp
-request with the secondary prepare. A local primary precheck can reveal
+and subsequently resolve secondary work. For eligible cached routes reserve two
+consecutive timestamps together at begin. Use the second only as this
+attempt's tentative commit. Mixed SDK batches reserve one or two positions
+per caller and burn both on cancellation or a route change. The second
+position is never cached for a later operation. With scalar allocation
+overlap the commit request with the secondary prepare. A local primary precheck can reveal
 contention but cannot authorize a write. Compare end-to-end latency,
 throughput, primary and secondary proposal counts, rejected attempts and
 the time to drain intents. The table counts commands for one successful

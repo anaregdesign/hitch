@@ -146,4 +146,34 @@ theorem catalogCut (b c slot : Nat) (burned : b < c) (fits : slot < 262144) :
   unfold stamp lane
   omega
 
+
+/-- Assign a width of two only to transactions taking a tentative
+commit timestamp with their start. Cancellations burn their width. -/
+def slots (pair : Bool) : Nat := if pair then 2 else 1
+
+theorem noPairOverlap (offset i j gap : Nat) (left right : Bool)
+    (l : i < slots left) (r : j < slots right) :
+    offset + i < offset + slots left + gap + j ∧
+    offset + slots left + gap + j < offset + slots left + gap + slots right := by
+  omega
+
+theorem pairedCommit (a : AtomicCommit.Attempt) (r : AtomicCommit.Receipt)
+    (v : AtomicCommit.Validation) (same : r.attempt = a)
+    (owner : v.currentOwner = true) (writable : v.writable = true)
+    (fresh : v.phaseFloor < a.start) (version : v.latest ≤ a.start)
+    (read : v.readFence ≤ a.start) (source : v.sourceFloor ≤ a.start)
+    (minimum : r.minimum = a.start + 1) :
+    ∃ s t, AtomicCommit.Step a AtomicCommit.initial s ∧ AtomicCommit.Step a s t ∧
+      AtomicCommit.lookup t = some (.commit (a.start + 1)) ∧ t.secondary = .held r := by
+  exact AtomicCommit.two_commands (v := v)
+    ⟨same, owner, writable, fresh, version, by omega, by omega, by omega, by omega⟩
+    (by omega)
+
+theorem mustRefresh (a : AtomicCommit.Attempt) (r : AtomicCommit.Receipt)
+    (v : AtomicCommit.Validation)
+    (higher : a.start + 1 < r.minimum ∨ a.start < v.readFence ∨ a.start < v.sourceFloor) :
+    ¬ AtomicCommit.Permits a r v (a.start + 1) := by
+  unfold AtomicCommit.Permits
+  omega
+
 end Hitch.ConcurrentPipeline

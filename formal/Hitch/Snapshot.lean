@@ -76,4 +76,52 @@ theorem crossShard {K V : Type} (keys : List K) (l : Lease)
     keys.map (fun k => read l.cut (old k)) := by
   exact List.map_congr_left (fun k _ => fenceStable l.cut (old k) (later k) (fence k))
 
+
+/-- A write can be allocated before Open and submitted after a current
+read that follows Open. A lease alone does not freeze the observed value. -/
+theorem missingOwnerFence :
+    let old := [(1, false)]
+    let changed := (2, true) :: old
+    read 3 old = some false ∧ read 3 changed = some true ∧ (2 : Nat) ≤ 3 := by
+  decide
+
+/-- One owner fence per routed key, abstracted over a target generation.
+A split or a move must carry the fence forward or fail route validation. -/
+structure Barrier (K : Type) where
+  cut : Nat
+  target : K → Nat
+  floor : K → Nat
+  heldAtOpen : K → Nat → Prop
+
+def Complete {K : Type} (b : Barrier K) (route : K → Nat) (active : Bool) :=
+  active = true ∧ ∀ k, route k = b.target k ∧ b.cut ≤ b.floor k
+
+/-- A previously prepared intent remains a protected obligation. A new
+1PC, combined decision or new prepare must respect the applied fence. -/
+inductive Arrives {K : Type} (b : Barrier K) (k : K) (ts : Nat) : Prop where
+  | direct (allowed : b.floor k < ts)
+  | prepare (minimum : Nat) (promised : b.floor k < minimum) (enforced : minimum ≤ ts)
+  | resolve (pending : b.heldAtOpen k ts)
+
+theorem noLateWrite {K : Type} {b : Barrier K} {route : K → Nat} {live : Bool}
+    (ok : Complete b route live) {k : K} {ts : Nat} (delayed : Arrives b k ts)
+    (unseen : ¬ b.heldAtOpen k ts) : b.cut < ts := by
+  have fenced := (ok.2 k).2
+  cases delayed with
+  | direct _ => omega
+  | prepare _ _ _ => omega
+  | resolve held => exact False.elim (unseen held)
+
+theorem barrierStable {K V : Type} {b : Barrier K} {route : K → Nat} {live : Bool}
+    (ok : Complete b route live) (k : K) (settled extra : List (Nat × V))
+    (newer : ∀ row ∈ extra, Arrives b k row.1 ∧ ¬ b.heldAtOpen k row.1) :
+    read b.cut (extra ++ settled) = read b.cut settled := by
+  apply fenceStable
+  intro row membership
+  exact noLateWrite ok (newer row membership).1 (newer row membership).2
+
+theorem changedRoute {K : Type} {b : Barrier K} {route : K → Nat} {live : Bool}
+    (k : K) (changed : route k ≠ b.target k) : ¬ Complete b route live :=
+  fun ok => changed (ok.2 k).1
+
 end Hitch.Snapshot

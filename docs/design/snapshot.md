@@ -53,6 +53,26 @@ when the client has disappeared.
 
 ## Scope and ordering
 
+[Issue #121](https://github.com/anaregdesign/hitch/issues/121) requires a
+publication barrier for both `OpenSnapshot` and `BeginOnlineBackup`. A
+Catalog pin protects history while the barrier runs. Return success only
+after every participating data owner has ordered a durable read fence at
+or above the cut. Check the exact shard generation and range, then confirm
+the routing cover and live pin through the Catalog quorum. Use bounded
+parallelism. An unavailable owner, changed route or expired pin prevents
+success. Retrying a live ID repeats the barrier at the original cut.
+Partial fences remain safe and a pending hold expires under its own lease.
+
+For example, an already allocated write can pause before its Raft proposal.
+If the open returned before fencing that shard, an ordinary Get could
+observe the old value after the open and a later Snapshot.Get could include
+the delayed write. At ordered apply, reject delayed 1PC and combined
+primary timestamps at or below the fence. A future prepare must also
+choose a higher minimum. A previously prepared intent can still belong to
+the cut. Keep it protected and resolve its exact primary decision before
+exposing the affected data. Waiting for a timestamp bucket alone cannot
+close this race.
+
 1. The Catalog leader orders a fresh timestamp above the reservation high
    water and replicates a fixed-duration hold in the same command. Unused
    lower allocation slots are drained following the backup cut protocol.
@@ -86,6 +106,11 @@ when the client has disappeared.
    delayed cleanup can retain data longer. Local expiry never renews.
 
 ## Verification
+
+- `Hitch.Snapshot.missingOwnerFence` exhibits delayed admission into an unfenced cut.
+- `Hitch.Snapshot.noLateWrite` classifies new writes and protected resolutions.
+- `Hitch.Snapshot.barrierStable` freezes the settled history against new admissions.
+- `Hitch.Snapshot.changedRoute` prevents publication under stale coverage.
 
 - `Hitch.Snapshot.fixedExpiry` prevents extension past the opening deadline.
 - `Hitch.Snapshot.closeStopsReads` excludes a released reader.

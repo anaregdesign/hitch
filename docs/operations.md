@@ -563,7 +563,10 @@ and apply lag.
 
 Each eligible leader has independent history and terminal sweep cursors.
 Each gets a slice of up to 128 pages when idle, 32 during foreground work
-or eight under CPU or I/O pressure. Foreground and pressure slices normally
+or eight under CPU or I/O pressure. If the oldest unpersisted frame
+reaches 25 ms or the shard consumes half of a persistence budget, keep
+the first eligible page of each sweep and defer further pages while debt
+persists. The deferral reason is `persistence_debt`. Foreground and pressure slices normally
 pace successive pages by 5 ms. Stop admitting additional pages once the
 elapsed time and next delay reach 200 ms. An in-flight page can take
 longer. Resume from the last successfully processed cursor. A generation
