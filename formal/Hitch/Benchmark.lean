@@ -1,4 +1,5 @@
 import Hitch.Documentation.Evidence
+import Hitch.KV
 
 /-! Issue #122. An independent workload is a new shape, even when there are
 many possible seeds for an old shape. Evidence concerns the fixed-rate tail
@@ -309,5 +310,59 @@ theorem shorterArm :
     let later := {b with slot := {b.slot with repetition := 2}}
     ([b, later].zip [c]).all (fun p => assess p.1 p.2 == .clear) = true ∧
     clearPlan [b.slot, later.slot] [b, later] [c] = false := by decide
+
+/-! A proposed control for conditional 1PC. The hint may be arbitrarily
+stale. Its only effect is whether the caller requests the existing
+quorum-confirmed precheck. None delegates to the ordinary protocol.
+The hint has no authority over the cut, authenticated request or result. -/
+open Hitch.KV
+
+def hintedPrecheck (eligible hint : Bool) (s : OnePhaseState)
+    (owner : PhysicalKey → Nat) (shard : Nat) (attempt : Attempt) (request : Request)
+    (confirmed applied floor : Nat) :=
+  if eligible && hint then
+    leaderPrecheck s owner shard attempt request true confirmed applied floor
+  else none
+
+theorem hintAuthority {eligible hint : Bool} {s after : OnePhaseState}
+    {owner : PhysicalKey → Nat} {shard : Nat} {attempt : Attempt} {request : Request}
+    {confirmed applied floor : Nat} {reply : ApplyResult}
+    (early : hintedPrecheck eligible hint s owner shard attempt request confirmed applied floor =
+      some (reply, after)) :
+    eligible = true ∧ hint = true ∧ confirmed ≤ applied ∧ after = s ∧
+      (reply = .applied none ∨ ∃ index check, reply = .failed index ∧
+        request.checks[index]? = some check ∧ checksKey request s.records check = false) := by
+  unfold hintedPrecheck at early
+  split at early
+  · rename_i selected
+    obtain ⟨he, hh⟩ := Bool.and_eq_true _ _ |>.mp selected
+    refine ⟨he, hh, ?_, leader_precheck_never_changes_state s after owner shard attempt
+      request true confirmed applied floor reply early⟩
+    by_cases behind : applied < confirmed
+    · simp [leaderPrecheck, behind] at early
+    · exact Nat.le_of_not_gt behind
+  · contradiction
+
+/-- On the same eligible trace, add service costs in a common unit.
+An unselected opportunity still pays for the ordinary proposal. -/
+structure PrecheckTrace where
+  hits : Nat       -- selected and short-circuited
+  misses : Nat     -- bypassed but could have short-circuited
+  extra : Nat      -- selected but still proposed
+  ordinary : Nat   -- bypassed and required a proposal
+
+theorem precheckBreakEven (t : PrecheckTrace) (hint barrier proposal : Nat) :
+    let lookup := (t.hits + t.misses + t.extra + t.ordinary) * hint
+    let chosen := (t.hits + t.extra) * barrier
+    let skipped := (t.misses + t.ordinary) * barrier
+    let necessary := (t.extra + t.ordinary) * proposal
+    let adaptive := lookup + chosen + t.misses * proposal + necessary
+    let never := (t.hits + t.misses) * proposal + necessary
+    let always := chosen + skipped + necessary
+    (adaptive < never ∧ adaptive < always) ↔
+      (lookup + chosen < t.hits * proposal ∧ lookup + t.misses * proposal < skipped) := by
+  dsimp
+  rw [Nat.add_mul t.hits t.misses proposal]
+  omega
 
 end Hitch.Benchmark

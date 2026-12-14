@@ -420,8 +420,10 @@ business operation. When `HITCH_STORE_CHECK_BEFORE_PROPOSE=true` is explicitly e
 data shard leaders evaluate 1PC `Apply` preconditions and absent unconditional
 deletes at a quorum `ReadIndex` cut (`operation="apply_precheck"` in
 `hitch_store_read_barrier_duration_seconds`) before timestamp allocation and
-Raft proposal, recording `condition_failed`, `noop_delete`, `proceed`, or
-`fallback` in `hitch_store_apply_precheck_total`. Compare Gateway Apply paths
+Raft proposal. The `outcome` label of `hitch_store_apply_precheck_total`
+distinguishes early replies (`condition_failed`, `noop_delete`) from
+`pass`, `fallthrough_terminal`, `fallthrough_min_after_ts` and
+`fallthrough_intent`. Compare Gateway Apply paths
 independently to the Store timestamp allocation histogram and Raft lag when
 investigating tail latency.
 A forwarded request can appear in both timestamp paths. Count allocations using

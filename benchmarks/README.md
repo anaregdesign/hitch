@@ -73,10 +73,15 @@ ledger="$HOME/.local/state/hitch/workloads"
 python3 benchmarks/matrix.py regression "$D/plan.json" --registry "$ledger" --seed 122
 export HITCH_WORKLOAD_SUITE=matrix HITCH_WORKLOAD_PATH=direct
 export HITCH_WORKLOAD_DURATION=60s HITCH_WORKLOAD_REPEATS=1
+export HITCH_WORKLOAD_TEST_TIMEOUT=60m
 export HITCH_MATRIX_PLACEMENT=3,1,2
 export HITCH_WORKLOAD_MATRIX="$(cat "$D/plan.json")"
 ./benchmarks/run.sh "$D/a1"
 ```
+
+Allow time for all rows, repeats, seeding, quiet periods and drain.
+For example, 31 pairwise rows at 60 seconds each exceed the default
+30-minute timeout even before setup. Increase the timeout for larger plans.
 
 After collecting the other arms, compare the complete pairs. For example,
 use order A, B, B, A on fresh clusters for a diagnostic. For confirmatory
@@ -145,6 +150,11 @@ only to one eligible p99 comparison. A dropped offer, unmatched inputs or
 absent successful responses cannot clear a comparison. Report failed
 conditions with their all-attempt distribution. Under open-loop pacing the
 driver skips expired/busy slots and records those counts separately.
+When comparing conditional requests, record each Store's effective
+`HITCH_STORE_CHECK_BEFORE_PROPOSE` setting. Include both satisfied and
+unsatisfied checks and distinguish actual deletes from absent keys.
+Use [fixed-setting controls](../docs/design/benchmark-verification.md#choosing-when-to-check-a-condition)
+on the same revision when defaults differ across revisions.
 Counters cover the surrounding scrapes and can include maintenance.
 Missing event series provide no proof of exposure. Record hardware, clock,
 media, dataset, source hashes, binary flags and response correctness
