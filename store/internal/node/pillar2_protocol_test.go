@@ -18,10 +18,10 @@ func TestReconcileRejectsIncompatibleStorageBeforeContact(t *testing.T) {
 	ctx := context.WithValue(t.Context(), callerIdentityKey{}, identity.Store(1))
 	for _, caps := range []*cluster.StoreCapabilities{
 		nil,
-		{MinStorageFormat: 6, MaxStorageFormat: 6},
-		{MinStorageFormat: 8, MaxStorageFormat: 8},
-		{MinStorageFormat: 6, MaxStorageFormat: 7},
+		{MinStorageFormat: 7, MaxStorageFormat: 7},
+		{MinStorageFormat: 9, MaxStorageFormat: 9},
 		{MinStorageFormat: 7, MaxStorageFormat: 8},
+		{MinStorageFormat: 8, MaxStorageFormat: 9},
 	} {
 		for _, completed := range []*cluster.TopologyStepId{nil, {}} {
 			_, err := n.ReconcileStore(ctx, connect.NewRequest(&cluster.ReconcileStoreRequest{

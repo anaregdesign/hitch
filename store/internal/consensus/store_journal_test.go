@@ -6,11 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
-	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -133,11 +133,13 @@ func TestStoreJournalGroupCommitsConcurrentReplicaBatches(t *testing.T) {
 		defer j.close()
 		journals[g] = j
 	}
-	syncCount := func() uint64 {
-		return metrics.Snapshot().Series[telemetry.TarpLabels{
-			Group: "store", Database: "journal", Phase: "data_sync", Path: "append", Outcome: "committed",
-		}].Count
-	}
+	var syncs atomic.Uint64
+	w.SetObserver(func(sample StoreWALBatchSample) {
+		if sample.OK {
+			syncs.Add(1)
+		}
+	})
+	syncCount := syncs.Load
 	beforeSyncs := syncCount()
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -522,11 +524,12 @@ func TestJournalActivitySampleDoesNotLimitReplicaCount(t *testing.T) {
 // timer would otherwise be armed. A second rejected request must never
 // overwrite the first carry or leave its replica waiting forever.
 func TestStoreJournalCarriesOverflowInOrder(t *testing.T) {
-	db, err := tarp.Open(t.TempDir(), tarp.Options{MaxRecordBytes: 256})
+	db, err := openWAL(t.Context(), filepath.Join(t.TempDir(), "log"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	db.frameBytes = 256
 	s := storeJournalStripe{
 		owner: &StoreJournal{}, db: db,
 		queue: make(chan journalWrite, 5), done: make(chan struct{}),

@@ -7,17 +7,20 @@ import (
 )
 
 type MaintenanceStats struct {
-	Generation string
-	Storage    tarp.Stats
-	Intents    uint64
-	ReadFloor  uint64
-	PhaseFloor uint64
-	Mutations  uint64
-	Families   FamilySample
+	Generation  string
+	Storage     tarp.Stats
+	Intents     uint64
+	OutboxBytes uint64
+	OutboxReady bool
+	ReadFloor   uint64
+	PhaseFloor  uint64
+	Mutations   uint64
+	Families    FamilySample
 }
 
 func (m *Machine) MaintenanceStats() MaintenanceStats {
 	m.mu.Lock()
+	outbox := m.state.outbox
 	db, generation, intents := m.db, m.generation, m.state.intents
 	floor, phase, mutations, families := m.state.readFloor, m.state.phaseFloor, m.state.mutations, m.familySample
 	m.mu.Unlock()
@@ -25,6 +28,7 @@ func (m *Machine) MaintenanceStats() MaintenanceStats {
 		return MaintenanceStats{}
 	}
 	return MaintenanceStats{Generation: generation, Storage: db.Stats(), Intents: intents,
+		OutboxBytes: uint64(outbox.bytes), OutboxReady: outbox.ready,
 		ReadFloor: floor, PhaseFloor: phase, Mutations: mutations, Families: families}
 }
 

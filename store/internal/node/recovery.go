@@ -21,8 +21,10 @@ const (
 	recoveryBatch            = 8
 	recoveryWorkers          = 4
 	recoveryQueueLimit       = 64
-	recoveryShardLimit       = 8
-	recoveryShardWorkers     = 2
+	// Running items retain their slots. Allow another complete batch to
+	// accumulate while one runs, plus one slot reserved for discovery.
+	recoveryShardLimit   = 2*recoveryBatch + 1
+	recoveryShardWorkers = 2
 )
 
 type leaseKey struct {
@@ -300,6 +302,7 @@ func (r *recoveryState) schedule(task recoveryTask) {
 	}
 	if r.wake == nil || len(r.active) >= storeLimit || r.outstanding[task.replica] >= shardLimit {
 		r.queued[task.source][recoveryFull]++
+		task.replica.recoveryScanDue.Store(true)
 		return
 	}
 	r.queue = append(r.queue, task)

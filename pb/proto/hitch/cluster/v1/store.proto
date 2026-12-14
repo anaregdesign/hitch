@@ -54,9 +54,11 @@ message ScanResponse {
   // Each record carries the logical key with the Keyspace prefix removed.
   repeated hitch.kv.v1.Record records = 1;
   // True when more records remain within the clipped range in this read.
-  // A response with has_more set includes at least one record.
+  // Resume after physical_after_key even if the page had no visible records.
   bool has_more = 2;
   bytes read_view = 3;
+  // Last consumed physical position for a continuation with has_more set.
+  optional bytes physical_after_key = 4;
 }
 
 message ApplyRequest {
@@ -113,6 +115,8 @@ message MergeSourceHeader {
   uint64 read_fence = 4;
   uint64 high_water_ts = 5;
   uint64 read_floor = 6;
+  uint64 replay_time = 7;
+  uint64 retired_through = 8;
 }
 
 message MergeSourceEntry {

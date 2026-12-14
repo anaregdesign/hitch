@@ -15,6 +15,15 @@ import (
 )
 
 func TestSharedReplicaRecoversAcknowledgedWriteAfterProcessKill(t *testing.T) {
+	runSharedReplicaCrash(t, false)
+}
+
+func TestSharedReplicaRecoversVolatileACKAfterProcessKill(t *testing.T) {
+	runSharedReplicaCrash(t, true)
+}
+
+func runSharedReplicaCrash(t *testing.T, volatile bool) {
+	t.Helper()
 	const (
 		fixtureEnv = "HITCH_TEST_CRASHED_SHARED_REPLICA"
 		before     = "acknowledged before crash"
@@ -24,7 +33,7 @@ func TestSharedReplicaRecoversAcknowledgedWriteAfterProcessKill(t *testing.T) {
 		root = t.TempDir()
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 		defer cancel()
-		process := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSharedReplicaRecoversAcknowledgedWriteAfterProcessKill$")
+		process := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
 		process.Env = append(os.Environ(), fixtureEnv+"="+root)
 		process.Stderr = os.Stderr
 		stdout, err := process.StdoutPipe()
@@ -64,12 +73,22 @@ func TestSharedReplicaRecoversAcknowledgedWriteAfterProcessKill(t *testing.T) {
 		Tick: 10 * time.Millisecond, Apply: app.apply, RecoverApplied: app.applied,
 		StoreJournal: shared, RequireExisting: !child,
 	}
+	if child && volatile {
+		// Model a worker that has not saved any application index yet.
+		// The parent must recover from the journal with no Tarp witness.
+		cfg.Apply = func(_ uint64, data []byte) ([]byte, error) { return data, nil }
+		cfg.FlushApplied = func(uint64) error { return errors.New("unexpected flush before crash") }
+	}
 	group, err := Open(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer group.Close()
-	if !child {
+	if !child && volatile {
+		if group.Applied() >= 2 || app.value() != "" || group.journal.observedApplied.Load() >= 2 {
+			t.Fatal("unconfirmed suffix became visible before fresh quorum evidence")
+		}
+	} else if !child {
 		if group.Applied() != 2 || app.value() != before || app.applyCount.Load() != 0 {
 			t.Fatalf("reopened applied=%d value=%q actual application calls=%d", group.Applied(), app.value(), app.applyCount.Load())
 		}
@@ -82,6 +101,12 @@ func TestSharedReplicaRecoversAcknowledgedWriteAfterProcessKill(t *testing.T) {
 	waitForTest(t, ctx, "single-voter leader", group.IsLeader)
 	input := before
 	if !child {
+		if volatile {
+			waitForTest(t, ctx, "replay after election", func() bool { return group.Applied() >= 2 })
+			if app.value() != before || app.applyCount.Load() < 2 {
+				t.Fatalf("lost acknowledged write: value=%q calls=%d", app.value(), app.applyCount.Load())
+			}
+		}
 		input = "acknowledged after reopening"
 	}
 	if _, index, err := group.ProposeAt(ctx, []byte(input)); err != nil {

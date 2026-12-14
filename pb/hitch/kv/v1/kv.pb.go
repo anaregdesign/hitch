@@ -79,6 +79,7 @@ const (
 	ErrorReason_ERROR_REASON_CROSS_SHARD          ErrorReason = 3
 	ErrorReason_ERROR_REASON_INVALID_CURSOR       ErrorReason = 4
 	ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT ErrorReason = 5
+	ErrorReason_ERROR_REASON_OPERATION_EXPIRED    ErrorReason = 6
 )
 
 // Enum value maps for ErrorReason.
@@ -90,6 +91,7 @@ var (
 		3: "ERROR_REASON_CROSS_SHARD",
 		4: "ERROR_REASON_INVALID_CURSOR",
 		5: "ERROR_REASON_TRANSACTION_CONFLICT",
+		6: "ERROR_REASON_OPERATION_EXPIRED",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":          0,
@@ -98,6 +100,7 @@ var (
 		"ERROR_REASON_CROSS_SHARD":          3,
 		"ERROR_REASON_INVALID_CURSOR":       4,
 		"ERROR_REASON_TRANSACTION_CONFLICT": 5,
+		"ERROR_REASON_OPERATION_EXPIRED":    6,
 	}
 )
 
@@ -364,7 +367,7 @@ func (x *GetResponse) GetReadView() []byte {
 type BatchGetRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
-	// Supply 1 to 128 keys belonging to one shard.
+	// Supply 1 to 128 keys in one Keyspace. All results share one cut.
 	Keys [][]byte `protobuf:"bytes,2,rep,name=keys,proto3" json:"keys,omitempty"`
 	// Optional read view requiring the observed state of this Keyspace and shard.
 	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
@@ -673,8 +676,12 @@ type ApplyRequest struct {
 	Keyspace string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
 	// Supply at most 128 checks and mutations combined. Hitch resolves each
 	// key in this Keyspace and commits atomically across participating shards.
-	Checks        []*Check    `protobuf:"bytes,2,rep,name=checks,proto3" json:"checks,omitempty"`
-	Mutations     []*Mutation `protobuf:"bytes,3,rep,name=mutations,proto3" json:"mutations,omitempty"`
+	Checks    []*Check    `protobuf:"bytes,2,rep,name=checks,proto3" json:"checks,omitempty"`
+	Mutations []*Mutation `protobuf:"bytes,3,rep,name=mutations,proto3" json:"mutations,omitempty"`
+	// Each ordering key must be present in mutations.
+	Publications []*Publication `protobuf:"bytes,4,rep,name=publications,proto3" json:"publications,omitempty"`
+	// Stable logical operation identity across route changes.
+	OperationId   []byte `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -730,6 +737,20 @@ func (x *ApplyRequest) GetMutations() []*Mutation {
 	return nil
 }
 
+func (x *ApplyRequest) GetPublications() []*Publication {
+	if x != nil {
+		return x.Publications
+	}
+	return nil
+}
+
+func (x *ApplyRequest) GetOperationId() []byte {
+	if x != nil {
+		return x.OperationId
+	}
+	return nil
+}
+
 type Check struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Key   []byte                 `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
@@ -737,7 +758,10 @@ type Check struct {
 	//
 	//	*Check_Existence
 	//	*Check_Revision
-	Condition     isCheck_Condition `protobuf_oneof:"condition"`
+	Condition isCheck_Condition `protobuf_oneof:"condition"`
+	// A Scan observation protects the containing shard, including absences.
+	// May be combined with a condition at the same routing key.
+	ReadView      []byte `protobuf:"bytes,4,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -804,6 +828,13 @@ func (x *Check) GetRevision() []byte {
 	return nil
 }
 
+func (x *Check) GetReadView() []byte {
+	if x != nil {
+		return x.ReadView
+	}
+	return nil
+}
+
 type isCheck_Condition interface {
 	isCheck_Condition()
 }
@@ -827,7 +858,11 @@ type Mutation struct {
 	//
 	//	*Mutation_PutValue
 	//	*Mutation_Delete
-	Operation     isMutation_Operation `protobuf_oneof:"operation"`
+	//	*Mutation_PublishOnly
+	Operation isMutation_Operation `protobuf_oneof:"operation"`
+	// Populated by the trusted coordinator for shard-local 2PC participants.
+	// Public Apply callers must use ApplyRequest.publications.
+	Publications  []*Publication `protobuf:"bytes,5,rep,name=publications,proto3" json:"publications,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -894,6 +929,22 @@ func (x *Mutation) GetDelete() *Delete {
 	return nil
 }
 
+func (x *Mutation) GetPublishOnly() *PublishOnly {
+	if x != nil {
+		if x, ok := x.Operation.(*Mutation_PublishOnly); ok {
+			return x.PublishOnly
+		}
+	}
+	return nil
+}
+
+func (x *Mutation) GetPublications() []*Publication {
+	if x != nil {
+		return x.Publications
+	}
+	return nil
+}
+
 type isMutation_Operation interface {
 	isMutation_Operation()
 }
@@ -907,9 +958,16 @@ type Mutation_Delete struct {
 	Delete *Delete `protobuf:"bytes,3,opt,name=delete,proto3,oneof"`
 }
 
+type Mutation_PublishOnly struct {
+	// Standalone publication has no user record effect.
+	PublishOnly *PublishOnly `protobuf:"bytes,4,opt,name=publish_only,json=publishOnly,proto3,oneof"`
+}
+
 func (*Mutation_PutValue) isMutation_Operation() {}
 
 func (*Mutation_Delete) isMutation_Operation() {}
+
+func (*Mutation_PublishOnly) isMutation_Operation() {}
 
 type Delete struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -947,6 +1005,111 @@ func (*Delete) Descriptor() ([]byte, []int) {
 	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{12}
 }
 
+type PublishOnly struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PublishOnly) Reset() {
+	*x = PublishOnly{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PublishOnly) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PublishOnly) ProtoMessage() {}
+
+func (x *PublishOnly) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PublishOnly.ProtoReflect.Descriptor instead.
+func (*PublishOnly) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{13}
+}
+
+type Publication struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	TopicId string                 `protobuf:"bytes,1,opt,name=topic_id,json=topicId,proto3" json:"topic_id,omitempty"`
+	Key     []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
+	Payload []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
+	// Assigned by the coordinator when partitioning the request.
+	Ordinal       uint32 `protobuf:"varint,4,opt,name=ordinal,proto3" json:"ordinal,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Publication) Reset() {
+	*x = Publication{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Publication) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Publication) ProtoMessage() {}
+
+func (x *Publication) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Publication.ProtoReflect.Descriptor instead.
+func (*Publication) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *Publication) GetTopicId() string {
+	if x != nil {
+		return x.TopicId
+	}
+	return ""
+}
+
+func (x *Publication) GetKey() []byte {
+	if x != nil {
+		return x.Key
+	}
+	return nil
+}
+
+func (x *Publication) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *Publication) GetOrdinal() uint32 {
+	if x != nil {
+		return x.Ordinal
+	}
+	return 0
+}
+
 type ApplyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Result:
@@ -960,7 +1123,7 @@ type ApplyResponse struct {
 
 func (x *ApplyResponse) Reset() {
 	*x = ApplyResponse{}
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[13]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -972,7 +1135,7 @@ func (x *ApplyResponse) String() string {
 func (*ApplyResponse) ProtoMessage() {}
 
 func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[13]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -985,7 +1148,7 @@ func (x *ApplyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyResponse.ProtoReflect.Descriptor instead.
 func (*ApplyResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{13}
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ApplyResponse) GetResult() isApplyResponse_Result {
@@ -1039,7 +1202,7 @@ type Applied struct {
 
 func (x *Applied) Reset() {
 	*x = Applied{}
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[14]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1051,7 +1214,7 @@ func (x *Applied) String() string {
 func (*Applied) ProtoMessage() {}
 
 func (x *Applied) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[14]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1064,7 +1227,7 @@ func (x *Applied) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Applied.ProtoReflect.Descriptor instead.
 func (*Applied) Descriptor() ([]byte, []int) {
-	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{14}
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *Applied) GetRevision() []byte {
@@ -1084,7 +1247,7 @@ type ConditionFailed struct {
 
 func (x *ConditionFailed) Reset() {
 	*x = ConditionFailed{}
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[15]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1096,7 +1259,7 @@ func (x *ConditionFailed) String() string {
 func (*ConditionFailed) ProtoMessage() {}
 
 func (x *ConditionFailed) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[15]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1109,7 +1272,7 @@ func (x *ConditionFailed) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConditionFailed.ProtoReflect.Descriptor instead.
 func (*ConditionFailed) Descriptor() ([]byte, []int) {
-	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{15}
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ConditionFailed) GetCheckIndex() uint32 {
@@ -1129,7 +1292,7 @@ type ErrorDetail struct {
 
 func (x *ErrorDetail) Reset() {
 	*x = ErrorDetail{}
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[16]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1141,7 +1304,7 @@ func (x *ErrorDetail) String() string {
 func (*ErrorDetail) ProtoMessage() {}
 
 func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_kv_v1_kv_proto_msgTypes[16]
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1154,7 +1317,7 @@ func (x *ErrorDetail) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorDetail.ProtoReflect.Descriptor instead.
 func (*ErrorDetail) Descriptor() ([]byte, []int) {
-	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{16}
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ErrorDetail) GetReason() ErrorReason {
@@ -1205,22 +1368,33 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12&\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"\x8b\x01\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\"\xec\x01\n" +
 	"\fApplyRequest\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12*\n" +
 	"\x06checks\x18\x02 \x03(\v2\x12.hitch.kv.v1.CheckR\x06checks\x123\n" +
-	"\tmutations\x18\x03 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\"|\n" +
+	"\tmutations\x18\x03 \x03(\v2\x15.hitch.kv.v1.MutationR\tmutations\x12<\n" +
+	"\fpublications\x18\x04 \x03(\v2\x18.hitch.kv.v1.PublicationR\fpublications\x12!\n" +
+	"\foperation_id\x18\x05 \x01(\fR\voperationId\"\x99\x01\n" +
 	"\x05Check\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x126\n" +
 	"\texistence\x18\x02 \x01(\x0e2\x16.hitch.kv.v1.ExistenceH\x00R\texistence\x12\x1c\n" +
-	"\brevision\x18\x03 \x01(\fH\x00R\brevisionB\v\n" +
-	"\tcondition\"w\n" +
+	"\brevision\x18\x03 \x01(\fH\x00R\brevision\x12\x1b\n" +
+	"\tread_view\x18\x04 \x01(\fR\breadViewB\v\n" +
+	"\tcondition\"\xf4\x01\n" +
 	"\bMutation\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\fR\x03key\x12\x1d\n" +
 	"\tput_value\x18\x02 \x01(\fH\x00R\bputValue\x12-\n" +
-	"\x06delete\x18\x03 \x01(\v2\x13.hitch.kv.v1.DeleteH\x00R\x06deleteB\v\n" +
+	"\x06delete\x18\x03 \x01(\v2\x13.hitch.kv.v1.DeleteH\x00R\x06delete\x12=\n" +
+	"\fpublish_only\x18\x04 \x01(\v2\x18.hitch.kv.v1.PublishOnlyH\x00R\vpublishOnly\x12<\n" +
+	"\fpublications\x18\x05 \x03(\v2\x18.hitch.kv.v1.PublicationR\fpublicationsB\v\n" +
 	"\toperation\"\b\n" +
-	"\x06Delete\"\x96\x01\n" +
+	"\x06Delete\"\r\n" +
+	"\vPublishOnly\"n\n" +
+	"\vPublication\x12\x19\n" +
+	"\btopic_id\x18\x01 \x01(\tR\atopicId\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\fR\x03key\x12\x18\n" +
+	"\apayload\x18\x03 \x01(\fR\apayload\x12\x18\n" +
+	"\aordinal\x18\x04 \x01(\rR\aordinal\"\x96\x01\n" +
 	"\rApplyResponse\x120\n" +
 	"\aapplied\x18\x01 \x01(\v2\x14.hitch.kv.v1.AppliedH\x00R\aapplied\x12I\n" +
 	"\x10condition_failed\x18\x02 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedH\x00R\x0fconditionFailedB\b\n" +
@@ -1235,14 +1409,15 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\tExistence\x12\x19\n" +
 	"\x15EXISTENCE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10EXISTENCE_ABSENT\x10\x01\x12\x15\n" +
-	"\x11EXISTENCE_PRESENT\x10\x02*\xd6\x01\n" +
+	"\x11EXISTENCE_PRESENT\x10\x02*\xfa\x01\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bERROR_REASON_UNKNOWN_COMMIT\x10\x01\x12\"\n" +
 	"\x1eERROR_REASON_READ_VIEW_CHANGED\x10\x02\x12\x1c\n" +
 	"\x18ERROR_REASON_CROSS_SHARD\x10\x03\x12\x1f\n" +
 	"\x1bERROR_REASON_INVALID_CURSOR\x10\x04\x12%\n" +
-	"!ERROR_REASON_TRANSACTION_CONFLICT\x10\x052\x8b\x02\n" +
+	"!ERROR_REASON_TRANSACTION_CONFLICT\x10\x05\x12\"\n" +
+	"\x1eERROR_REASON_OPERATION_EXPIRED\x10\x062\x8b\x02\n" +
 	"\tKVService\x128\n" +
 	"\x03Get\x12\x17.hitch.kv.v1.GetRequest\x1a\x18.hitch.kv.v1.GetResponse\x12G\n" +
 	"\bBatchGet\x12\x1c.hitch.kv.v1.BatchGetRequest\x1a\x1d.hitch.kv.v1.BatchGetResponse\x12;\n" +
@@ -1262,7 +1437,7 @@ func file_hitch_kv_v1_kv_proto_rawDescGZIP() []byte {
 }
 
 var file_hitch_kv_v1_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_hitch_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_hitch_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_hitch_kv_v1_kv_proto_goTypes = []any{
 	(Existence)(0),           // 0: hitch.kv.v1.Existence
 	(ErrorReason)(0),         // 1: hitch.kv.v1.ErrorReason
@@ -1279,10 +1454,12 @@ var file_hitch_kv_v1_kv_proto_goTypes = []any{
 	(*Check)(nil),            // 12: hitch.kv.v1.Check
 	(*Mutation)(nil),         // 13: hitch.kv.v1.Mutation
 	(*Delete)(nil),           // 14: hitch.kv.v1.Delete
-	(*ApplyResponse)(nil),    // 15: hitch.kv.v1.ApplyResponse
-	(*Applied)(nil),          // 16: hitch.kv.v1.Applied
-	(*ConditionFailed)(nil),  // 17: hitch.kv.v1.ConditionFailed
-	(*ErrorDetail)(nil),      // 18: hitch.kv.v1.ErrorDetail
+	(*PublishOnly)(nil),      // 15: hitch.kv.v1.PublishOnly
+	(*Publication)(nil),      // 16: hitch.kv.v1.Publication
+	(*ApplyResponse)(nil),    // 17: hitch.kv.v1.ApplyResponse
+	(*Applied)(nil),          // 18: hitch.kv.v1.Applied
+	(*ConditionFailed)(nil),  // 19: hitch.kv.v1.ConditionFailed
+	(*ErrorDetail)(nil),      // 20: hitch.kv.v1.ErrorDetail
 }
 var file_hitch_kv_v1_kv_proto_depIdxs = []int32{
 	3,  // 0: hitch.kv.v1.GetResponse.record:type_name -> hitch.kv.v1.Record
@@ -1292,24 +1469,27 @@ var file_hitch_kv_v1_kv_proto_depIdxs = []int32{
 	3,  // 4: hitch.kv.v1.ScanResponse.records:type_name -> hitch.kv.v1.Record
 	12, // 5: hitch.kv.v1.ApplyRequest.checks:type_name -> hitch.kv.v1.Check
 	13, // 6: hitch.kv.v1.ApplyRequest.mutations:type_name -> hitch.kv.v1.Mutation
-	0,  // 7: hitch.kv.v1.Check.existence:type_name -> hitch.kv.v1.Existence
-	14, // 8: hitch.kv.v1.Mutation.delete:type_name -> hitch.kv.v1.Delete
-	16, // 9: hitch.kv.v1.ApplyResponse.applied:type_name -> hitch.kv.v1.Applied
-	17, // 10: hitch.kv.v1.ApplyResponse.condition_failed:type_name -> hitch.kv.v1.ConditionFailed
-	1,  // 11: hitch.kv.v1.ErrorDetail.reason:type_name -> hitch.kv.v1.ErrorReason
-	4,  // 12: hitch.kv.v1.KVService.Get:input_type -> hitch.kv.v1.GetRequest
-	6,  // 13: hitch.kv.v1.KVService.BatchGet:input_type -> hitch.kv.v1.BatchGetRequest
-	9,  // 14: hitch.kv.v1.KVService.Scan:input_type -> hitch.kv.v1.ScanRequest
-	11, // 15: hitch.kv.v1.KVService.Apply:input_type -> hitch.kv.v1.ApplyRequest
-	5,  // 16: hitch.kv.v1.KVService.Get:output_type -> hitch.kv.v1.GetResponse
-	7,  // 17: hitch.kv.v1.KVService.BatchGet:output_type -> hitch.kv.v1.BatchGetResponse
-	10, // 18: hitch.kv.v1.KVService.Scan:output_type -> hitch.kv.v1.ScanResponse
-	15, // 19: hitch.kv.v1.KVService.Apply:output_type -> hitch.kv.v1.ApplyResponse
-	16, // [16:20] is the sub-list for method output_type
-	12, // [12:16] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	16, // 7: hitch.kv.v1.ApplyRequest.publications:type_name -> hitch.kv.v1.Publication
+	0,  // 8: hitch.kv.v1.Check.existence:type_name -> hitch.kv.v1.Existence
+	14, // 9: hitch.kv.v1.Mutation.delete:type_name -> hitch.kv.v1.Delete
+	15, // 10: hitch.kv.v1.Mutation.publish_only:type_name -> hitch.kv.v1.PublishOnly
+	16, // 11: hitch.kv.v1.Mutation.publications:type_name -> hitch.kv.v1.Publication
+	18, // 12: hitch.kv.v1.ApplyResponse.applied:type_name -> hitch.kv.v1.Applied
+	19, // 13: hitch.kv.v1.ApplyResponse.condition_failed:type_name -> hitch.kv.v1.ConditionFailed
+	1,  // 14: hitch.kv.v1.ErrorDetail.reason:type_name -> hitch.kv.v1.ErrorReason
+	4,  // 15: hitch.kv.v1.KVService.Get:input_type -> hitch.kv.v1.GetRequest
+	6,  // 16: hitch.kv.v1.KVService.BatchGet:input_type -> hitch.kv.v1.BatchGetRequest
+	9,  // 17: hitch.kv.v1.KVService.Scan:input_type -> hitch.kv.v1.ScanRequest
+	11, // 18: hitch.kv.v1.KVService.Apply:input_type -> hitch.kv.v1.ApplyRequest
+	5,  // 19: hitch.kv.v1.KVService.Get:output_type -> hitch.kv.v1.GetResponse
+	7,  // 20: hitch.kv.v1.KVService.BatchGet:output_type -> hitch.kv.v1.BatchGetResponse
+	10, // 21: hitch.kv.v1.KVService.Scan:output_type -> hitch.kv.v1.ScanResponse
+	17, // 22: hitch.kv.v1.KVService.Apply:output_type -> hitch.kv.v1.ApplyResponse
+	19, // [19:23] is the sub-list for method output_type
+	15, // [15:19] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_hitch_kv_v1_kv_proto_init() }
@@ -1325,8 +1505,9 @@ func file_hitch_kv_v1_kv_proto_init() {
 	file_hitch_kv_v1_kv_proto_msgTypes[11].OneofWrappers = []any{
 		(*Mutation_PutValue)(nil),
 		(*Mutation_Delete)(nil),
+		(*Mutation_PublishOnly)(nil),
 	}
-	file_hitch_kv_v1_kv_proto_msgTypes[13].OneofWrappers = []any{
+	file_hitch_kv_v1_kv_proto_msgTypes[15].OneofWrappers = []any{
 		(*ApplyResponse_Applied)(nil),
 		(*ApplyResponse_ConditionFailed)(nil),
 	}
@@ -1336,7 +1517,7 @@ func file_hitch_kv_v1_kv_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_kv_v1_kv_proto_rawDesc), len(file_hitch_kv_v1_kv_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   17,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

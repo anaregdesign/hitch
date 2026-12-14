@@ -144,7 +144,7 @@ func TestTier2Retention(t *testing.T) {
 				}
 				// Exercise both explicit ReleaseOnlineBackup and short-TTL lease expiry without coordinator contact.
 				shortPin = f.beginOnlineBackup(ctx, parent.Target.ClusterIncarnation, 1500)
-				f.releaseOnlineBackup(ctx, parent.Target.ClusterIncarnation, pin.BackupId)
+				f.releaseOnlineBackup(ctx, pin)
 				f.waitOnlineBackupsCleared(ctx, parent.Target.ClusterIncarnation)
 				minFloorTarget = max(minFloorTarget, shortPin.BackupTs)
 				evidence["online_backup_hold"] = map[string]any{
@@ -212,15 +212,20 @@ func (f *tierFixture) retentionSample(ctx context.Context) tierRetention {
 		for _, name := range []string{"tarp_selected_bytes", "tarp_live_bytes", "mvcc_history_pruned_bytes_total",
 			"mvcc_transaction_metadata_reclaimed_bytes_total", "catalog_phase_floor_certified", `mvcc_read_floor{aggregate="min"}`,
 			`mvcc_read_floor{aggregate="max"}`, "unresolved_intents", "recovery_expiry_decisions_total", "tarp_cache_pool_total_budget_bytes",
-			"tarp_cache_pool_value_bytes", "tarp_cache_pool_page_bytes", "tarp_cache_pool_active_dbs"} {
+			"tarp_cache_pool_value_bytes", "tarp_cache_pool_page_bytes", "tarp_cache_pool_active_dbs", "raft_groups"} {
 			if _, ok := metrics["hitch_store_"+name]; !ok {
 				f.t.Fatalf("Store %d does not expose maintenance metric %s", id, name)
 			}
 		}
-		if used, budget := metrics["hitch_store_tarp_cache_pool_value_bytes"]+metrics["hitch_store_tarp_cache_pool_page_bytes"],
-			metrics["hitch_store_tarp_cache_pool_total_budget_bytes"]; budget == 0 || used > budget || metrics["hitch_store_tarp_cache_pool_active_dbs"] < 5 {
-			f.t.Fatalf("Store %d CachePool invariant violated: used=%d budget=%d active_dbs=%d",
-				id, used, budget, metrics["hitch_store_tarp_cache_pool_active_dbs"])
+		// One Tarp database per local group (Catalog and each shard), plus
+		// assignments. StoreWAL uses separate files. Include the split child.
+		groups := metrics["hitch_store_raft_groups"]
+		active := metrics["hitch_store_tarp_cache_pool_active_dbs"]
+		used := metrics["hitch_store_tarp_cache_pool_value_bytes"] + metrics["hitch_store_tarp_cache_pool_page_bytes"]
+		budget := metrics["hitch_store_tarp_cache_pool_total_budget_bytes"]
+		if groups < 3 || active < groups+1 || budget == 0 || used > budget {
+			f.t.Fatalf("Store %d CachePool invariant violated: used=%d budget=%d active_dbs=%d groups=%d",
+				id, used, budget, active, groups)
 		}
 		s.SelectedBytes += metrics["hitch_store_tarp_selected_bytes"]
 		s.TarpLiveBytes += metrics["hitch_store_tarp_live_bytes"]
@@ -382,7 +387,7 @@ func (f *tierFixture) beginOnlineBackup(ctx context.Context, incarnation []byte,
 	return pin
 }
 
-func (f *tierFixture) releaseOnlineBackup(ctx context.Context, incarnation, backupID []byte) {
+func (f *tierFixture) releaseOnlineBackup(ctx context.Context, pin *cluster.OnlineBackupPin) {
 	f.t.Helper()
 	client := f.operatorHTTP()
 	defer client.CloseIdleConnections()
@@ -394,8 +399,9 @@ func (f *tierFixture) releaseOnlineBackup(ctx context.Context, incarnation, back
 			admin := clusterv1connect.NewBackupAdminServiceClient(client, f.storeOrigin(id))
 			hop, done := context.WithTimeout(wait, time.Second)
 			_, err := admin.ReleaseOnlineBackup(hop, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
-				ClusterIncarnation: incarnation,
-				BackupId:           backupID,
+				ClusterIncarnation: pin.ClusterIncarnation,
+				BackupId:           pin.BackupId,
+				ExpectedBackupTs:   pin.BackupTs,
 			}))
 			done()
 			if err == nil {

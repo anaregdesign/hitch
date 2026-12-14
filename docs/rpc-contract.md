@@ -43,9 +43,15 @@ distinct Keyspaces identifies independent records even on a shared shard.
 
 ## Point and batch reads
 
-`Get` and `BatchGet` are linearizable. Each call reads one shard at a single state. A missing key has an absent record. Batch results correspond to the requested keys in order, including repeated or missing keys. A batch whose keys span current shards receives a typed cross-shard rejection. A batch whose results exceed the response budget fails as a whole.
+`Get` and `BatchGet` are linearizable. A missing key has an absent record.
+Batch results follow input order, including duplicates and misses. For
+multiple shards collect individual observations, then atomically validate
+one guard per distinct key. Validate absence for every missing key. Retry
+a changed set within the deadline. The validation point certifies the entire
+result. Fail the whole call if the encoded budget is exceeded. Retain a
+shard-local read view only on the single-shard path.
 
-For a current point read, the serving Store uses a Raft read barrier to obtain a quorum-confirmed Raft read index and wait for durable application through that index. It verifies the local replica, validates the target and ownership of every requested key, and captures an immutable MVCC read snapshot under the state-machine lock. For an unguarded read, only unresolved intents on requested keys prevent reading from this snapshot. A read supplied with a read view requires the entire shard to be free of unresolved intents. The read linearizes at the snapshot's applied Raft prefix, which includes the confirmed read index. Return the latest materialized version of each key in that snapshot, treating a delete as absence. This path needs no catalog timestamp allocation and leaves the durable read fence unchanged. A concurrent write can still commit after the chosen prefix.
+For a current point read, the serving Store uses a Raft read barrier to obtain a quorum-confirmed Raft read index and wait for ordered application through that index. It verifies the local replica, validates the target and ownership of every requested key, and captures an immutable MVCC read snapshot under the state-machine lock. For an unguarded read, only unresolved intents on requested keys prevent reading from this snapshot. A read supplied with a read view requires the entire shard to be free of unresolved intents. The read linearizes at the snapshot's applied Raft prefix, which includes the confirmed read index. Return the latest materialized version of each key in that snapshot, treating a delete as absence. This path needs no catalog timestamp allocation and leaves the durable read fence unchanged. A concurrent write can still commit after the chosen prefix.
 
 When unresolved intents require a timestamped read, use a fresh read timestamp `r` and order a read fence through Raft. The applied command checks target and ownership and raises the shard's durable read fence to at least `r`. The Store opens the MVCC read snapshot at that applied point and releases the state-machine lock before looking up primary status. A later ordered 1PC command with a proposed commit timestamp at or below `r` must leave user state unchanged. The Store can propose the same attempt with a fresh timestamp. The resulting read returns the newest committed version at or below `r`.
 
@@ -61,11 +67,14 @@ An intent with start timestamp at or above `r` can only commit after `r`. For an
 
 A scan that crosses several shards uses separate pages and therefore separate read points. An empty page can have a continuation if the scanned portion of a shard has no matching keys. A shorter page can have a continuation when the response budget is reached. Continue until the continuation is absent.
 
-A scan continuation binds the Keyspace name, original logical range and cluster incarnation. A response returns it as `next_page_token` and the next request supplies it as `page_token`. It resumes strictly after the last delivered key when a page stops within a shard, or inclusively at the end of the exhausted shard when that boundary falls inside the original range. This distinction preserves a record whose key equals the split boundary. Any SDK instance in that incarnation can resume the scan after a split or restart. Malformed continuations, Keyspace or range mismatches, and pre-restore continuations receive `ERROR_REASON_INVALID_CURSOR`. A continuation gives no authority to access data. Clients treat the continuation as opaque. Writes between pages can change what a later page observes. Scan examines intents as well as committed versions, including intents on keys with no committed value.
+A scan continuation binds the Keyspace name, original logical range and cluster incarnation. A response returns it as `next_page_token` and the next request supplies it as `page_token`. It resumes strictly after the last fully consumed candidate when a page stops within a shard, or inclusively at the end of the exhausted shard when that boundary falls inside the original range. This distinction preserves a record whose key equals the split boundary. Any SDK instance in that incarnation can resume the scan after a split or restart. Malformed continuations, Keyspace or range mismatches, and pre-restore continuations receive `ERROR_REASON_INVALID_CURSOR`. A continuation gives no authority to access data. Clients treat the continuation as opaque. Writes between pages can change what a later page observes. Scan examines intents as well as committed versions, including intents on keys with no committed value.
 
 Encode the version 2 Scan continuation with the one-byte Keyspace length, name bytes, and digest of the canonical logical bounds. Reject version 1 tokens. Its position is either an exclusive record key or an inclusive shard boundary in the same Keyspace. Validate the position against the original bounds before routing. Bound the decoding size of scan continuations and read views. The continuation remains usable across SDK or Gateway replacement and TLS credential rotation in the same incarnation.
 
-A Store returning `has_more` must include at least one record. The SDK reserves response space for the continuation and returns at least one record on every page that stops within a shard. An empty page with a continuation advances to a strictly greater shard boundary. An exhausted range has no continuation.
+A Store returning `has_more` includes the last consumed physical position.
+Stop after 1,024 candidates or 4 MiB plus one lookahead. Even an empty
+page can advance inside a shard. Never advance past a withheld record
+when budgeting the public page. An exhausted range has no continuation.
 
 An unguarded Get, BatchGet, or Scan can use the MVCC read snapshot from the read barrier when its requested keys or remaining physical Scan interval have no unresolved intents in that snapshot. An overlapping intent requires a timestamped read, including primary status lookup when the intent can affect the result. Scan checks for an intent even when the key has no committed value.
 
@@ -77,26 +86,57 @@ For example, a client can scan index keys and use the returned view to fetch the
 
 ## Conditional Apply
 
-The public `Apply` accepts checks and mutations over logical keys in one selected Keyspace. Each key inherits the request’s Keyspace name. The SDK routes the corresponding physical keys to their current shards and coordinates one transaction within that Keyspace. A shard split or replica move preserves the atomicity of that transaction. A new public invocation evaluates the checks again.
+The public `Apply` accepts checks and mutations over logical keys in one selected Keyspace. Each key inherits the request’s Keyspace name. The SDK routes the corresponding physical keys to their current shards and coordinates one transaction within that Keyspace. A shard split or replica move preserves the atomicity of that transaction. A new unprepared invocation evaluates the checks again. A prepared retry uses the saved identity.
 
-Checks can require a key to be absent, present, or at an exact nonempty revision. Each check and mutation list contains a key at most once. A key may appear in both lists, at least one check or mutation is required, and a check-only request is valid. A missing condition or operation and an unknown existence value are invalid. A selected put with zero bytes writes an empty value. Delete of an absent key succeeds as a no-op. A failed condition identifies any one failed check by its original zero-based request index and leaves all user records unchanged.
+Checks can require a key to be absent, present, or at an exact nonempty revision. Each check and mutation list contains a key at most once. A key may appear in both lists, at least one check or mutation is required, and a check-only request is valid. A check needs a condition, a certified shard read view or both. Reject an empty operation and unknown existence values. A selected put with zero bytes writes an empty value. Delete of an absent key succeeds as a no-op. A failed condition identifies any one failed check by its original zero-based request index and leaves all user records unchanged.
 
 In 1PC, evaluate the checks against the state at ordered application. A leader read precheck can short-circuit a no-effect result using a quorum-confirmed snapshot. In 2PC, evaluate checks at the transaction's start timestamp and reserve the union of the shard's checked and mutated keys, including absent keys and keys used only as read guards. Reject conflicting intents and writes committed after the start timestamp, including intervening deletes, before preparing those keys. The reservations protect point conditions against concurrent writes between prepare and commit. All puts in either commit path share one revision. The SDK and Stores construct its bytes by appending the eight-byte unsigned big-endian commit timestamp to the transaction's cluster incarnation. This also reproduces the revision after a lost commit reply. The encoding is internal and clients compare revisions only for equality. Check-only and delete-only batches return an empty revision.
 
+### Direct operations and guarded ranges
+
+Save a serialized `PrepareApply` request before dispatch. A replacement
+coordinator with the same authenticated identity can submit the exact request
+or call `LookupApply`. Lookup never submits a mutation. A missing reply
+remains uncertain until there is terminal evidence. The caller must not
+construct an operation ID or edit a prepared body. The digest binds the
+Keyspace, subject, incarnation, nonce, issue time, fixed mode and request.
+A two-phase attempt also binds its allocated start time. The Gateway rejects
+prepared operations and explicit publications because it shares one outbound
+identity. See [retention](design/durable-decisions.md#retry-and-retention)
+and [messaging](design/messaging.md).
+
+`ReadSet.ObserveRange` reads a bounded complete interval including gaps and
+attaches a shard read view to one routing key per observed generation.
+Validate the guard at ordered apply before effects. In 2PC accept a new guard
+only on an intent-free shard, then prevent competing writes and splits until
+its last local intent resolves. Exact prewrite replays are idempotent.
+A concurrent change anywhere on that shard can cause a conservative abort.
+At most 128 pages and 4 MiB of encoded observations and guards are accepted.
+Use a [Snapshot](design/snapshot.md) for a fixed read-only cut.
+
 ### One-phase commit
 
-Use 1PC when one shard owns every key at ordered application. The logical primary must be among the checked or mutated keys. The SDK generates a 16-byte attempt ID before dispatch and retains it while resolving the attempt. The Data Shard leader allocates commit timestamps from the Catalog above its observed read and commit fences and the request's timestamp floor. When the leader batches proposals, it allocates one contiguous block and assigns timestamps in Raft log order.
+Use 1PC when one shard owns every key at ordered application. The logical primary must be among the checked or mutated keys. The SDK generates a 16-byte attempt ID before dispatch and retains it while resolving the attempt. The Data Shard leader allocates commit timestamps from the Catalog or its [bounded clock lane](design/concurrent-pipeline.md) above its observed read and commit fences and the request's timestamp floor. When the leader batches proposals, it allocates one contiguous block and assigns timestamps in Raft log order.
 
-After validating serving ownership, check the durable attempt receipt before evaluating a new proposal. Bind the original mode and request to the identity and reject conflicting reuse. At applied order, require the proposed commit timestamp to exceed the current read fence, phase floor, and prior commit timestamp. Check all conditions and pending intents, then commit the changes and terminal result in one durable Tarp batch. Preserve a failed condition's exact check index when recorded by the ordered apply path. A verified leader read precheck may return a failed condition or an absent-delete no-op from a quorum-confirmed snapshot without a write proposal.
+After validating serving ownership, check the durable attempt receipt before evaluating a new proposal. Bind the original mode and request to the identity and reject conflicting reuse. At applied order, require the proposed commit timestamp to exceed the current read fence, phase floor, and prior commit timestamp. Check all conditions and pending intents, then publish the changes and terminal result together. Materialize both with their applied index in one Tarp batch. Preserve a failed condition's exact check index when recorded by the ordered apply path. A verified leader read precheck may return a failed condition or an absent-delete no-op from a quorum-confirmed snapshot without a write proposal.
 
 If an ordered command's timestamp falls behind a fence or a prior commit, the command leaves user state unchanged. The Store may obtain a newer timestamp and propose using the same attempt identity within the original operation. After a lost response, query the current primary using the original identity. A saved public result is final. A durable rollback with no public result permits a fresh attempt. An unknown status still permits a delayed dispatch to win. To start over after an ambiguous dispatch, fence the original identity with coordinator rollback and inspect the winning decision. Return an unknown outcome if the original decision cannot be established.
 
 ### Percolator two-phase commit
 
+Every cross-shard request follows the [same commit protocol](design/atomic-commit.md).
+A route cache hit may avoid a lookup. It cannot change the authority of a prewrite.
+
 1. Allocate a transaction start timestamp and choose a logical primary key from the transaction's keys. The SDK sends one prewrite for the primary and the other participating keys in its current shard. The Store records the complete list of keys and the authenticated coordinator identity with that prewrite so recovery can track outstanding work.
 2. Prewrite each remaining participating shard. The SDK may overlap these prewrites with the primary request, and may wait for the primary shard first under contention. Through its Raft group, persist the checked-key locks and any provisional values along with the applied index. A successful prewrite prepares all its submitted keys. Retry by logical key after refreshing placement. Repeating a prepared key with the same condition, original index and mutation preserves its original intent and timestamp bound. Reject conflicting reuses of the same identity. On a failed check or conflict, confirm rollback at the primary before returning a definite failure or removing secondary intents.
 3. Wait for durable prewrite acknowledgements covering every distinct logical key in the manifest. The SDK keeps that coverage across regrouping. Allocate a commit timestamp in the same incarnation only after those acknowledgements, then require it to exceed the start timestamp and satisfy every returned minimum. The minimum returned by a prewrite is the successor of the greater of the start timestamp and that participant's applied read fence. The SDK verifies its allocation against the returned minimum before sending the commit request. The primary admits commit only for the recorded coordinator and a matching pending 2PC record. Persist the decision and the primary's own effects in one Raft apply. That is the commit point. Apply can return success before secondary cleanup.
 4. Resolve secondary intents according to the primary decision. Route the primary status lookup using the current shard map, including after a shard split or replica move. On commit, give each put the shared revision and release every guard. On rollback, fence delayed prewrites at all participant keys, including keys that had yet to prepare. The transaction recovery worker on the Store serving the primary shard enumerates the persisted manifest and retries unresolved work with bounded backoff after coordinator loss. Keep primary decisions and per-key fences in v0.1 unless a durable reclamation watermark rejects every older phase and all affected intents have been resolved.
+
+For saved 2PC operations, the first durable rollback records at most one of
+the failed check index and a transaction conflict. Only the coordinator can
+supply either detail. Return the recorded verdict on dispatch and lookup,
+including when another dispatch observed a different conflict or condition.
+Expiry carries neither detail. Never infer a conflict from a bare rollback.
 
 The leader of the primary shard's Raft group controls expiry. For a transaction without a terminal decision, it uses its monotonic clock to wait a full transaction timeout from its first expiry observation under the current leadership. A successor or the leader of the new primary shard after a split starts a fresh wait before making its own proposal. Retries under one leader preserve the existing deadline. At application, check identity and ownership, and validate the proposing term against the expiry entry's term. An entry the old leader legitimately proposed can still apply after election. Followers never compare local clocks to an expiry deadline. After the full wait, the decision can fence a missing primary so that secondary intents from an overlapped prepare can be rolled back. An unreachable primary, missing status, or caller timeout cannot certify rollback. When expiry races commit, the first ordered terminal decision wins and both calls return it.
 
@@ -120,7 +160,8 @@ A definitive internal routing rejection proves only that the rejected dispatch h
 | `ApplyResponse.condition_failed` | A listed precondition failed. The response identifies a failed check by its zero-based request index. The request publishes no mutations. |
 | `InvalidArgument` | A malformed request, invalid range or field. An invalid scan continuation includes `ERROR_REASON_INVALID_CURSOR`. |
 | `ResourceExhausted` | The request or result exceeds a size or count budget. |
-| `FailedPrecondition` with cross-shard detail | A BatchGet spans several current shards. |
+| `FailedPrecondition` with cross-shard detail | `ApplySingleShard` spans several current shards. |
+| `FailedPrecondition` with operation-expired detail | Replay admission is closed and no result remains. The original decision cannot be inferred. |
 | `Aborted` with transaction-conflict detail | The transaction aborted without publishing user mutations due to a concurrent write or lock. |
 | `Aborted` after a confirmed expiry rollback | The transaction published no mutations. The caller may submit a fresh Apply. |
 | `Aborted` with read-view detail | The requested state is no longer available for that read. |
@@ -179,7 +220,7 @@ intersect the interval with the current owner. Pass the intersection as
 in the selected Keyspace, an end in that Keyspace or its exclusive sentinel,
 and `start < end` within the shard range. The Store returns logical record keys.
 
-To continue after a delivered record, pass its physical key in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
+To continue inside a shard, pass the last fully consumed candidate in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
 
 ### Raft transport
 
@@ -203,7 +244,7 @@ deadline. Retired pending messages release queue capacity when a replacement
 replica begins sending, while already-sent messages retain their charge and
 order until the active RPC completes.
 
-An incoming Raft snapshot stream (`format_version = 6`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
+An incoming Raft snapshot stream (`format_version = 8`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
 
@@ -223,7 +264,7 @@ ownership. Resume by the original topology operation ID.
 
 Store KV Apply is the 1PC path. The transaction reference carries
 `string keyspace` at field 1, cluster incarnation, logical primary key
-and stable coordinator identity. A 1PC reference carries an attempt ID,
+and stable coordinator identity. A 1PC reference carries its attempt ID and operation binding,
 and a 2PC reference carries its start timestamp. Write sets, manifests and
 resolution lists carry raw logical keys in that Keyspace. Use the original
 Keyspace name and logical primary key for every status lookup, including
@@ -306,6 +347,8 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 
 Stores report `StoreCapabilities` (`min_protocol_version`, `max_protocol_version`, `min_storage_format`, `max_storage_format`, `build_version`) on `ReconcileStore`, receiving `active_protocol_version` and `min_active_backup_ts`. `TopologyAdminService.GetClusterProtocol` inspects cluster protocol state and `UpgradeClusterProtocol` advances `active_protocol_version` monotonically only when every registered voter and active shard supports the target version. `BackupAdminService` (`BeginOnlineBackup`, `RenewOnlineBackup`, `ReleaseOnlineBackup`, `GetOnlineBackup`) manages lease-bounded `BackupPin` safe points and `StoreBackupService.ExportBackupRange` streams clipped `[shard_start, shard_end)` records and digests at `backup_ts`.
 
+Renewal and release require the exact nonzero `expected_backup_ts` from Begin. Mismatched active cuts return `FailedPrecondition`. If the pin is gone, renewal fails and release succeeds idempotently.
+
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 
 For moves, only peers authorized by committed membership or an assigned learner bootstrap can receive peer traffic. A process that restarts with a retired replica must verify its assignment before rejoining. Qualification injects failure after each durable transition and reuses the original operation ID. [Hitch online placement issue](https://github.com/anaregdesign/hitch/issues/9)
@@ -354,6 +397,7 @@ The Go module pins both generators. Regeneration must reproduce the committed ge
 
 ## Verification
 
+- `Hitch.AtomicCommit.replay_rollback_reason` preserves the winning rollback reason throughout the retention window.
 - `Hitch.CapacityBoundaries.fresh_learner_proposal_iff` checks freshness and membership before addition.
 - `Hitch.CapacityBoundaries.promotion_does_not_require_tail` distinguishes the committed learner-addition index from the latest log tail.
 - `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Limits client credentials to the modeled public KV procedure group.

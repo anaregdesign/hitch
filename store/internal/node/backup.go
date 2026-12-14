@@ -51,6 +51,7 @@ func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, inde
 	if err != nil {
 		return err
 	}
+	data.ConfigureMessaging(n.cfg.Messaging)
 	return errors.Join(cut.RestoreShard(ctx, index, data, route), data.Close())
 }
 
@@ -68,7 +69,16 @@ func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[clust
 		return nil, topologyError(err)
 	}
 	var applied []byte
-	if n.cfg.CatalogTimestampWindow > 1 {
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		term, err := local.raft.QuorumLeaderTerm(ctx)
+		if err != nil {
+			return nil, proposalError(err)
+		}
+		applied, err = n.proposeTimeCut(ctx, local, term, command)
+		if err != nil {
+			return nil, err
+		}
+	} else if n.cfg.CatalogTimestampWindow > 1 {
 		term, err := local.raft.QuorumLeaderTerm(ctx)
 		if err != nil {
 			return nil, proposalError(err)
@@ -95,6 +105,12 @@ func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[clust
 		n.timestamps.advancePastBackup(resp.GetPin().GetBackupTs())
 	}
 	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(nowUnixMs))
+	pin := resp.GetPin()
+	remaining, err := n.publishReadCut(ctx, snapshotCheck{Backup: &backupPinCheck{Incarnation: pin.GetClusterIncarnation(), ID: pin.GetBackupId(), Cut: pin.GetBackupTs()}})
+	if err != nil {
+		return nil, err
+	}
+	pin.LeaseRemainingMs = remaining
 	return connect.NewResponse(resp), nil
 }
 
@@ -173,6 +189,24 @@ func (n *Node) GetOnlineBackup(ctx context.Context, req *connect.Request[cluster
 	return connect.NewResponse(resp), nil
 }
 
+type backupPinCheck struct {
+	Incarnation []byte `json:"incarnation"`
+	ID          []byte `json:"backup_id"`
+	Cut         uint64 `json:"backup_ts"`
+}
+
+func (b *backupPinCheck) remaining(c *catalog.Machine, now uint64) uint64 {
+	// The status API allows unfiltered requests. Export authorization never does.
+	if len(b.Incarnation) == 0 || len(b.ID) != catalog.BackupIDBytes || b.Cut == 0 {
+		return 0
+	}
+	status, err := c.OnlineBackupStatus(b.Incarnation, b.ID, now)
+	if err != nil || len(status.ActivePins) != 1 || status.ActivePins[0].BackupTs != b.Cut {
+		return 0
+	}
+	return status.ActivePins[0].LeaseRemainingMs
+}
+
 func (n *Node) ExportBackupRange(
 	ctx context.Context,
 	req *connect.Request[cluster.ExportBackupRangeRequest],
@@ -189,7 +223,17 @@ func (n *Node) ExportBackupRange(
 	if err != nil {
 		return stateError(err, current)
 	}
-	result, err := current.raft.Propose(ctx, cmd)
+	// Never advance a durable shard fence from an unverified operator timestamp.
+	check := snapshotCheck{Backup: &backupPinCheck{
+		Incarnation: req.Msg.Target.ClusterIncarnation, ID: req.Msg.BackupId, Cut: req.Msg.BackupTs,
+	}}
+	deadline, err := n.pinDeadline(ctx, check)
+	if err != nil {
+		return err
+	}
+	fenceCtx, cancel := context.WithDeadline(ctx, deadline)
+	result, err := current.raft.Propose(fenceCtx, cmd)
+	cancel()
 	if err != nil {
 		return proposalError(err)
 	}
@@ -230,6 +274,11 @@ func (n *Node) ExportBackupRange(
 	})
 	if err != nil {
 		return backupExportError(err, current)
+	}
+	// Export may outlive the initial TTL because the operator renews the
+	// lease. Require the same cut before certifying any streamed prefix.
+	if _, err := n.pinDeadline(ctx, check); err != nil {
+		return err
 	}
 	return stream.Send(&cluster.ExportBackupRangeResponse{
 		Frame: &cluster.ExportBackupRangeResponse_Complete{

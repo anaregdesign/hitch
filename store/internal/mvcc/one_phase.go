@@ -22,7 +22,7 @@ func (f durableFailure) Error() string { return f.cause.Error() }
 func (f durableFailure) Unwrap() error { return f.cause }
 
 func (m *Machine) applyOnePhase(batch *tarp.WriteBatch, next *state, req *cluster.ApplyRequest, commitTs uint64) (*cluster.ApplyResponse, error) {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +76,9 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		}
 		return retryResult(), nil
 	}
+	if err := checkAdmission(next.replayTime, txn); err != nil {
+		return nil, err
+	}
 	if commitTs <= next.phaseFloor {
 		return nil, ErrPhaseSealed
 	}
@@ -83,6 +86,9 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		return nil, ErrStaleOnePhaseCommitTs
 	}
 	record := primaryRecord{mode: onePhaseMode, txn: txn, minimum: commitTs, requestHash: hash, status: abortedStatus()}
+	if next.rangeGuard {
+		return nil, onePhaseConflict(batch, record)
+	}
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
 		intent, err := loadIntent(ctx, snapshot, txn.Keyspace, []byte(key))
 		if err != nil {
@@ -101,7 +107,10 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		keys[key] = current
 	}
 	for index, check := range req.Request.Checks {
-		if !matchesCheck(check, keys[string(check.Key)], txn.ClusterIncarnation) {
+		if len(check.ReadView) != 0 && next.intents != 0 {
+			return nil, onePhaseConflict(batch, record)
+		}
+		if !guardMatches(check, keys[string(check.Key)], *next, req.Target, txn.Keyspace) {
 			record.status.OnePhaseResult = &kv.ApplyResponse{
 				Result: &kv.ApplyResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: uint32(index)}},
 			}
@@ -109,7 +118,14 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		}
 	}
 	applied := &kv.Applied{}
+	var messageWork int
 	for _, mutation := range req.Request.Mutations {
+		if err := m.enqueue(batch, next, snapshot, txn, mutation, req.Request.Publications, keys[string(mutation.Key)], commitTs, nil, &messageWork); err != nil {
+			return nil, err
+		}
+		if mutation.GetPublishOnly() != nil {
+			continue
+		}
 		applyVersion(batch, next, txn.Keyspace, mutation, keys[string(mutation.Key)], commitTs)
 		if _, put := mutation.Operation.(*kv.Mutation_PutValue); put {
 			applied.Revision = Revision(txn.ClusterIncarnation, commitTs)
@@ -176,8 +192,13 @@ type ApplyPrecheckResult struct {
 // solely of Delete mutations that may short-circuit on an atomic leader snapshot.
 func CanPrecheckApply(request *cluster.ApplyRequest) bool {
 	in := request.GetRequest()
-	if in == nil {
+	if in == nil || len(in.Publications) > 0 || len(in.OperationId) > 0 {
 		return false
+	}
+	for _, check := range in.Checks {
+		if len(check.GetReadView()) != 0 {
+			return false
+		}
 	}
 	if len(in.Checks) > 0 {
 		return true
@@ -196,7 +217,7 @@ func CanPrecheckApply(request *cluster.ApplyRequest) bool {
 // PrecheckApply evaluates 1PC preconditions and absent-only Delete mutations on a
 // pinned MVCC snapshot captured after the shard Raft group's quorum read barrier.
 // When any terminal receipt/fence exists, causal MinAfterTs is not yet satisfied
-// by the shard's durable state, or an active intent overlaps a target key, it
+// by the shard's applied state, or an active intent overlaps a target key, it
 // reports a fallthrough outcome (or ReadIntentOverlap when collectSecondaryIntents
 // finds exclusively secondary intents) without mutating state.
 func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyRequest, collectSecondaryIntents bool) (ApplyPrecheckResult, error) {
@@ -235,8 +256,8 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 		m.readMu.Unlock()
 		return ApplyPrecheckResult{}, ErrTooLarge
 	}
-	shardIntents := m.readIntents || m.inFlightIntents
-	snapshot, err := m.db.Snapshot()
+	shardIntents := m.readIntents
+	reader, err := m.appliedView()
 	if err != nil {
 		m.readMu.Unlock()
 		return ApplyPrecheckResult{}, err
@@ -244,7 +265,7 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 	pin := &ReadPin{
 		m:            m,
 		timestamp:    math.MaxUint64,
-		snapshot:     snapshot,
+		snapshot:     reader.base,
 		current:      true,
 		shardIntents: shardIntents,
 	}
@@ -255,7 +276,16 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 	m.readMu.Unlock()
 	defer pin.Close()
 
-	reader := snapshotReader{snapshot}
+	if len(reader.pending) > 0 {
+		reader.projectRecord(primaryKey(txn))
+		for _, check := range in.Checks {
+			reader.projectPoint(txn.Keyspace, check.Key, shardIntents)
+		}
+		for _, mutation := range in.Mutations {
+			reader.projectPoint(txn.Keyspace, mutation.Key, shardIntents)
+		}
+		reader.pending = nil
+	}
 	terminal, err := loadPrimary(ctx, reader, txn)
 	if err != nil {
 		return ApplyPrecheckResult{}, err
@@ -266,7 +296,7 @@ func (m *Machine) PrecheckApply(ctx context.Context, request *cluster.ApplyReque
 
 	if shardIntents {
 		if collectSecondaryIntents {
-			if err := collectReadIntents(ctx, snapshot, request); err != nil {
+			if err := collectReadIntents(ctx, reader, request); err != nil {
 				if errors.Is(err, ErrReadIntentOverlap) {
 					var overlap *ReadIntentOverlap
 					if errors.As(err, &overlap) {

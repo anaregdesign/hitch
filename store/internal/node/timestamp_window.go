@@ -18,6 +18,8 @@ const (
 )
 
 type timestampWindow struct {
+	clock    boundedTime
+	turns    timestampTurns
 	qmu      sync.Mutex
 	quorumWG sync.WaitGroup
 	qActive  *timestampQuorumFlight
@@ -51,6 +53,7 @@ type timestampRefill struct {
 }
 
 func (w *timestampWindow) stop() {
+	w.turns.stop()
 	w.qmu.Lock()
 	w.qNext = nil
 	w.qmu.Unlock()
@@ -163,6 +166,9 @@ func (n *Node) allocateTimestamps(ctx context.Context, count, minAfter uint64) (
 	}
 	if n.isShuttingDown() {
 		return 0, proposalError(consensus.ErrNotLeader)
+	}
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		return n.catalogTimeRange(ctx, current, count, minAfter)
 	}
 	size := min(n.cfg.CatalogTimestampWindow, catalog.MaxTimestampWindow)
 	if size <= 1 {

@@ -527,7 +527,7 @@ func TestReadContextErrorsRemainTyped(t *testing.T) {
 	}
 }
 
-func TestBatchGetRejectsKeysAcrossShardsAndBatchGetKeysPartitionsCleanly(t *testing.T) {
+func TestBatchGetCannotReturnUnvalidatedResultsWhenCoordinatorUnavailable(t *testing.T) {
 	pki := newTestPKI(t)
 	var store *testStore
 	var seed sdk.SeedStore
@@ -568,8 +568,10 @@ func TestBatchGetRejectsKeysAcrossShardsAndBatchGetKeysPartitionsCleanly(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = space.BatchGet(t.Context(), &kv.BatchGetRequest{Keys: [][]byte{[]byte("a"), []byte("z")}})
-	if !errors.Is(err, sdk.ErrCrossShard) || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	// The fixture implements per-shard reads but has no timestamp service
+	// for validating a consistent cross-shard result.
+	response, err := space.BatchGet(t.Context(), &kv.BatchGetRequest{Keys: [][]byte{[]byte("a"), []byte("z")}})
+	if response != nil || connect.CodeOf(err) != connect.CodeUnavailable {
 		t.Fatalf("cross-shard BatchGet returned %v", err)
 	}
 	gotResults, err := space.BatchGetKeys(t.Context(), [][]byte{[]byte("z"), []byte("a"), []byte("missing"), []byte("z")})

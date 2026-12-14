@@ -82,6 +82,8 @@ func stateError(err error, current *raftReplica) error {
 		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET, current)
 	case errors.Is(err, mvcc.ErrWrongShard):
 		return routingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD, nil)
+	case errors.Is(err, mvcc.ErrOperationExpired):
+		return publicDetail(connect.CodeFailedPrecondition, kv.ErrorReason_ERROR_REASON_OPERATION_EXPIRED, err.Error())
 	case errors.Is(err, mvcc.ErrTxnConflict):
 		return publicDetail(connect.CodeAborted, kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, err.Error())
 	case errors.Is(err, mvcc.ErrReadView):
@@ -344,9 +346,17 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if requestBytes > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
+	if err := n.cfg.Messaging.Validate(req.Msg.Transaction, req.Msg.Request.GetMutations(), req.Msg.Request.GetPublications(), false); err != nil {
+		return nil, messageFailure(err)
+	}
 	if err := current.shardState.ValidateApply(req.Msg); err != nil {
 		return nil, stateError(err, current)
 	}
+	finish, err := n.admitWrite(current.shardState, requestBytes)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	observation := n.startSplitObservation(current, req.Msg.Target, req)
 	var resp *cluster.ApplyResponse
 	var shortCircuited bool
@@ -459,10 +469,18 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 		return nil, err
 	}
 	observation := n.startSplitObservation(current, req.Msg.Target, req)
+	if err := n.cfg.Messaging.Validate(req.Msg.Transaction, req.Msg.WriteSet.GetMutations(), nil, true); err != nil {
+		return nil, messageFailure(err)
+	}
 	command, err := mvcc.PrewriteCommand(req.Msg)
 	if err != nil {
 		return nil, stateError(err, current)
 	}
+	finish, err := n.admitWrite(current.shardState, len(command))
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
 	resp, err := n.executeLatchedPrewrite(ctx, current, req.Msg, command)
 	if err != nil {
 		return nil, err

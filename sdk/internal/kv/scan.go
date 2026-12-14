@@ -63,7 +63,7 @@ func (h *Coordinator) Scan(ctx context.Context, input *pb.ScanRequest) (*pb.Scan
 }
 
 func scanPage(keyspace string, start, end []byte, cursor scanCursor, route *cluster.ShardRoute, bounds *cluster.PhysicalKeyRange, result *cluster.ScanResponse) (*pb.ScanResponse, error) {
-	if (result.HasMore && len(result.Records) == 0) || len(result.Records) > maxOperations ||
+	if len(result.Records) > maxOperations ||
 		len(route.Target.ClusterIncarnation) == 0 || len(route.Target.ClusterIncarnation) > maxClusterIncarnationBytes {
 		return nil, status(CodeInternal, "Store returned a Scan page without a valid continuation")
 	}
@@ -77,12 +77,22 @@ func scanPage(keyspace string, start, end []byte, cursor scanCursor, route *clus
 		}
 		physicalKeys = append(physicalKeys, physicalKey)
 	}
+	var last []byte
+	if len(physicalKeys) > 0 {
+		last = physicalKeys[len(physicalKeys)-1]
+	}
+	if !validResume(keyspace, cursor, bounds, last, result.PhysicalAfterKey, result.HasMore) {
+		return nil, status(CodeInternal, "invalid Scan position")
+	}
 	page := &pb.ScanResponse{Records: result.Records, ReadView: result.ReadView}
 	for {
 		page.NextPageToken = nil
 		next := scanCursor{incarnation: route.Target.ClusterIncarnation}
 		switch {
-		case result.HasMore || len(page.Records) < len(result.Records):
+		case result.HasMore && len(page.Records) == len(result.Records):
+			next.position = result.PhysicalAfterKey
+			next.exclusive = true
+		case len(page.Records) < len(result.Records):
 			if len(page.Records) == 0 {
 				return nil, status(CodeResourceExhausted, "Scan record and cursor exceed the response budget")
 			}
@@ -102,4 +112,15 @@ func scanPage(keyspace string, start, end []byte, cursor scanCursor, route *clus
 		}
 		page.Records = page.Records[:len(page.Records)-1]
 	}
+}
+
+// after is the last fully examined candidate, which may be invisible. If
+// the public response was truncated, resume from the last delivered row.
+func validResume(space string, cursor scanCursor, bounds *cluster.PhysicalKeyRange, last, after []byte, more bool) bool {
+	if !more {
+		return after == nil
+	}
+	prefix := physicalPosition(space, nil)
+	return bytes.HasPrefix(after, prefix) && validKey(after[len(prefix):]) &&
+		contains(bounds, after) && (!cursor.exclusive || bytes.Compare(after, cursor.position) > 0) && bytes.Compare(after, last) >= 0
 }

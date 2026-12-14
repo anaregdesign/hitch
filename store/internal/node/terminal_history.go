@@ -15,6 +15,11 @@ import (
 
 const phaseFloorPath = "/internal/v1/transaction/phase-floor"
 
+// Eligibility can change with wall time alone after the first sweep
+// records a terminal decision. Re-planning does not shorten the receipt
+// window, which is rechecked against the replicated time in the command.
+const terminalReviewInterval = time.Minute
+
 type phaseFloorInput struct {
 	Target  *cluster.ShardTarget `json:"target,omitempty"`
 	Through uint64               `json:"through,omitempty"`
@@ -60,7 +65,13 @@ func (n *Node) phaseFloor(ctx context.Context, store uint64, input phaseFloorInp
 		return current, nil
 	}
 	request := catalog.PhaseRequest{Store: store, Target: input.Target, Through: input.Through}
-	if input.Target == nil && n.cfg.CatalogTimestampWindow > 1 {
+	if input.Target == nil && n.cfg.ClockUncertaintyMicros != 0 {
+		cut, err := n.allocateTimestamps(ctx, 1, current.Through)
+		if err != nil {
+			return catalog.PhaseFloor{}, err
+		}
+		request.HasMaxThrough, request.MaxThrough = true, cut
+	} else if input.Target == nil && n.cfg.CatalogTimestampWindow > 1 {
 		term, err := local.raft.QuorumLeaderTerm(ctx)
 		if err != nil {
 			return catalog.PhaseFloor{}, err
@@ -97,6 +108,17 @@ type terminalSweep struct {
 	certified    uint64
 	after        []byte
 	complete     bool
+	waiting      bool
+	newer        bool
+	reviewAt     time.Time
+}
+
+func (s *terminalSweep) begin(certified uint64, now time.Time) {
+	if s.certified == 0 || s.complete && (certified > s.certified || !now.Before(s.reviewAt)) {
+		s.certified = certified
+		s.after, s.complete = nil, false
+	}
+	s.newer = certified > s.certified
 }
 
 func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, target *cluster.ShardTarget,
@@ -140,32 +162,24 @@ func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, ta
 			sweep.acknowledged = floor.Through
 		}
 	}
+	sweep.waiting = floor.Through > floor.Certified
 	if floor.Certified == 0 || floor.Certified > machine.PhaseFloor() {
 		return nil
 	}
-	if sweep.certified == 0 || (sweep.complete && floor.Certified > sweep.certified) {
-		sweep.certified = floor.Certified
-		sweep.after, sweep.complete = nil, false
-	}
-	pages := 0
+	sweep.begin(floor.Certified, time.Now())
+	slice := maintenanceSlice{debt: machine.PersistenceDebt}
 	for !sweep.complete {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)
 			return nil
 		}
-		if pages > 0 && o.foregroundActive() {
-			if pages >= maxForegroundTerminalPages {
-				return nil
-			}
-			if err := o.paceForeground(ctx, o.options.ForegroundPace); err != nil {
-				return err
-			}
+		if ok, err := slice.admit(ctx, o); !ok {
+			return err
 		}
 		page, err := machine.PlanTerminalHistory(ctx, sweep.certified, sweep.after)
 		if err != nil {
 			return err
 		}
-		pages++
 		if len(page.Command) != 0 {
 			result, err := replica.raft.Propose(ctx, page.Command)
 			if err != nil {
@@ -180,6 +194,9 @@ func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, ta
 			o.mu.Unlock()
 		}
 		sweep.after, sweep.complete = page.Before, page.Before == nil
+	}
+	if slice.pages != 0 {
+		sweep.reviewAt = time.Now().Add(terminalReviewInterval)
 	}
 	return nil
 }

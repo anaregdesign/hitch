@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -530,6 +532,84 @@ func TestPillar1OnlineBackupAcrossMidStreamSplitAndMerge(t *testing.T) {
 	}
 }
 
+func TestPillar1OnlineBackupReusedIDFencesPublicationAndCleanup(t *testing.T) {
+	ensureTestPKI(t)
+	f := openQualificationCluster(t, "off", true, "default:80")
+	cat := f.leader(catalogGroupID)
+	admin := clusterv1connect.NewBackupAdminServiceClient(f.client(cat, f.operator), cat.origin)
+	incarnation := cat.node.cfg.Incarnation
+	id := bytes.Repeat([]byte{0xa5}, 16)
+	dest := filepath.Join(t.TempDir(), "stale-cut")
+	var replacement *cluster.OnlineBackupPin
+	cut, err := backup.CaptureOnline(f.ctx, backup.OnlineConfig{
+		Seeds:       pillar1Seeds(f),
+		Incarnation: incarnation,
+		BackupID:    id,
+		Credentials: f.operator,
+		Destination: dest,
+		CutID:       "stale-cut",
+		OnRangeExported: func(ctx context.Context, _ int, end []byte) error {
+			if len(end) != 0 {
+				return nil
+			}
+			status, err := admin.GetOnlineBackup(ctx, connect.NewRequest(&cluster.GetOnlineBackupRequest{
+				ClusterIncarnation: incarnation, BackupId: id,
+			}))
+			if err != nil || len(status.Msg.ActivePins) != 1 {
+				t.Fatalf("original pin: %v, %v", status, err)
+			}
+			original := status.Msg.ActivePins[0]
+			if _, err := admin.ReleaseOnlineBackup(ctx, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
+				ClusterIncarnation: incarnation, BackupId: id, ExpectedBackupTs: original.BackupTs,
+			})); err != nil {
+				return err
+			}
+			began, err := admin.BeginOnlineBackup(ctx, connect.NewRequest(&cluster.BeginOnlineBackupRequest{
+				ClusterIncarnation: incarnation, BackupId: id, TtlMs: 60_000,
+			}))
+			if err != nil {
+				return err
+			}
+			replacement = began.Msg.Pin
+			if replacement.GetBackupTs() <= original.BackupTs {
+				t.Fatalf("replacement cut %v must exceed original cut %d", replacement, original.BackupTs)
+			}
+			return nil
+		},
+	})
+	if replacement == nil || cut != nil || connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("capture across pin replacement returned %v, %v", cut, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected manifest after pin replacement: %v", err)
+	}
+	status, err := admin.GetOnlineBackup(f.ctx, connect.NewRequest(&cluster.GetOnlineBackupRequest{
+		ClusterIncarnation: incarnation, BackupId: id,
+	}))
+	if err != nil || len(status.Msg.ActivePins) != 1 || status.Msg.ActivePins[0].BackupTs != replacement.BackupTs ||
+		status.Msg.ActivePins[0].ExpiresUnixMs != replacement.ExpiresUnixMs {
+		t.Fatalf("stale capture changed replacement pin: %v, %v", status, err)
+	}
+	leader := f.leader(2)
+	shard := leader.node.localReplica(2)
+	client := clusterv1connect.NewStoreBackupServiceClient(f.client(leader, f.operator), leader.origin)
+	for _, wrong := range []*cluster.ExportBackupRangeRequest{
+		{Target: shard.shardState.Target(), BackupId: id, BackupTs: replacement.BackupTs + 1},
+		{Target: shard.shardState.Target(), BackupId: bytes.Repeat([]byte{0xf1}, 16), BackupTs: replacement.BackupTs},
+	} {
+		stream, callErr := client.ExportBackupRange(f.ctx, connect.NewRequest(wrong))
+		if callErr == nil {
+			if stream.Receive() {
+				t.Fatal("uncertified cut returned a frame")
+			}
+			callErr = stream.Err()
+		}
+		if connect.CodeOf(callErr) != connect.CodeFailedPrecondition {
+			t.Fatalf("export of unpinned cut returned %v", callErr)
+		}
+	}
+}
+
 func TestPillar1OnlineBackupLeaseExpiryReclaimsMVCCReadFloor(t *testing.T) {
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", true, "default:80")
@@ -618,6 +698,7 @@ func TestPillar1OnlineBackupLeaseExpiryReclaimsMVCCReadFloor(t *testing.T) {
 		ClusterIncarnation: incarnation,
 		BackupId:           backupID,
 		TtlMs:              10000,
+		ExpectedBackupTs:   backupTs,
 	})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("RenewOnlineBackup on expired pin = %v, want CodeFailedPrecondition", err)
 	}

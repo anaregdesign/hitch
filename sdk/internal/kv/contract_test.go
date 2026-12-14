@@ -58,7 +58,7 @@ func makeRoute(id uint64, start, end []byte) *cluster.ShardRoute {
 func TestScanResumesAfterSplitAcrossEmptyLeftShard(t *testing.T) {
 	before := makeRoute(2, nil, nil)
 	initial := &Coordinator{routes: testRouter{shardRoutes: []*cluster.ShardRoute{before}, store: scanStore{scan: func(_ *cluster.ScanRequest) *cluster.ScanResponse {
-		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("a")}}, HasMore: true}
+		return &cluster.ScanResponse{Records: []*pb.Record{{Key: []byte("a")}}, HasMore: true, PhysicalAfterKey: physicalPosition("default", []byte("a"))}
 	}}}}
 	first, err := initial.Scan(t.Context(), &pb.ScanRequest{Keyspace: "default", Limit: 1})
 	if err != nil || len(first.NextPageToken) == 0 {

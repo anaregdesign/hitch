@@ -221,9 +221,11 @@ type RenewOnlineBackupRequest struct {
 	ClusterIncarnation []byte                 `protobuf:"bytes,1,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
 	BackupId           []byte                 `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
 	// Positive lease extension in milliseconds from renewal time.
-	TtlMs         uint64 `protobuf:"varint,3,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TtlMs uint64 `protobuf:"varint,3,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	// Required nonzero backup_ts returned by BeginOnlineBackup.
+	ExpectedBackupTs uint64 `protobuf:"varint,4,opt,name=expected_backup_ts,json=expectedBackupTs,proto3" json:"expected_backup_ts,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RenewOnlineBackupRequest) Reset() {
@@ -277,6 +279,13 @@ func (x *RenewOnlineBackupRequest) GetTtlMs() uint64 {
 	return 0
 }
 
+func (x *RenewOnlineBackupRequest) GetExpectedBackupTs() uint64 {
+	if x != nil {
+		return x.ExpectedBackupTs
+	}
+	return 0
+}
+
 type RenewOnlineBackupResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Pin           *OnlineBackupPin       `protobuf:"bytes,1,opt,name=pin,proto3" json:"pin,omitempty"`
@@ -325,8 +334,10 @@ type ReleaseOnlineBackupRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	ClusterIncarnation []byte                 `protobuf:"bytes,1,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
 	BackupId           []byte                 `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Required nonzero backup_ts returned by BeginOnlineBackup.
+	ExpectedBackupTs uint64 `protobuf:"varint,3,opt,name=expected_backup_ts,json=expectedBackupTs,proto3" json:"expected_backup_ts,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReleaseOnlineBackupRequest) Reset() {
@@ -371,6 +382,13 @@ func (x *ReleaseOnlineBackupRequest) GetBackupId() []byte {
 		return x.BackupId
 	}
 	return nil
+}
+
+func (x *ReleaseOnlineBackupRequest) GetExpectedBackupTs() uint64 {
+	if x != nil {
+		return x.ExpectedBackupTs
+	}
+	return 0
 }
 
 type ReleaseOnlineBackupResponse struct {
@@ -767,12 +785,14 @@ func (x *BackupRangeHeader) GetAppliedIndex() uint64 {
 }
 
 type BackupRecord struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
-	LogicalKey    []byte                 `protobuf:"bytes,2,opt,name=logical_key,json=logicalKey,proto3" json:"logical_key,omitempty"`
-	Value         []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
-	Revision      []byte                 `protobuf:"bytes,4,opt,name=revision,proto3" json:"revision,omitempty"`
-	CommitTs      uint64                 `protobuf:"varint,5,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace   string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	LogicalKey []byte                 `protobuf:"bytes,2,opt,name=logical_key,json=logicalKey,proto3" json:"logical_key,omitempty"`
+	Value      []byte                 `protobuf:"bytes,3,opt,name=value,proto3" json:"value,omitempty"`
+	Revision   []byte                 `protobuf:"bytes,4,opt,name=revision,proto3" json:"revision,omitempty"`
+	CommitTs   uint64                 `protobuf:"varint,5,opt,name=commit_ts,json=commitTs,proto3" json:"commit_ts,omitempty"`
+	// Zero for user data. Other values identify private messaging records.
+	PrivateFamily uint32 `protobuf:"varint,6,opt,name=private_family,json=privateFamily,proto3" json:"private_family,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -838,6 +858,13 @@ func (x *BackupRecord) GetRevision() []byte {
 func (x *BackupRecord) GetCommitTs() uint64 {
 	if x != nil {
 		return x.CommitTs
+	}
+	return 0
+}
+
+func (x *BackupRecord) GetPrivateFamily() uint32 {
+	if x != nil {
+		return x.PrivateFamily
 	}
 	return 0
 }
@@ -968,16 +995,18 @@ const file_hitch_cluster_v1_backup_proto_rawDesc = "" +
 	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12\x15\n" +
 	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\"P\n" +
 	"\x19BeginOnlineBackupResponse\x123\n" +
-	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\x7f\n" +
+	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\xad\x01\n" +
 	"\x18RenewOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +
 	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12\x15\n" +
-	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\"P\n" +
+	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\x12,\n" +
+	"\x12expected_backup_ts\x18\x04 \x01(\x04R\x10expectedBackupTs\"P\n" +
 	"\x19RenewOnlineBackupResponse\x123\n" +
-	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"j\n" +
+	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\x98\x01\n" +
 	"\x1aReleaseOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +
-	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\"\x1d\n" +
+	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12,\n" +
+	"\x12expected_backup_ts\x18\x03 \x01(\x04R\x10expectedBackupTs\"\x1d\n" +
 	"\x1bReleaseOnlineBackupResponse\"f\n" +
 	"\x16GetOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +
@@ -1001,14 +1030,15 @@ const file_hitch_cluster_v1_backup_proto_rawDesc = "" +
 	"\x11BackupRangeHeader\x122\n" +
 	"\x05route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\x05route\x12I\n" +
 	"\x0eexported_range\x18\x02 \x01(\v2\".hitch.cluster.v1.PhysicalKeyRangeR\rexportedRange\x12#\n" +
-	"\rapplied_index\x18\x03 \x01(\x04R\fappliedIndex\"\x9a\x01\n" +
+	"\rapplied_index\x18\x03 \x01(\x04R\fappliedIndex\"\xc1\x01\n" +
 	"\fBackupRecord\x12\x1a\n" +
 	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x1f\n" +
 	"\vlogical_key\x18\x02 \x01(\fR\n" +
 	"logicalKey\x12\x14\n" +
 	"\x05value\x18\x03 \x01(\fR\x05value\x12\x1a\n" +
 	"\brevision\x18\x04 \x01(\fR\brevision\x12\x1b\n" +
-	"\tcommit_ts\x18\x05 \x01(\x04R\bcommitTs\"M\n" +
+	"\tcommit_ts\x18\x05 \x01(\x04R\bcommitTs\x12%\n" +
+	"\x0eprivate_family\x18\x06 \x01(\rR\rprivateFamily\"M\n" +
 	"\x11BackupRecordBatch\x128\n" +
 	"\arecords\x18\x01 \x03(\v2\x1e.hitch.cluster.v1.BackupRecordR\arecords\"|\n" +
 	"\x13BackupRangeComplete\x12\x1f\n" +

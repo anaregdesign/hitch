@@ -78,7 +78,16 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 			h.prefetchSecondaryRoutes(prewriteCtx, inspector, input.Keyspace, keys)
 		})
 	}
-	ref, primaryRoute, err := h.beginTwoPhase(prewriteCtx, input.Keyspace, keys[0])
+	var ref *cluster.TxnRef
+	var primaryRoute *cluster.ShardRoute
+	if len(input.OperationId) > 0 {
+		primaryRoute, err = h.resolvePartitionRoute(prewriteCtx, physicalPosition(input.Keyspace, keys[0]), false)
+		if err == nil {
+			ref, err = h.operationRef(input, keys[0], primaryRoute.Target.ClusterIncarnation)
+		}
+	} else {
+		ref, primaryRoute, err = h.beginTwoPhase(prewriteCtx, input.Keyspace, keys[0])
+	}
 	prefetchWG.Wait()
 	if err != nil {
 		return nil, false, err
@@ -93,7 +102,7 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		if err != nil && retryableTwoPhaseConflict(err) {
 			h.recentConflicts.mark(input.Keyspace, keys, time.Now())
 		}
-		if wave.primaryFastRejected {
+		if wave.primaryFastRejected && len(input.OperationId) == 0 {
 			return nil, false, err
 		}
 		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, wave.condition, err, wave.cleanupSecondaries, electionWait)
@@ -107,24 +116,8 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		return resp, canRetryFailover, rbErr
 	}
 	decision := h.finishPrimary(ctx, ref, commitTimestamp)
-	if terminalPrimaryDecision(decision) {
-		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
-			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
-		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
-			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
-		}
-		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-		return resp, decision.GetRolledBack() != nil && err != nil, err
-	}
-	decision = h.primaryStatus(ctx, ref)
-	if terminalPrimaryDecision(decision) {
-		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
-			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
-		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
-			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
-		}
-		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-		return resp, decision.GetRolledBack() != nil && err != nil, err
+	if !terminalPrimaryDecision(decision) {
+		decision = h.primaryStatus(ctx, ref)
 	}
 	if deadline, ok := ctx.Deadline(); ok && electionWait {
 		for decision == nil && time.Until(deadline) >= 150*time.Millisecond {
@@ -136,15 +129,15 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 				decision = h.primaryStatus(ctx, ref)
 			}
 		}
-		if terminalPrimaryDecision(decision) {
-			if decision.GetCommitted().GetCommitTs() > ref.StartTs {
-				h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
-			} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
-				h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
-			}
-			resp, err := twoPhaseResult(input, ref, decision, nil, nil)
-			return resp, decision.GetRolledBack() != nil && err != nil, err
+	}
+	if terminalPrimaryDecision(decision) {
+		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
+			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
+		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
+			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
 		}
+		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
+		return resp, decision.GetRolledBack() != nil && err != nil, err
 	}
 	// The primary shard orders rollback against any delayed commit and returns
 	// the resulting terminal decision.
@@ -164,6 +157,15 @@ func transactionKeys(request *pb.ApplyRequest, keys [][]byte) []transactionKey {
 	}
 	for _, mutation := range request.Mutations {
 		transaction[positions[string(mutation.Key)]].mutation = mutation
+	}
+	for ordinal, pub := range request.Publications {
+		item := &transaction[positions[string(pub.Key)]]
+		if len(item.mutation.Publications) == 0 {
+			item.mutation = proto.CloneOf(item.mutation)
+		}
+		local := proto.CloneOf(pub)
+		local.Ordinal = uint32(ordinal)
+		item.mutation.Publications = append(item.mutation.Publications, local)
 	}
 	return transaction
 }
@@ -213,8 +215,8 @@ func (h *Coordinator) beginTwoPhase(ctx context.Context, keyspace string, primar
 	lookup := h.routes.Lookup
 	var lastRoute *cluster.ShardRoute
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		if attempt == 0 && lastRoute == nil {
-			if inspector, ok := h.routes.(routeCacheInspector); ok && !inspector.HasCachedRoute(primaryPhysicalKey) {
+		if inspector, ok := h.routes.(routeCacheInspector); ok && attempt == 0 {
+			if _, hit := inspector.PeekCachedRoute(primaryPhysicalKey); !hit {
 				var (
 					route    *cluster.ShardRoute
 					routeErr error
@@ -466,7 +468,12 @@ func (h *Coordinator) requestTwoPhaseRollback(ctx context.Context, input *pb.App
 func (h *Coordinator) requestTwoPhaseRollbackWithBudget(ctx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef,
 	condition *pb.ConditionFailed, failure error, cleanupSecondaries []prewriteBatch, electionWait bool,
 ) (*pb.ApplyResponse, bool, error) {
-	decision := h.finishPrimary(ctx, ref, 0)
+	rollback := &cluster.RollbackPrimary{
+		Mode:                cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,
+		ConditionFailed:     condition,
+		TransactionConflict: len(ref.OperationId) > 0 && condition == nil && retryableTwoPhaseConflict(failure),
+	}
+	decision := h.finishDecision(ctx, ref, 0, rollback)
 	if !terminalPrimaryDecision(decision) {
 		decision = h.primaryStatus(ctx, ref)
 	}
@@ -475,7 +482,7 @@ func (h *Coordinator) requestTwoPhaseRollbackWithBudget(ctx context.Context, inp
 			if pause(ctx, 2) != nil {
 				break
 			}
-			decision = h.finishPrimary(ctx, ref, 0)
+			decision = h.finishDecision(ctx, ref, 0, rollback)
 			if decision == nil && time.Until(deadline) >= 80*time.Millisecond {
 				decision = h.primaryStatus(ctx, ref)
 			}
@@ -508,7 +515,23 @@ func twoPhaseResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster
 		}
 		return &pb.ApplyResponse{Result: &pb.ApplyResponse_Applied{Applied: &pb.Applied{Revision: revision}}}, nil
 	}
-	if result.GetRolledBack() != nil {
+	if rollback := result.GetRolledBack(); rollback != nil {
+		if len(ref.OperationId) > 0 {
+			// Another dispatch or lease expiry can win the race to the primary.
+			// Only the recorded decision certifies a saved condition or conflict.
+			condition = rollback.ConditionFailed
+			if rollback.TransactionConflict {
+				if retryableTwoPhaseConflict(failure) {
+					return nil, failure
+				}
+				return nil, detail(CodeAborted, pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, "distributed Apply conflicted")
+			}
+			if retryableTwoPhaseConflict(failure) {
+				failure = nil
+			}
+		} else if rollback.ConditionFailed != nil {
+			condition = rollback.ConditionFailed
+		}
 		switch {
 		case condition != nil:
 			return &pb.ApplyResponse{Result: &pb.ApplyResponse_ConditionFailed{ConditionFailed: condition}}, nil
@@ -522,24 +545,22 @@ func twoPhaseResult(input *pb.ApplyRequest, ref *cluster.TxnRef, result *cluster
 }
 
 func (h *Coordinator) finishPrimary(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64) *cluster.PrimaryStatus {
-	return h.finishPrimaryWithRoute(ctx, ref, commitTimestamp, h.cachedPrimaryFinishRoute)
+	return h.finishDecision(ctx, ref, commitTimestamp, nil)
 }
 
-func (h *Coordinator) finishPrimaryWithRoute(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64, useCached bool) (result *cluster.PrimaryStatus) {
+func (h *Coordinator) finishDecision(ctx context.Context, ref *cluster.TxnRef, commitTimestamp uint64, rollback *cluster.RollbackPrimary) (result *cluster.PrimaryStatus) {
 	start := time.Now()
 	defer func() {
 		phase := "commit_primary"
-		if commitTimestamp == 0 {
+		if rollback != nil {
 			phase = "rollback_primary"
 		}
 		h.recordPhase(phase, start, phasePrimaryOutcome(result), nil)
 	}()
-	return h.contactPrimary(ctx, ref, useCached, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
+	return h.contactPrimary(ctx, ref, h.cachedPrimaryFinishRoute, func(ctx context.Context, store Replica, target *cluster.ShardTarget) (*cluster.PrimaryStatus, error) {
 		request := &cluster.FinishPrimaryRequest{Target: target, Transaction: ref}
-		if commitTimestamp == 0 {
-			request.Decision = &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
-				Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,
-			}}
+		if rollback != nil {
+			request.Decision = &cluster.FinishPrimaryRequest_Rollback{Rollback: rollback}
 		} else {
 			request.Decision = &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: commitTimestamp}}
 		}

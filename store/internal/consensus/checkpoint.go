@@ -34,6 +34,7 @@ type PreparedRestore interface {
 }
 
 type checkpointResult struct {
+	local                 bool
 	index, term, logBytes uint64
 	conf                  *raftpb.ConfState
 	artifact              *checkpoint.Artifact
@@ -42,17 +43,21 @@ type checkpointResult struct {
 	hasBytes              bool
 	stagedPath            string
 	stagedSum             [sha256.Size]byte
-	published             bool
+	publicationAttempted  bool
 	err                   error
 }
 
 type checkpointPinRequest struct {
+	conf     *raftpb.ConfState
+	local    bool
 	minAfter uint64
 	started  time.Time
 	reply    chan<- checkpointPinReply
 }
 
 type checkpointPinReply struct {
+	conf     *raftpb.ConfState
+	local    bool
 	index    uint64
 	logBytes uint64
 	pin      CheckpointPin
@@ -82,12 +87,18 @@ func (g *Replica) EnsureCheckpoint(ctx context.Context, index uint64) error {
 		if index == 0 || index > g.Applied() || g.cfg.PinCheckpoint == nil {
 			return errors.New("invalid required Raft checkpoint index")
 		}
-		if g.snapshotAt >= index {
+		if g.snapshotAt >= index && !g.journal.localCut() {
 			return nil
 		}
 		g.startCheckpoint(true)
 		return ErrCheckpointBusy
 	})
+}
+
+func (j *journal) localCut() bool {
+	j.stateMu.RLock()
+	defer j.stateMu.RUnlock()
+	return j.state.LocalCut
 }
 
 func (g *Replica) startCheckpoint(force bool) {
@@ -97,9 +108,13 @@ func (g *Replica) startCheckpoint(force bool) {
 	if g.pinning || g.capture != nil || (!force && time.Now().Before(g.retryCaptureAt)) {
 		return
 	}
-	target := g.scheduledApplied
-	logBytes := uint64(max(0, g.logBytes.Load()))
-	if target <= g.snapshotAt || (!force && target-g.snapshotAt < g.cfg.SnapshotEvery && logBytes < maxLogBytes) {
+	// A scheduled application may still be waiting in the append queue.
+	// A pin placed directly on applyCh must not leapfrog that work.
+	target := g.Applied()
+	logBytes := uint64(max(0, g.appliedLogBytes.Load()))
+	transfer := force || g.storage.request.Load()
+	if target < g.snapshotAt || target == g.snapshotAt && (!transfer || !g.journal.localCut()) ||
+		(!transfer && target-g.snapshotAt < g.cfg.SnapshotEvery && logBytes < maxLogBytes) {
 		return
 	}
 	select {
@@ -109,8 +124,14 @@ func (g *Replica) startCheckpoint(force bool) {
 	}
 	req := &checkpointPinRequest{
 		minAfter: g.snapshotAt,
+		local:    !transfer && g.cfg.FlushApplied != nil && g.cfg.PinCheckpoint != nil,
+		conf:     proto.CloneOf(g.storage.conf),
 		started:  time.Now(),
 		reply:    g.pinned,
+	}
+	// A current local cut can be materialized at the very same index.
+	if transfer && g.snapshotAt != 0 && g.journal.localCut() {
+		req.minAfter--
 	}
 	if err := g.sendApply(applyItem{pinReq: req}); err != nil {
 		<-g.cfg.CaptureSlots
@@ -126,10 +147,20 @@ func (g *Replica) executePinCheckpoint(req *checkpointPinRequest) {
 		return
 	}
 	logBytes := uint64(max(0, g.appliedLogBytes.Load()))
+	if err := g.flushState(index); err != nil {
+		g.haltApply(err)
+		req.reply <- checkpointPinReply{fatal: true, err: err, started: req.started}
+		return
+	}
+	if req.local {
+		req.reply <- checkpointPinReply{local: true, index: index, conf: req.conf, logBytes: logBytes, started: req.started}
+		return
+	}
 	if g.cfg.PinCheckpoint != nil {
 		pin, err := g.cfg.PinCheckpoint(index)
 		req.reply <- checkpointPinReply{
 			index:    index,
+			conf:     req.conf,
 			logBytes: logBytes,
 			pin:      pin,
 			started:  req.started,
@@ -157,6 +188,7 @@ func (g *Replica) executePinCheckpoint(req *checkpointPinRequest) {
 	}
 	req.reply <- checkpointPinReply{
 		index:    index,
+		conf:     req.conf,
 		logBytes: logBytes,
 		byteData: data,
 		hasBytes: true,
@@ -183,7 +215,7 @@ func (g *Replica) handlePinnedCheckpoint(pinned checkpointPinReply) {
 		g.checkpointFailed(pinned.started, pinned.err)
 		return
 	}
-	if pinned.index <= g.snapshotAt {
+	if pinned.index < g.snapshotAt || pinned.index == g.snapshotAt && !g.journal.localCut() {
 		if pinned.pin != nil {
 			_ = pinned.pin.Close()
 		}
@@ -203,12 +235,20 @@ func (g *Replica) handlePinnedCheckpoint(pinned checkpointPinReply) {
 	job := checkpointResult{
 		index:    pinned.index,
 		term:     term,
-		conf:     proto.CloneOf(g.storage.conf),
+		conf:     pinned.conf,
 		logBytes: pinned.logBytes,
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	out := make(chan checkpointResult, 1)
 	g.capture, g.cancelCapture = out, cancel
+	if pinned.local {
+		job.local = true
+		if g.cfg.CheckpointTiming != nil {
+			g.cfg.CheckpointTiming(CheckpointCapture, time.Since(started), true)
+		}
+		out <- job
+		return
+	}
 	if pinned.hasBytes {
 		data := pinned.byteData
 		sum := sha256.Sum256(data)
@@ -285,7 +325,7 @@ func (g *Replica) releaseCheckpoint(result checkpointResult) {
 			log.Printf("Raft replica %d checkpoint cleanup: %v", g.cfg.ID, err)
 		}
 	}
-	if !result.published && result.stagedPath != "" && !g.journal.snapshotSumEquals(result.stagedSum[:]) {
+	if g.Err() == nil && !result.publicationAttempted && result.stagedPath != "" && !g.journal.snapshotSumEquals(result.stagedSum[:]) {
 		if err := os.Remove(result.stagedPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("Raft replica %d checkpoint cleanup: %v", g.cfg.ID, err)
 		}
@@ -314,7 +354,7 @@ func (g *Replica) finishCheckpoint(result checkpointResult) (err error) {
 		g.checkpointFailed(time.Time{}, result.err)
 		return nil
 	}
-	if result.index <= g.snapshotAt {
+	if result.index < g.snapshotAt || result.index == g.snapshotAt && !g.journal.localCut() {
 		return nil
 	}
 	if err := g.drainAppend(); err != nil {
@@ -335,28 +375,64 @@ func (g *Replica) finishCheckpoint(result checkpointResult) (err error) {
 	var snapData []byte
 	if result.hasBytes {
 		snapData = result.byteData
-	} else {
+	} else if !result.local {
 		snapData = result.descriptor.Encode()
 	}
-	snapshot, err := g.storage.CreateSnapshot(result.index, result.conf, snapData)
-	if err != nil {
-		return err
+	same := result.index == g.snapshotAt
+	var snapshot *raftpb.Snapshot
+	if same {
+		// MemoryStorage cannot CreateSnapshot twice at one index. Retain
+		// its exact Raft metadata and supply the newly staged payload.
+		snapshot, err = g.storage.MemoryStorage.Snapshot()
+		if err != nil {
+			return err
+		}
+		snapshot.Data = snapData
+	} else {
+		snapshot, err = g.storage.CreateSnapshot(result.index, result.conf, snapData)
+		if err != nil {
+			return err
+		}
 	}
+	// A failed sync may already have selected this checkpoint. Only a
+	// successful recovery can decide whether its file is an orphan.
+	result.publicationAttempted = true
 	if err := g.journal.compactWithStage(snapshot, true); err != nil {
 		return err
 	}
-	result.published = true
-	if err := g.storage.Compact(result.index); err != nil {
-		return err
+	if same {
+		g.storage.transfer.Store(snapshot)
+	} else {
+		g.storage.transfer.Store(nil)
+		if err := g.storage.Compact(result.index); err != nil {
+			return err
+		}
+	}
+	if !result.local {
+		g.storage.request.Store(false)
 	}
 	g.snapshotAt = result.index
 	g.logBytes.Add(-int64(result.logBytes))
 	g.appliedLogBytes.Add(-int64(result.logBytes))
 	persisted = true
-	if !result.hasBytes && g.cfg.CheckpointSize != nil {
+	if !result.local && !result.hasBytes && g.cfg.CheckpointSize != nil {
 		g.cfg.CheckpointSize(result.descriptor.Size)
 	}
 	return nil
+}
+
+// SelectedCheckpoint identifies the immutable shard image available for
+// reuse. A local cut or Catalog payload is never a transfer base. Opening
+// this descriptor can still fail if a newer checkpoint retires the file.
+func (g *Replica) SelectedCheckpoint() (checkpoint.Descriptor, bool) {
+	if g.cfg.PinCheckpoint == nil {
+		return checkpoint.Descriptor{}, false
+	}
+	_, sum, size := g.journal.snapshotInfo()
+	if len(sum) != sha256.Size || size == 0 || size > checkpoint.MaxBytes {
+		return checkpoint.Descriptor{}, false
+	}
+	return checkpoint.Descriptor{Size: size, Sum: [sha256.Size]byte(sum)}, true
 }
 
 func (g *Replica) OpenCheckpoint(data []byte) (*os.File, checkpoint.Descriptor, error) {

@@ -13,12 +13,20 @@ From a Git checkout, use the [pinned Lean toolchain](lean-toolchain) and run:
 ```sh
 cd formal
 lake build && lake env lean VerifyDocumentation.lean
+sh verify-composition.sh
 ```
 
-The build checks every model and audits its axioms. The second command reads
+The build checks every Hitch model and audits its axioms. The final
+command uses the Store's checksummed Go dependency to import the published
+Tarp Lean model. It verifies whole-group recovery and suffix replay,
+a shared execution witness and a conditional cost comparison in
+[VerifyComposition.lean](VerifyComposition.lean). Use the Store Go toolchain
+and a populated module cache or Go proxy access.
+
+The second command reads
 the current working copies of tracked documentation on every invocation,
 including after an incremental build. It checks that each page has a reviewed
-Git blob ID and references existing theorems from the audited models. Both
+Git blob ID and references existing theorems from the audited models. All three
 commands run in the required **Lean specification** GitHub Actions job.
 
 ### Update a document
@@ -47,7 +55,7 @@ The remaining implementation and operational checks are described below.
 | Direct Go SDK and optional Gateway | [KV](Hitch/KV.lean) models public authorization and a shared coordinator, with an unknown result after a lost Apply reply. [Operations](Hitch/Operations.lean) models authenticated ingress and admission across both paths. |
 | RPC-first design | [KV](Hitch/KV.lean) defines the typed request, range, condition, revision, result and retry contracts. [Qualification](Hitch/Qualification.lean) specifies the Protobuf numbering rule. |
 | Keyspaces | [KV](Hitch/KV.lean) proves the ASCII name grammar, the injectivity and order of the zero-delimited encoding, the minimum physical position, finite full-scan bounds, and namespace isolation for records, intents, receipts, and versioned tokens. [Storage](Hitch/Storage.lean) reuses that prefix and proves persistent record-key isolation. [Namespace](Hitch/Namespace.lean) proves that a physical split preserves namespace-scoped scans. |
-| Operations | [KV](Hitch/KV.lean) checks one-prefix reads, batch order and cross-shard rejection, Scan continuation, read views, 1PC attempt receipts and timeout recovery, and the 2PC prewrite and visibility rules. |
+| Operations | [KV](Hitch/KV.lean) checks one-prefix reads, batch order and cross-shard rejection at the individual Store. [Decisions](Hitch/Decisions.lean) covers public validation across shards, Scan continuation, read views, 1PC attempt receipts and timeout recovery, and the 2PC prewrite and visibility rules. |
 | Storage and routing | [Topology](Hitch/Topology.lean) links byte order to the partition model, proves one-owner routing and stale-target rejection, and checks quorum and durability conditions for serving. [Storage](Hitch/Storage.lean) models durable application and physical sort admission. |
 | Bootstrap, placement, and scale-out | [Topology](Hitch/Topology.lean) checks bootstrap identity, original-operation replay, fence and publication sequencing, delayed child bootstrap, voter promotion and removal. |
 | Traffic-aware shard splitting | [Topology](Hitch/Topology.lean) checks bounded and classified leader samples, sustained separable work, Catalog admission, replay, terminal-record budgets, emergency stop, and automatic relocation guards. [Qualification](Hitch/Qualification.lean) checks the production evidence policy. |
@@ -62,8 +70,9 @@ The remaining implementation and operational checks are described below.
 | Repository structure and dependencies | [Qualification](Hitch/Qualification.lean) checks the declared component dependency direction. |
 | Development and releases | [Qualification](Hitch/Qualification.lean) models release coordinates, consecutive Protobuf numbering and persisted-format rejection. GitHub enforces the Lean check. Repository policy covers Issue tracking, naming and publication. |
 | Local integration tests | The [deployment model](Hitch/Operations/Deployment.lean) defines the profiles. The [Compose fixtures](../deploy/compose/README.md) exercise mTLS, recovery and actual container builds. |
+| [Independent workload evidence](../docs/design/benchmark-verification.md) ([#122](https://github.com/anaregdesign/hitch/issues/122)) | [Benchmark](Hitch/Benchmark.lean) checks holdout retirement, transaction key selection, offered-load accounting and complete paired tail evidence. |
 | Release qualification | [Qualification](Hitch/Qualification.lean) checks the required reports against the tested fixture and artifacts and verifies accounting of recorded outcomes. The [release qualification procedure](../docs/release-qualification.md) identifies the required runtime checks and links to supporting evidence. |
-| v1 lifecycle, shard scale, and 2PC target design ([#99](https://github.com/anaregdesign/hitch/issues/99)) | [OnlineBackup](Hitch/Operations/OnlineBackup.lean) verifies pinned `backup_ts` leases, non-blocking `ReadFence` export, and cursor assembly across live splits and merges. [Upgrade](Hitch/Operations/Upgrade.lean) verifies local compatibility windows, unanimous-voter `active_protocol_version` activation, and mixed-quorum command/snapshot safety. [Storage](Hitch/Storage.lean), [Topology](Hitch/Topology.lean), and [Namespace](Hitch/Namespace.lean) verify `format = 7` multi-GiB chunked checkpoints with resume, `CreateSorted` ordered bulk ingest, node-shared `CachePool` budget/isolation and decoupled `MaxRecordBytes`, bidirectional `MergeShard` receipt/MVCC/scan preservation, and `4x` + cooldown hysteresis. [KV](Hitch/KV.lean) verifies `readSetGuard` cross-shard write-skew prevention, batched `AllocateTimestamp(count, min_after_ts)`, and Primary-pushed `BatchResolveLocks`. See the [target design specification](../docs/design/v1-lifecycle-and-2pc-design.md). |
+| v1 lifecycle, shard scale, and 2PC target design ([#99](https://github.com/anaregdesign/hitch/issues/99)) | [OnlineBackup](Hitch/Operations/OnlineBackup.lean) verifies pinned `backup_ts` leases, non-blocking `ReadFence` export, and cursor assembly across live splits and merges. [Upgrade](Hitch/Operations/Upgrade.lean) verifies local compatibility windows, unanimous-voter `active_protocol_version` activation, and mixed-quorum command/snapshot safety. [Storage](Hitch/Storage.lean), [Topology](Hitch/Topology.lean), and [Namespace](Hitch/Namespace.lean) verify `format = 8` multi-GiB chunked checkpoints with resume, `CreateSorted` ordered bulk ingest, node-shared `CachePool` budget/isolation and decoupled `MaxRecordBytes`, bidirectional `MergeShard` receipt/MVCC/scan preservation, and `4x` + cooldown hysteresis. [KV](Hitch/KV.lean) verifies `readSetGuard` cross-shard write-skew prevention, batched `AllocateTimestamp(count, min_after_ts)`, and Primary-pushed `BatchResolveLocks`. See the [target design specification](../docs/design/v1-lifecycle-and-2pc-design.md). |
 | [Capacity and placement boundaries](../docs/specification.md#capacity-and-placement-boundaries) ([#113](https://github.com/anaregdesign/hitch/issues/113)) | [CapacityBoundaries](Hitch/CapacityBoundaries.lean) derives split speedup and relocation payback, recovery and compaction backlog, limits on size reversals, and quorum survival through learner promotion and retirement. |
 | [Durable write path](../docs/specification.md#durable-write-path) ([#116](https://github.com/anaregdesign/hitch/issues/116)) | [DurableWrite](Hitch/DurableWrite.lean) verifies batch recovery, barrier counterexamples, three-voter critical paths and the cost of splitting batches. |
 | [StoreWAL decision boundaries](../docs/specification.md#storewal-decision-boundaries) ([#110](https://github.com/anaregdesign/hitch/issues/110)) | [StoreWALBoundaries](Hitch/StoreWALBoundaries.lean) collects the scheduling, cost, quorum, durability and restart theorems. Cost models assume explicit arrivals and service times. Use matched measurements to evaluate a workload. |
@@ -109,6 +118,7 @@ the deployment conditions in the specification.
 
 ## Verification
 
+- `Hitch.Benchmark.pairedEvidence` checks that a missing repetition cannot disappear from a paired comparison.
 - `Hitch.CapacityBoundaries.idle_service_cannot_be_saved` gives a counterexample to estimating final lag from totals alone.
 - `Hitch.KV.one_phase_stale_command_has_no_effect` covers the read-fence interleaving used in the fault-history map.
 - `Hitch.Qualification.qualificationRequiresMatchedEvidence` connects the modeled qualification decision to the required runs and artifact coordinates.

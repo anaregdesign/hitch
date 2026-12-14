@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
@@ -24,131 +26,156 @@ var (
 )
 
 const (
-	readFloorStateVersion   = 2
-	phaseFloorStateVersion  = 3
-	mergeFencedStateVersion = 4
-	maxRecordSize           = 8 << 20
+	stateFormat   = 5
+	maxRecordSize = 8 << 20
 )
 
 type state struct {
-	applied     uint64
-	readFence   uint64
-	mutations   uint64
-	lastCommit  uint64
-	intents     uint64
-	readFloor   uint64
-	phaseFloor  uint64
-	mergeFenced bool
-	lastOutcome []byte
+	outbox         outboxUsage // Recomputed after reopen and ownership changes.
+	applied        uint64
+	readFence      uint64
+	mutations      uint64
+	lastCommit     uint64
+	intents        uint64
+	readFloor      uint64
+	phaseFloor     uint64
+	replayTime     uint64
+	retiredThrough uint64
+	mergeFenced    bool
+	rangeGuard     bool
+	lastOutcome    []byte
 }
 
 func (s state) encode() []byte {
-	version := byte(readFloorStateVersion)
-	if s.mergeFenced {
-		version = mergeFencedStateVersion
-	} else if s.phaseFloor != 0 {
-		version = phaseFloorStateVersion
-	}
-	result := binary.BigEndian.AppendUint64([]byte{version}, s.applied)
+	result := binary.BigEndian.AppendUint64([]byte{stateFormat}, s.applied)
 	result = binary.BigEndian.AppendUint64(result, s.readFence)
 	result = binary.BigEndian.AppendUint64(result, s.mutations)
 	result = binary.BigEndian.AppendUint64(result, s.lastCommit)
 	result = binary.BigEndian.AppendUint64(result, s.intents)
 	result = binary.BigEndian.AppendUint64(result, s.readFloor)
-	if version >= phaseFloorStateVersion {
-		result = binary.BigEndian.AppendUint64(result, s.phaseFloor)
+	result = binary.BigEndian.AppendUint64(result, s.phaseFloor)
+	result = binary.BigEndian.AppendUint64(result, s.replayTime)
+	result = binary.BigEndian.AppendUint64(result, s.retiredThrough)
+	var flags byte
+	if s.mergeFenced {
+		flags = 1
 	}
-	if version == mergeFencedStateVersion {
-		result = append(result, 1)
+	if s.rangeGuard {
+		flags |= 2
 	}
-	return append(result, s.lastOutcome...)
+	return append(append(result, flags), s.lastOutcome...)
 }
 
 func decodeState(raw []byte) (state, error) {
-	if len(raw) < 49 || raw[0] < readFloorStateVersion || raw[0] > mergeFencedStateVersion {
-		return state{}, fmt.Errorf("%w: unsupported state version", errCorrupt)
+	if len(raw) < 74 || raw[0] != stateFormat || raw[73] > 2 || (raw[73] == 2 && binary.BigEndian.Uint64(raw[33:]) == 0) {
+		return state{}, fmt.Errorf("%w: unsupported state encoding", errCorrupt)
 	}
 	readFence, floor := binary.BigEndian.Uint64(raw[9:]), binary.BigEndian.Uint64(raw[41:])
-	if floor > readFence {
+	if floor > readFence || binary.BigEndian.Uint64(raw[65:]) > binary.BigEndian.Uint64(raw[49:]) {
 		return state{}, errCorrupt
 	}
-	var phaseFloor uint64
-	var mergeFenced bool
-	outcome := raw[49:]
-	if raw[0] >= phaseFloorStateVersion {
-		if len(outcome) < 8 {
-			return state{}, errCorrupt
-		}
-		phaseFloor, outcome = binary.BigEndian.Uint64(outcome), outcome[8:]
-		if raw[0] == phaseFloorStateVersion && phaseFloor == 0 {
-			return state{}, errCorrupt
-		}
-	}
-	if raw[0] == mergeFencedStateVersion {
-		if len(outcome) < 1 || outcome[0] != 1 {
-			return state{}, errCorrupt
-		}
-		mergeFenced, outcome = true, outcome[1:]
-	}
 	return state{
-		applied:     binary.BigEndian.Uint64(raw[1:]),
-		readFence:   readFence,
-		mutations:   binary.BigEndian.Uint64(raw[17:]),
-		lastCommit:  binary.BigEndian.Uint64(raw[25:]),
-		intents:     binary.BigEndian.Uint64(raw[33:]),
-		readFloor:   floor,
-		phaseFloor:  phaseFloor,
-		mergeFenced: mergeFenced,
-		lastOutcome: bytes.Clone(outcome),
+		applied:        binary.BigEndian.Uint64(raw[1:]),
+		readFence:      readFence,
+		mutations:      binary.BigEndian.Uint64(raw[17:]),
+		lastCommit:     binary.BigEndian.Uint64(raw[25:]),
+		intents:        binary.BigEndian.Uint64(raw[33:]),
+		readFloor:      floor,
+		phaseFloor:     binary.BigEndian.Uint64(raw[49:]),
+		replayTime:     binary.BigEndian.Uint64(raw[57:]),
+		retiredThrough: binary.BigEndian.Uint64(raw[65:]),
+		mergeFenced:    raw[73] == 1,
+		rangeGuard:     raw[73] == 2,
+		lastOutcome:    bytes.Clone(raw[74:]),
 	}, nil
 }
 
 type Machine struct {
-	mu              sync.Mutex
-	readMu          sync.Mutex
-	dir             string
-	generation      string
-	db              *tarp.DB
-	dbMetrics       telemetry.TarpDatabase
-	target          *cluster.ShardTarget
-	bounds          *cluster.PhysicalKeyRange
-	state           state
-	readIntents     bool
-	inFlightIntents bool
-	familySample    FamilySample
-	readPins        map[uint64]*ReadPin
-	currentPins     map[*ReadPin]struct{}
-	appliedIntents  atomic.Uint64
-	stateWaitMu     sync.Mutex
-	stateWaitCh     chan struct{}
-	hasStateWaiter  atomic.Bool
+	policy         *messaging.Policy
+	persist        *persistence
+	mu             sync.Mutex
+	readMu         sync.Mutex
+	dir            string
+	generation     string
+	db             *tarp.DB
+	dbMetrics      telemetry.TarpDatabase
+	target         *cluster.ShardTarget
+	bounds         *cluster.PhysicalKeyRange
+	state          state
+	readIntents    bool
+	familySample   FamilySample
+	readPins       map[uint64]*ReadPin
+	currentPins    map[*ReadPin]struct{}
+	appliedIntents atomic.Uint64
+	stateWaitMu    sync.Mutex
+	stateWaitCh    chan struct{}
+	hasStateWaiter atomic.Bool
 }
 
 func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
+	return openMachine(dir, target, bounds, dbMetrics, false)
+}
+
+// OpenExisting opens an initialized replica without recreating a missing
+// generation. In particular, a split seed can contain data at applied index 0.
+func OpenExisting(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase) (*Machine, error) {
+	return openMachine(dir, target, bounds, dbMetrics, true)
+}
+
+func openMachine(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRange, dbMetrics telemetry.TarpDatabase, requireExisting bool) (*Machine, error) {
 	if err := validateTarget(target); err != nil {
 		return nil, err
 	}
 	if err := validateRange(bounds); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+	if !requireExisting {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
 	}
-	name, err := os.ReadFile(filepath.Join(dir, "CURRENT"))
+	if info, err := os.Lstat(dir); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("%w: replica state path is not a directory", errCorrupt)
+	}
+	current := filepath.Join(dir, "CURRENT")
+	info, err := os.Lstat(current)
 	fresh := errors.Is(err, os.ErrNotExist)
-	if fresh {
-		name = []byte("state-initial")
-	} else if err != nil {
-		return nil, err
-	}
-	if !validGeneration(string(name)) {
-		return nil, fmt.Errorf("%w: invalid CURRENT generation", errCorrupt)
+	name := []byte("state-initial")
+	switch {
+	case fresh && !requireExisting:
+		// An interrupted first initialization can leave state-initial.
+		// Any restore stage implies an earlier, published initialization.
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "state-restore-") {
+				return nil, fmt.Errorf("%w: missing CURRENT for restored replica", errCorrupt)
+			}
+		}
+	case err != nil:
+		return nil, fmt.Errorf("read replica CURRENT: %w", err)
+	case !info.Mode().IsRegular() || info.Size() > 255:
+		return nil, fmt.Errorf("%w: invalid CURRENT file", errCorrupt)
+	default:
+		name, err = os.ReadFile(current)
+		if err != nil {
+			return nil, err
+		}
+		if !validGeneration(string(name)) {
+			return nil, fmt.Errorf("%w: invalid CURRENT generation", errCorrupt)
+		}
 	}
 	path := filepath.Join(dir, string(name))
-	if !fresh {
-		if info, err := os.Stat(path); err != nil || !info.IsDir() {
-			return nil, fmt.Errorf("%w: CURRENT generation is unavailable", errCorrupt)
+	if info, err := os.Lstat(path); err != nil {
+		if !fresh || !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: CURRENT generation is unavailable: %w", errCorrupt, err)
 		}
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("%w: CURRENT generation is not a directory", errCorrupt)
 	}
 	var db *tarp.DB
 	options := dbMetrics.Options(storageOptions())
@@ -169,7 +196,13 @@ func Open(dir string, target *cluster.ShardTarget, bounds *cluster.PhysicalKeyRa
 		return nil, errors.Join(err, dbMetrics.Close(db))
 	}
 	if fresh {
-		if err := publishGeneration(dir, string(name)); err != nil {
+		if err := publishGeneration(dir, string(name), syncGenerationDir); err != nil {
+			return nil, errors.Join(err, dbMetrics.Close(db))
+		}
+	} else {
+		// A process may have stopped between renaming CURRENT and syncing
+		// the directory. Make the observed selection durable before pruning.
+		if err := syncGenerationDir(dir); err != nil {
 			return nil, errors.Join(err, dbMetrics.Close(db))
 		}
 	}
@@ -217,20 +250,19 @@ func (m *Machine) openState(fresh bool) error {
 	return nil
 }
 
-// publishState mirrors the intent count after the chosen state is durable.
+// publishState mirrors the intent count of the newly visible prefix.
 // Callers either own both mu and readMu or are opening the machine.
 func (m *Machine) publishState(next state) {
 	changed := m.state.intents != next.intents
 	m.state = next
 	m.readIntents = next.intents != 0
-	m.inFlightIntents = false
 	if changed {
 		m.appliedIntents.Store(next.intents)
 	}
 	m.notifyStateWaiters()
 }
 
-// SubscribeStateChange returns a channel closed the next time durable MVCC
+// SubscribeStateChange returns a channel closed the next time applied MVCC
 // state is published or the machine closes. Callers should subscribe before
 // inspecting a snapshot to avoid missing concurrent updates.
 func (m *Machine) SubscribeStateChange() <-chan struct{} {
@@ -302,6 +334,7 @@ func (m *Machine) Close() error {
 	if m.db == nil {
 		return nil
 	}
+	persistErr := m.persist.wait()
 	m.readMu.Lock()
 	var detached []*tarp.Snapshot
 	for _, pin := range m.readPins {
@@ -319,14 +352,13 @@ func (m *Machine) Close() error {
 	db := m.db
 	m.db = nil
 	m.readIntents = false
-	m.inFlightIntents = false
 	m.readMu.Unlock()
 
 	var err error
 	for _, snapshot := range detached {
 		err = errors.Join(err, snapshot.Close())
 	}
-	err = errors.Join(err, m.dbMetrics.Close(db))
+	err = errors.Join(err, persistErr, m.dbMetrics.Close(db))
 	m.appliedIntents.Store(0)
 	m.notifyStateWaiters()
 	return err
@@ -344,6 +376,9 @@ func (m *Machine) Apply(index uint64, raw []byte) ([]byte, error) {
 func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	if m.db == nil {
 		return nil, tarp.ErrClosed
+	}
+	if err := m.persist.wait(); err != nil {
+		return nil, err
 	}
 	if index <= m.state.applied {
 		if index == m.state.applied {
@@ -377,15 +412,17 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	var durable durableFailure
 	if failure != nil && !errors.As(failure, &durable) {
 		batch.Reset()
-		next = m.state
-		next.applied = index
+		next = m.state.rejected(next, failure)
 	}
 	next.lastOutcome = outcome
 	batch.Put(stateKey, next.encode())
 	m.readMu.Lock()
-	if err := m.dbMetrics.Apply(m.db, &batch); err != nil {
+	if err := m.writeBarrier(&batch, index); err != nil {
 		m.readMu.Unlock()
-		return nil, fmt.Errorf("publish applied index %d: %w", index, err)
+		return nil, err
+	}
+	if topology != nil {
+		next.outbox = outboxUsage{}
 	}
 	m.publishState(next)
 	if topology != nil {
@@ -398,8 +435,24 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	return bytes.Clone(outcome), nil
 }
 
+// Reject all staged effects. An Expired verdict is itself a durable promise
+// that no later leader can re-open this admission window with an older clock.
+func (prior state) rejected(attempt state, failure error) state {
+	prior.applied = attempt.applied
+	if errors.Is(failure, ErrOperationExpired) {
+		prior.replayTime = max(prior.replayTime, attempt.replayTime)
+	}
+	return prior
+}
+
 func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) (proto.Message, uint64, error) {
+	payload, admissionErr := admissionTime(next, kind, payload)
+	if admissionErr != nil {
+		return nil, 0, admissionErr
+	}
 	switch kind {
+	case messageUpdate:
+		return nil, 0, m.applyMessage(batch, next, payload)
 	case fenceGet, fenceBatch, fenceScan, fencePrimary, fenceBackup:
 		timestamp, err := m.applyReadFence(next, kind, payload)
 		return nil, timestamp, err

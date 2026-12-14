@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +51,7 @@ type raftReplica struct {
 	raft            *consensus.Replica
 	shardState      *mvcc.Machine
 	onePhase        onePhaseBatcher
+	recoveryScanDue atomic.Bool
 	prewriteLatches keyLatchTable
 	replicaID       uint64
 	joining         bool
@@ -89,6 +91,7 @@ func (r *raftReplica) hasStore(storeID uint64) bool {
 
 // Node runs a Store and serves its internal RPCs.
 type Node struct {
+	admission writeAdmission
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTopologyAdminServiceHandler
 	clusterv1connect.UnimplementedBackupAdminServiceHandler
@@ -101,6 +104,9 @@ type Node struct {
 	catalog                       *catalog.Machine
 	credentials                   *identity.Credentials
 	txnRecovery                   recoveryState
+	relayFailures                 atomic.Uint64
+	relayHandoffs                 atomic.Uint64
+	relayOldest                   atomic.Uint64
 	timestamps                    timestampWindow
 	terminalResolutions           terminalResolutionSet
 	privateAppliedTrial           *appliedTrialConfig
@@ -164,10 +170,12 @@ type Node struct {
 }
 
 type storeIdentity struct {
-	Format      int
-	StoreID     uint64
-	Incarnation []byte
-	Bootstrap   bool
+	ClockUncertaintyMicros uint64
+	Messaging              []byte
+	Format                 int
+	StoreID                uint64
+	Incarnation            []byte
+	Bootstrap              bool
 }
 
 type replicaAssignment struct {
@@ -313,6 +321,9 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	node.operations = node.StartMaintenance(maintOpts)
 	node.startTopology()
 	node.startRecovery()
+	if node.cfg.Messaging != nil && node.cfg.RestoreBackupDir == "" {
+		node.worker.Go(node.runRelay)
+	}
 	node.startLeaderBalancer()
 	if controller != nil {
 		node.startAutomaticController(controller)
@@ -327,7 +338,7 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return err
 		}
-		if stored.Format != storeCompatibility || stored.StoreID != n.cfg.StoreID ||
+		if stored.ClockUncertaintyMicros != n.cfg.ClockUncertaintyMicros || stored.Format != storeCompatibility || !bytes.Equal(stored.Messaging, n.cfg.Messaging.Fingerprint()) || stored.StoreID != n.cfg.StoreID ||
 			stored.Bootstrap != n.cfg.Bootstrap || len(stored.Incarnation) != 16 ||
 			(n.cfg.Bootstrap && !bytes.Equal(stored.Incarnation, n.cfg.Incarnation)) {
 			return errors.New("Store startup identity disagrees with the data directory")
@@ -356,7 +367,9 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		n.cfg.Incarnation = incarnation
 	}
 	record := storeIdentity{
-		Format: storeCompatibility, StoreID: n.cfg.StoreID,
+		ClockUncertaintyMicros: n.cfg.ClockUncertaintyMicros,
+		Messaging:              n.cfg.Messaging.Fingerprint(),
+		Format:                 storeCompatibility, StoreID: n.cfg.StoreID,
 		Incarnation: n.cfg.Incarnation, Bootstrap: n.cfg.Bootstrap,
 	}
 	data, err := json.Marshal(record)
@@ -573,7 +586,7 @@ func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 		}
 		return nil
 	}
-	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT)
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT, n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint())))
 	n.storePeers[endpoint.StoreId] = peer
 	n.startStorePeer(peer)
 	return nil
@@ -793,12 +806,11 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		name = fmt.Sprintf("%d-replica-%d", id, record.ReplicaID)
 	}
 	dataDir := filepath.Join(n.cfg.DataDir, "state-"+name)
-	if record.Ready {
-		if err := requireDir(dataDir); err != nil {
-			return nil, err
-		}
+	openState := mvcc.Open
+	if record.Ready || record.SeededInPlace {
+		openState = mvcc.OpenExisting
 	}
-	data, err := mvcc.Open(dataDir, route.Target, route.Range, n.tarpMetrics.Database("data", "state"))
+	data, err := openState(dataDir, route.Target, route.Range, n.tarpMetrics.Database("data", "state"))
 	if err != nil {
 		return nil, fmt.Errorf("open shard %d data: %w", id, err)
 	}
@@ -807,6 +819,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 			err = errors.Join(err, data.Close())
 		}
 	}()
+	data.ConfigureMessaging(n.cfg.Messaging)
 	if len(record.Seed) != 0 && !record.Ready {
 		if record.SeededInPlace {
 			ok, err := data.HasSeedDigest([32]byte(record.Seed))
@@ -835,6 +848,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		}
 	}
 	local := &raftReplica{shardState: data, replicaID: record.ReplicaID, joining: record.Joining, replicaStores: make(map[uint64]uint64)}
+	data.EnablePersistence()
 	local.onePhase.init(n, local)
 	local.route.Store(proto.CloneOf(record.Observed))
 	if err := n.updateReplicaStores(local, route); err != nil {
@@ -869,6 +883,7 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 			}
 			return staged, nil
 		},
+		FlushApplied:       data.FlushApplied,
 		RecoverApplied:     func() (uint64, error) { return data.Applied(), nil },
 		ProposalTiming:     n.raftMetrics.observer(raftShard),
 		ReadyPersistTiming: n.raftReadyPersist.observer(raftShard),
@@ -1067,17 +1082,6 @@ func markInitialized(path string) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func requireDir(path string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("open existing replica %s: %w", path, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("existing replica %s must be a directory", path)
-	}
-	return nil
-}
-
 type nodeShutdownInterceptor struct {
 	node *Node
 }
@@ -1163,9 +1167,13 @@ func (n *Node) Handler() http.Handler {
 	}
 	mux.Handle(clusterv1connect.NewPlacementServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewSnapshotServiceHandler(n, limits...))
+	mux.HandleFunc("POST "+snapshotCheckPath, n.serveSnapshotCheck)
+	mux.HandleFunc("POST "+readCutPath, n.serveReadCut)
 	mux.Handle(clusterv1connect.NewBackupAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreBackupServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewMessagingServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreMergeServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
 	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
@@ -1193,10 +1201,17 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("GET "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+internalLeaderBalancePath, n.serveInternalLeaderBalance)
+	policy := n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint()))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)
 		if err != nil {
 			http.Error(w, "authenticated Hitch identity required", http.StatusUnauthorized)
+			return
+		}
+		// Peers must run the same deterministic publication policy before
+		// exchanging replicated commands or proving a source retirement.
+		if caller.Role == identity.StoreRole && r.Header.Get(policyHeader) != policy {
+			http.Error(w, "Store policy mismatch", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/metrics" && caller.Role != identity.OperatorRole {

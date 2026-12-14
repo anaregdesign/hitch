@@ -26,6 +26,7 @@ const (
 var deterministic = proto.MarshalOptions{Deterministic: true}
 
 type primaryRecord struct {
+	observedAt  uint64
 	mode        byte
 	txn         *cluster.TxnRef
 	requestHash [32]byte
@@ -237,7 +238,13 @@ func applyVersion(batch txnWrites, next *state, keyspace string, mutation *kv.Mu
 		}
 		value = []byte{1}
 	}
-	batch.Put(addressKey(indexFamily, keyspace, mutation.Key), []byte{1})
+	index := []byte{1}
+	if len(value) == 1 && value[0] == 1 {
+		// The latest delete stamp lets GC identify dead scan candidates
+		// without loading every full user value.
+		index = binary.BigEndian.AppendUint64([]byte{0}, ts)
+	}
+	batch.Put(addressKey(indexFamily, keyspace, mutation.Key), index)
 	batch.Put(keyedTimestamp(versionFamily, keyspace, mutation.Key, ts), value)
 	next.mutations++
 	next.lastCommit = max(ts, next.lastCommit)
@@ -253,4 +260,18 @@ func hashFields(fields ...proto.Message) ([32]byte, error) {
 		raw = appendField(raw, payload)
 	}
 	return sha256.Sum256(raw), nil
+}
+
+// The read view covers the entire observed Keyspace on this shard. Include
+// the anchor in the ordinary transaction manifest even for an empty range.
+func guardMatches(check *kv.Check, current version, prior state, target *cluster.ShardTarget, space string) bool {
+	if len(check.ReadView) != 0 {
+		if _, err := stateViewToken(prior, target, space, ^uint64(0), check.ReadView); err != nil {
+			return false
+		}
+		if check.Condition == nil {
+			return true
+		}
+	}
+	return matchesCheck(check, current, target.ClusterIncarnation)
 }

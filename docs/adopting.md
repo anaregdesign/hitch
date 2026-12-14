@@ -28,7 +28,7 @@ trusted application authorization layer or separate clusters for isolation.
 
 | Operation | What the caller can rely on |
 | --- | --- |
-| `Get`, `BatchGet` | One linearizable read point. `BatchGet` preserves order, duplicates and misses, but all keys must resolve to one shard. A split can invalidate a previously valid batch; use `Keyspace.BatchGetKeys` in the Go SDK when distinct per-shard read points across splits or >128 keys are acceptable. |
+| `Get`, `BatchGet` | One linearizable read point per call. `BatchGet` preserves order, duplicates and misses across shards by validating the observations together. A supplied read view remains shard-local. |
 | `Scan` | Ascending byte order and one linearizable read point **per page**; there is no global scan snapshot. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
 | Read view | A guard on a shard-local observation, not a cursor or snapshot across shards. If the view changed, rerun the dependent query only if a fresh read point is allowed. Do not ignore a rejected guard when the result depends on the original view. |
 | `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Attach `sdk.ReadSet` via `ApplyWithOptions` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
@@ -138,7 +138,7 @@ for the release in use. Local drills are not a production capacity or SLO claim.
 
 - `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Separates the public client credential from the modeled Store and administrative procedures.
 - `Hitch.KV.namespace_isolation` Preserves records in other Keyspaces when applying a scoped request.
-- `Hitch.KV.batch_read_cross_shard_rejected` Rejects a single BatchGet that crosses a shard boundary.
+- `Hitch.Decisions.consistentBatch` preserves ordered output after validation across all shards.
 - `Hitch.KV.scan_returns_ascending_keys` Preserves ascending keys in a Scan page.
 - `Hitch.KV.failed_condition_changes_nothing` Prevents publication when a modeled revision or existence check fails.
 - `Hitch.KV.absent_guard_prevents_replay` Models replay protection from a retained receipt and its absence check.

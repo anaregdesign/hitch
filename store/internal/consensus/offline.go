@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -39,7 +38,7 @@ func InspectCut(ctx context.Context, dir string, replicaID uint64) (_ CutPositio
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return CutPosition{}, err
 	}
-	db, err := tarp.OpenExisting(ctx, path, journalOptions())
+	db, err := openWAL(ctx, path, true)
 	if err != nil {
 		return CutPosition{}, err
 	}

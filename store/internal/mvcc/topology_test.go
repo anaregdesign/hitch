@@ -227,12 +227,12 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 	for _, keyspace := range []string{"0", "a", "a-", "a.", "a/", "a0", "app", "app-2", "default", "secondary", "zzz"} {
 		for _, logical := range [][]byte{{0}, {0, 0xff}, {'m'}, {'m', 0}, {'m', 0, 0}, {'m', 0xfe}, {'m', 0xff}, {'m', 0xff, 0}, {0xff}} {
 			address := PhysicalPosition(keyspace, logical)
-			for _, family := range []byte{indexFamily, intentFamily} {
+			for _, family := range []byte{indexFamily, intentFamily, topicFamily, outboxFamily, reservedFamily} {
 				key := addressKey(family, keyspace, logical)
 				batch.Put(key, key)
 				addresses[string(key)] = address
 			}
-			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily} {
+			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily} {
 				for _, ts := range []uint64{1, math.MaxUint64} {
 					key := keyedTimestamp(family, keyspace, logical, ts)
 					batch.Put(key, key)
@@ -322,6 +322,10 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 		return parent, testSplitStep(parent, upper)
 	}
 	original, step := fixture(t, t.TempDir())
+	// Identical payloads proposed independently have distinct replicated
+	// admission times. Compare the same Raft prefix in every admission arm.
+	prefix, err := original.Snapshot(5)
+	requireNoError(t, err)
 	proof, err := original.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
 	applyTopologyTest(t, original, 6, proof.Command)
@@ -336,7 +340,9 @@ func TestSplitAdmissionCountsEncodedHistoryAndRejectsWithoutFencing(t *testing.T
 	}{{"below", 1}, {"exact", 0}, {"above", -1}} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			parent, work := fixture(t, dir)
+			parent := openTestMachine(t, dir)
+			requireNoError(t, parent.Restore(5, prefix))
+			work := testSplitStep(parent, upper)
 			admission, err := parent.proveSplit(t.Context(), work, uint64(len(expected)+tc.extra))
 			requireNoError(t, err)
 			outcome, err := parent.Apply(6, admission.Command)

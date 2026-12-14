@@ -21,7 +21,7 @@ export HITCH_WORKLOAD_PATH=${HITCH_WORKLOAD_PATH:-gateway}
 default_balance=false
 default_timeout=15m
 case "$HITCH_WORKLOAD_SUITE" in
-    crud|crud-mixed|crud-openloop|capacity)
+    matrix|crud|crud-mixed|crud-openloop|capacity)
         default_balance=true
         default_timeout=30m
         ;;
@@ -122,6 +122,10 @@ if store_count != 3:
         targets['hitch-gateway'] = ['gateway-1:8443', 'gateway-2:8443']
     (results_dir / 'targets.json').write_text(json.dumps(targets, indent=2) + '\n')
 PY
+if [[ "$HITCH_WORKLOAD_SUITE" == matrix ]]; then
+    python3 benchmarks/matrix_fixture.py prepare "$results"
+    extra_compose_args+=(-f "$results/matrix-compose.json")
+fi
 fixture=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)
 project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
 if [[ -n "${HITCH_BENCHMARK_SUBNET:-}" ]]; then
@@ -131,7 +135,7 @@ fi
 {
     git rev-parse HEAD
     git status --short
-    python3 - benchmarks/run.sh benchmarks/analyze.py sdk/integration/workload*_test.go <<'PY'
+    python3 - benchmarks/run.sh benchmarks/analyze.py benchmarks/matrix*.py sdk/integration/workload*_test.go <<'PY'
 import hashlib
 from pathlib import Path
 from sys import argv
@@ -226,6 +230,9 @@ if [[ "$balance_leaders" == true ]]; then
         python3 -c 'import json, sys; sys.exit(0 if json.loads(sys.argv[1]).get("joint_leaders_balanced") else 1)' "$initial_layout"
     fi
 fi
+if [[ "$HITCH_WORKLOAD_SUITE" == matrix && -n "${HITCH_MATRIX_PLACEMENT:-}" ]]; then
+    python3 benchmarks/matrix_fixture.py place "$results" --pki "$pki"
+fi
 before_layout=$(wait_store_layout)
 
 compose up -d --no-build "${services[@]}" prometheus
@@ -276,6 +283,7 @@ if [[ -n "${HITCH_BENCHMARK_SIDECAR_CMD:-}" ]]; then
     sidecar_pid=$!
 fi
 
+set +e
 docker run --rm --network "${project}_default" --cpus "$driver_cpus" --memory 2g \
     --read-only --cap-drop ALL --security-opt no-new-privileges --user 0:0 \
     -v "$runtime/hitch-workload:/hitch-workload:ro" -v "$pki/ca.pem:/fixture/ca.pem:ro" \
@@ -283,12 +291,16 @@ docker run --rm --network "${project}_default" --cpus "$driver_cpus" --memory 2g
     --env HITCH_COMPOSE_WORKLOAD_ENV=/fixture/benchmark.env --env HITCH_WORKLOAD_CLOCK=compose_vm \
     --env HITCH_WORKLOAD_STORE_ORIGINS=https://store-1:8443,https://store-2:8443,https://store-3:8443 \
     --env HITCH_WORKLOAD_GATEWAY_ORIGINS=https://gateway-1:8443,https://gateway-2:8443 \
-    --env HITCH_WORKLOAD_SUITE --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
+    --env HITCH_WORKLOAD_SUITE --env HITCH_WORKLOAD_MATRIX --env HITCH_WORKLOAD_PATH --env HITCH_WORKLOAD_DURATION --env HITCH_WORKLOAD_REPEATS \
     --env HITCH_WORKLOAD_PAUSE --env HITCH_WORKLOAD_PROFILES --env HITCH_WORKLOAD_OFFER_RATE --env HITCH_WORKLOAD_SWEEP_RATES \
     --env HITCH_WORKLOAD_DATA_MODE --env HITCH_SCALEOUT_WORKERS \
     --env HITCH_SCALEOUT_TRANSITION_DURATION --env HITCH_SCALEOUT_TRANSITION_OFFER_RATE \
     --entrypoint /hitch-workload "hitch-store-dev:$project" -test.count=1 "-test.timeout=$timeout" -test.v \
     -test.run '^TestComposeWorkloads$' 2>&1 | tee "$results/workloads.log"
+statuses=("${PIPESTATUS[@]}")
+set -e
+printf '%s\n' "${statuses[0]}" >"$results/driver-exit-status.txt"
+test "${statuses[1]}" -eq 0 && test "${statuses[0]}" -eq 0 || exit 1
 if [[ -n "$sidecar_pid" ]]; then
     # Catch-up is a finite measurement. A timeout or rejected sample must fail
     # the arm. Scale-out and soak samplers run until the workload is complete.

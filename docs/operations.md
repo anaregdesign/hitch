@@ -416,12 +416,14 @@ be correlated with a change in its series.
 Track condition failures (`condition_failed`) as definite rejections. A transaction
 conflict (`transaction_conflict`) also publishes no mutations. An unknown
 commit (`unknown_commit`) requires receipt reconciliation before retrying the
-business operation. When `HITCH_STORE_CHECK_BEFORE_PROPOSE=true` (default),
+business operation. When `HITCH_STORE_CHECK_BEFORE_PROPOSE=true` is explicitly enabled,
 data shard leaders evaluate 1PC `Apply` preconditions and absent unconditional
 deletes at a quorum `ReadIndex` cut (`operation="apply_precheck"` in
 `hitch_store_read_barrier_duration_seconds`) before timestamp allocation and
-Raft proposal, recording `condition_failed`, `noop_delete`, `proceed`, or
-`fallback` in `hitch_store_apply_precheck_total`. Compare Gateway Apply paths
+Raft proposal. The `outcome` label of `hitch_store_apply_precheck_total`
+distinguishes early replies (`condition_failed`, `noop_delete`) from
+`pass`, `fallthrough_terminal`, `fallthrough_min_after_ts` and
+`fallthrough_intent`. Compare Gateway Apply paths
 independently to the Store timestamp allocation histogram and Raft lag when
 investigating tail latency.
 A forwarded request can appear in both timestamp paths. Count allocations using
@@ -454,8 +456,10 @@ post-quorum wait on the ordered append path before dispatch
 and the time from dispatch to completion (`phase="apply"`). The quorum
 observation includes local stabilization and Ready processing. Direct
 dispatch records zero additional persistence wait. The `apply_sync` sample
-covers the entire state-machine Apply or ApplyBatch call, including encoding
-and durable storage. Use the Tarp `data_sync` series for actual syncs.
+covers the state-machine Apply or ApplyBatch call. Asynchronous data shards
+can return after publishing effects in memory. The sample includes any
+time spent waiting for persistence capacity or a synchronous fallback.
+Observe Tarp `data_sync` separately to measure application storage work.
 A batch duration may contribute to several proposal samples.
 The histogram records completed local proposals. Raft Ready journal timings
 record one observation per nonempty synchronous persistence attempt, on leaders and
@@ -465,8 +469,10 @@ counts `synced` and `deferred` replica journal updates across `entries`,
 `snapshot`, and `compact`. On the shared `StoreJournal` (`StoreWAL`),
 `hitch_store_wal_request_duration_seconds` separates per-request writer
 admission (`phase="queue"`), group-commit waiting (`phase="coalesce"`), and
-Tarp batch Apply time (`phase="sync"`, shared by every request in the
-batch). For a single sample per batch use `hitch_store_wal_sync_duration_seconds`.
+journal batch persistence (`phase="sync"`, shared by every request in the
+batch). Use `hitch_store_wal_sync_duration_seconds` for a single observation
+per batch. This interval includes segment rotation and reclamation when
+needed. One batch can incur several file and directory syncs.
 Correlate these distributions with batch flush triggers
 (`hitch_store_wal_batches_total` by `immediate`, `target`, `timer`, or `urgent`)
 and batch size (`hitch_store_wal_batch_requests`). A Ready with a snapshot uses
@@ -499,14 +505,25 @@ Tarp commit timings are reported by `group`, `database`, `phase`, `path`, and
 the rotation and its inner operations. Use per-phase counts and distributions
 to compare workloads. [Compose benchmark](../benchmarks/README.md)
 
-The default shared Raft journal (`raft-store-wal`) reports
-`group="store",database="journal"`. Dedicated journals
-(`HITCH_STORE_SHARED_STORE_JOURNAL=false`) report `group="catalog"` or
-`group="data"`. Compare the summed `data_sync` count
-with `path="append",outcome="committed"` across the same Stores and work
-population. Report rotations separately and do not treat Ready samples or
-state-machine syncs as journal syncs. Use matched post-reply scrapes to
-account for recovery writes.
+Both shared and dedicated Raft journals use the
+[sequential journal](design/journal.md#storage-layout-and-operating-limits).
+Use the shared writer series for batch behavior and Raft Ready metrics for
+replica activity in either mode. Tarp commit metrics cover application and
+other Tarp databases. They exclude Raft journal writes. Collect matched
+post-reply samples to account for delayed application persistence and recovery
+work. To count physical syncs, measure file and directory sync operations
+on the relevant volumes over the same interval.
+
+For admission pressure, compare `hitch_store_write_disk_rejected_total`
+with `hitch_store_write_backlog_rejected_total`. A rejected admission
+increments exactly one bucket of
+`hitch_store_write_backlog_rejected_by_reason_total`. Its `reasons` label
+is the ordered combination of `failed`, `frames`, `bytes`, `entries` and
+`oldest` that held on that observation, joined with a plus sign.
+For example, `frames+oldest` means both the frame count and the age
+reached the admission limits. Sum across the 31 possible combinations
+to recover the total. Never infer the cause of a past rejection from
+a later gauge sample.
 
 Recovery duration includes queue time and uses the source of the admitted
 work. A `decision` sample starts when the Store observes a local durable
@@ -523,68 +540,113 @@ and on the `fenced` path. Recovery route metrics count validated successes
 using local placement hints, failed hint attempts and authoritative catalog
 fallbacks. Each successful hint avoids a catalog route lookup.
 
-Each Store checks for maintenance work every 30 seconds and visits one
-eligible shard at a time. The scheduler requires healthy CPU and I/O headroom,
-enough disk space, caught-up replication, and an active replica outside a
-backup or inspection fence. Idle physical key-order sorting yields immediately
-when an incoming foreground RPC arrives. Concurrent foreground compaction
-becomes eligible when Tarp `ObsoletePutBytes + TombstoneBytes` reaches
-`16 MiB`. Verify that both categories fit in selected bytes after subtracting
-live bytes before summing them. Replication, space and pressure guards still
-apply. Reclaiming an existing backlog requires surplus service over incoming
-work as described in the [capacity model](specification.md#capacity-and-placement-boundaries).
-An unchanged Tarp generation is skipped. Disk I/O counters
-depend on platform support. The maintenance worker records deferrals and the
-outcome of each attempt for comparison with foreground latency and apply lag.
+Each Store normally waits 30 seconds between maintenance rounds. Each
+local data leader has its own next eligible time. Resume unfinished pages
+after 25 ms. Once the cursor finishes, use 25 ms for a required second
+pass at the same floor or at least 1,024 new mutations since the pass
+began. For 1 through 1,023 new mutations, coalesce the next pass for
+one second even if a review was requested. The fresh pass covers the
+older review. A blocked shard or a pending certificate can retry after
+one second. Cap every delay at the configured interval. A wakeup for
+another shard cannot advance or postpone a scheduled visit. Recheck the
+target and generation and discard scheduling state on observed leadership
+loss. These waits exclude work in progress and scheduler stalls.
+
+Inspection, shutdown, insufficient disk reserve, a missing leader, snapshot
+transfer, replica failure and replication or apply lag above eight entries
+block pruning on the affected shard. High measured CPU or disk I/O reduces
+the page budget and adds pacing. Disk I/O counters depend on platform
+support. A high load on one shard can slow the round, but its cursor cannot
+consume another shard's slice.
+
+Physical key-order sorting rotates across local replicas, including
+followers, at most one attempt per regular maintenance interval.
+Foreground RPCs cancel idle sorting. Concurrent compaction becomes eligible
+when Tarp `ObsoletePutBytes + TombstoneBytes` reaches `16 MiB`. Verify that
+both categories fit in selected bytes after subtracting live bytes before
+summing them. Compaction still checks replication health across the Store,
+suspension and sufficient free space. A successfully sorted generation
+with no further writes is skipped. Reclaiming a backlog requires surplus
+service over incoming work as described in the
+[capacity model](specification.md#capacity-and-placement-boundaries).
+Compare deferrals and the outcome of each attempt with foreground latency
+and apply lag.
 
 ### MVCC history reclamation
 
-On an eligible leader the same worker allocates a Catalog timestamp and
-replicates a monotonic read floor. In each pass it plans reverse pages of at
-most 1,024 version keys on an immutable Tarp snapshot and proposes at most
-16 deletions and 256 KiB of encoded keys at a time. Apply rechecks the
-target, owned range and a newer version at or below the floor. It keeps
-all versions newer than the floor and the newest version or tombstone at
-or below it. When foreground RPCs are active, history and terminal sweeps
-advance in bounded page chunks (`4` pages per tick with `5ms` inter-page pacing)
-and resume from their saved cursor on subsequent ticks; background snapshot and
-split-seed streaming likewise pace in `512 KiB` chunks (`1ms` per chunk) while
-foreground traffic is active. Physical space is reclaimed by Tarp compaction.
+Each eligible leader has independent history and terminal sweep cursors.
+Each gets a slice of up to 128 pages when idle, 32 during foreground work
+or eight under CPU or I/O pressure. If the oldest unpersisted frame
+reaches 25 ms or the shard consumes half of a persistence budget, keep
+the first eligible page of each sweep and defer further pages while debt
+persists. The deferral reason is `persistence_debt`. Foreground and pressure slices normally
+pace successive pages by 5 ms. Stop admitting additional pages once the
+elapsed time and next delay reach 200 ms. An in-flight page can take
+longer. Resume from the last successfully processed cursor. A generation
+or shard target change resets both cursors. Snapshot and split-seed I/O
+separately pace foreground transfers by 1 ms per 512 KiB.
+
+The history worker allocates a Catalog timestamp and replicates a monotonic
+read floor subject to active backup holds. Each reverse page plans at
+most 128 deletions. Apply rechecks the target, owned range and version
+needed at the floor. Retain all versions newer than the floor and the
+newest version at or below it. A latest delete can release the scan index
+row first. Drop its tombstone only after older versions and intents are
+gone and a phase seal prevents their reintroduction. Revisit the same read
+floor after removing predecessors or observing a later seal, even when
+writes have stopped. Tarp compaction subsequently reclaims physical space.
+
+A terminal page proposes at most 256 changes. Both page types scan at
+most 1,024 candidate keys and include at most 256 KiB of encoded keys.
+Each stops after reaching an 8 MiB value budget, allowing one candidate
+to cross that threshold.
 
 The read floor series reports the minimum and maximum across local shard
 replicas. Pruned bytes count reclaimed encoded rows reported to the proposing
-Store. The eight family series count encoded rows and bytes (including
-the two field lengths) from each local replica's last successful checkpoint
-encoding, not current live data or physical disk usage. Check sampled replica
-coverage and lag before comparing them. These series include any rows
-needed for a frozen child seed; history pruning does not touch data outside
-the serving range. Compare them with selected and live Tarp bytes, pending
-intents, sorter deferrals, and foreground latency.
+Store. Family series count encoded rows and bytes including the two field
+lengths from each replica's last successful checkpoint encoding. They may
+lag current live rows, particularly when only local cuts are needed.
+Check sampled replica coverage and lag before comparing them. These
+samples include rows needed for a frozen child seed. History pruning stays
+inside the serving range. Compare these samples with selected and live Tarp
+bytes, pending intents, sorter deferrals and foreground latency.
 
-Terminal metadata retirement (`HITCH_STORE_RECLAIM_TRANSACTIONS=true` by
-default; set `false` on all Stores to pause) seals an inclusive timestamp
-cut in Catalog allocator order. A shard installs that cut only when its owned
-range has neither intents nor unfinished primary recovery work. The Catalog
-certifies the cut only after every current route generation acknowledges it.
-Raft snapshots and split seeds carry the installed floor; replica replacement
-preserves the same Raft state. A logical restore starts a fresh incarnation
-sealed through the cut's timestamp, with its allocator above that watermark.
+Terminal retirement is enabled by default. Set
+`HITCH_STORE_RECLAIM_TRANSACTIONS=false` on all Stores to pause it.
+Catalog sets an inclusive cut in allocator order. A shard installs that
+cut only when its range has neither intents nor unfinished primary
+recovery work. Catalog certifies the cut only after every current route
+generation acknowledges it. Active backup holds defer retirement.
+Snapshots and split seeds carry the installed floor. A logical restore
+starts a fresh incarnation sealed through the cut's timestamp, with its
+allocator above that watermark.
 
-The maintenance worker deletes redundant rollback fences and completed-recovery
-markers and compacts eligible terminal encodings. It retains exact primary
-identities and outcomes (including 1PC results), committed prewrite manifests
-and per-key commit replay facts. This preserves remote status lookups by pinned
-readers and exact supported replays; those compact rows still grow with distinct
-transaction count. Check Catalog proposed/certified floor, local
-`hitch_store_mvcc_phase_floor`, the `transaction_drain` deferral, and
+The worker deletes redundant rollback fences and completed-recovery
+markers and records the first eligible observation of a terminal outcome.
+Keep compact primary receipts, committed prewrite manifests and per-key
+commit replay records through the replay window. The minimum is ten
+minutes from observation plus twice the five-second clock error allowance.
+Keep every Store clock within five seconds of UTC. If a planning Store
+detects a wall-clock jump greater than five seconds against its process
+monotonic baseline, it suspends receipt retirement. This check cannot
+certify absolute UTC at startup. Pause retirement on all Stores when
+time synchronization is unreliable. A primary must also be fenced against
+a new admission of the same operation.
+The next pass can start one minute after a pass finishes even if the
+certified cut is unchanged. A newer cut can start a fresh pass sooner.
+A rising cut never resets an unfinished cursor. Expiry is an eligibility
+threshold. Pins, outstanding recovery, unavailable quorum and backlog can
+extend actual retention.
+
+Check the Catalog proposed and certified floors, local
+`hitch_store_mvcc_phase_floor`, the `transaction_drain` deferral and
 `hitch_store_mvcc_transaction_metadata_reclaimed_bytes_total`.
-Restarting with `HITCH_STORE_RECLAIM_TRANSACTIONS=false` pauses maintenance
-but does not roll back a seal. Readers of these checkpoints and logical cuts
-must understand compact terminal rows.
+Disabling reclamation preserves installed seals. Checkpoint and logical
+backup readers must understand compact terminal rows.
 
 ### Checkpoint budgets and format
 
-- `v0.8.0` uses **format 7** chunked shard checkpoints (`SnapshotHeader` +
+- The current Store uses **format 8** chunked shard checkpoints (`SnapshotHeader` +
   indexed `SnapshotChunk` frames of at most `1 MiB` with per-chunk and total
   SHA-256 digests), lifting the legacy `2 GiB` monolithic single-payload cap.
   Interrupted multi-GiB transfers query `RaftTransportService.QuerySnapshotProgress`
@@ -593,36 +655,44 @@ must understand compact terminal rows.
   from the fenced parent's local Tarp snapshot via family-prefix seek (`0`
   loopback network transfer). The separate Catalog path encodes at most 64 MiB
   in memory.
-- Shard capture pins the exact applied index and exports ordered rows
-  off-loop. A Store admits at most two captures (shared with split sizing and
-  seed export), two sends and two incoming stages, including restore
-  preparation. The sender streams `1 MiB` verified chunks; the receiver
-  validates each chunk frame's index and SHA-256 digest before staging and
-  builds the prepared Tarp generation in a single strictly ascending pass via
-  `tarp.CreateSorted`.
-  Protobuf and Tarp may keep their own copies; these are payload and staging
-  bounds, not a process heap limit. Clean value slices and flushed B+tree pages
-  share the node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`),
-  while dirty B+tree write buffers stay DB-local and the old and prepared
-  application generations can coexist on disk.
+- A local data-shard checkpoint flushes the application through its
+  applied index, persists the matching term and configuration, and trims
+  the covered log prefix. It reuses the durable Tarp state. A lagging
+  peer or an explicit transfer request triggers a separate immutable
+  capture, possibly at the same index. Keep the local state together with
+  its journal. A local cut alone cannot initialize another voter.
+- Transfer capture pins the exact applied index and exports ordered rows
+  off-loop. A Store admits at most two captures (shared with split sizing
+  and seed export), two sends and two incoming stages including restore
+  preparation. The sender streams verified chunks of up to 1 MiB. The
+  receiver validates each frame's index and SHA-256 digest before staging
+  and builds a prepared Tarp generation in a single strictly ascending
+  pass via `tarp.CreateSorted`. Protobuf and Tarp can retain extra copies.
+  Clean value slices and flushed B+tree pages share the node-wide
+  `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`). Budget
+  separately for dirty B+tree buffers, the asynchronous persistence queue,
+  retained Raft entries, journal indices and frames, and simultaneous old
+  and prepared generations on disk.
 - For incoming shard snapshots, admission requires free bytes for twice
   the encoded image plus a 256 MiB filesystem reserve. Staging and restore
   check free space as they write. These checks are not reservations; budget
   for concurrent artifacts, old generations and Tarp's retained files.
   If disk pressure interrupts a valid fenced split or merge, restore capacity
   so its deterministic transfer can resume.
-- Capture is triggered by applied-index growth or about 64 MiB of applied
-  log payload. At 512 MiB or 16,384 retained applied entries, proposals and
-  further follower appends backpressure while a new transferable artifact
-  is unavailable. The last recoverable artifact and required log are not
-  discarded to relieve pressure. This bounds retained work; physical
-  journal bytes depend on Tarp compaction and may be larger.
+- Applied-index growth or about 64 MiB of applied log payload triggers a
+  checkpoint. At 512 MiB or 16,384 scheduled entries since the last cut,
+  the replica can reject proposals and further follower appends until a
+  newer cut is available. The writer reclaims whole sealed segments after
+  relocating live rows. Physical journal usage also includes uncommitted
+  entries, other groups on the stripe, frames awaiting reclamation and
+  replacement data. Measure it separately from Tarp compaction.
 
-`Hitch v0.8.0` (`pb@v0.7.0`, `sdk@v0.6.0`) uses storage compatibility format 7
-(`min_storage_format = 7`, `max_storage_format = 7`), cluster protocol window
+This development tree uses storage compatibility format 8
+(`min_storage_format = 8`, `max_storage_format = 8`), cluster protocol window
 `[1, 2]`, and online format-2 backup cuts (`hitch-logical-shard\x03`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
-while online backup pins are active) and the certified transaction `phaseFloor`.
+while backup and reader pins are active), the transaction `phaseFloor`,
+receipt retirement floors and any active shard-wide range reservation.
 Restore into fresh volumes and a new incarnation on isolated networking, then
 verify every range and a guarded write before opening ingress; never downgrade
 volumes in place or resume the old incarnation after the destination has
@@ -630,33 +700,38 @@ accepted writes.
 
 ## Shared journal restart and recovery
 
-Keep the Store ID, incarnation and complete data directory together.
-The v0.8.0 storage format requires Tarp's marker directory. Quiesce writes,
-verify a logical backup with the old release and restore to fresh volumes
-under a new incarnation. Do not perform a rolling upgrade from format 6.
-For same-version restarts, replace one voter at a time and verify catch-up
-and guarded writes before advancing. Retain the configured journal mode.
-With the default single writer the Tarp DB remains at `raft-store-wal/`. On a new striped Store, retain the
-`STRIPES` marker and all `stripe-N` directories as one unit. Omit
-`HITCH_STORE_JOURNAL_STRIPES` on restart to use the recorded width. To
-change the width, restore a verified logical backup into fresh volumes.
+Keep the Store ID, incarnation, complete data directory and journal mode
+together. Restart one voter at a time and verify catch-up and guarded
+writes before advancing. A fresh Store uses a single writer in
+`raft-store-wal/` by default. A striped Store keeps `STRIPES` and every
+`stripe-N` directory together. Each writer owns a `SEGMENTS` selector and
+numbered files. A dedicated replica uses its own `log/` directory.
+Omitting `HITCH_STORE_JOURNAL_STRIPES` on restart selects the recorded
+width. To change mode or width, or to migrate from a Tarp-based journal,
+quiesce writes, verify a logical backup with the source release and restore
+it to fresh volumes under a new incarnation. Keep a verified pre-upgrade
+backup and matching binary. Account for writes since that backup before
+reopening ingress after rollback.
 
-After an unclean stop, use a binary that knows how to reconcile the
-application marker and pending commit. Use forward recovery with matching binaries. For rollback, retain a
-verified pre-upgrade backup and its matching binary and restore into a
-fresh, isolated incarnation. Account for writes since that cut before
-reopening ingress. A graceful shutdown flushes pending metadata. Keep the
-same recovery procedure for uncertain writes and failed shutdowns.
+A graceful shutdown drains the persistence worker and flushes pending
+commit and application metadata. After an unclean stop or uncertain sync,
+use a matching binary to verify the selected files and the application's
+durable position. Recovery can replay acknowledged operations from the
+verified log. An entry beyond the durable commit position and application
+marker needs fresh Raft commit evidence before the Store can expose it.
+Allow time for quorum recovery and catch-up. A verified unselected tail in
+the active file is discarded automatically.
 
-On layout or index disagreement, keep the affected Store offline. Check
-its identity, mount and configured width. Recover the complete original
-volume or replace the voter from a healthy quorum. Recreating a missing
-stripe, changing the marker or truncating a suffix can destroy the only
-copy of a committed entry on that voter.
+On layout, checksum or position disagreement keep the affected Store
+offline. Check its identity, mount and configured width. An ambiguous end
+record can affect every group on the stripe. Recover the complete original
+volume or replace affected voters from healthy quorums. Manually recreating
+a stripe, changing a selector or truncating a suffix can destroy committed
+entries. See [journal recovery and operating limits](design/journal.md#storage-layout-and-operating-limits).
 
 ## Store capacity preflight
 
-Use the limits and observed peaks of the exact build in use. Format-7 Raft
+Use the limits and observed peaks of the exact build in use. Format-8 Raft
 snapshot transfers and split/merge streams transfer in bounded verified chunks,
 and history, intents, retained decisions, and metadata count toward staged
 generation size on disk. The
@@ -745,7 +820,14 @@ need measurement.
    `BackupAdminService.BeginOnlineBackup` to pin `backup_ts` strictly above
    `Catalog`'s high-water mark with a bounded TTL (`HITCH_BACKUP_LEASE_TTL`,
    default `5m`), renews the lease automatically while streaming, and releases
-   it via `ReleaseOnlineBackup` on completion. While the pin is active,
+   it via `ReleaseOnlineBackup` on completion. Pass the original nonzero
+   `backup_ts` as `expected_backup_ts` on every renewal and release.
+   The Catalog checks both the ID and cut. A stale owner receives
+   `FailedPrecondition` if another cut now owns the ID. A repeated release
+   with no active pin succeeds. Export checks the active incarnation,
+   backup ID and timestamp at a Catalog quorum before proposing a shard
+   read fence and again before sending the completion frame. Discard a
+   streamed prefix without that frame. While the pin is active,
    `ReconcileStore` propagates `min_active_backup_ts` so every shard holds its
    MVCC `readFloor <= min_active_backup_ts` (and deterministically reclaims the
    hold on lease expiry if the backup process crashes). Each shard applies a
@@ -844,6 +926,9 @@ fixture budget prescribes production sizing.
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
 ## Verification
+
+- `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` protects a replacement cut from delayed renewals and releases.
+- `Hitch.Operations.OnlineBackup.export_requires_live_cut` excludes stale or expired pins at each export check.
 
 - `Hitch.CapacityBoundaries.cooldown_reached_iff` checks saturated ages and leader term changes.
 - `Hitch.CapacityBoundaries.projection_stable_across_promotion` covers conversion of a reservation to a voter.

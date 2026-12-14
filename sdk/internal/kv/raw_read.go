@@ -257,6 +257,22 @@ func (h *Coordinator) GetRaw(ctx context.Context, input *pb.GetRequest) (*RawBuf
 }
 
 func (h *Coordinator) BatchGetRaw(ctx context.Context, input *pb.BatchGetRequest) (*RawBuffer, error) {
+	buf, err := h.batchGetShardRaw(ctx, input)
+	if f := failureOf(err); f == nil || f.Reason != pb.ErrorReason_ERROR_REASON_CROSS_SHARD {
+		return buf, err
+	}
+	result, err := h.consistentBatch(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := proto.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	return NewRawBufferFrom(payload), nil
+}
+
+func (h *Coordinator) batchGetShardRaw(ctx context.Context, input *pb.BatchGetRequest) (*RawBuffer, error) {
 	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}
@@ -623,6 +639,7 @@ func scanPageRaw(
 
 	var (
 		hasMore  bool
+		after    []byte
 		readView []byte
 	)
 	rem := src
@@ -666,6 +683,13 @@ func scanPageRaw(
 			}
 			hasMore = protowire.DecodeBool(v)
 			rem = rem[tagLen+valLen:]
+		case num == 4 && typ == protowire.BytesType:
+			v, n := protowire.ConsumeBytes(rem[tagLen:])
+			if n < 0 || after != nil {
+				return nil, status(CodeInternal, "invalid Scan position")
+			}
+			after = v
+			rem = rem[tagLen+n:]
 		case num == 3 && typ == protowire.BytesType:
 			v, valLen := protowire.ConsumeBytes(rem[tagLen:])
 			if valLen < 0 {
@@ -682,7 +706,11 @@ func scanPageRaw(
 		}
 	}
 
-	if (hasMore && len(records) == 0) || len(records) > maxOperations ||
+	var last []byte
+	if len(records) > 0 {
+		last = physicalPosition(keyspace, records[len(records)-1].key)
+	}
+	if !validResume(keyspace, cursor, bounds, last, after, hasMore) || len(records) > maxOperations ||
 		len(route.Target.ClusterIncarnation) == 0 || len(route.Target.ClusterIncarnation) > maxClusterIncarnationBytes {
 		return nil, status(CodeInternal, "Store returned a Scan page without a valid continuation")
 	}
@@ -723,7 +751,10 @@ func scanPageRaw(
 		var token []byte
 		next := scanCursor{incarnation: route.Target.ClusterIncarnation}
 		switch {
-		case hasMore || keepCount < len(records):
+		case hasMore && keepCount == len(records):
+			next.position = after
+			next.exclusive = true
+		case keepCount < len(records):
 			if keepCount == 0 {
 				return nil, status(CodeResourceExhausted, "Scan record and cursor exceed the response budget")
 			}

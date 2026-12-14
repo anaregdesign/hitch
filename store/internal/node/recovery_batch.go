@@ -116,10 +116,25 @@ func (n *Node) runRecoveryBatches() {
 			}
 			r.finishTurn(task, results[i].more, results[i].err)
 		}
-		if !hadErr && current.shardState != nil && current.raft.IsLeader() && n.ctx.Err() == nil {
+		if !hadErr && current.shardState != nil && current.raft.IsLeader() && n.ctx.Err() == nil && needsRecoveryRefill(tasks) {
 			n.refillRecoveryAfterBatch(current)
 		}
 	}
+}
+
+// Consume the hint before scanning so an admission failure racing the scan
+// requests another pass. The periodic cursor remains the authority for
+// rediscovery after a crash, leadership change, failure or missed wake.
+func needsRecoveryRefill(tasks []recoveryTask) bool {
+	if tasks[0].replica.recoveryScanDue.Swap(false) {
+		return true
+	}
+	for _, task := range tasks {
+		if task.source == recoveryScan {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Node) refillRecoveryAfterBatch(current *raftReplica) {

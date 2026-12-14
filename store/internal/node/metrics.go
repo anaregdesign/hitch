@@ -138,6 +138,14 @@ func metricOperation(procedure string) string {
 		return "scan"
 	case "Apply":
 		return "apply"
+	case "Subscribe":
+		return "subscribe"
+	case "Ack":
+		return "ack"
+	case "Relay":
+		return "relay"
+	case "VerifySource":
+		return "verify_source"
 	case "LookupShard":
 		return "lookup_shard"
 	case "AllocateTimestamp":
@@ -162,6 +170,12 @@ func metricOperation(procedure string) string {
 		return "get_cluster_protocol"
 	case "UpgradeClusterProtocol":
 		return "upgrade_cluster_protocol"
+	case "OpenSnapshot":
+		return "open_snapshot"
+	case "CloseSnapshot":
+		return "close_snapshot"
+	case "ReadSnapshot":
+		return "read_snapshot"
 	case "BeginOnlineBackup":
 		return "begin_online_backup"
 	case "RenewOnlineBackup":
@@ -396,6 +410,9 @@ func (o *Operations) renderMetrics() []byte {
 	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
 	var indexKeys, cacheBytes uint64
+	var outboxBytes, pendingCensus uint64
+	var pendingBytes, pendingFrames, maxPersistenceLag uint64
+	var oldestPending time.Duration
 	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
 	var minPhase, maxPhase uint64
 	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
@@ -417,8 +434,19 @@ func (o *Operations) renderMetrics() []byte {
 		}
 		replicationLag = max(replicationLag, stats.MaxReplicaLag)
 		if replica.shardState != nil {
+			debt := replica.shardState.PersistenceDebt()
+			pendingBytes += uint64(debt.Bytes)
+			pendingFrames += uint64(debt.Frames)
+			maxPersistenceLag = max(maxPersistenceLag, debt.Lag)
+			oldestPending = max(oldestPending, debt.Oldest)
 			disk := replica.shardState.MaintenanceStats()
 			intents += disk.Intents
+			if o.node.cfg.Messaging != nil && replica.raft.IsLeader() {
+				outboxBytes += disk.OutboxBytes
+				if !disk.OutboxReady {
+					pendingCensus++
+				}
+			}
 			live += disk.Storage.LiveRecordBytes
 			selected += disk.Storage.SelectedDataBytes
 			obsolete += disk.Storage.ObsoletePutBytes
@@ -493,6 +521,22 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_raft_max_apply_lag_entries", "gauge", lag)
 	writeScalar(&output, "hitch_store_raft_max_replication_lag_entries", "gauge", replicationLag)
 	writeScalar(&output, "hitch_store_unresolved_intents", "gauge", intents)
+	writeScalar(&output, "hitch_store_persistence_pending_bytes", "gauge", pendingBytes)
+	writeScalar(&output, "hitch_store_persistence_pending_frames", "gauge", pendingFrames)
+	writeScalar(&output, "hitch_store_one_phase_local_timestamps_total", "counter", o.node.timestamps.clock.granted.Load())
+	writeScalar(&output, "hitch_store_persistence_max_lag_entries", "gauge", maxPersistenceLag)
+	const ageMetric = "hitch_store_persistence_oldest_seconds"
+	writeType(&output, ageMetric, "gauge")
+	fmt.Fprintf(&output, "%s %g\n", ageMetric, oldestPending.Seconds())
+	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.node.admission.diskRejected.Load())
+	o.node.admission.writeBacklogMetrics(&output)
+	if o.node.cfg.Messaging != nil {
+		writeScalar(&output, "hitch_store_outbox_bytes", "gauge", outboxBytes)
+		writeScalar(&output, "hitch_store_outbox_unsampled_leaders", "gauge", pendingCensus)
+		writeScalar(&output, "hitch_store_outbox_oldest_observed_unix_millis", "gauge", o.node.relayOldest.Load())
+		writeScalar(&output, "hitch_store_relay_failed_attempts_total", "counter", o.node.relayFailures.Load())
+		writeScalar(&output, "hitch_store_relay_handoffs_total", "counter", o.node.relayHandoffs.Load())
+	}
 	poolMetrics := o.node.CachePoolMetrics()
 	if o.node.cachePool != nil {
 		cacheBytes = uint64(max(poolMetrics.ValueBytes, 0))
@@ -575,6 +619,41 @@ func (o *Operations) renderMetrics() []byte {
 		sampler.writeMetrics(&output)
 	}
 	return output.Bytes()
+}
+
+var pressureLabels = func() [mvcc.PressureLimit]string {
+	var labels [mvcc.PressureLimit]string
+	for mask := mvcc.PersistencePressure(1); mask < mvcc.PressureLimit; mask++ {
+		var names []string
+		for _, reason := range []struct {
+			bit  mvcc.PersistencePressure
+			name string
+		}{
+			{mvcc.PressureFailed, "failed"}, {mvcc.PressureFrames, "frames"},
+			{mvcc.PressureBytes, "bytes"}, {mvcc.PressureEntries, "entries"},
+			{mvcc.PressureOldest, "oldest"},
+		} {
+			if mask&reason.bit != 0 {
+				names = append(names, reason.name)
+			}
+		}
+		labels[mask] = strings.Join(names, "+")
+	}
+	return labels
+}()
+
+func (a *writeAdmission) writeBacklogMetrics(output *bytes.Buffer) {
+	const name = "hitch_store_write_backlog_rejected_by_reason_total"
+	writeType(output, name, "counter")
+	// Each rejection hits one bucket. Sum exactly the values exposed in
+	// this scrape, even if admission proceeds while metrics are rendered.
+	var total uint64
+	for mask := mvcc.PersistencePressure(1); mask < mvcc.PressureLimit; mask++ {
+		count := a.queueRejected[mask].Load()
+		total += count
+		fmt.Fprintf(output, "%s{reasons=%q} %d\n", name, pressureLabels[mask], count)
+	}
+	writeScalar(output, "hitch_store_write_backlog_rejected_total", "counter", total)
 }
 
 func requestMetricKeys[V any](data map[rpcMetricKey]V) []rpcMetricKey {

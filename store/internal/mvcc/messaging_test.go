@@ -1,0 +1,399 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"testing"
+
+	"github.com/anaregdesign/hitch/pb/contract"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
+	"github.com/anaregdesign/hitch/store/internal/telemetry"
+	"github.com/anaregdesign/tarp"
+	"google.golang.org/protobuf/proto"
+)
+
+func messagesForTest(t *testing.T, m *Machine) {
+	t.Helper()
+	p, err := messaging.Parse(`[{"keyspace":"default","id":"events","partitions":1,"publishers":["gateway-a"],"groups":{"workers":["subscriber"]},"retention_bytes":1048576,"retention_millis":60000,"cdc":{"start":"Yw==","end":"ZA=="}}]`)
+	requireNoError(t, err)
+	m.ConfigureMessaging(p)
+}
+
+func queued(t *testing.T, m *Machine, key []byte) (*cluster.MessageQueue, []byte) {
+	t.Helper()
+	q, d, err := m.QueueSnapshot(t.Context(), m.Target(), "default", key)
+	requireNoError(t, err)
+	return q, d
+}
+
+func applyMessageTest(t *testing.T, m *Machine, c *cluster.MessageCommand) {
+	t.Helper()
+	raw, err := MessageCommand(c)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, raw)))
+}
+
+func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
+	dir := t.TempDir()
+	m := openTestMachine(t, dir)
+	messagesForTest(t, m)
+	m.EnablePersistence()
+	key := []byte{'c', 0, 255}
+	req := singlePut(m, "default", key, []byte("order"), 1)
+	req.Request.Publications = []*kv.Publication{{TopicId: "events", Key: key, Payload: []byte("event")}}
+	failed := proto.CloneOf(req)
+	failed.Transaction.AttemptId = testAttemptID(2)
+	failed.Request.Checks = []*kv.Check{{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_PRESENT}}}
+	fail, err := ApplyCommand(failed, 1)
+	requireNoError(t, err)
+	ok, err := ApplyCommand(req, 2)
+	requireNoError(t, err)
+	batch, err := m.ApplyBatch([]BatchEntry{{1, fail}, {2, ok}, {3, ok}})
+	requireNoError(t, err)
+	resp, err := DecodeApply(batch[0])
+	requireNoError(t, err)
+	if resp.GetResponse().GetConditionFailed() == nil {
+		t.Fatal("guard accepted")
+	}
+	q, digest := queued(t, m, key)
+	if len(q.Events) != 2 || q.Events[0].Change != nil || q.Events[1].Change == nil {
+		t.Fatalf("duplicate or missing obligations: %v", q)
+	}
+	topic := m.policy.Topic("default", "events")
+	anchor := contract.TopicAnchor(topic.Route(key))
+	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
+	requireNoError(t, err)
+	_, err = topic.Append(partition, q.Events[0], false)
+	requireNoError(t, err)
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	reqCut := &cluster.ExportBackupRangeRequest{Target: m.Target(), BackupId: bytes.Repeat([]byte{1}, 16), BackupTs: 4, PhysicalRange: &cluster.PhysicalKeyRange{}}
+	fence, err := BackupReadFenceCommand(reqCut)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, fence)))
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	_, topicDigest, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
+	requireNoError(t, err)
+	_, err = topic.Append(partition, q.Events[1], true)
+	requireNoError(t, err)
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: topicDigest, CommitTs: 6, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	_, digest = queued(t, m, key)
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[1].EventId}})
+	requireNoError(t, m.Close())
+	m = openTestMachine(t, dir)
+	messagesForTest(t, m)
+	if q, _ := queued(t, m, key); len(q.Events) != 0 {
+		t.Fatal("retired source reappeared")
+	}
+	pin, err := m.OpenBackupExport(reqCut)
+	requireNoError(t, err)
+	var data bytes.Buffer
+	data.WriteString(BackupShardMagic)
+	complete, err := pin.Export(t.Context(), 1024, func(b *cluster.BackupRecordBatch) error {
+		for _, r := range b.Records {
+			if err := WriteBackupEntry(&data, r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	requireNoError(t, err)
+	requireNoError(t, pin.Close())
+	if complete.RecordCount != 3 {
+		t.Fatalf("cut should include document, Topic and pending source: %v", complete)
+	}
+	route := proto.CloneOf(m.Route())
+	route.Target.ClusterIncarnation = []byte("next")
+	image, err := BackupDigest(t.Context(), bytes.NewReader(data.Bytes()), route.Range, 4, nil)
+	requireNoError(t, err)
+	if !bytes.Equal(complete.RangeSha256, image.LogicalHash[:]) {
+		t.Fatal("cut digest")
+	}
+	dest, err := Open(t.TempDir(), route.Target, route.Range, telemetry.TarpDatabase{})
+	requireNoError(t, err)
+	defer dest.Close()
+	if bad, e := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, 4, sha256.Sum256(data.Bytes()), image); e == nil {
+		bad.Close()
+		t.Fatal("restore accepted a missing policy")
+	}
+	messagesForTest(t, dest)
+	restore, err := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, 4, sha256.Sum256(data.Bytes()), image)
+	requireNoError(t, err)
+	defer restore.Close()
+	requireNoError(t, restore.Publish())
+	restored, _ := queued(t, dest, key)
+	if !proto.Equal(restored, q) {
+		t.Fatal("Event IDs or payload changed on restore")
+	}
+	raw, _, err := dest.MessageSnapshot(t.Context(), dest.Target(), "default", anchor, true)
+	requireNoError(t, err)
+	reopened, err := topic.OpenPartition(topic.Route(key), raw, 2)
+	requireNoError(t, err)
+	off, err := topic.Append(reopened, restored.Events[0], false)
+	requireNoError(t, err)
+	if off != 0 || len(reopened.History) != 1 {
+		t.Fatal("handoff replay appended again")
+	}
+	floor, err := ReadFloorCommand(m.Target(), 8)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, floor)))
+	var cursor []byte
+	for range 8 {
+		p, err := m.PlanHistory(t.Context(), cursor)
+		requireNoError(t, err)
+		if p.Command != nil {
+			requireNoError(t, CheckOutcome(applyHistoryTest(t, m, p.Command)))
+		}
+		cursor = p.Before
+		if cursor == nil {
+			break
+		}
+	}
+	if _, err := m.db.Get(keyedTimestamp(priorOutboxFamily, "default", key, 5)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatalf("retired source before-image retained: %v", err)
+	}
+}
+
+func TestMessagingTwoPhaseResolutionAndBackup(t *testing.T) {
+	dir := t.TempDir()
+	m := openTestMachine(t, dir)
+	messagesForTest(t, m)
+	key := []byte("c")
+	txn := transaction(m, "default", []byte("a"), 2)
+	change := put(key, []byte("order"))
+	change.Publications = []*kv.Publication{{TopicId: "events", Key: key, Payload: []byte("event"), Ordinal: 1}}
+	pre, err := PrewriteCommand(&cluster.PrewriteRequest{Target: m.Target(), Transaction: txn, WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{change}}})
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, pre)))
+	if q, _ := queued(t, m, key); len(q.Events) != 0 || m.state.outbox.bytes == 0 {
+		t.Fatal("private intent must reserve capacity without delivery")
+	}
+	requireNoError(t, m.Close())
+	m = openTestMachine(t, dir)
+	messagesForTest(t, m)
+	cut := &cluster.ExportBackupRangeRequest{Target: m.Target(), BackupId: bytes.Repeat([]byte{2}, 16), BackupTs: 5, PhysicalRange: &cluster.PhysicalKeyRange{}}
+	fence, err := BackupReadFenceCommand(cut)
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, fence)))
+	pin, err := m.OpenBackupExport(cut)
+	requireNoError(t, err)
+	status := committedStatus(4)
+	ctx := WithPrimaryResolver(t.Context(), func(context.Context, *cluster.TxnRef) (*cluster.PrimaryStatus, error) { return status, nil })
+	projected := new(cluster.MessageQueue)
+	_, err = pin.Export(ctx, 1024, func(b *cluster.BackupRecordBatch) error {
+		for _, rec := range b.Records {
+			if rec.PrivateFamily == uint32(outboxFamily) {
+				return proto.Unmarshal(rec.Value, projected)
+			}
+		}
+		return nil
+	})
+	requireNoError(t, err)
+	requireNoError(t, pin.Close())
+	if len(projected.Events) != 2 {
+		t.Fatal("late secondary missing from cut")
+	}
+	resolve, err := ResolveCommand(SingleResolveRequest(m.Target(), txn, [][]byte{key}), status)
+	requireNoError(t, err)
+	for range 2 {
+		requireNoError(t, CheckOutcome(applyHistoryTest(t, m, resolve)))
+	}
+	q, _ := queued(t, m, key)
+	if !proto.Equal(q, projected) {
+		t.Fatal("resolved source differs from cut")
+	}
+	if _, err := m.db.Get(addressKey(reservedFamily, "default", key)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("reservation not released")
+	}
+}
+
+// A parent retains its frozen split seed outside its owned range. A later
+// absorb must replace that image, including records the child has retired.
+func TestMessagingSplitMergeKeepsOnlyCurrentHeads(t *testing.T) {
+	t.Run("fresh merge", func(t *testing.T) { exerciseSplitMergeMessaging(t, false) })
+	t.Run("paged replacement", func(t *testing.T) { exerciseSplitMergeMessaging(t, true) })
+}
+
+func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
+	left := openTestMachine(t, t.TempDir())
+	messagesForTest(t, left)
+	done, pending := []byte("r1"), []byte("r2")
+	for i, key := range [][]byte{done, pending} {
+		req := singlePut(left, "default", key, []byte("value"), uint64(i+1))
+		req.Request.Publications = []*kv.Publication{{TopicId: "events", Key: key, Payload: key}}
+		cmd, err := ApplyCommand(req, uint64(i+2))
+		requireNoError(t, err)
+		applyHistoryTest(t, left, cmd)
+	}
+	want, _ := queued(t, left, pending)
+	split := testSplitStep(left, []byte("m"))
+	proof, err := left.ProveSplit(t.Context(), split)
+	requireNoError(t, err)
+	applyHistoryTest(t, left, proof.Command)
+	child := split.GetChild()
+	right, err := Open(t.TempDir(), child.Target, child.Range, telemetry.TarpDatabase{})
+	requireNoError(t, err)
+	defer right.Close()
+	messagesForTest(t, right)
+	_, _, err = left.SeedSplitChild(t.Context(), child, right, nil)
+	requireNoError(t, err)
+	q, digest := queued(t, right, done)
+	if len(q.Events) != 1 {
+		t.Fatal("split lost source")
+	}
+	topic := left.policy.Topic("default", "events")
+	partition, err := topic.OpenPartition(topic.Route(done), nil, 1)
+	requireNoError(t, err)
+	_, err = topic.Append(partition, q.Events[0], false)
+	requireNoError(t, err)
+	applyMessageTest(t, left, &cluster.MessageCommand{Target: left.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 5, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	merge := &cluster.MergeAssignment{LeftTarget: left.Route(), RightSource: right.Route(), MergedRoute: left.Route()}
+	merge.RightSource.Target.RangeEpoch++
+	merge.MergedRoute.Target.RangeEpoch = max(merge.RightSource.Target.RangeEpoch, merge.LeftTarget.Target.RangeEpoch) + 1
+	merge.MergedRoute.Range.End = nil
+	fence := &cluster.TopologyStep{Id: topologyID(right, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_FENCE_MERGE_SOURCE), Source: right.Route(), Assignment: &cluster.TopologyStep_Merge{Merge: merge}}
+	cmd, err := right.ProveMergeFence(t.Context(), fence)
+	requireNoError(t, err)
+	applyHistoryTest(t, right, cmd)
+	if _, _, err := right.MessageSnapshot(t.Context(), right.Target(), "default", pending, false); !errors.Is(err, ErrStaleTarget) {
+		t.Fatalf("fenced source read: %v", err)
+	}
+	absorb := &cluster.TopologyStep{Id: topologyID(left, cluster.TopologyStepKind_TOPOLOGY_STEP_KIND_ABSORB_MERGE_SOURCE), Source: left.Route(), Assignment: &cluster.TopologyStep_Merge{Merge: merge}}
+	if paged {
+		// A frozen seed can still contain reservations the child resolved.
+		var stale tarp.WriteBatch
+		for i := range mergeClearRows + 1 {
+			key := binary.BigEndian.AppendUint32([]byte{'z'}, uint32(i))
+			stale.Put(addressKey(reservedFamily, "default", key), make([]byte, 16))
+		}
+		requireNoError(t, left.db.Apply(&stale))
+	}
+	var header *cluster.MergeSourceHeader
+	var offset uint64
+	err = right.ExportMergeSource(t.Context(), &cluster.ExportMergeSourceRequest{SourceTarget: merge.RightSource.Target, LeftTarget: merge.LeftTarget.Target, MaxChunkBytes: 1}, func(frame *cluster.ExportMergeSourceResponse) error {
+		switch {
+		case frame.GetHeader() != nil:
+			header = frame.GetHeader()
+		case frame.GetBatch() != nil:
+			entries := frame.GetBatch().Entries
+			stage, err := StageMergeChunkCommand(absorb, header, offset, entries)
+			requireNoError(t, err)
+			if paged && offset == 0 {
+				out, err := left.Apply(left.Applied()+1, stage)
+				requireNoError(t, err)
+				if !errors.Is(CheckOutcome(out), ErrMergeClearing) || !proto.Equal(left.Route(), merge.LeftTarget) {
+					t.Fatal("incomplete clear published the range or ignored the row limit")
+				}
+				resume, err := StageMergeChunkCommand(absorb, header, 0, nil)
+				requireNoError(t, err)
+				applyHistoryTest(t, left, resume)
+			}
+			applyHistoryTest(t, left, stage)
+			offset += uint64(len(entries))
+			header = nil
+		case frame.GetComplete() != nil:
+			commit, err := CommitMergeAbsorbCommand(absorb, frame.GetComplete())
+			requireNoError(t, err)
+			applyHistoryTest(t, left, commit)
+		}
+		return nil
+	})
+	requireNoError(t, err)
+	if paged {
+		if _, err := left.db.Get(addressKey(reservedFamily, "default", binary.BigEndian.AppendUint32([]byte{'z'}, mergeClearRows))); !errors.Is(err, tarp.ErrNotFound) {
+			t.Fatalf("reservation resurrected after merge: %v", err)
+		}
+	}
+	if after, _ := queued(t, left, done); len(after.Events) != 0 {
+		t.Fatal("merge resurrected the retired source from the frozen parent")
+	}
+	if after, _ := queued(t, left, pending); !proto.Equal(after, want) {
+		t.Fatal("merge changed pending source identity")
+	}
+}
+
+func TestMessagingPublishAdmissionAndRollback(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	key := []byte("r")
+	publish := func(id uint64) (*cluster.ApplyResponse, error) {
+		req := singlePut(m, "default", key, nil, id)
+		req.Request.Mutations[0].Operation = &kv.Mutation_PublishOnly{PublishOnly: &kv.PublishOnly{}}
+		req.Request.Publications = []*kv.Publication{{TopicId: "events", Key: key, Payload: make([]byte, messaging.MaxPayload)}}
+		cmd, err := ApplyCommand(req, id+1)
+		requireNoError(t, err)
+		out, err := m.Apply(m.Applied()+1, cmd)
+		requireNoError(t, err)
+		return DecodeApply(out)
+	}
+	first, err := publish(1)
+	requireNoError(t, err)
+	if first.GetResponse().GetApplied() == nil || len(first.GetResponse().GetApplied().GetRevision()) != 0 {
+		t.Fatal("standalone Publish changed user revision")
+	}
+	if _, err := m.db.Get(addressKey(indexFamily, "default", key)); !errors.Is(err, tarp.ErrNotFound) {
+		t.Fatal("standalone Publish inserted a public key")
+	}
+	if _, err := publish(2); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("rewrite budget: %v", err)
+	}
+	if q, _ := queued(t, m, key); len(q.Events) != 1 {
+		t.Fatal("admission dropped or partially accepted work")
+	}
+	applyTestPut(t, m, m.Applied()+1, "default", []byte("other"), []byte("unrelated"), 4)
+	base := m.state.outbox.bytes
+	txn := transaction(m, "default", []byte("a"), 6)
+	key = []byte("c")
+	pre, err := PrewriteCommand(&cluster.PrewriteRequest{Target: m.Target(), Transaction: txn, WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(key, []byte("value"))}}})
+	requireNoError(t, err)
+	applyHistoryTest(t, m, pre)
+	if m.state.outbox.bytes <= base {
+		t.Fatal("CDC reservation missing")
+	}
+	abort, err := ResolveCommand(SingleResolveRequest(m.Target(), txn, [][]byte{key}), abortedStatus())
+	requireNoError(t, err)
+	applyHistoryTest(t, m, abort)
+	if q, _ := queued(t, m, key); len(q.Events) != 0 || m.state.outbox.bytes != base {
+		t.Fatal("rollback leaked a reservation or published CDC")
+	}
+}
+
+func TestMessagingHandoffSurvivesAppendBehindHead(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	key := []byte("c")
+	applyTestPut(t, m, 1, "default", key, []byte("first"), 1)
+	q, digest := queued(t, m, key)
+	topic := m.policy.Topic("default", "events")
+	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
+	requireNoError(t, err)
+	_, err = topic.Append(partition, q.Events[0], false)
+	requireNoError(t, err)
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	// The destination reply was in flight when the next CDC mutation arrived.
+	applyTestPut(t, m, 3, "default", key, []byte("second"), 4)
+	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
+	reject := func() {
+		cmd, err := MessageCommand(retire)
+		requireNoError(t, err)
+		out, err := m.Apply(m.Applied()+1, cmd)
+		requireNoError(t, err)
+		if !errors.Is(CheckOutcome(out), ErrTxnConflict) {
+			t.Fatal("retired an unconfirmed event")
+		}
+	}
+	reject()
+	retire.ExpectedDigest = digest
+	applyMessageTest(t, m, retire)
+	retire.CommitTs++
+	reject()
+	after, _ := queued(t, m, key)
+	if len(after.Events) != 1 || string(after.Events[0].Change.GetPutValue()) != "second" {
+		t.Fatal("tail was lost or first event remained")
+	}
+}

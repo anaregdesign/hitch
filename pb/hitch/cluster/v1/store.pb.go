@@ -307,11 +307,13 @@ type ScanResponse struct {
 	// Each record carries the logical key with the Keyspace prefix removed.
 	Records []*v1.Record `protobuf:"bytes,1,rep,name=records,proto3" json:"records,omitempty"`
 	// True when more records remain within the clipped range in this read.
-	// A response with has_more set includes at least one record.
-	HasMore       bool   `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
-	ReadView      []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Resume after physical_after_key even if the page had no visible records.
+	HasMore  bool   `protobuf:"varint,2,opt,name=has_more,json=hasMore,proto3" json:"has_more,omitempty"`
+	ReadView []byte `protobuf:"bytes,3,opt,name=read_view,json=readView,proto3" json:"read_view,omitempty"`
+	// Last consumed physical position for a continuation with has_more set.
+	PhysicalAfterKey []byte `protobuf:"bytes,4,opt,name=physical_after_key,json=physicalAfterKey,proto3,oneof" json:"physical_after_key,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ScanResponse) Reset() {
@@ -361,6 +363,13 @@ func (x *ScanResponse) GetHasMore() bool {
 func (x *ScanResponse) GetReadView() []byte {
 	if x != nil {
 		return x.ReadView
+	}
+	return nil
+}
+
+func (x *ScanResponse) GetPhysicalAfterKey() []byte {
+	if x != nil {
+		return x.PhysicalAfterKey
 	}
 	return nil
 }
@@ -722,14 +731,16 @@ func (*ExportMergeSourceResponse_Complete) isExportMergeSourceResponse_Frame() {
 type MergeSourceHeader struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Applied route of the fenced right-hand source shard.
-	SourceRoute   *ShardRoute `protobuf:"bytes,1,opt,name=source_route,json=sourceRoute,proto3" json:"source_route,omitempty"`
-	AppliedIndex  uint64      `protobuf:"varint,2,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
-	PhaseFloor    uint64      `protobuf:"varint,3,opt,name=phase_floor,json=phaseFloor,proto3" json:"phase_floor,omitempty"`
-	ReadFence     uint64      `protobuf:"varint,4,opt,name=read_fence,json=readFence,proto3" json:"read_fence,omitempty"`
-	HighWaterTs   uint64      `protobuf:"varint,5,opt,name=high_water_ts,json=highWaterTs,proto3" json:"high_water_ts,omitempty"`
-	ReadFloor     uint64      `protobuf:"varint,6,opt,name=read_floor,json=readFloor,proto3" json:"read_floor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SourceRoute    *ShardRoute `protobuf:"bytes,1,opt,name=source_route,json=sourceRoute,proto3" json:"source_route,omitempty"`
+	AppliedIndex   uint64      `protobuf:"varint,2,opt,name=applied_index,json=appliedIndex,proto3" json:"applied_index,omitempty"`
+	PhaseFloor     uint64      `protobuf:"varint,3,opt,name=phase_floor,json=phaseFloor,proto3" json:"phase_floor,omitempty"`
+	ReadFence      uint64      `protobuf:"varint,4,opt,name=read_fence,json=readFence,proto3" json:"read_fence,omitempty"`
+	HighWaterTs    uint64      `protobuf:"varint,5,opt,name=high_water_ts,json=highWaterTs,proto3" json:"high_water_ts,omitempty"`
+	ReadFloor      uint64      `protobuf:"varint,6,opt,name=read_floor,json=readFloor,proto3" json:"read_floor,omitempty"`
+	ReplayTime     uint64      `protobuf:"varint,7,opt,name=replay_time,json=replayTime,proto3" json:"replay_time,omitempty"`
+	RetiredThrough uint64      `protobuf:"varint,8,opt,name=retired_through,json=retiredThrough,proto3" json:"retired_through,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *MergeSourceHeader) Reset() {
@@ -800,6 +811,20 @@ func (x *MergeSourceHeader) GetHighWaterTs() uint64 {
 func (x *MergeSourceHeader) GetReadFloor() uint64 {
 	if x != nil {
 		return x.ReadFloor
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetReplayTime() uint64 {
+	if x != nil {
+		return x.ReplayTime
+	}
+	return 0
+}
+
+func (x *MergeSourceHeader) GetRetiredThrough() uint64 {
+	if x != nil {
+		return x.RetiredThrough
 	}
 	return 0
 }
@@ -978,11 +1003,13 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\x05limit\x18\x04 \x01(\rR\x05limit\x121\n" +
 	"\x12physical_after_key\x18\x05 \x01(\fH\x00R\x10physicalAfterKey\x88\x01\x01\x12\x1b\n" +
 	"\tread_view\x18\x06 \x01(\fR\breadViewB\x15\n" +
-	"\x13_physical_after_key\"u\n" +
+	"\x13_physical_after_key\"\xbf\x01\n" +
 	"\fScanResponse\x12-\n" +
 	"\arecords\x18\x01 \x03(\v2\x13.hitch.kv.v1.RecordR\arecords\x12\x19\n" +
 	"\bhas_more\x18\x02 \x01(\bR\ahasMore\x12\x1b\n" +
-	"\tread_view\x18\x03 \x01(\fR\breadView\"\xd8\x01\n" +
+	"\tread_view\x18\x03 \x01(\fR\breadView\x121\n" +
+	"\x12physical_after_key\x18\x04 \x01(\fH\x00R\x10physicalAfterKey\x88\x01\x01B\x15\n" +
+	"\x13_physical_after_key\"\xd8\x01\n" +
 	"\fApplyRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x123\n" +
 	"\arequest\x18\x02 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\x12:\n" +
@@ -1003,7 +1030,7 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"\x06header\x18\x01 \x01(\v2#.hitch.cluster.v1.MergeSourceHeaderH\x00R\x06header\x12:\n" +
 	"\x05batch\x18\x02 \x01(\v2\".hitch.cluster.v1.MergeSourceBatchH\x00R\x05batch\x12C\n" +
 	"\bcomplete\x18\x03 \x01(\v2%.hitch.cluster.v1.MergeSourceCompleteH\x00R\bcompleteB\a\n" +
-	"\x05frame\"\xfc\x01\n" +
+	"\x05frame\"\xc6\x02\n" +
 	"\x11MergeSourceHeader\x12?\n" +
 	"\fsource_route\x18\x01 \x01(\v2\x1c.hitch.cluster.v1.ShardRouteR\vsourceRoute\x12#\n" +
 	"\rapplied_index\x18\x02 \x01(\x04R\fappliedIndex\x12\x1f\n" +
@@ -1013,7 +1040,10 @@ const file_hitch_cluster_v1_store_proto_rawDesc = "" +
 	"read_fence\x18\x04 \x01(\x04R\treadFence\x12\"\n" +
 	"\rhigh_water_ts\x18\x05 \x01(\x04R\vhighWaterTs\x12\x1d\n" +
 	"\n" +
-	"read_floor\x18\x06 \x01(\x04R\treadFloor\"I\n" +
+	"read_floor\x18\x06 \x01(\x04R\treadFloor\x12\x1f\n" +
+	"\vreplay_time\x18\a \x01(\x04R\n" +
+	"replayTime\x12'\n" +
+	"\x0fretired_through\x18\b \x01(\x04R\x0eretiredThrough\"I\n" +
 	"\x10MergeSourceEntry\x12\x1f\n" +
 	"\vstorage_key\x18\x01 \x01(\fR\n" +
 	"storageKey\x12\x14\n" +
@@ -1120,6 +1150,7 @@ func file_hitch_cluster_v1_store_proto_init() {
 	file_hitch_cluster_v1_routing_proto_init()
 	file_hitch_cluster_v1_transaction_proto_init()
 	file_hitch_cluster_v1_store_proto_msgTypes[4].OneofWrappers = []any{}
+	file_hitch_cluster_v1_store_proto_msgTypes[5].OneofWrappers = []any{}
 	file_hitch_cluster_v1_store_proto_msgTypes[7].OneofWrappers = []any{
 		(*ApplyResponse_Response)(nil),
 		(*ApplyResponse_Retry)(nil),

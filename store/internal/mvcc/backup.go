@@ -16,6 +16,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/tarp"
 	"google.golang.org/protobuf/proto"
 )
@@ -108,6 +109,7 @@ func clipBackupRange(shardBounds, requested *cluster.PhysicalKeyRange) *cluster.
 // BackupExportPin holds an immutable MVCC snapshot opened after a non-blocking
 // backup read fence at backupTs has committed on the shard.
 type BackupExportPin struct {
+	policy        *messaging.Policy
 	snapshot      *tarp.Snapshot
 	route         *cluster.ShardRoute
 	exportedRange *cluster.PhysicalKeyRange
@@ -139,7 +141,7 @@ func (m *Machine) OpenBackupExport(request *cluster.ExportBackupRangeRequest) (*
 		return nil, err
 	}
 	clipped := clipBackupRange(m.bounds, requested)
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +150,7 @@ func (m *Machine) OpenBackupExport(request *cluster.ExportBackupRangeRequest) (*
 		Range:  proto.CloneOf(clipped),
 	}
 	return &BackupExportPin{
+		policy:        m.policy,
 		snapshot:      snapshot,
 		route:         route,
 		exportedRange: clipped,
@@ -286,6 +289,13 @@ func (p *BackupExportPin) Export(ctx context.Context, maxChunkBytes uint32, emit
 	if err := flush(); err != nil {
 		return nil, err
 	}
+	if err := p.visitMessages(ctx, func(rec *cluster.BackupRecord) error {
+		recordCount++
+		digestRecord(sum, MessageBackupAddress(rec.PrivateFamily, PhysicalPosition(rec.Keyspace, rec.LogicalKey)), rec.Value)
+		return emit(&cluster.BackupRecordBatch{Records: []*cluster.BackupRecord{rec}})
+	}); err != nil {
+		return nil, err
+	}
 	return &cluster.BackupRangeComplete{
 		CoveredEnd:  bytes.Clone(p.exportedRange.End),
 		RecordCount: recordCount,
@@ -301,8 +311,11 @@ func DigestBackupRecord(digest io.Writer, address, value []byte) {
 
 // WriteBackupRecord writes one canonical logical backup row for PrepareBackup / BackupDigest.
 func WriteBackupRecord(w io.Writer, address []byte, commitTs uint64, value []byte) error {
+	return writeBackupRow(w, indexFamily, address, commitTs, value)
+}
+func writeBackupRow(w io.Writer, family byte, address []byte, commitTs uint64, value []byte) error {
 	var header [5]byte
-	header[0] = indexFamily
+	header[0] = family
 	binary.BigEndian.PutUint32(header[1:], uint32(len(address)))
 	if _, err := w.Write(header[:]); err != nil {
 		return err
@@ -377,7 +390,7 @@ func (m *Machine) InspectDigest(ctx context.Context, target *cluster.ShardTarget
 		return digest, 0, errors.New("shard has pending intents or is not initialized")
 	}
 	index = m.state.applied
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return digest, 0, err
@@ -394,6 +407,14 @@ func (m *Machine) InspectDigest(ctx context.Context, target *cluster.ShardTarget
 		}
 		return nil
 	})
+	if err == nil {
+		pin := BackupExportPin{snapshot: snapshot, exportedRange: bounds, backupTs: math.MaxUint64}
+		err = pin.visitMessages(ctx, func(rec *cluster.BackupRecord) error {
+			digest.Records++
+			digestRecord(sum, MessageBackupAddress(rec.PrivateFamily, PhysicalPosition(rec.Keyspace, rec.LogicalKey)), rec.Value)
+			return nil
+		})
+	}
 	copy(digest.SHA256[:], sum.Sum(nil))
 	return digest, index, err
 }
@@ -450,7 +471,7 @@ func (m *Machine) PrepareBackup(ctx context.Context, input io.Reader, route *clu
 		return nil, err
 	}
 	err = staged.stageBackup(ctx, backupStorageOptions(), func(db *tarp.DB, dir string) (state, error) {
-		return loadBackup(ctx, db, dir, input, route, floor, expected)
+		return loadBackup(ctx, db, dir, input, route, floor, expected, m.policy)
 	})
 	if err != nil {
 		return nil, err
@@ -515,7 +536,7 @@ func (b *restoreBatch) put(key, value []byte) error {
 	return nil
 }
 
-func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, route *cluster.ShardRoute, floor uint64, expected ImageDigest) (state, error) {
+func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, route *cluster.ShardRoute, floor uint64, expected ImageDigest, policy *messaging.Policy) (state, error) {
 	target, err := deterministic.Marshal(route.Target)
 	if err != nil {
 		return state{}, err
@@ -544,6 +565,18 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 		versionValue = append(versionValue[:1], value...)
 		return batch.put(keyedTimestamp(versionFamily, ks, logicalKey, timestamp), versionValue)
 	}, func(key, value []byte) error {
+		if key[0] == topicFamily || key[0] == outboxFamily {
+			var rec interface {
+				proto.Message
+				GetPolicyDigest() []byte
+			} = new(cluster.TopicPartitionState)
+			if key[0] == outboxFamily {
+				rec = new(cluster.MessageQueue)
+			}
+			if policy == nil || len(value) < 9 || proto.Unmarshal(value[8:], rec) != nil || !bytes.Equal(rec.GetPolicyDigest(), policy.Fingerprint()) {
+				return errors.New("restore requires the original messaging policy")
+			}
+		}
 		// Preserve the exact terminal record and original transaction
 		// incarnation. Fresh timestamps fence its key from future RPCs.
 		return batch.put(key, value)
@@ -570,6 +603,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 	records, decisions := sha256.New(), sha256.New()
 	var key, value, previous []byte
 	var decided bool
+	lastFamily := indexFamily
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -607,8 +641,12 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			previous = append(previous[:0], key...)
 			continue
 		}
-		if family != indexFamily || decided {
+		if family < lastFamily || (family != indexFamily && family != topicFamily && family != outboxFamily) || decided {
 			return result, errors.New("invalid logical backup record family")
+		}
+		if family != lastFamily {
+			previous = nil
+			lastFamily = family
 		}
 		key, err = readBackupField(reader, key, MaxPhysicalKeyBytes)
 		_, logicalKey, validPos := SplitPhysicalPosition(key)
@@ -624,11 +662,32 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		if timestamp == 0 || timestamp > floor {
 			return result, errors.New("logical backup record has invalid commit timestamp")
 		}
-		value, err = readBackupField(reader, value, MaxValueBytes)
+		valueLimit := MaxValueBytes
+		if family != indexFamily {
+			valueLimit = messaging.MaxStateBytes
+		}
+		value, err = readBackupField(reader, value, valueLimit)
 		if err != nil {
 			return result, err
 		}
 		result.Records++
+		if family != indexFamily {
+			if err := validatePrivateBackup(family, key, value); err != nil {
+				return result, err
+			}
+			addr := MessageBackupAddress(uint32(family), key)
+			digestRecord(records, addr, value)
+			if clusterRecords != nil {
+				digestRecord(clusterRecords, addr, value)
+			}
+			if decision != nil {
+				if err := decision(append([]byte{family}, key...), append(binary.BigEndian.AppendUint64(nil, timestamp), value...)); err != nil {
+					return result, err
+				}
+			}
+			previous = append(previous[:0], key...)
+			continue
+		}
 		digestRecord(records, key, value)
 		if clusterRecords != nil {
 			digestRecord(clusterRecords, key, value)

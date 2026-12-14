@@ -6,6 +6,8 @@ import (
 	"errors"
 	"math"
 
+	"github.com/anaregdesign/hitch/pb/contract"
+
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"google.golang.org/protobuf/proto"
@@ -255,6 +257,12 @@ func validateTxnCommon(target *cluster.ShardTarget, transaction *cluster.TxnRef)
 		len(transaction.GetCoordinatorId()) == 0 || len(transaction.GetCoordinatorId()) > 256 {
 		return ErrInvalid
 	}
+	if id := transaction.OperationId; len(id) != 0 {
+		if len(id) != contract.OperationBytes || binary.BigEndian.Uint64(id) == 0 || binary.BigEndian.Uint64(id[8:]) != transaction.StartTs ||
+			(transaction.StartTs == 0 && !bytes.Equal(transaction.AttemptId, id[32:48])) {
+			return ErrInvalid
+		}
+	}
 	if !bytes.Equal(target.GetClusterIncarnation(), transaction.GetClusterIncarnation()) {
 		return ErrIncarnation
 	}
@@ -295,7 +303,12 @@ func validCheck(check *kv.Check) bool {
 	if !validLogicalKey(check.GetKey()) {
 		return false
 	}
+	if size := len(check.ReadView); size != 0 && size != 32 {
+		return false
+	}
 	switch condition := check.Condition.(type) {
+	case nil:
+		return len(check.ReadView) == 32
 	case *kv.Check_Existence:
 		return condition.Existence == kv.Existence_EXISTENCE_ABSENT || condition.Existence == kv.Existence_EXISTENCE_PRESENT
 	case *kv.Check_Revision:
@@ -314,6 +327,8 @@ func validMutation(mutation *kv.Mutation) bool {
 		return len(operation.PutValue) <= MaxValueBytes
 	case *kv.Mutation_Delete:
 		return operation.Delete != nil
+	case *kv.Mutation_PublishOnly:
+		return operation.PublishOnly != nil
 	default:
 		return false
 	}
@@ -326,6 +341,12 @@ func validateApply(request *cluster.ApplyRequest) error {
 	}
 	if apply.GetKeyspace() != transaction.Keyspace || request.GetMinAfterTs() == math.MaxUint64 {
 		return ErrInvalid
+	}
+	if id := transaction.OperationId; len(id) > 0 || len(apply.OperationId) > 0 {
+		if (len(apply.OperationId) > 0 && !bytes.Equal(id, apply.OperationId)) ||
+			!contract.CheckOperationID(apply, transaction.CoordinatorId, transaction.ClusterIncarnation, id) {
+			return ErrInvalid
+		}
 	}
 	operationCount := len(apply.Checks) + len(apply.Mutations)
 	if operationCount == 0 {
@@ -345,7 +366,8 @@ func validateApply(request *cluster.ApplyRequest) error {
 	mutations := make(map[string]bool, len(apply.Mutations))
 	for _, mutation := range apply.Mutations {
 		key := string(mutation.GetKey())
-		if !validMutation(mutation) || mutations[key] {
+		if !validMutation(mutation) || mutations[key] || len(mutation.Publications) > 0 ||
+			(mutation.GetPublishOnly() != nil && (operationCount != 1 || len(apply.Publications) != 1)) {
 			return ErrInvalid
 		}
 		mutations[key] = true

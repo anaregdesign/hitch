@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -62,6 +63,13 @@ func TestTerminalHistoryWorkerWaitsForCatalogCertification(t *testing.T) {
 	page, err := local.PlanTerminalHistory(f.ctx, through, nil)
 	if err != nil || len(page.Command) != 0 || !sweeps[2].complete {
 		t.Fatalf("certified worker did not retire the redundant representation: %+v, %v", sweeps[2], err)
+	}
+	// No mutation or new timestamp follows the terminal observation. A
+	// completed sweep must still revisit receipts with the same certificate.
+	sweeps[2].reviewAt = time.Now().Add(-time.Second)
+	step(owner, 2)
+	if !sweeps[2].complete || sweeps[2].certified != through || !sweeps[2].reviewAt.After(time.Now()) {
+		t.Fatalf("time alone did not trigger a terminal review: %+v", sweeps[2])
 	}
 	f.stop(owner)
 	owner.cfg.ReclaimTransactions = false
@@ -304,4 +312,31 @@ func TestTerminalHistoryPreservesPinnedReadOverPeerRPC(t *testing.T) {
 	}
 	t.Logf("certified=%d delayed_read=%d primary_shard=%d moved_primary_store=4 restarted_store=%d exact_pins=2",
 		floor.Certified, delayedRead, childID, former.ID)
+}
+
+func TestTerminalReviewPreservesCursorAcrossRisingCertificates(t *testing.T) {
+	now := time.Now()
+	s := terminalSweep{certified: 20, complete: true, reviewAt: now.Add(terminalReviewInterval)}
+	s.begin(20, now)
+	if !s.complete {
+		t.Fatal("immediate rescan without new eligibility")
+	}
+	s.begin(20, s.reviewAt)
+	if s.complete || s.certified != 20 {
+		t.Fatal("did not revisit a fixed certificate after the review period")
+	}
+	s.after = []byte("cursor")
+	s.begin(40, now)
+	if !s.newer || s.certified != 20 || string(s.after) != "cursor" {
+		t.Fatalf("new cut restarted an unfinished sweep: %+v", s)
+	}
+	h := historySweep{terminal: s}
+	if h.delay(defaultMaintenanceInterval, mvcc.MaintenanceStats{}, nil) != maintenanceBacklogInterval {
+		t.Fatal("pending terminal cursor did not shorten the next tick")
+	}
+	s.complete = true
+	s.begin(40, now)
+	if s.newer || s.complete || s.certified != 40 || s.after != nil {
+		t.Fatalf("new certificate did not start a fresh pass: %+v", s)
+	}
 }

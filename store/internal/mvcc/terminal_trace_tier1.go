@@ -27,8 +27,11 @@ func TrialAppliedCommand(raw []byte) (kind string, count int, err error) {
 	case onePhase:
 		return "one_phase", 1, nil
 	case prewrite:
+		if len(raw) < 10 {
+			return "", 0, errCorrupt
+		}
 		req := new(cluster.PrewriteRequest)
-		if err := unmarshalCommand(raw[2:], req); err != nil {
+		if err := unmarshalCommand(raw[10:], req); err != nil {
 			return "", 0, err
 		}
 		if req.Primary != nil {

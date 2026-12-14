@@ -26,8 +26,8 @@ func TestPublicKVWireShape(t *testing.T) {
 		Mutations: []*kv.Mutation{{Key: []byte("other"), Operation: &kv.Mutation_PutValue{PutValue: []byte{}}}},
 	}
 	fields := apply.ProtoReflect().Descriptor().Fields()
-	if fields.Len() != 3 || fields.ByName("checks") == nil || fields.ByName("mutations") == nil {
-		t.Fatal("public Apply must accept exactly keyspace, checks and mutations")
+	if fields.Len() != 5 || fields.ByName("publications") == nil || fields.ByName("operation_id") == nil || fields.ByName("checks") == nil || fields.ByName("mutations") == nil {
+		t.Fatal("public Apply must accept keyspace, checks, mutations, publications and operation ID")
 	}
 	for _, request := range []proto.Message{
 		&kv.GetRequest{Keyspace: keyspace, Key: []byte("k")},
@@ -390,7 +390,10 @@ func TestOnlineBackupAndMergeExportStreamsOverConnect(t *testing.T) {
 		return connect.NewResponse(&cluster.BeginOnlineBackupResponse{Pin: pin}), nil
 	}))
 	renewProc := clusterv1connect.BackupAdminServiceRenewOnlineBackupProcedure
-	mux.Handle(renewProc, connect.NewUnaryHandler(renewProc, func(_ context.Context, _ *connect.Request[cluster.RenewOnlineBackupRequest]) (*connect.Response[cluster.RenewOnlineBackupResponse], error) {
+	mux.Handle(renewProc, connect.NewUnaryHandler(renewProc, func(_ context.Context, req *connect.Request[cluster.RenewOnlineBackupRequest]) (*connect.Response[cluster.RenewOnlineBackupResponse], error) {
+		if req.Msg.GetExpectedBackupTs() != pin.BackupTs {
+			t.Errorf("unexpected RenewOnlineBackupRequest: %v", req.Msg)
+		}
 		return connect.NewResponse(&cluster.RenewOnlineBackupResponse{Pin: pin}), nil
 	}))
 	getBackupProc := clusterv1connect.BackupAdminServiceGetOnlineBackupProcedure
@@ -402,7 +405,10 @@ func TestOnlineBackupAndMergeExportStreamsOverConnect(t *testing.T) {
 		}), nil
 	}))
 	releaseProc := clusterv1connect.BackupAdminServiceReleaseOnlineBackupProcedure
-	mux.Handle(releaseProc, connect.NewUnaryHandler(releaseProc, func(_ context.Context, _ *connect.Request[cluster.ReleaseOnlineBackupRequest]) (*connect.Response[cluster.ReleaseOnlineBackupResponse], error) {
+	mux.Handle(releaseProc, connect.NewUnaryHandler(releaseProc, func(_ context.Context, req *connect.Request[cluster.ReleaseOnlineBackupRequest]) (*connect.Response[cluster.ReleaseOnlineBackupResponse], error) {
+		if req.Msg.GetExpectedBackupTs() != pin.BackupTs {
+			t.Errorf("unexpected ReleaseOnlineBackupRequest: %v", req.Msg)
+		}
 		return connect.NewResponse(&cluster.ReleaseOnlineBackupResponse{}), nil
 	}))
 
@@ -492,6 +498,7 @@ func TestOnlineBackupAndMergeExportStreamsOverConnect(t *testing.T) {
 		ClusterIncarnation: inc,
 		BackupId:           backupID,
 		TtlMs:              60000,
+		ExpectedBackupTs:   began.Msg.GetPin().GetBackupTs(),
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -527,6 +534,7 @@ func TestOnlineBackupAndMergeExportStreamsOverConnect(t *testing.T) {
 	if _, err := backupAdmin.ReleaseOnlineBackup(t.Context(), connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
 		ClusterIncarnation: inc,
 		BackupId:           backupID,
+		ExpectedBackupTs:   began.Msg.GetPin().GetBackupTs(),
 	})); err != nil {
 		t.Fatal(err)
 	}

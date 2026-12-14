@@ -164,3 +164,88 @@ func TestResumeStoreZeroProgressAttemptLeavesNoStagingFile(t *testing.T) {
 		t.Fatalf("expected empty staging dir after zero-progress failure, got %v (err=%v)", entries, err)
 	}
 }
+
+func TestInstalledManifestScopeAndRetention(t *testing.T) {
+	store := NewResumeStore(t.TempDir(), 1)
+	defer store.Close()
+	payload := bytes.Repeat([]byte{11}, ChunkBytes+23)
+	key := ResumeKey{ShardID: 2, RangeEpoch: 1, MembershipVersion: 3, Incarnation: [16]byte{4},
+		TargetReplicaID: 7, LastIncludedIndex: 100, LastIncludedTerm: 5, FormatVersion: 8,
+		PayloadSHA256: sha256.Sum256(payload)}
+	selected := Descriptor{Sum: key.PayloadSHA256, Size: uint64(len(payload))}
+	newer := key
+	newer.LastIncludedIndex++
+	newer.PayloadSHA256 = sha256.Sum256([]byte("new image"))
+	first, last := sha256.Sum256(payload[:ChunkBytes]), sha256.Sum256(payload[ChunkBytes:])
+	install := func(k ResumeKey) {
+		t.Helper()
+		w, err := store.Begin(t.Context(), k, selected.Size, 2, 0, 0, ChunkBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		if err := w.AppendChunk(t.Context(), 0, 0, first[:], payload[:ChunkBytes]); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.AppendChunk(t.Context(), 1, ChunkBytes, last[:], payload[ChunkBytes:]); err != nil {
+			t.Fatal(err)
+		}
+		w.RememberBase()
+		if len(store.bases) != 0 && store.bases[0].key.ShardID == k.ShardID {
+			t.Fatal("uncommitted writer published a base")
+		}
+		image, _, err := w.Commit(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer image.Close()
+		w.RememberBase()
+	}
+	install(key)
+	want := append(first[:], last[:]...)
+	got := store.BaseManifest(newer, selected)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("got manifest %x, want %x", got, want)
+	}
+	got[0]++
+	if !bytes.Equal(store.BaseManifest(newer, selected), want) {
+		t.Fatal("returned mutable manifest")
+	}
+	for _, change := range []func(*ResumeKey){
+		func(k *ResumeKey) { k.ShardID++ }, func(k *ResumeKey) { k.RangeEpoch++ },
+		func(k *ResumeKey) { k.MembershipVersion++ }, func(k *ResumeKey) { k.Incarnation[0]++ },
+		func(k *ResumeKey) { k.TargetReplicaID++ }, func(k *ResumeKey) { k.FormatVersion++ },
+		func(k *ResumeKey) { k.LastIncludedIndex-- }, func(k *ResumeKey) { k.LastIncludedTerm-- },
+		func(k *ResumeKey) { k.PayloadSHA256 = key.PayloadSHA256 },
+	} {
+		other := newer
+		change(&other)
+		if store.BaseManifest(other, selected) != nil {
+			t.Fatalf("accepted wrong base for %+v", other)
+		}
+	}
+	replaced := selected
+	replaced.Sum[0]++
+	if store.BaseManifest(newer, replaced) != nil {
+		t.Fatal("advertised superseded image")
+	}
+	other := key
+	other.ShardID++
+	install(other)
+	if store.BaseManifest(newer, selected) != nil || len(store.bases) != 1 {
+		t.Fatal("cache exceeded retention bound")
+	}
+	newer.ShardID++
+	store.ForgetBase(replaced)
+	if !bytes.Equal(store.BaseManifest(newer, selected), want) {
+		t.Fatal("stale failure evicted the new image")
+	}
+	store.ForgetBase(selected)
+	if store.BaseManifest(newer, selected) != nil {
+		t.Fatal("advertised damaged image")
+	}
+	install(other)
+	if err := store.PruneShard(other.ShardID); err != nil || store.BaseManifest(newer, selected) != nil {
+		t.Fatalf("prune left a stale manifest, err=%v", err)
+	}
+}

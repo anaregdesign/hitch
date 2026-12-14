@@ -7,6 +7,34 @@
 | Claim physical-host HA, production capacity or automatic `execute` support | [Tier 3 independent-host qualification](#tier-3-independent-domain-production-capacity-and-execute). |
 | Look up a prior release | [Hosted v0.3.0 evidence](#hosted-evidence), [v0.4.0 qualification](#hitch-v040-qualification), or [v0.1.0 qualification](#hitch-v010-qualification). |
 
+## Independent performance evidence
+
+Apply the [optimization policy](specification.md#optimization-policy)
+from [#123](https://github.com/anaregdesign/hitch/issues/123). Keep the
+four short [development targets](design/durable-decisions.md) as engineering
+objectives. Record misses and investigate regressions at comparable input.
+Report results for the tested cases when broader gains are unproven.
+Require [independent workloads](../benchmarks/README.md#independent-workloads)
+before adopting a specialization. Record the decision, measured cost and
+affected workloads in the tracking Issue. An unexplained correctness
+failure, lost ACK or incomplete commit can never be a performance tradeoff.
+
+### Beta scope
+
+Use the existing v0 minor tag sequence for service betas. Require Tier 1
+integration, Tier 2 safety, overload, recovery and bounded churn, messaging
+tests, applicable migration checks and verification of the exact public
+artifacts. Report unqualified behavior and known performance limits with
+the beta. Keep downstream evaluation separate.
+
+Require [the three-host 24-hour campaign](design/durable-decisions.md#acceptance-and-counterexamples)
+from [#119](https://github.com/anaregdesign/hitch/issues/119) before a
+non-beta release or production capacity claim. A local run on a shared
+host does not establish that result. The independent-domain Tier 3
+requirements for physical-host HA and automatic execution also remain
+in force. Do not reuse measurements from a different build as release
+evidence.
+
 ## Qualification tiers
 
 Every tier preserves the same safety contract: **zero lost acknowledged
@@ -114,7 +142,7 @@ transaction history over an unbounded run. Keep the per-gate `summary.json`
 files, run log and exact source revision or patch. The workload budgets
 apply to this fixture only; no local result claims independent-host HA.
 
-`BatchGet` and a Scan page are single-shard reads. The history fixture
+A Scan page is shard-local. A public `BatchGet` can certify multiple shards in one call. The history fixture
 checks cross-shard 2PC with a committed-pair ledger, observations bracketed
 by reads on one participant, and a real two-shard revision guard. It does
 not assume a public cross-shard snapshot token or order opaque Read Views.

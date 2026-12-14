@@ -13,6 +13,16 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  benchmarks:
+    name: Benchmark contracts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s benchmarks -p 'test_*.py'
+      - run: bash -n benchmarks/run.sh
+
   go:
     name: Go (${{ matrix.module }})
     runs-on: ubuntu-24.04
@@ -37,6 +47,9 @@ jobs:
           go test -race ./...
           go vet ./...
           go build ./...
+      - name: Compile optional measurement controls
+        if: matrix.module == 'store'
+        run: go test -tags benchmarkcontrols -run '^$' ./internal/node ./internal/mvcc
 
   protobuf:
     name: Protobuf
@@ -95,3 +108,10 @@ jobs:
         run: lake build
       - name: Verify documentation coverage
         run: lake env lean VerifyDocumentation.lean
+      - name: Set up Store Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: store/go.mod
+          cache: false
+      - name: Verify composition with the pinned Tarp module
+        run: sh verify-composition.sh

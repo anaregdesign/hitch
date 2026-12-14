@@ -199,6 +199,35 @@ func (n *Node) absorbMergeSource(ctx context.Context, left *raftReplica, step *c
 	var nextEntry uint64
 	var sawComplete bool
 
+	// A frozen split seed can exceed a single Tarp batch. While there is
+	// more to clear, replicate only the header. The right source stays
+	// fenced and hidden until the complete digest is committed.
+	stage := func(cmd []byte) error {
+		pending := cmd
+		cleaning := false
+		for {
+			out, err := left.raft.Propose(absorbCtx, pending)
+			if err != nil {
+				return err
+			}
+			err = mvcc.CheckOutcome(out)
+			if errors.Is(err, mvcc.ErrMergeClearing) {
+				if !cleaning {
+					pending, err = mvcc.StageMergeChunkCommand(step, header, 0, nil)
+					if err != nil {
+						return err
+					}
+					cleaning = true
+				}
+				continue
+			}
+			if err != nil || !cleaning {
+				return err
+			}
+			pending, cleaning = cmd, false
+		}
+	}
+
 	handleFrame := func(frame *cluster.ExportMergeSourceResponse) error {
 		switch {
 		case frame.GetHeader() != nil:
@@ -223,11 +252,7 @@ func (n *Node) absorbMergeSource(ctx context.Context, left *raftReplica, step *c
 			if err != nil {
 				return err
 			}
-			out, err := left.raft.Propose(absorbCtx, cmd)
-			if err != nil {
-				return err
-			}
-			if err := mvcc.CheckOutcome(out); err != nil {
+			if err := stage(cmd); err != nil {
 				return err
 			}
 			stagedHeader = true
@@ -242,11 +267,7 @@ func (n *Node) absorbMergeSource(ctx context.Context, left *raftReplica, step *c
 				if err != nil {
 					return err
 				}
-				out, err := left.raft.Propose(absorbCtx, cmd)
-				if err != nil {
-					return err
-				}
-				if err := mvcc.CheckOutcome(out); err != nil {
+				if err := stage(cmd); err != nil {
 					return err
 				}
 				stagedHeader = true

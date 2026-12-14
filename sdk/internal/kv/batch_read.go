@@ -120,7 +120,7 @@ func (h *Coordinator) executePartitionedKeyBatch(
 	dest []*pb.Record,
 	splitDepth int,
 ) error {
-	reply, err := h.BatchGet(ctx, &pb.BatchGetRequest{Keyspace: keyspace, Keys: batch.keys})
+	reply, err := h.batchGetShard(ctx, &pb.BatchGetRequest{Keyspace: keyspace, Keys: batch.keys})
 	if err == nil {
 		results := reply.GetResults()
 		if len(results) != len(batch.keys) {

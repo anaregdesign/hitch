@@ -30,40 +30,38 @@ go -C "$root/gateway" build -o "$HITCH_TIER2_GATEWAY" ./cmd/gateway
 pki_env=$(go -C "$root" run deploy/compose/pki.go)
 HITCH_TIER2_PKI=$(dirname "$pki_env")
 
-# Gate 2 stalls only the test binary, immediately before the actual Tarp
-# data fsync for the selected Raft journal. Production builds get no hook.
-tarp=$(go -C "$root/store" list -m -f '{{.Dir}}' github.com/anaregdesign/tarp)
-cp -R "$tarp" "$scratch/tarp"
-chmod -R u+w "$scratch/tarp"
-GOWORK=off go -C "$scratch" work init "$root/store" "$root/pb"
-GOWORK="$scratch/go.work" go work edit -replace "github.com/anaregdesign/tarp=$scratch/tarp"
-python3 - "$scratch/tarp/internal/storage/io.go" "$scratch" <<'PY'
+# Gate 2 stalls the selected Raft journal after writing a frame and its
+# selector, immediately before the real fsync. Only the fault binary uses
+# the overlay. Match the following index operation to exclude startup syncs.
+python3 - "$root/store/internal/consensus/wal.go" "$scratch" <<'PY'
 import json
 from pathlib import Path
 import sys
 
 path, scratch = map(Path, sys.argv[1:])
 original = path.read_text()
-sync = 'func (i *IO) Sync(f *os.File, point string) error { return i.Do(point, f.Sync) }'
-if original.count(sync) != 1 or original.count('"path/filepath"') != 1:
-    raise SystemExit("Tarp sync seam changed; inspect the pinned durability path")
-hook = '''func (i *IO) Sync(f *os.File, point string) error {
-    if arm := os.Getenv("HITCH_TIER2_WAL_ARM"); arm != "" && point == "data.sync" {
-        dir, err := os.ReadFile(arm)
-        if err == nil && string(dir) == filepath.Dir(f.Name()) {
-            start := time.Now()
-            fmt.Fprintln(os.Stderr, "tier2 raft journal data.sync stall begin")
-            time.Sleep(350 * time.Millisecond)
-            fmt.Fprintf(os.Stderr, "tier2 raft journal data.sync stall end ms=%d\\n", time.Since(start).Milliseconds())
-        }
-    }
-    return i.Do(point, f.Sync)
-}'''
-overlay = scratch / "tarp-io.go"
-overlay.write_text(original.replace('"path/filepath"', '"path/filepath"\n\t"time"').replace(sync, hook))
+sync = """	if err := w.active.Sync(); err != nil {
+		return err
+	}
+	if err := w.indexFrame(w.last, w.end, buf); err != nil {"""
+if original.count(sync) != 1 or original.count('"syscall"') != 1:
+    raise SystemExit("StoreWAL append changed; inspect the frame durability path")
+hook = r'''	if arm := os.Getenv("HITCH_TIER2_WAL_ARM"); arm != "" {
+		if selected, err := os.ReadFile(arm); err == nil {
+			if dir, err := filepath.EvalSymlinks(w.dir.Name()); err == nil && dir == string(selected) {
+				start := time.Now()
+				fmt.Fprintln(os.Stderr, "tier2 raft journal data.sync stall begin")
+				time.Sleep(350 * time.Millisecond)
+				fmt.Fprintf(os.Stderr, "tier2 raft journal data.sync stall end ms=%d\n", time.Since(start).Milliseconds())
+			}
+		}
+	}
+'''
+overlay = scratch / "wal.go"
+overlay.write_text(original.replace('"syscall"', '"syscall"\n\t"time"').replace(sync, hook + sync))
 (scratch / "overlay.json").write_text(json.dumps({"Replace": {str(path): str(overlay)}}))
 PY
-GOWORK="$scratch/go.work" go -C "$root/store" build -overlay="$scratch/overlay.json" -o "$HITCH_TIER2_STORE_STALL" ./cmd/store
+go -C "$root/store" build -overlay="$scratch/overlay.json" -o "$HITCH_TIER2_STORE_STALL" ./cmd/store
 
 test_flags=(-count=1 -v -timeout=70m -run "${2:-^Test(Tier2|RegisterHistoryChecker)}")
 if [[ $race == true ]]; then

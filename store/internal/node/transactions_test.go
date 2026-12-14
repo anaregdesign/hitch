@@ -34,6 +34,26 @@ func installTxnRouteTestHint(t *testing.T, instance *Node, route *cluster.ShardR
 	instance.catalog = catalogState
 }
 
+func TestExpiryRejectsConflictEvenAfterCommit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	instance, local, target := openRecoveryTestPrimary(t, ctx)
+	txn := &cluster.TxnRef{ClusterIncarnation: target.ClusterIncarnation, Keyspace: "default", StartTs: 1,
+		PrimaryKey: []byte("primary"), CoordinatorId: "gateway"}
+	prepareRecoveryTestPrimary(t, ctx, local.raft, target, txn, [][]byte{txn.PrimaryKey})
+	commitRecoveryTestPrimary(t, ctx, local.raft, target, txn)
+	expiry := &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED, TransactionConflict: true}
+	req := &cluster.FinishPrimaryRequest{Target: target, Transaction: txn,
+		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: expiry}}
+	if _, err := instance.finishExpiredPrimary(ctx, req); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("expiry supplied conflict verdict: %v", err)
+	}
+	expiry.TransactionConflict = false
+	if got, err := instance.finishExpiredPrimary(ctx, req); err != nil || got.Msg.GetStatus().GetCommitted().GetCommitTs() != 2 {
+		t.Fatalf("valid expiry did not recover original commit: %v, %v", got, err)
+	}
+}
+
 func TestTxnRouteHintFindsExactTerminalPrimaryWithoutCatalogQuorum(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()

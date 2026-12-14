@@ -319,13 +319,16 @@ func (o *workloadObserver) stop() []workloadCall {
 	return values
 }
 
+type workloadSession func() (kvKeyspace, func(), error)
+
 type workloadFixture struct {
-	path     string
-	origins  []string
-	spaces   []kvKeyspace
-	probes   []clusterv1connect.PlacementServiceClient
-	metrics  *http.Client
-	observer workloadObserver
+	newDirect workloadSession
+	path      string
+	origins   []string
+	spaces    []kvKeyspace
+	probes    []clusterv1connect.PlacementServiceClient
+	metrics   *http.Client
+	observer  workloadObserver
 }
 
 func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
@@ -355,17 +358,26 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 		for i, origin := range f.origins {
 			seeds = append(seeds, sdk.SeedStore{StoreID: uint64(i + 1), Origin: origin})
 		}
-		client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+		cfg := sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
 			Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")), RootCAs: roots,
-		}, Observe: f.observer.record})
+		}, Observe: f.observer.record}
+		f.newDirect = func() (kvKeyspace, func(), error) {
+			client, err := sdk.NewClient(cfg)
+			if err != nil {
+				return nil, nil, err
+			}
+			space, err := client.Keyspace(sdk.DefaultKeyspace)
+			if err != nil {
+				client.Close()
+				return nil, nil, err
+			}
+			return space, client.Close, nil
+		}
+		space, closeSession, err := f.newDirect()
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(client.Close)
-		space, err := client.Keyspace(sdk.DefaultKeyspace)
-		if err != nil {
-			t.Fatal(err)
-		}
+		t.Cleanup(closeSession)
 		f.spaces = []kvKeyspace{space}
 	case "gateway":
 		values := os.Getenv("HITCH_WORKLOAD_GATEWAY_ORIGINS")

@@ -120,6 +120,67 @@ func finishRoutingError(reason cluster.RoutingFailureReason, hint *cluster.Shard
 		Routing: &cluster.RoutingFailure{Reason: reason, RouteHint: hint}}
 }
 
+type cachedTransactionRouter struct{ *transactionRouter }
+
+func (r cachedTransactionRouter) PeekCachedRoute(key []byte) (*cluster.ShardRoute, bool) {
+	route, err := r.Lookup(context.Background(), key)
+	return route, err == nil
+}
+
+func (r cachedTransactionRouter) AllocateTimestampWithIncarnation(context.Context, []byte, uint64) (uint64, []byte, error) {
+	return r.allocate(), r.shardRoutes[0].Target.ClusterIncarnation, nil
+}
+
+var _ routeCacheInspector = cachedTransactionRouter{}
+
+func TestCachedTwoShardPutsPrepareBeforeCommitAllocation(t *testing.T) {
+	r := cachedTransactionRouter{&transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("m")}}}
+	var primary, secondary, allocations, finishes atomic.Int32
+	r.allocate = func() uint64 {
+		if allocations.Add(1) == 1 {
+			return 10
+		}
+		if primary.Load() != 1 || secondary.Load() != 1 {
+			t.Error("allocated commit timestamp before both participants prepared")
+		}
+		return 30
+	}
+	r.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+		if req.Transaction.StartTs != 10 || string(req.Transaction.PrimaryKey) != "a" {
+			t.Errorf("incorrect transaction identity: %v", req.Transaction)
+		}
+		if req.Target.ShardId == 2 {
+			if !proto.Equal(req.Primary, &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("z")}}) {
+				t.Errorf("incorrect manifest: %v", req.Primary)
+			}
+			primary.Add(1)
+			return prepared(11), nil
+		}
+		if req.Target.ShardId != 3 || req.Primary != nil {
+			t.Errorf("incorrect secondary prewrite: %v", req)
+		}
+		secondary.Add(1)
+		return prepared(30), nil
+	}
+	r.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+		if req.Target.ShardId != 2 || req.GetCommit().GetCommitTs() != 30 || allocations.Load() != 2 {
+			t.Errorf("incorrect primary commit: %v", req)
+		}
+		finishes.Add(1)
+		return committed(30), nil
+	}
+	h := New(r, "gateway-a")
+	t.Cleanup(h.Close)
+	h.SetParallelSecondaryPrewriteLimit(8)
+	h.SetCachedPrimaryFinishRoute(true)
+	in := secondaryApply("z", "a")
+	in.Checks = nil
+	got, err := h.Apply(t.Context(), in)
+	if err != nil || got.GetApplied() == nil || finishes.Load() != 1 {
+		t.Fatalf("Apply = %v, %v after %d primary completions", got, err, finishes.Load())
+	}
+}
+
 func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 	const keyspace = "ks-22"
 	boundary := physicalPosition(keyspace, []byte("m"))
@@ -217,6 +278,105 @@ func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 func TestTwoPhaseApplyRejectsConditionInPrimaryShard(t *testing.T) {
 	t.Run("refresh_first", func(t *testing.T) { testPrimaryConditionRollback(t, false) })
 	t.Run("cached_finish", func(t *testing.T) { testPrimaryConditionRollback(t, true) })
+}
+
+func TestSavedTwoPhaseConflictReplay(t *testing.T) {
+	const conflict = pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
+	r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("m")}}
+	var allocations, prewrites, finishes int
+	r.allocate = func() uint64 {
+		allocations++
+		return 10
+	}
+	decision := &cluster.PrimaryStatus{State: &cluster.PrimaryStatus_Unknown{Unknown: &cluster.Unknown{}}}
+	r.transactions.status = func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+		return proto.CloneOf(decision), nil
+	}
+	rejection := &Failure{Code: CodeAborted, Reason: conflict, StoreReplied: true, Cause: io.ErrUnexpectedEOF}
+	r.transactions.prewrite = func(*cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+		prewrites++
+		return nil, rejection
+	}
+	r.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+		finishes++
+		rollback := req.GetRollback()
+		if !rollback.GetTransactionConflict() || rollback.ConditionFailed != nil ||
+			rollback.Mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
+			t.Fatalf("conflict not proposed to primary: %v", req)
+		}
+		decision = rolledBack()
+		decision.GetRolledBack().TransactionConflict = rollback.TransactionConflict
+		return proto.CloneOf(decision), nil
+	}
+	first := transactionHandler(r)
+	t.Cleanup(first.Close)
+	saved, err := first.PrepareApply(t.Context(), secondaryApply("a", "z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Apply(t.Context(), saved); err != rejection {
+		t.Fatalf("original conflict lost: %v", err)
+	}
+	next := transactionHandler(r)
+	t.Cleanup(next.Close)
+	for _, replay := range []func(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error){next.LookupApply, next.Apply} {
+		got, err := replay(t.Context(), proto.CloneOf(saved))
+		if f := failureOf(err); got != nil || f == nil || f.Code != CodeAborted || f.Reason != conflict {
+			t.Fatalf("replay lost typed conflict: %v, %v", got, err)
+		}
+	}
+	if allocations != 1 || prewrites != 1 || finishes != 1 {
+		t.Fatalf("re-dispatched saved conflict: allocations=%d prewrites=%d finishes=%d", allocations, prewrites, finishes)
+	}
+}
+
+func TestSavedTwoPhaseRollbackUsesWinningDecision(t *testing.T) {
+	const conflict = pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
+	ref := &cluster.TxnRef{OperationId: []byte("saved"), StartTs: 10, PrimaryKey: []byte("a"), Keyspace: "default", ClusterIncarnation: []byte("incarnation")}
+	rejection := &Failure{Code: CodeAborted, Reason: conflict, StoreReplied: true, Cause: io.ErrUnexpectedEOF}
+	check := &pb.ConditionFailed{CheckIndex: 1}
+	wonConflict, wonCheck := rolledBack(), rolledBack()
+	wonConflict.GetRolledBack().TransactionConflict = true
+	wonCheck.GetRolledBack().ConditionFailed = check
+	for _, tc := range []struct {
+		name      string
+		condition *pb.ConditionFailed
+		failure   error
+		winner    *cluster.PrimaryStatus
+		code      Code
+		reason    pb.ErrorReason
+	}{
+		{"conflict beats local condition", check, nil, wonConflict, CodeAborted, conflict},
+		{"condition beats local conflict", nil, rejection, wonCheck, 0, 0},
+		{"expiry beats local conflict", nil, rejection, rolledBack(), CodeAborted, 0},
+		{"permission denied", nil, &Failure{Code: CodePermissionDenied, StoreReplied: true, Cause: io.EOF}, rolledBack(), CodePermissionDenied, 0},
+		{"unconfirmed conflict", nil, rejection, &cluster.PrimaryStatus{}, CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT},
+		{"transport failure", nil, io.EOF, rolledBack(), CodeAborted, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("m")}}
+			r.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+				rollback := req.GetRollback()
+				if rollback.GetTransactionConflict() != (tc.failure == rejection) || !proto.Equal(rollback.GetConditionFailed(), tc.condition) {
+					t.Fatalf("wrong rollback proposal: %v", rollback)
+				}
+				return tc.winner, nil
+			}
+			r.transactions.status = func(*cluster.GetPrimaryStatusRequest) (*cluster.PrimaryStatus, error) {
+				return tc.winner, nil
+			}
+			h := transactionHandler(r)
+			t.Cleanup(h.Close)
+			got, _, err := h.requestTwoPhaseRollback(t.Context(), secondaryApply("a", "z"), ref, tc.condition, tc.failure, nil)
+			if tc.winner == wonCheck {
+				if err != nil || !proto.Equal(got.GetConditionFailed(), check) {
+					t.Fatalf("lost saved condition: %v, %v", got, err)
+				}
+			} else if f := failureOf(err); got != nil || f == nil || f.Code != tc.code || f.Reason != tc.reason {
+				t.Fatalf("wrong rollback result: %v, %+v", got, err)
+			}
+		})
+	}
 }
 
 func testPrimaryConditionRollback(t *testing.T, cached bool) {

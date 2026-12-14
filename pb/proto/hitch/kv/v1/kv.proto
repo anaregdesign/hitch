@@ -47,7 +47,7 @@ message GetResponse {
 
 message BatchGetRequest {
   string keyspace = 1;
-  // Supply 1 to 128 keys belonging to one shard.
+  // Supply 1 to 128 keys in one Keyspace. All results share one cut.
   repeated bytes keys = 2;
   // Optional read view requiring the observed state of this Keyspace and shard.
   bytes read_view = 3;
@@ -95,6 +95,10 @@ message ApplyRequest {
   // key in this Keyspace and commits atomically across participating shards.
   repeated Check checks = 2;
   repeated Mutation mutations = 3;
+  // Each ordering key must be present in mutations.
+  repeated Publication publications = 4;
+  // Stable logical operation identity across route changes.
+  bytes operation_id = 5;
 }
 
 message Check {
@@ -103,6 +107,9 @@ message Check {
     Existence existence = 2;
     bytes revision = 3;
   }
+  // A Scan observation protects the containing shard, including absences.
+  // May be combined with a condition at the same routing key.
+  bytes read_view = 4;
 }
 
 enum Existence {
@@ -117,10 +124,25 @@ message Mutation {
     // A selected put_value can be empty.
     bytes put_value = 2;
     Delete delete = 3;
+    // Standalone publication has no user record effect.
+    PublishOnly publish_only = 4;
   }
+  // Populated by the trusted coordinator for shard-local 2PC participants.
+  // Public Apply callers must use ApplyRequest.publications.
+  repeated Publication publications = 5;
 }
 
 message Delete {}
+
+message PublishOnly {}
+
+message Publication {
+  string topic_id = 1;
+  bytes key = 2;
+  bytes payload = 3;
+  // Assigned by the coordinator when partitioning the request.
+  uint32 ordinal = 4;
+}
 
 message ApplyResponse {
   oneof result {
@@ -151,4 +173,5 @@ enum ErrorReason {
   ERROR_REASON_CROSS_SHARD = 3;
   ERROR_REASON_INVALID_CURSOR = 4;
   ERROR_REASON_TRANSACTION_CONFLICT = 5;
+  ERROR_REASON_OPERATION_EXPIRED = 6;
 }

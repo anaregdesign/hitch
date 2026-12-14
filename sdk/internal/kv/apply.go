@@ -54,7 +54,30 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			}
 			continue
 		}
+		if len(input.OperationId) > 0 {
+			ref, err := h.operationRef(input, keys[0], route.Target.ClusterIncarnation)
+			if err != nil {
+				return nil, err
+			}
+			if ref.StartTs != 0 {
+				mode = "2pc"
+				// The original manifest and start timestamp remain authoritative
+				// even across a split, merge or concurrent retry.
+				decision := h.primaryStatus(ctx, ref)
+				if terminalPrimaryDecision(decision) {
+					return twoPhaseResult(input, ref, decision, nil, nil)
+				}
+				if decision.GetUnknown().GetExpired() {
+					return nil, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED, "operation ID expired; outcome unavailable")
+				}
+				result, _, err := h.coordinateTwoPhaseAttempt(ctx, input, retry, false)
+				return result, err
+			}
+		}
 		if !contains(route.Range, physicalPosition(input.Keyspace, keys[len(keys)-1])) {
+			if len(input.OperationId) > 0 {
+				return h.LookupApply(ctx, input)
+			}
 			mode = "2pc"
 			if h.applyTwoPhase == nil {
 				return nil, status(CodeUnavailable, "distributed transaction coordination is unavailable")
@@ -66,20 +89,20 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 			return result, nil
 		}
 		mode = "1pc"
-		incarnation := route.Target.ClusterIncarnation
-		var attemptID [16]byte
-		if _, err := rand.Read(attemptID[:]); err != nil {
-			return nil, status(CodeInternal, "unable to generate one-phase attempt identity")
+		ref, err := h.operationRef(input, keys[0], route.Target.ClusterIncarnation)
+		if err != nil {
+			return nil, err
 		}
-		ref := &cluster.TxnRef{
-			Keyspace: input.Keyspace, PrimaryKey: keys[0],
-			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
-			AttemptId: attemptID[:],
+		if ref.StartTs != 0 {
+			return nil, status(CodeInvalidArgument, "two-phase ID on single-shard path")
 		}
 		result, retryWithNewAttempt, err := h.applyOnePhase(ctx, route, keys, &cluster.ApplyRequest{
 			Transaction: ref, Request: input,
 		}, retry)
 		if retryWithNewAttempt {
+			if len(input.OperationId) > 0 {
+				return h.LookupApply(ctx, input)
+			}
 			if attempt+1 >= maxAttempts && !electionRetryAllowed(ctx, initialBudget, 200*time.Millisecond) {
 				break
 			}
@@ -151,6 +174,9 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 				}
 				break
 			}
+			if failure := failureOf(err); failure != nil && failure.Reason == pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED {
+				return nil, false, err
+			}
 			if failure := failureOf(err); failure != nil && failure.StoreReplied && failure.Code == CodeFailedPrecondition {
 				break
 			}
@@ -183,7 +209,7 @@ func effectFreeApplyError(err error) bool {
 		return false
 	}
 	switch failure.Code {
-	case CodeInvalidArgument, CodeResourceExhausted:
+	case CodeInvalidArgument, CodeResourceExhausted, CodePermissionDenied:
 		return true
 	case CodeAborted:
 		return failure.Reason == pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
@@ -357,6 +383,9 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 				}
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 				result := resp.GetStatus()
+				if result.GetUnknown().GetExpired() {
+					return nil, false, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED, "operation ID expired; outcome unavailable")
+				}
 				if result.GetUnknown() != nil {
 					hop, cancel = context.WithTimeout(ctx, replicaDeadline)
 					rolledBack, err := store.FinishPrimary(hop, &cluster.FinishPrimaryRequest{
@@ -428,7 +457,8 @@ func applyKeys(request *pb.ApplyRequest) ([][]byte, error) {
 	mutations := make(map[string]bool, len(request.Mutations))
 	for _, mutation := range request.Mutations {
 		key := mutation.GetKey()
-		if !validKey(key) || mutations[string(key)] || !validMutation(mutation) {
+		if !validKey(key) || mutations[string(key)] || !validMutation(mutation) || len(mutation.Publications) > 0 ||
+			(mutation.GetPublishOnly() != nil && (total != 1 || len(request.Publications) != 1)) {
 			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply mutation")
 		}
 		mutations[string(key)] = true
@@ -436,12 +466,28 @@ func applyKeys(request *pb.ApplyRequest) ([][]byte, error) {
 			keys = append(keys, key)
 		}
 	}
+	if len(request.Publications) > maxOperations {
+		return nil, status(CodeResourceExhausted, "too many publications")
+	}
+	for _, pub := range request.Publications {
+		if len(pub.GetPayload()) > maxValueBytes {
+			return nil, status(CodeResourceExhausted, "publication payload exceeds 512 KiB")
+		}
+		if !mutations[string(pub.GetKey())] || pub.GetTopicId() == "" || len(pub.TopicId) > 64 || pub.Ordinal != 0 {
+			return nil, status(CodeInvalidArgument, "invalid publication or missing mutation key")
+		}
+	}
 	slices.SortFunc(keys, bytes.Compare)
 	return keys, nil
 }
 
 func validCondition(check *pb.Check) bool {
+	if size := len(check.GetReadView()); size != 0 && size != 32 {
+		return false
+	}
 	switch condition := check.GetCondition().(type) {
+	case nil:
+		return len(check.GetReadView()) == 32
 	case *pb.Check_Existence:
 		return condition.Existence == pb.Existence_EXISTENCE_ABSENT || condition.Existence == pb.Existence_EXISTENCE_PRESENT
 	case *pb.Check_Revision:
@@ -457,6 +503,8 @@ func validMutation(mutation *pb.Mutation) bool {
 		return len(operation.PutValue) <= maxValueBytes
 	case *pb.Mutation_Delete:
 		return operation.Delete != nil
+	case *pb.Mutation_PublishOnly:
+		return operation.PublishOnly != nil
 	default:
 		return false
 	}

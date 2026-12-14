@@ -48,6 +48,8 @@ type workloadProfile struct {
 	payload         int
 	mix             []workloadShare
 	crud            *crudProfileSpec
+	matrix          *matrixSpec
+	coldSession     workloadSession
 	scaleout        *scaleoutProfileSpec
 }
 
@@ -140,12 +142,24 @@ func TestComposeWorkloads(t *testing.T) {
 		profiles = crudMixedProfiles()
 	case "crud-openloop":
 		profiles = crudOpenLoopProfiles(t)
+	case "matrix":
+		if dataMode != "seed-and-run" || os.Getenv("HITCH_WORKLOAD_PROFILES") != "" || offerRate != 0 {
+			t.Fatal("matrix requires seed-and-run, no HITCH_WORKLOAD_PROFILES and per-profile offer rates")
+		}
+		var err error
+		profiles, err = matrixProfiles(os.Getenv("HITCH_WORKLOAD_MATRIX"))
+		if err != nil {
+			t.Fatal(err)
+		}
 	case "scaleout":
 		profiles = scaleoutProfiles(t)
 	default:
-		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity, crud, crud-mixed, crud-openloop or scaleout, got %q", suite)
+		t.Fatalf("HITCH_WORKLOAD_SUITE must be baseline, capacity, crud, crud-mixed, crud-openloop, matrix or scaleout, got %q", suite)
 	}
 	sequence := os.Getenv("HITCH_WORKLOAD_PROFILES")
+	if suite != "matrix" && os.Getenv("HITCH_WORKLOAD_MATRIX") != "" {
+		t.Fatal("HITCH_WORKLOAD_MATRIX requires HITCH_WORKLOAD_SUITE=matrix")
+	}
 	if sequence != "" {
 		catalog := append(append(workloadProfiles(), capacityProfiles()...), crudProfiles()...)
 		catalog = append(catalog, crudMixedProfiles()...)
@@ -170,13 +184,26 @@ func TestComposeWorkloads(t *testing.T) {
 	dir := filepath.Dir(env)
 	fixture := newWorkloadFixture(t, dir)
 	spaces := fixture.spaces
+	var matrix *matrixSpec
+	if suite == "matrix" {
+		if err := bindMatrixSessions(profiles, fixture); err != nil {
+			t.Fatal(err)
+		}
+		matrix = profiles[0].matrix
+	}
 	for _, space := range spaces {
+		if matrix != nil && matrix.groupCount() > 2 {
+			for shard := range matrix.groupCount() {
+				waitGet(t, t.Context(), space, matrix.key(shard, 0))
+			}
+			continue
+		}
 		for tenant := range 2 {
 			waitGet(t, t.Context(), space, workloadDocumentKey(tenant, 'd', 0))
 		}
 	}
 	hasLegacy := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud == nil && profile.scaleout == nil })
-	hasCrud := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud != nil })
+	hasCrud := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.crud != nil && profile.matrix == nil })
 	hasScaleout := slices.ContainsFunc(profiles, func(profile workloadProfile) bool { return profile.scaleout != nil })
 	var scaleoutReceipts *scaleoutTracker
 	if hasScaleout {
@@ -204,12 +231,21 @@ func TestComposeWorkloads(t *testing.T) {
 			seedScaleout(t, spaces[0])
 		}
 	}
-	var layout workloadLayout
-	if hasScaleout {
-		layout = fixture.scaleoutLayout(t)
-	} else {
-		layout = fixture.layout(t)
+	sampleLayout := func() workloadLayout {
+		t.Helper()
+		lookup := fixture.layout
+		if hasScaleout || (matrix != nil && matrix.groupCount() > 2) {
+			lookup = fixture.scaleoutLayout
+		}
+		layout := lookup(t)
+		if matrix != nil {
+			if err := matrix.checkLayout(layout); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return layout
 	}
+	layout := sampleLayout()
 	workloadEvent(t, "HITCH_WORKLOAD_CONFIG", map[string]any{
 		"keyspace": sdk.DefaultKeyspace, "suite": suite, "path": fixture.path, "stores": fixture.origins, "initial_layout": layout,
 		"data_mode": dataMode, "profile_sequence": sequence,
@@ -252,7 +288,7 @@ func TestComposeWorkloads(t *testing.T) {
 				} else if profile.crud != nil {
 					crudState = &crudWindowState{}
 				}
-				if window > 0 && profile.crud != nil {
+				if profile.matrix != nil || (window > 0 && profile.crud != nil) {
 					fixture.waitCrudRecoveryIdle(t)
 				}
 				if !workloadQuiet(t.Context(), pause) {
@@ -266,12 +302,7 @@ func TestComposeWorkloads(t *testing.T) {
 	if !workloadQuiet(t.Context(), pause) {
 		t.Fatal(t.Context().Err())
 	}
-	var endLayout workloadLayout
-	if hasScaleout {
-		endLayout = fixture.scaleoutLayout(t)
-	} else {
-		endLayout = fixture.layout(t)
-	}
+	endLayout := sampleLayout()
 	workloadEvent(t, "HITCH_WORKLOAD_LAYOUT", map[string]any{"final": endLayout, "changed": !layout.equal(endLayout)})
 	readbacks.verify(t, spaces[0])
 	if hasScaleout {
@@ -379,8 +410,14 @@ func workloadDocumentValue(rng *rand.Rand) []byte {
 
 func workloadValue(rng *rand.Rand, length int) []byte {
 	value := make([]byte, length)
-	for offset := 0; offset < len(value); offset += 8 {
+	offset := 0
+	for ; offset+8 <= length; offset += 8 {
 		binary.BigEndian.PutUint64(value[offset:], rng.Uint64())
+	}
+	if offset < length {
+		var tail [8]byte
+		binary.BigEndian.PutUint64(tail[:], rng.Uint64())
+		copy(value[offset:], tail[:])
 	}
 	return value
 }
@@ -421,6 +458,10 @@ func (w *workloadWorker) noteRPC(operation string, started time.Time, err error)
 }
 
 func (w *workloadWorker) invoke(ctx context.Context, profile workloadProfile) {
+	if profile.matrix != nil {
+		w.invokeMatrix(ctx, profile)
+		return
+	}
 	if profile.crud != nil {
 		w.invokeCrud(ctx, profile)
 		return
@@ -675,6 +716,7 @@ type workloadTiming struct {
 	Path               string          `json:"path"`
 	Clock              string          `json:"clock_domain,omitempty"`
 	Suite              string          `json:"suite,omitempty"`
+	Matrix             *matrixSpec     `json:"matrix,omitempty"`
 	CrudCategory       string          `json:"crud_category,omitempty"`
 	CommitMode         string          `json:"commit_mode,omitempty"`
 	Profile            string          `json:"profile"`
@@ -699,20 +741,21 @@ type workloadTiming struct {
 
 type workloadResult struct {
 	workloadTiming
-	EndedUnixMS     int64                     `json:"ended_unix_ms"`
-	ElapsedMS       float64                   `json:"elapsed_ms"`
-	LimitedWorkers  int                       `json:"limited_workers"`
-	Offered         int64                     `json:"offered"`
-	Attempted       int                       `json:"attempted"`
-	AttemptedPerSec float64                   `json:"attempted_per_sec"`
-	SkippedBusy     int64                     `json:"skipped_busy"`
-	SkippedLate     int64                     `json:"skipped_late"`
-	SuccessLatency  *workloadQuantile         `json:"successful_latency_ms,omitempty"`
-	AllLatency      *workloadQuantile         `json:"all_latency_ms,omitempty"`
-	Operations      map[string]*workloadStats `json:"operations"`
-	RPC             map[string]*workloadStats `json:"rpc"`
-	SDK             map[string]*workloadStats `json:"sdk_events,omitempty"`
-	Slices          []scaleoutSliceSummary    `json:"slices,omitempty"`
+	EndedUnixMS      int64                     `json:"ended_unix_ms"`
+	ElapsedMS        float64                   `json:"elapsed_ms"`
+	LimitedWorkers   int                       `json:"limited_workers"`
+	Offered          int64                     `json:"offered"`
+	Attempted        int                       `json:"attempted"`
+	AttemptedPerSec  float64                   `json:"attempted_per_sec"`
+	SkippedBusy      int64                     `json:"skipped_busy"`
+	SkippedLate      int64                     `json:"skipped_late"`
+	SuccessLatency   *workloadQuantile         `json:"successful_latency_ms,omitempty"`
+	AllLatency       *workloadQuantile         `json:"all_latency_ms,omitempty"`
+	Operations       map[string]*workloadStats `json:"operations"`
+	RPC              map[string]*workloadStats `json:"rpc"`
+	SDK              map[string]*workloadStats `json:"sdk_events,omitempty"`
+	Slices           []scaleoutSliceSummary    `json:"slices,omitempty"`
+	ScheduledLatency *workloadQuantile         `json:"scheduled_latency_ms,omitempty"`
 }
 
 type workloadStats struct {
@@ -737,6 +780,8 @@ type workloadQuantile struct {
 	P50  float64 `json:"p50"`
 	P95  float64 `json:"p95"`
 	P99  float64 `json:"p99"`
+	P999 float64 `json:"p999"`
+	Max  float64 `json:"max"`
 	Mean float64 `json:"mean"`
 }
 
@@ -783,11 +828,13 @@ func workloadQuantiles(times []time.Duration) *workloadQuantile {
 	for _, sample := range times {
 		totalNS += float64(sample)
 	}
-	quantile := func(p int) float64 { return float64(times[(len(times)*p+99)/100-1]) / float64(time.Millisecond) }
+	quantile := func(p int) float64 { return float64(times[(len(times)*p+999)/1000-1]) / float64(time.Millisecond) }
 	return &workloadQuantile{
-		P50:  quantile(50),
-		P95:  quantile(95),
-		P99:  quantile(99),
+		P50:  quantile(500),
+		P95:  quantile(950),
+		P99:  quantile(990),
+		P999: quantile(999),
+		Max:  quantile(1000),
 		Mean: totalNS / float64(len(times)) / float64(time.Millisecond),
 	}
 }
@@ -813,6 +860,10 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 		OfferRate: offerRate, StartedUnixMS: started.UnixMilli(), OfferedUntilUnixMS: offeredUntil.UnixMilli()}
 	if profile.crud != nil {
 		meta.Suite = "crud"
+		if profile.matrix != nil {
+			meta.Suite, meta.Matrix = "matrix", profile.matrix
+			meta.Skewed = profile.matrix.Distribution == "hot" || profile.matrix.Distribution == "zipf"
+		}
 		meta.CrudCategory = profile.crud.category
 		meta.CommitMode = profile.crud.commitMode
 		meta.ScanLimit = profile.crud.scanLimit
@@ -838,10 +889,20 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 	if profile.crud != nil || profile.scaleout != nil {
 		writeLimit = max(workloadWriteLimit, int(duration/time.Second)*8192)
 	}
+	// A paced worker may change between runs. Bind both the operation
+	// and its data to the slot, including when counting unsent offers.
+	seed := repeat
+	if profile.matrix != nil {
+		seed ^= int(profile.matrix.Seed)
+	}
+	var scheduled []time.Duration
+	if jobs != nil && profile.matrix != nil {
+		scheduled = make([]time.Duration, workloadOfferCount(int64(offerRate), duration))
+	}
 	fixture.observer.start()
 	for id := range profile.workers {
 		worker := workloadWorker{
-			space: spaces[id%len(spaces)], rng: rand.New(rand.NewPCG(uint64(repeat), uint64(id+1))),
+			space: spaces[id%len(spaces)], rng: workloadSlotRNG(seed, int64(id)),
 			nonce: nonce, window: window, id: id, slot: -1, crudState: crudState, scaleoutTracker: scaleoutReceipts,
 		}
 		go func() {
@@ -858,8 +919,11 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 					if !time.Now().Before(offeredUntil) || ctx.Err() != nil {
 						break
 					}
-					worker.slot, worker.rng = slot, workloadSlotRNG(repeat, slot)
+					worker.slot, worker.rng = slot, workloadSlotRNG(seed, slot)
 					invoke()
+					if scheduled != nil {
+						scheduled[slot] = time.Since(started) - workloadOfferOffset(int64(offerRate), slot)
+					}
 				}
 			}
 			completed <- worker
@@ -899,9 +963,18 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 		LimitedWorkers: limited, Offered: offers.scheduled, Attempted: len(operations),
 		AttemptedPerSec: float64(len(operations)) / duration.Seconds(),
 		SkippedBusy:     offers.busy, SkippedLate: skippedLate,
-		SuccessLatency:  workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
+		SuccessLatency: workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
 		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
 		SDK: summarizeWorkload(sdkCalls, duration)}
+	if scheduled != nil {
+		// Slots handed to at most one worker. Keep missed slots out of
+		// quantiles and visible in skipped_busy / skipped_late.
+		attempted := slices.DeleteFunc(scheduled, func(d time.Duration) bool { return d == 0 })
+		if len(attempted) != len(operations) {
+			t.Fatal("scheduled latency accounting mismatch")
+		}
+		result.ScheduledLatency = workloadQuantiles(attempted)
+	}
 	if profile.scaleout != nil {
 		result.Slices = summarizeScaleoutSlices(operations, started, duration)
 	}
@@ -913,7 +986,7 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 		for slot := range offers.scheduled {
 			var op string
 			if len(profile.mix) > 0 {
-				op = workloadSelect(workloadSlotRNG(repeat, slot).IntN(100), profile.mix)
+				op = workloadSelect(workloadSlotRNG(seed, slot).IntN(100), profile.mix)
 			} else if profile.crud != nil {
 				op = profile.crud.operation
 			}

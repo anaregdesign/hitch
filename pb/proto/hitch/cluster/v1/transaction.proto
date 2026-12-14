@@ -44,6 +44,8 @@ message TxnRef {
   // Caller-generated 16-byte attempt identifier for one-phase transactions;
   // empty for two-phase transactions.
   bytes attempt_id = 6;
+  // Logical operation identity survives route refresh and repartitioning.
+  bytes operation_id = 7;
 }
 
 message IndexedCheck {
@@ -60,8 +62,7 @@ message TxnWriteSet {
 
 message PrimaryPrewrite {
   // All distinct logical check and mutation keys in the transaction, including
-  // the primary. The primary persists the list and authenticated coordinator
-  // identity before any secondary is prepared.
+  // the primary. The primary persists this list for recovery.
   repeated bytes participant_keys = 1;
 }
 
@@ -69,10 +70,12 @@ message PrewriteRequest {
   ShardTarget target = 1;
   TxnRef transaction = 2;
   TxnWriteSet write_set = 3;
-  // Present only at the primary owner. Prepare it before secondary requests.
+  // Present only at the primary owner.
   PrimaryPrewrite primary = 4;
 }
 
+// A prepared participant does not decide the transaction. The coordinator
+// obtains the primary decision through FinishPrimary or status lookup.
 message PrewriteResponse {
   oneof result {
     Prepared prepared = 1;
@@ -93,6 +96,9 @@ message RollbackPrimary {
   // Required. The primary verifies coordinator identity or lease expiry
   // according to the requested mode before recording a rollback.
   RollbackMode mode = 1;
+  hitch.kv.v1.ConditionFailed condition_failed = 2;
+  // Coordinator-reported conflict. Mutually exclusive with condition_failed.
+  bool transaction_conflict = 3;
 }
 
 enum RollbackMode {
@@ -142,9 +148,16 @@ message Committed {
   uint64 commit_ts = 1;
 }
 
-message RolledBack {}
+message RolledBack {
+  hitch.kv.v1.ConditionFailed condition_failed = 1;
+  // Replay the original verdict even if a later dispatch saw a different error.
+  bool transaction_conflict = 2;
+}
 
-message Unknown {}
+message Unknown {
+  // The replicated admission floor has passed. No prior outcome is implied.
+  bool expired = 1;
+}
 
 message GetTerminalPrimaryStatusRequest {
   ShardTarget target = 1;

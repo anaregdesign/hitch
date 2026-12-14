@@ -94,14 +94,33 @@ request := &kv.ApplyRequest{
 
 After an unknown outcome, read the receipt using the same Keyspace. A matching receipt proves that the operation committed. An absent receipt can mean the attempt is still in flight. Retaining both the receipt and its absence condition protects a deliberate resubmission of the original request.
 
+## Saving operations and reading consistent data
+
+Before dispatch call `saved, err := space.PrepareApply(ctx, request)` and
+durably save the returned Protobuf. Submit `space.Apply(ctx, saved)`. After
+a lost reply a client with the same coordinator ID can call
+`space.LookupApply(ctx, saved)` or repeat the saved request. New admissions
+close after 60 seconds. Results remain available for at least ten minutes
+after decision under the [clock assumptions](../docs/design/durable-decisions.md).
+`ErrOperationExpired` does not certify rollback. Use an application receipt
+for longer reconciliation.
+
+`BatchGet` validates one consistent point across shards. For repeated reads
+open `space.OpenSnapshot(ctx, ttl)` for up to one minute and release it with
+`Close(ctx)`. See [snapshots](../docs/design/snapshot.md) and
+[transactional messaging](../docs/design/messaging.md).
+
 ## Single-shard and bulk batch helpers
 
-When an application wants multi-key reads across shard splits or `1PC` writes without triggering cross-shard `2PC`:
+`space.BulkGet(ctx, keys)` and `space.BulkApply(ctx, requests)` run up to
+eight independent calls concurrently. Each result keeps the original input
+position and its own response or error. Do not assume execution order,
+a common read point or group atomicity.
 
 - `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*kv.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
-- `space.ApplyWithOptions(ctx, request, sdk.WriteOptions{ReadSet: rs})` attaches a `sdk.ReadSet` (`rs.ObserveGet` / `rs.ObserveBatchGet` / `rs.ObserveRecord` / `rs.ObserveAbsent`) to guard point keys observed during a read-then-write workflow without issuing synthetic writes, preventing cross-shard write skew across `1PC` and `2PC`.
+- Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. Range reads include gaps and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.
 - `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits or merges before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
 
 ## Verification

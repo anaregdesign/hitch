@@ -306,7 +306,8 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 		return nil, fmt.Errorf("begin online backup: %w", err)
 	}
 	pin := beginResp.GetPin()
-	if pin == nil || pin.GetBackupTs() == 0 || !bytes.Equal(pin.GetClusterIncarnation(), incarnation) {
+	if pin.GetBackupTs() == 0 || pin.GetLeaseRemainingMs() == 0 ||
+		!bytes.Equal(pin.GetClusterIncarnation(), incarnation) || !bytes.Equal(pin.GetBackupId(), backupID) {
 		return nil, errors.New("catalog returned an invalid online backup pin")
 	}
 
@@ -325,6 +326,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 			resp, err := c.backupAdmin.ReleaseOnlineBackup(hop, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
 				ClusterIncarnation: incarnation,
 				BackupId:           backupID,
+				ExpectedBackupTs:   pin.BackupTs,
 			}))
 			if err != nil {
 				return nil, err
@@ -337,6 +339,30 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 			_ = releaseErr
 		}
 	}()
+
+	renew := func() error {
+		resp, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
+			r, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
+				ClusterIncarnation: incarnation,
+				BackupId:           backupID,
+				ExpectedBackupTs:   pin.BackupTs,
+				TtlMs:              ttlMs,
+			}))
+			if err != nil {
+				return nil, err
+			}
+			return r.Msg, nil
+		})
+		if err != nil {
+			return err
+		}
+		current := resp.GetPin()
+		if current.GetBackupTs() != pin.BackupTs || current.GetLeaseRemainingMs() == 0 ||
+			!bytes.Equal(current.GetClusterIncarnation(), incarnation) || !bytes.Equal(current.GetBackupId(), backupID) {
+			return errors.New("catalog did not confirm the original online backup pin")
+		}
+		return nil
+	}
 
 	renewInterval := max(leaseTTL/3, minRenewInterval)
 	renewWG.Add(1)
@@ -352,18 +378,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 				return
 			case <-ticker.C:
 			}
-			_, renewErr := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
-				resp, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
-					ClusterIncarnation: incarnation,
-					BackupId:           backupID,
-					TtlMs:              ttlMs,
-				}))
-				if err != nil {
-					return nil, err
-				}
-				return resp.Msg, nil
-			})
-			if renewErr != nil && exportCtx.Err() == nil {
+			if renewErr := renew(); renewErr != nil && exportCtx.Err() == nil {
 				cancelExport(fmt.Errorf("renew online backup lease: %w", renewErr))
 				return
 			}
@@ -442,23 +457,6 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 		return nil, errors.New("online backup did not complete full physical keyspace coverage")
 	}
 
-	// Confirm the Catalog backup pin remained active through the final range export
-	// before publishing manifest.json.
-	if _, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
-		resp, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
-			ClusterIncarnation: incarnation,
-			BackupId:           backupID,
-			TtlMs:              ttlMs,
-		}))
-		if err != nil {
-			return nil, err
-		}
-		return resp.Msg, nil
-	}); err != nil {
-		return nil, fmt.Errorf("confirm active backup lease before manifest publication: %w", err)
-	}
-	stopRenew()
-
 	copy(manifest.LogicalHash[:], logical.Sum(nil))
 	body, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -472,6 +470,12 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 	}
 	if err := syncDirectory(cfg.Destination); err != nil {
 		return nil, err
+	}
+	// Join periodic renewals before the final confirmation so that a late
+	// rejection cannot race manifest publication. The ID alone is reusable.
+	stopRenew()
+	if err := renew(); err != nil {
+		return nil, fmt.Errorf("confirm active backup lease before manifest publication: %w", err)
 	}
 	if err := writeAtomic(filepath.Join(cfg.Destination, manifestName), append(body, '\n')); err != nil {
 		return nil, err
@@ -605,10 +609,10 @@ func exportSubrangeFromPeer(
 			}
 			for _, rec := range frame.Batch.GetRecords() {
 				address := mvcc.PhysicalPosition(rec.GetKeyspace(), rec.GetLogicalKey())
-				if err := mvcc.WriteBackupRecord(buf, address, rec.GetCommitTs(), rec.GetValue()); err != nil {
+				if err := mvcc.WriteBackupEntry(buf, rec); err != nil {
 					return Shard{}, nil, err
 				}
-				mvcc.DigestBackupRecord(logicalHash, address, rec.GetValue())
+				mvcc.DigestBackupRecord(logicalHash, mvcc.MessageBackupAddress(rec.GetPrivateFamily(), address), rec.GetValue())
 				streamedRec++
 			}
 		case *cluster.ExportBackupRangeResponse_Complete:

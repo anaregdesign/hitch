@@ -58,10 +58,11 @@ type BackupAdminServiceClient interface {
 	// lease-bounded MVCC retention hold. Identical retries while active return
 	// the existing OnlineBackupPin.
 	BeginOnlineBackup(context.Context, *connect.Request[v1.BeginOnlineBackupRequest]) (*connect.Response[v1.BeginOnlineBackupResponse], error)
-	// Extend an active OnlineBackupPin lease. Fails deterministically if the pin
-	// has already expired or been released.
+	// Extend only the specified cut. A missing, expired or replaced pin fails
+	// with FailedPrecondition.
 	RenewOnlineBackup(context.Context, *connect.Request[v1.RenewOnlineBackupRequest]) (*connect.Response[v1.RenewOnlineBackupResponse], error)
-	// Idempotently release an OnlineBackupPin so shard MVCC GC can advance.
+	// Idempotently release the specified cut. A reused backup_id with a
+	// different active cut fails with FailedPrecondition.
 	ReleaseOnlineBackup(context.Context, *connect.Request[v1.ReleaseOnlineBackupRequest]) (*connect.Response[v1.ReleaseOnlineBackupResponse], error)
 	// Inspect one active OnlineBackupPin or list all active pins and the catalog's
 	// effective min_active_backup_ts.
@@ -141,10 +142,11 @@ type BackupAdminServiceHandler interface {
 	// lease-bounded MVCC retention hold. Identical retries while active return
 	// the existing OnlineBackupPin.
 	BeginOnlineBackup(context.Context, *connect.Request[v1.BeginOnlineBackupRequest]) (*connect.Response[v1.BeginOnlineBackupResponse], error)
-	// Extend an active OnlineBackupPin lease. Fails deterministically if the pin
-	// has already expired or been released.
+	// Extend only the specified cut. A missing, expired or replaced pin fails
+	// with FailedPrecondition.
 	RenewOnlineBackup(context.Context, *connect.Request[v1.RenewOnlineBackupRequest]) (*connect.Response[v1.RenewOnlineBackupResponse], error)
-	// Idempotently release an OnlineBackupPin so shard MVCC GC can advance.
+	// Idempotently release the specified cut. A reused backup_id with a
+	// different active cut fails with FailedPrecondition.
 	ReleaseOnlineBackup(context.Context, *connect.Request[v1.ReleaseOnlineBackupRequest]) (*connect.Response[v1.ReleaseOnlineBackupResponse], error)
 	// Inspect one active OnlineBackupPin or list all active pins and the catalog's
 	// effective min_active_backup_ts.

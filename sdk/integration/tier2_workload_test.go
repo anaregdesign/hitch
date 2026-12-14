@@ -391,7 +391,7 @@ func TestTier2RollingRestart(t *testing.T) {
 		for _, st := range initialProto.GetStores() {
 			cap := st.GetCapabilities()
 			if !st.GetReachable() || cap.GetMinProtocolVersion() != 1 || cap.GetMaxProtocolVersion() < 2 ||
-				cap.GetMinStorageFormat() != 7 || cap.GetMaxStorageFormat() != 7 {
+				cap.GetMinStorageFormat() != 8 || cap.GetMaxStorageFormat() != 8 {
 				t.Fatalf("unexpected Store capability status before rolling restart: %+v", st)
 			}
 		}
@@ -431,8 +431,8 @@ func TestTier2RollingRestart(t *testing.T) {
 				}
 				_, downErr := f.upgradeClusterProtocol(ctx, initialProto.GetClusterIncarnation(), 1)
 				downgradeCode = connect.CodeOf(downErr).String()
-				if downErr == nil {
-					t.Fatal("UpgradeClusterProtocol(1) downgrade unexpectedly succeeded")
+				if connect.CodeOf(downErr) != connect.CodeFailedPrecondition {
+					t.Fatalf("expected FailedPrecondition for protocol downgrade, got %v", downErr)
 				}
 			}
 		}

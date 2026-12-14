@@ -80,6 +80,9 @@ message SnapshotHeader {
   uint64 start_offset_bytes = 12;
   // Total number of storage entries across the checkpoint image.
   uint64 total_entries = 13;
+  // Optional 32-byte root of the receiver's installed shard image. References
+  // are valid only at the same 1 MiB chunk positions in this exact base.
+  bytes base_sha256 = 14;
 }
 
 enum SnapshotChunkKind {
@@ -88,15 +91,17 @@ enum SnapshotChunkKind {
   SNAPSHOT_CHUNK_KIND_METADATA = 1;
   // Ascending storage entries streamed into a sorted Tarp bulk writer.
   SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES = 2;
+  // Read a matching noninitial chunk from the base named by the header.
+  SNAPSHOT_CHUNK_KIND_REFERENCE = 3;
 }
 
 message SnapshotChunk {
   uint64 chunk_index = 1;
   uint64 offset_bytes = 2;
   SnapshotChunkKind kind = 3;
-  // Required 32-byte SHA-256 digest of data.
+  // Required 32-byte SHA-256 digest of the reconstructed target chunk.
   bytes chunk_sha256 = 4;
-  // Nonempty chunk payload bounded below the internal RPC message limit.
+  // Empty for a reference. Otherwise a nonempty bounded literal chunk.
   bytes data = 5;
 }
 
@@ -114,6 +119,11 @@ message QuerySnapshotProgressResponse {
   // for this exact snapshot binding and payload_sha256.
   uint64 verified_chunks = 1;
   uint64 verified_bytes = 2;
+  // An optional older installed shard image in the same recipient and epoch.
+  bytes base_sha256 = 3;
+  // Concatenated SHA-256 digests of the 1 MiB chunks of base_sha256 in order,
+  // with a possibly short final chunk. At most 2 MiB of advisory hashes.
+  bytes base_chunk_sha256 = 4;
 }
 
 message InstallSnapshotRequest {

@@ -2,10 +2,15 @@ package sdk
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"maps"
+	"slices"
 
 	"connectrpc.com/connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxReadSetKeyBytes = 16 << 10
@@ -18,9 +23,11 @@ type readSetObservation struct {
 	key      []byte
 	present  bool
 	revision []byte
+	view     []byte
+	point    bool
 }
 
-// ReadSet collects point-key read observations and lowers them into
+// ReadSet collects point-key and range observations and lowers them into
 // hitch.kv.v1.Check preconditions for single-shard 1PC or cross-shard 2PC Apply,
 // preventing write skew on observed keys without issuing synthetic writes.
 type ReadSet struct {
@@ -70,6 +77,12 @@ func (rs *ReadSet) Observe(key []byte, record *pb.Record) error {
 	}
 	if idx, exists := rs.index[string(key)]; exists {
 		prev := rs.entries[idx]
+		if !prev.point {
+			rs.entries[idx].point = true
+			rs.entries[idx].present = present
+			rs.entries[idx].revision = bytes.Clone(revision)
+			return nil
+		}
 		if prev.present != present || !bytes.Equal(prev.revision, revision) {
 			return publicError(connect.NewError(connect.CodeInvalidArgument, ErrReadSetConflict))
 		}
@@ -79,6 +92,7 @@ func (rs *ReadSet) Observe(key []byte, record *pb.Record) error {
 	rs.entries = append(rs.entries, readSetObservation{
 		key:      bytes.Clone(key),
 		present:  present,
+		point:    true,
 		revision: bytes.Clone(revision),
 	})
 	return nil
@@ -131,11 +145,14 @@ func (rs *ReadSet) Checks() []*pb.Check {
 	checks := make([]*pb.Check, len(rs.entries))
 	for i, entry := range rs.entries {
 		k := bytes.Clone(entry.key)
-		if entry.present {
+		if !entry.point {
+			checks[i] = &pb.Check{Key: k}
+		} else if entry.present {
 			checks[i] = CheckRevision(k, bytes.Clone(entry.revision))
 		} else {
 			checks[i] = CheckAbsent(k)
 		}
+		checks[i].ReadView = bytes.Clone(entry.view)
 	}
 	return checks
 }
@@ -147,4 +164,49 @@ func (rs *ReadSet) ApplyRequest(mutations ...*pb.Mutation) *pb.ApplyRequest {
 		Checks:    rs.Checks(),
 		Mutations: mutations,
 	}
+}
+
+// ObserveRange collects a complete bounded scan. The caller must use
+// rs.ApplyRequest to validate observations before relying on the result.
+// A change elsewhere in a covered shard may conservatively abort the Apply.
+// A failed scan leaves rs unchanged.
+func (rs *ReadSet) ObserveRange(ctx context.Context, space *Keyspace, bounds *pb.KeyRange) ([]*pb.Record, error) {
+	if rs == nil || space == nil || space.client == nil {
+		return nil, invalidRequest("ReadSet and Keyspace are required")
+	}
+	ctx, cancel := context.WithTimeout(ctx, space.client.operationTimeout)
+	defer cancel()
+	rows, guards, err := space.client.coordinator.GuardedScan(ctx, space.name, bounds)
+	if err != nil {
+		return nil, publicError(err)
+	}
+	if err := rs.addViews(guards); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func (rs *ReadSet) addViews(guards []*pb.Check) error {
+	next := ReadSet{entries: slices.Clone(rs.entries), index: maps.Clone(rs.index)}
+	if next.index == nil {
+		next.index = make(map[string]int)
+	}
+	for _, g := range guards {
+		i, ok := next.index[string(g.Key)]
+		if !ok {
+			i = len(next.entries)
+			next.index[string(g.Key)] = i
+			next.entries = append(next.entries, readSetObservation{key: bytes.Clone(g.Key)})
+		}
+		entry := &next.entries[i]
+		if len(entry.view) > 0 && !bytes.Equal(entry.view, g.ReadView) {
+			return ErrReadSetConflict
+		}
+		entry.view = bytes.Clone(g.ReadView)
+	}
+	if next.Len() > 128 || proto.Size(next.ApplyRequest()) > kv.MaxMessageBytes {
+		return publicError(connect.NewError(connect.CodeResourceExhausted, errors.New("ReadSet exceeds Apply budget")))
+	}
+	*rs = next
+	return nil
 }

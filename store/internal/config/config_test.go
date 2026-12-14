@@ -46,7 +46,7 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	if !cfg.SharedStoreJournal || cfg.StoreJournalStripes != 0 {
 		t.Fatalf("expected shared Store journal by default: %+v", cfg)
 	}
-	if cfg.CatalogTimestampWindow != 8192 || cfg.TarpMemoryBudgetBytes != DefaultTarpMemoryBudgetBytes || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
+	if cfg.CatalogTimestampWindow != 8192 || cfg.TarpMemoryBudgetBytes != DefaultTarpMemoryBudgetBytes || !cfg.ResolveTerminalIntentsOnRead || !cfg.BatchTerminalResolution || cfg.CheckBeforePropose || !cfg.ReclaimTransactions {
 		t.Fatalf("unexpected Store runtime defaults: %+v", cfg)
 	}
 	env["HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"] = "67108864"
@@ -58,10 +58,10 @@ func TestParseBootstrapAndJoin(t *testing.T) {
 	env["HITCH_STORE_CATALOG_TIMESTAMP_WINDOW"] = "0"
 	env["HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ"] = "false"
 	env["HITCH_STORE_BATCH_TERMINAL_RESOLUTION"] = "false"
-	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "false"
+	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "true"
 	env["HITCH_STORE_RECLAIM_TRANSACTIONS"] = "false"
 	cfg, err = Parse(nil, lookup(env))
-	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution || cfg.CheckBeforePropose || cfg.ReclaimTransactions {
+	if err != nil || cfg.CatalogTimestampWindow != 0 || cfg.ResolveTerminalIntentsOnRead || cfg.BatchTerminalResolution || !cfg.CheckBeforePropose || cfg.ReclaimTransactions {
 		t.Fatalf("explicit Store runtime flags did not take effect: %+v, %v", cfg, err)
 	}
 	env["HITCH_STORE_CHECK_BEFORE_PROPOSE"] = "invalid"
@@ -220,5 +220,25 @@ func lookup(env map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		value, ok := env[key]
 		return value, ok
+	}
+}
+
+func TestClockProfileIsExplicit(t *testing.T) {
+	env := commonEnv()
+	const key = "HITCH_STORE_CLOCK_UNCERTAINTY_US"
+	for _, v := range []string{"", "0", "01", "-1", "5001", "1s"} {
+		env[key] = v
+		if _, err := Parse(nil, lookup(env)); err == nil {
+			t.Fatalf("accepted %q", v)
+		}
+	}
+	env[key] = "10"
+	cfg, err := Parse(nil, lookup(env))
+	if err != nil || cfg.ClockUncertaintyMicros != 10 {
+		t.Fatal(cfg, err)
+	}
+	env["HITCH_STORE_ID"] = "2049"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("overlapping lane accepted")
 	}
 }

@@ -3,7 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+
 	"slices"
 	"sync"
 	"time"
@@ -69,20 +69,20 @@ func (h *Coordinator) ApplySingleShard(ctx context.Context, input *pb.ApplyReque
 				return nil, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_CROSS_SHARD, "ApplySingleShard spans shards")
 			}
 		}
-		incarnation := route.Target.ClusterIncarnation
-		var attemptID [16]byte
-		if _, err := rand.Read(attemptID[:]); err != nil {
-			return nil, status(CodeInternal, "unable to generate one-phase attempt identity")
+		ref, err := h.operationRef(input, keys[0], route.Target.ClusterIncarnation)
+		if err != nil {
+			return nil, err
 		}
-		ref := &cluster.TxnRef{
-			Keyspace: input.Keyspace, PrimaryKey: keys[0],
-			ClusterIncarnation: incarnation, CoordinatorId: h.coordinatorID,
-			AttemptId: attemptID[:],
+		if ref.StartTs != 0 {
+			return nil, status(CodeInvalidArgument, "two-phase ID on single-shard path")
 		}
 		result, retryWithNewAttempt, err := h.applyOnePhase(ctx, route, keys, &cluster.ApplyRequest{
 			Transaction: ref, Request: input,
 		}, retry)
 		if retryWithNewAttempt {
+			if len(input.OperationId) > 0 {
+				return h.LookupApply(ctx, input)
+			}
 			retry = true
 			continue
 		}
@@ -108,7 +108,7 @@ func (h *Coordinator) ApplyMutations(ctx context.Context, keyspace string, mutat
 	sorted := make([]*pb.Mutation, len(mutations))
 	for i, mutation := range mutations {
 		key := mutation.GetKey()
-		if !validKey(key) || seen[string(key)] || !validMutation(mutation) {
+		if !validKey(key) || seen[string(key)] || !validMutation(mutation) || mutation.GetPublishOnly() != nil || len(mutation.Publications) != 0 {
 			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply mutation")
 		}
 		seen[string(key)] = true

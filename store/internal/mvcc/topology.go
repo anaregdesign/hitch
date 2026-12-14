@@ -17,6 +17,15 @@ import (
 
 var seedKey = []byte{0, 6}
 
+// Raw family order is also the CreateSorted order. Absorbing a former
+// child must replace every family in its frozen parent image.
+var splitSeedFamilies = [...]byte{
+	decidedFamily, indexFamily, intentFamily,
+	topicFamily, outboxFamily, reservedFamily,
+	primaryFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily,
+	versionFamily, workFamily,
+}
+
 const (
 	MaxSplitSeedBytes = 2 << 30
 	splitProofBytes   = 8 + 8 + 1
@@ -208,10 +217,13 @@ func (m *Machine) pinSplitPlan(ctx context.Context, work *cluster.TopologyStep, 
 	if err := m.checkActiveTarget(work.Source.Target); err != nil {
 		return nil, 0, err
 	}
+	if m.state.rangeGuard {
+		return nil, 0, ErrPending
+	}
 	if !proto.Equal(work.Source.Range, m.bounds) {
 		return nil, 0, ErrStaleTarget
 	}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -367,7 +379,7 @@ func (m *Machine) SeedSplitChild(
 				return state{}, false, err
 			}
 		}
-		for _, family := range [...]byte{decidedFamily, indexFamily, intentFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
+		for _, family := range splitSeedFamilies {
 			lower := splitSeedBound(family, family, seed.route.Range.Start)
 			upper := splitSeedBound(family, family+1, seed.route.Range.End)
 			for entry, err := range seed.snapshot.ScanRange(ctx, lower, upper) {
@@ -444,7 +456,7 @@ func (m *Machine) captureSplitSeed(ctx context.Context, child *cluster.ShardRout
 	if !proto.Equal(frozen.Target, child.Target) || !proto.Equal(frozen.Range, child.Range) {
 		return nil, ErrStaleTarget
 	}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -498,7 +510,7 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 	}
 	var intents uint64
 	// Visit families in encoded-key order to preserve the split seed bytes.
-	for _, family := range [...]byte{decidedFamily, indexFamily, intentFamily, primaryFamily, resolvedFamily, versionFamily, workFamily} {
+	for _, family := range splitSeedFamilies {
 		lower := splitSeedBound(family, family, s.route.Range.Start)
 		upper := splitSeedBound(family, family+1, s.route.Range.End)
 		for entry, err := range s.snapshot.ScanRange(ctx, lower, upper) {
@@ -524,7 +536,7 @@ func splitSeedBound(family, unbounded byte, address []byte) []byte {
 	if address == nil {
 		return []byte{unbounded}
 	}
-	if family == indexFamily || family == intentFamily {
+	if family == indexFamily || family == intentFamily || family == topicFamily || family == outboxFamily || family == reservedFamily {
 		return append([]byte{family}, address...)
 	}
 	// Omit the delimiter and timestamp so the bound precedes every version
@@ -573,11 +585,11 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		return nil, errCorrupt
 	}
 	switch record[0] {
-	case indexFamily, intentFamily:
+	case indexFamily, intentFamily, topicFamily, outboxFamily, reservedFamily:
 		if _, key, ok := SplitPhysicalPosition(record[1:]); ok && len(key) > 0 {
 			return record[1:], nil
 		}
-	case versionFamily, decidedFamily, workFamily, resolvedFamily:
+	case versionFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily:
 		address, suffix, err := splitOrderedRecordKey(record)
 		if err == nil && len(suffix) == 8 {
 			return address, nil
@@ -754,6 +766,9 @@ func splitState(s state, intents uint64) state {
 }
 
 func freezeUpper(batch *tarp.WriteBatch, next *state, child *cluster.ShardRoute, count uint64) error {
+	if next.rangeGuard {
+		return ErrPending
+	}
 	if next.intents < count {
 		return errCorrupt
 	}

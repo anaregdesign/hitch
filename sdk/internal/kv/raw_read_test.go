@@ -224,9 +224,10 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 			if req.Target.ShardId == 2 {
 				if req.PhysicalAfterKey == nil {
 					return &cluster.ScanResponse{
-						Records:  []*pb.Record{{Key: []byte("a"), Value: []byte("va"), Revision: []byte("r1")}},
-						HasMore:  true,
-						ReadView: []byte("rv-left-1"),
+						Records:          []*pb.Record{{Key: []byte("a"), Value: []byte("va"), Revision: []byte("r1")}},
+						HasMore:          true,
+						PhysicalAfterKey: physicalPosition("a", []byte("a")),
+						ReadView:         []byte("rv-left-1"),
 					}, nil
 				}
 				return &cluster.ScanResponse{ReadView: []byte("rv-left-empty")}, nil
@@ -314,6 +315,8 @@ func TestScanRawMultiShardContinuationTruncationAndNonContiguousWire(t *testing.
 	interleaved = protowire.AppendBytes(interleaved, rec2)
 	interleaved = protowire.AppendTag(interleaved, 3, protowire.BytesType)
 	interleaved = protowire.AppendBytes(interleaved, []byte("rv"))
+	interleaved = protowire.AppendTag(interleaved, 4, protowire.BytesType)
+	interleaved = protowire.AppendBytes(interleaved, physicalPosition("default", []byte("b")))
 	nonContigOut, err := scanPageRaw("default", start, end, scanCursor{position: start}, singleRoute, bounds, NewRawBufferFrom(interleaved))
 	if err != nil {
 		t.Fatalf("interleaved scanPageRaw err = %v", err)
