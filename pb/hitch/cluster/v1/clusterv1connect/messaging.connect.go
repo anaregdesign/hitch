@@ -47,7 +47,10 @@ const (
 
 // MessagingServiceClient is a client for the hitch.cluster.v1.MessagingService service.
 type MessagingServiceClient interface {
-	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.Response[v1.SubscribeResponse], error)
+	// The first frame establishes the durable position. Empty frames can also
+	// signal lease renewal. At most one nonempty range awaits a whole-range
+	// Ack. Reopen with the same Group after disconnect to resume or redeliver.
+	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.ServerStreamForClient[v1.SubscribeResponse], error)
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)
@@ -100,8 +103,8 @@ type messagingServiceClient struct {
 }
 
 // Subscribe calls hitch.cluster.v1.MessagingService.Subscribe.
-func (c *messagingServiceClient) Subscribe(ctx context.Context, req *connect.Request[v1.SubscribeRequest]) (*connect.Response[v1.SubscribeResponse], error) {
-	return c.subscribe.CallUnary(ctx, req)
+func (c *messagingServiceClient) Subscribe(ctx context.Context, req *connect.Request[v1.SubscribeRequest]) (*connect.ServerStreamForClient[v1.SubscribeResponse], error) {
+	return c.subscribe.CallServerStream(ctx, req)
 }
 
 // Ack calls hitch.cluster.v1.MessagingService.Ack.
@@ -121,7 +124,10 @@ func (c *messagingServiceClient) VerifySource(ctx context.Context, req *connect.
 
 // MessagingServiceHandler is an implementation of the hitch.cluster.v1.MessagingService service.
 type MessagingServiceHandler interface {
-	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.Response[v1.SubscribeResponse], error)
+	// The first frame establishes the durable position. Empty frames can also
+	// signal lease renewal. At most one nonempty range awaits a whole-range
+	// Ack. Reopen with the same Group after disconnect to resume or redeliver.
+	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest], *connect.ServerStream[v1.SubscribeResponse]) error
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)
@@ -134,7 +140,7 @@ type MessagingServiceHandler interface {
 // and JSON codecs. They also support gzip compression.
 func NewMessagingServiceHandler(svc MessagingServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
 	messagingServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("MessagingService").Methods()
-	messagingServiceSubscribeHandler := connect.NewUnaryHandler(
+	messagingServiceSubscribeHandler := connect.NewServerStreamHandler(
 		MessagingServiceSubscribeProcedure,
 		svc.Subscribe,
 		connect.WithSchema(messagingServiceMethods.ByName("Subscribe")),
@@ -177,8 +183,8 @@ func NewMessagingServiceHandler(svc MessagingServiceHandler, opts ...connect.Han
 // UnimplementedMessagingServiceHandler returns CodeUnimplemented from all methods.
 type UnimplementedMessagingServiceHandler struct{}
 
-func (UnimplementedMessagingServiceHandler) Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.Response[v1.SubscribeResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Subscribe is not implemented"))
+func (UnimplementedMessagingServiceHandler) Subscribe(context.Context, *connect.Request[v1.SubscribeRequest], *connect.ServerStream[v1.SubscribeResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Subscribe is not implemented"))
 }
 
 func (UnimplementedMessagingServiceHandler) Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error) {
