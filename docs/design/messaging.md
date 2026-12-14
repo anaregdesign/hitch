@@ -87,6 +87,12 @@ registration through the read. If the scan misses a racing change, a
 pending signal causes another check. Multiple signals can share one
 wakeup. Clearing a signal after the read could erase the only notification.
 
+Each Store serializes a partition's read, validation and proposal locally.
+The gate covers one configured partition. It never spans a stream write,
+the wait for an ACK or the wakeup delay. Source verification takes no
+partition gate. A quorum read after admission, the term check and the
+replicated digest comparison still fence conflicting or delayed work.
+
 Relay reads pages of up to 32 keys per shard. It continues immediately
 when making progress, schedules a retry after 100 ms for blocked or failed
 work and rechecks idle state after 5 seconds. A remote partition can regain
@@ -112,6 +118,14 @@ assignment as soon as the Store checks it. It carries either a bounded
 delivery or an empty readiness frame. While idle, the Store checks its
 30-second lease and sends an empty heartbeat at the half-lease interval.
 Neither an empty frame nor receiving a delivery advances a Group.
+
+After sending a nonempty range that reached the tail below the event
+limit, the Store allows up to 75 ms for subsequent writes and ACKs to
+accumulate before checking again. Clamp the delay to the remaining lease.
+The waiter stays armed and new arrivals never restart this timer. There
+is no added delay before the first frame, after an empty or full frame,
+or while draining a known backlog. This trades some latency on closely
+spaced writes for fewer replicated assignments and ACKs.
 
 The Store persists a single outstanding range and sends it once on that
 stream. The ACK token binds the authenticated owner, incarnation, Keyspace,
@@ -414,6 +428,7 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.recovery_needs_scan` shows why waiting for another signal after restart can strand durable work.
 - `Hitch.Messaging.Stream.seen_or_woken` covers concurrent signals between registration and the authoritative read.
 - `Hitch.Messaging.Stream.bounded_recheck` bounds the scheduled delays for idle, progressing and blocked work.
+- `Hitch.Messaging.Stream.bounded_batch` bounds the additional wait and preserves wakeups during it.
 - `Hitch.Messaging.Stream.optimistic_resume_skips` loses an unacknowledged event by resuming after the locally delivered range.
 - `Hitch.Messaging.Stream.naive_reoffer_extends_token` exhibits a second append invalidating the original delivery.
 - `Hitch.Messaging.Stream.bounded_issue` keeps the cursor and exact outstanding range within the two credit limits.

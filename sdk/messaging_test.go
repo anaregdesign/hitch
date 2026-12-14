@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -19,11 +20,14 @@ type topicService struct {
 	clusterv1connect.UnimplementedMessagingServiceHandler
 }
 
-func (topicService) Subscribe(_ context.Context, req *connect.Request[cluster.SubscribeRequest]) (*connect.Response[cluster.SubscribeResponse], error) {
+func (topicService) Subscribe(_ context.Context, req *connect.Request[cluster.SubscribeRequest], stream *connect.ServerStream[cluster.SubscribeResponse]) error {
 	if req.Msg.Topic.Keyspace != "shop" || req.Msg.Group != "jobs" || req.Msg.Consumer != "worker" || req.Msg.Topic.TopicId != "jobs" || req.Msg.Target.ShardId != 2 {
-		return nil, errors.New("bad subscription scope")
+		return errors.New("bad subscription scope")
 	}
-	return connect.NewResponse(&cluster.SubscribeResponse{OldestOffset: 1, NextOffset: 1, AckToken: bytes.Repeat([]byte{1}, 32), OffsetExpired: req.Msg.StartOffset != nil && req.Msg.GetStartOffset() == 0}), nil
+	if req.Msg.StartOffset != nil && req.Msg.GetStartOffset() == 0 {
+		return stream.Send(&cluster.SubscribeResponse{OldestOffset: 1, EndOffset: 2, OffsetExpired: true})
+	}
+	return stream.Send(&cluster.SubscribeResponse{OldestOffset: 1, NextOffset: 1, EndOffset: 2, Events: []*cluster.TopicEvent{{Offset: 1}}, AckToken: bytes.Repeat([]byte{1}, 32)})
 }
 func (topicService) Ack(_ context.Context, req *connect.Request[cluster.AckRequest]) (*connect.Response[cluster.AckResponse], error) {
 	if !bytes.Equal(req.Msg.AckToken, bytes.Repeat([]byte{1}, 32)) {
@@ -66,14 +70,163 @@ func TestMessagingDirectPublishAndSubscribe(t *testing.T) {
 	}
 	sub := sdk.Subscription{TopicID: "jobs", Group: "jobs", Consumer: "worker"}
 	start := uint64(0)
-	if d, err := handle.Subscribe(t.Context(), sub, &start, 10, 1024); !errors.Is(err, sdk.ErrOffsetExpired) || d.OldestOffset != 1 {
+	expired, err := handle.Subscribe(t.Context(), sub, &start, 10, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer expired.Close()
+	if d, err := expired.Receive(); !errors.Is(err, sdk.ErrOffsetExpired) || d.OldestOffset != 1 {
 		t.Fatalf("expiry: %v", err)
 	}
-	d, err := handle.Subscribe(t.Context(), sub, nil, 10, 1024)
+	stream, err := handle.Subscribe(t.Context(), sub, nil, 10, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	d, err := stream.Receive()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n, err := handle.Ack(t.Context(), sub, d.AckToken); err != nil || n != 2 {
 		t.Fatalf("Ack %d %v", n, err)
+	}
+}
+
+type reconnectTopic struct {
+	clusterv1connect.UnimplementedMessagingServiceHandler
+	calls atomic.Int32
+	acked atomic.Bool
+}
+
+func (s *reconnectTopic) Subscribe(ctx context.Context, in *connect.Request[cluster.SubscribeRequest], out *connect.ServerStream[cluster.SubscribeResponse]) error {
+	n := s.calls.Add(1)
+	if (n == 1) != (in.Msg.StartOffset != nil) {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("reused initial offset"))
+	}
+	if n == 1 {
+		return out.Send(&cluster.SubscribeResponse{})
+	}
+	if s.acked.Load() {
+		if err := out.Send(&cluster.SubscribeResponse{NextOffset: 1, EndOffset: 1}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if err := out.Send(&cluster.SubscribeResponse{Events: []*cluster.TopicEvent{{EventId: []byte("event")}}, EndOffset: 1, AckToken: bytes.Repeat([]byte{7}, 32)}); err != nil {
+		return err
+	}
+	return connect.NewError(connect.CodeUnavailable, errors.New("leader stepped down"))
+}
+func (s *reconnectTopic) Ack(_ context.Context, r *connect.Request[cluster.AckRequest]) (*connect.Response[cluster.AckResponse], error) {
+	if !bytes.Equal(r.Msg.AckToken, bytes.Repeat([]byte{7}, 32)) {
+		return nil, connect.NewError(connect.CodeAborted, errors.New("wrong token"))
+	}
+	if !s.acked.Swap(true) {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("ACK reply lost"))
+	}
+	return connect.NewResponse(&cluster.AckResponse{NextOffset: 1}), nil
+}
+
+func TestSubscriptionResumesDurablePrefixAndInterruptsIdleReceive(t *testing.T) {
+	p := newTestPKI(t)
+	source, topic := &testStore{}, &reconnectTopic{}
+	mux := http.NewServeMux()
+	mux.Handle("/", source.handler())
+	mux.Handle(clusterv1connect.NewMessagingServiceHandler(topic))
+	seed := p.seed(t, 1, mux)
+	source.route.Store(testShard(seed))
+	c := p.client(t, nil, seed)
+	space, err := c.Keyspace("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sub := sdk.Subscription{TopicID: "orders", Group: "jobs", Consumer: "one"}
+	start := uint64(0)
+	stream, err := space.Subscribe(ctx, sub, &start, 32, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	read := func(next uint64, count int) *sdk.Delivery {
+		t.Helper()
+		d, e := stream.Receive()
+		if e != nil || d.NextOffset != next || len(d.Events) != count {
+			t.Fatalf("delivery: %v %v", d, e)
+		}
+		return d
+	}
+	read(0, 0)
+	a, b := read(0, 1), read(0, 1)
+	if !bytes.Equal(a.AckToken, b.AckToken) || !bytes.Equal(a.Events[0].EventId, b.Events[0].EventId) {
+		t.Fatal("changed range")
+	}
+	if n, e := space.Ack(ctx, sub, b.AckToken); e != nil || n != 1 {
+		t.Fatalf("ACK: %d %v", n, e)
+	}
+	read(1, 0)
+	done := make(chan error, 1)
+	go func() { _, e := stream.Receive(); done <- e }()
+	c.Close()
+	select {
+	case e := <-done:
+		if !errors.Is(e, context.Canceled) {
+			t.Fatal(e)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not cancel Receive")
+	}
+}
+
+type resetTopic struct {
+	clusterv1connect.UnimplementedMessagingServiceHandler
+	calls atomic.Int32
+}
+
+func (s *resetTopic) Subscribe(_ context.Context, in *connect.Request[cluster.SubscribeRequest], out *connect.ServerStream[cluster.SubscribeResponse]) error {
+	switch s.calls.Add(1) {
+	case 1:
+		if err := out.Send(&cluster.SubscribeResponse{}); err != nil {
+			return err
+		}
+		// Abort an established HTTP/2 stream without an end-of-stream envelope.
+		panic(http.ErrAbortHandler)
+	case 2:
+		if in.Msg.StartOffset != nil {
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("reused initial position"))
+		}
+		return connect.NewError(connect.CodeInternal, errors.New("permanent application failure"))
+	default:
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("retried permanent failure"))
+	}
+}
+
+func TestSubscriptionRetriesPeerResetButNotApplicationError(t *testing.T) {
+	p := newTestPKI(t)
+	source, topic := &testStore{}, &resetTopic{}
+	mux := http.NewServeMux()
+	mux.Handle("/", source.handler())
+	mux.Handle(clusterv1connect.NewMessagingServiceHandler(topic))
+	seed := p.seed(t, 1, mux)
+	source.route.Store(testShard(seed))
+	space, err := p.client(t, nil, seed).Keyspace("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := uint64(0)
+	stream, err := space.Subscribe(ctx, sdk.Subscription{TopicID: "orders", Group: "jobs", Consumer: "one"}, &start, 32, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Receive(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Receive(); !connect.IsWireError(err) || connect.CodeOf(err) != connect.CodeInternal || topic.calls.Load() != 2 {
+		t.Fatalf("after reset: calls=%d err=%v", topic.calls.Load(), err)
 	}
 }

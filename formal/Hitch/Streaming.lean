@@ -333,4 +333,18 @@ theorem bounded_recheck (dirty progressing blocked : Bool) (retry idle : Nat)
     (dirty || progressing → scanDelay dirty progressing blocked retry idle = 0) := by
   cases dirty <;> cases progressing <;> cases blocked <;> simp [scanDelay, shorter]
 
+-- Delay one recheck after catching up with a partial frame. More appends
+-- cannot postpone it. An idle stream, a backlog and a full frame add zero.
+def batchDelay (size credit sent tail remaining : Nat) : Nat :=
+  if 0 < size ∧ size < credit ∧ sent = tail then min 75 remaining else 0
+
+theorem bounded_batch (size credit sent tail remaining : Nat) (s : Waiter) (n : Nat) :
+    let d := batchDelay size credit sent tail remaining
+    d ≤ 75 ∧ d ≤ remaining ∧
+    (size = 0 ∨ credit ≤ size ∨ sent < tail → d = 0) ∧
+    (0 < n → (changes (arm s) n).dirty = true) := by
+  have h := (registration_survives_scan s n).2.2.mpr
+  unfold batchDelay
+  split <;> exact ⟨by omega, by omega, by omega, h⟩
+
 end Hitch.Messaging.Stream
