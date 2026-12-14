@@ -124,7 +124,8 @@ Stores advertise `StoreCapabilities` (`min_protocol_version`,
 `max_protocol_version`, `min_storage_format`, `max_storage_format`,
 `build_version`) on every `ReconcileStore` heartbeat. The Catalog rejects any
 Store registration or voter rejoin whose `max_protocol_version` falls below the
-cluster's durable `active_protocol_version`.
+cluster's durable `active_protocol_version`. Release images report their
+service tag in `build_version`. Unstamped local builds report `devel`.
 
 Inspect cluster protocol status with `TopologyAdminService.GetClusterProtocol`
 (returning `active_protocol_version` and per-Store reported capabilities).
@@ -707,10 +708,12 @@ writes before advancing. A fresh Store uses a single writer in
 `stripe-N` directory together. Each writer owns a `SEGMENTS` selector and
 numbered files. A dedicated replica uses its own `log/` directory.
 Omitting `HITCH_STORE_JOURNAL_STRIPES` on restart selects the recorded
-width. To change mode or width, or to migrate from a Tarp-based journal,
-quiesce writes, verify a logical backup with the source release and restore
-it to fresh volumes under a new incarnation. Keep a verified pre-upgrade
-backup and matching binary. Account for writes since that backup before
+width. To change mode or width within format 9, quiesce writes, verify a
+format 3 logical backup and restore it to fresh volumes under a new
+incarnation. For all earlier Store formats, follow the
+[application data migration procedure](specification.md#shared-raft-journal-and-recovery).
+Keep a verified pre-upgrade backup and matching binary.
+Account for writes since that backup before
 reopening ingress after rollback.
 
 A graceful shutdown drains the persistence worker and flushes pending

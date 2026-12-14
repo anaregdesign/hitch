@@ -118,7 +118,7 @@ func prepareReplicaFormat(dir string) error {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "assignments")); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
-			return errors.New("legacy non-bootstrap Store directory requires a fresh replica after quiesced restore")
+			return errors.New("unsupported legacy replica directory, preserve the source and provision a fresh replica")
 		}
 		return err
 	}
@@ -148,7 +148,7 @@ func checkUnmarkedDirectory(cfg *config.Config) error {
 		if name == initializedName || name == "catalog" || name == "RESTORED-LAYOUT.json" ||
 			cfg.Bootstrap && (name == "assignments" || name == "BACKUP-CUT.json" ||
 				strings.HasPrefix(name, "raft-") || strings.HasPrefix(name, "state-") || strings.HasPrefix(name, "seed-")) {
-			return errors.New("legacy bootstrap Store directory requires a quiesced backup and restore into a fresh directory")
+			return errors.New("unsupported legacy bootstrap directory, preserve the source and migrate application data to a fresh cluster")
 		}
 		if cfg.RestoreBackupDir != "" && name != bootstrapLayoutName &&
 			!(entry.IsDir() && name == "lost+found") && !strings.HasPrefix(name, "."+bootstrapLayoutName+".pending-") {

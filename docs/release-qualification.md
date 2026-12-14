@@ -159,8 +159,12 @@ See [#51](https://github.com/anaregdesign/hitch/issues/51),
 [#88](https://github.com/anaregdesign/hitch/issues/88), and
 [#99](https://github.com/anaregdesign/hitch/issues/99).
 
-For a format transition, verify that old volumes are rejected and restore
-an old-release logical backup into a fresh incarnation. Test guarded writes
+For a format transition, verify rejection of old volumes. Restore an
+old-release logical backup only when its manifest is supported. For Store
+format 9, verify that a format 2 manifest fails before any destination
+data is written. Follow the [storage transition](specification.md#shared-raft-journal-and-recovery)
+to move application data. Restore a verified format 3 cut into a fresh
+incarnation to qualify same-format recovery. Test guarded writes
 and readback after removing access to the cut and restarting the new Stores.
 The v0.6.0 same-volume comparison in [#102](https://github.com/anaregdesign/hitch/issues/102)
 applied only to releases sharing format 6. For [#116](https://github.com/anaregdesign/hitch/issues/116)
@@ -271,6 +275,11 @@ proposal, total syncs, ACK rate, tail latency and skipped offers separately.
 Keep unsuccessful gate attempts with the passing evidence.
 
 ### Prepare the release record
+
+Before tagging, match the default `HITCH_BUILD_VERSION` in
+[`store/Dockerfile`](../store/Dockerfile) to the intended service tag.
+Check the published Stores' reported `build_version` through
+`GetClusterProtocol` before announcing the release.
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`

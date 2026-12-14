@@ -34,6 +34,28 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
+func TestStreamingRestoreRejectsPreviousManifestBeforeOpeningStore(t *testing.T) {
+	source := t.TempDir()
+	writeOnlineCut(t, source, 2, 8)
+	cut, err := backup.Load(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut.Manifest.Format = 2
+	data, err := json.Marshal(cut.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteRestoreFile(t, filepath.Join(source, "manifest.json"), data)
+	cfg := testBootstrapConfig(t, map[string]string{"HITCH_STORE_RESTORE_BACKUP_DIR": source})
+	if _, err := OpenContext(t.Context(), cfg, offlineRestoreCredentials(t)); err == nil || !strings.Contains(err.Error(), "unsupported or incomplete cluster backup manifest") {
+		t.Fatalf("expected previous manifest rejection, got %v", err)
+	}
+	if entries, err := os.ReadDir(cfg.DataDir); err != nil || len(entries) != 0 {
+		t.Fatalf("manifest rejection touched the Store: %v, %v", entries, err)
+	}
+}
+
 func TestStreamingRestoreRequiresBackupID(t *testing.T) {
 	source := t.TempDir()
 	writeOnlineCut(t, source, 2, 8)
