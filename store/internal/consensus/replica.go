@@ -470,6 +470,12 @@ func (g *Replica) Applied() uint64 { return g.applied.Load() }
 
 func (g *Replica) IsLeader() bool { return g.Leader() == g.cfg.ID }
 
+// StillLeader rejects a locally observed loss of previously confirmed
+// authority. It cannot establish authority without QuorumLeaderTerm.
+func (g *Replica) StillLeader(term uint64) bool {
+	return term != 0 && g.IsLeader() && g.stateLeader.Load() && g.term.Load() == term && g.Err() == nil
+}
+
 func (g *Replica) Err() error {
 	if failure := g.failure.Load(); failure != nil {
 		return failure.err

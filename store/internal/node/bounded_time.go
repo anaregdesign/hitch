@@ -23,7 +23,7 @@ const (
 	storeOffset              = bucketWidth / 2
 	lastTimeBucket           = math.MaxUint64/bucketWidth - 1
 	maxLookahead             = 50_000 / bucketMicros
-	maxCatalogBuckets        = 128
+	maxCatalogBuckets        = 512
 )
 
 type boundedTime struct {
@@ -127,6 +127,9 @@ func (n *Node) catalogTimeRange(ctx context.Context, current *raftReplica, count
 	if err := n.waitBucket(ctx, b); err != nil {
 		return 0, err
 	}
+	if !current.raft.StillLeader(term) {
+		return 0, proposalError(consensus.ErrNotLeader)
+	}
 	return b * bucketWidth, nil
 }
 
@@ -135,7 +138,7 @@ func (n *Node) catalogTimeRange(ctx context.Context, current *raftReplica, count
 // leaving the immediately following offset for the replicated pin command.
 func (n *Node) takeBucketLocked(ctx context.Context, current *raftReplica, term, floor uint64, cut bool) (uint64, error) {
 	c := &n.timestamps.clock
-	if term == 0 || term < c.term || !current.raft.IsLeader() {
+	if term < c.term || !current.raft.StillLeader(term) {
 		return 0, proposalError(consensus.ErrNotLeader)
 	}
 	if err := ctx.Err(); err != nil {

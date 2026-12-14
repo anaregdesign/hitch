@@ -105,6 +105,12 @@ func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[clust
 		n.timestamps.advancePastBackup(resp.GetPin().GetBackupTs())
 	}
 	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(nowUnixMs))
+	pin := resp.GetPin()
+	remaining, err := n.publishReadCut(ctx, snapshotCheck{Backup: &backupPinCheck{Incarnation: pin.GetClusterIncarnation(), ID: pin.GetBackupId(), Cut: pin.GetBackupTs()}})
+	if err != nil {
+		return nil, err
+	}
+	pin.LeaseRemainingMs = remaining
 	return connect.NewResponse(resp), nil
 }
 

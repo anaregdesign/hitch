@@ -1169,6 +1169,7 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewTopologyAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewSnapshotServiceHandler(n, limits...))
 	mux.HandleFunc("POST "+snapshotCheckPath, n.serveSnapshotCheck)
+	mux.HandleFunc("POST "+readCutPath, n.serveReadCut)
 	mux.Handle(clusterv1connect.NewBackupAdminServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreBackupServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))

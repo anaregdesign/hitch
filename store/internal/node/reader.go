@@ -67,9 +67,9 @@ func (n *Node) OpenSnapshot(ctx context.Context, req *connect.Request[cluster.Op
 	n.timestamps.advancePastBackup(opened.GetLease().GetReadTs())
 	now := uint64(time.Now().UnixMilli())
 	n.appliedBackupHoldTs.Store(n.catalog.MinActiveBackupTs(now))
-	opened.RemainingMs = n.catalog.SnapshotRemaining(caller.ID, opened.Lease, now)
-	if opened.RemainingMs == 0 {
-		return nil, snapshotExpired()
+	opened.RemainingMs, err = n.publishReadCut(ctx, snapshotCheck{Owner: caller.ID, Lease: opened.Lease})
+	if err != nil {
+		return nil, err
 	}
 	return connect.NewResponse(opened), nil
 }
