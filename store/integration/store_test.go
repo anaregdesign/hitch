@@ -340,11 +340,12 @@ func (f *fixture) checkFailedSnapshots(ctx context.Context, test endpoint, route
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	const snapshotFormat = 9
 	header := &cluster.SnapshotHeader{
 		Shard:  route.Target,
 		Source: &cluster.RaftPeer{StoreId: 2, ReplicaId: 2}, Target: &cluster.RaftPeer{StoreId: 1, ReplicaId: 1},
-		LastIncludedIndex: 1, LastIncludedTerm: 1, RaftMessage: append([]byte{0, 3}, wire...),
-		SizeBytes: 2, PayloadSha256: make([]byte, 32), FormatVersion: 3,
+		LastIncludedIndex: 1, LastIncludedTerm: 1, RaftMessage: append([]byte{0, snapshotFormat}, wire...),
+		SizeBytes: 2, PayloadSha256: make([]byte, 32), FormatVersion: snapshotFormat, TotalChunks: 1,
 	}
 	for _, trial := range []struct {
 		name string

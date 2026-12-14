@@ -14,9 +14,11 @@ import (
 const (
 	defaultMinProtocolVersion uint32 = 1
 	defaultMaxProtocolVersion uint32 = 2
-	defaultBuildVersion              = "v0.9.0"
 	storeLivenessWindow              = 5 * time.Second
 )
+
+// Release images set this to the service tag at link time.
+var defaultBuildVersion = "devel"
 
 func (n *Node) storeCapabilities() *cluster.StoreCapabilities {
 	minProto := cmp.Or(n.cfg.MinProtocolVersion, defaultMinProtocolVersion)

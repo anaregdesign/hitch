@@ -7,7 +7,8 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-RUN go build -trimpath -ldflags="-s -w" -o /out/hitch-store ./cmd/store \
+ARG HITCH_BUILD_VERSION=v0.13.0
+RUN go build -trimpath -ldflags="-s -w -X github.com/anaregdesign/hitch/store/internal/node.defaultBuildVersion=${HITCH_BUILD_VERSION}" -o /out/hitch-store ./cmd/store \
     && go build -trimpath -ldflags="-s -w" -o /out/hitch-cluster-backup ./cmd/cluster-backup \
     && go build -trimpath -ldflags="-s -w" -o /out/hitch-verify-restore ./cmd/verify-restore \
     && mkdir -p /runtime/var/lib/hitch
