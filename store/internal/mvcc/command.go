@@ -192,7 +192,7 @@ func DecodePrewrite(outcome []byte) (*cluster.PrewriteResponse, error) {
 // FinishPrimaryCommand carries the proposing leader's eligibility decision
 // for lease expiry. Other replicas only evaluate deterministic state.
 func FinishPrimaryCommand(request *cluster.FinishPrimaryRequest, expiryAuthorized bool) ([]byte, error) {
-	if err := validateFinish(request); err != nil {
+	if err := ValidateFinishPrimary(request); err != nil {
 		return nil, err
 	}
 	flag := byte(0)

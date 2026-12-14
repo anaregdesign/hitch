@@ -368,7 +368,8 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 	}, nil
 }
 
-func validateFinish(request *cluster.FinishPrimaryRequest) error {
+// ValidateFinishPrimary checks a finish request before lookup, proposal or replay.
+func ValidateFinishPrimary(request *cluster.FinishPrimaryRequest) error {
 	txn := request.GetTransaction()
 	switch decision := request.GetDecision().(type) {
 	case *cluster.FinishPrimaryRequest_Commit:
@@ -415,7 +416,7 @@ func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.
 }
 
 func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvccReader, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
-	if err := validateFinish(req); err != nil {
+	if err := ValidateFinishPrimary(req); err != nil {
 		return nil, err
 	}
 	if err := m.checkActiveTarget(req.Target); err != nil {

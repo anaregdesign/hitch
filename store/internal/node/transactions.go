@@ -407,6 +407,10 @@ func (n *Node) finishExpiredPrimary(ctx context.Context, request *cluster.Finish
 	if err := n.checkRecoveryRef(request.GetTransaction()); err != nil {
 		return nil, err
 	}
+	// A terminal lookup may answer without proposing a command.
+	if err := mvcc.ValidateFinishPrimary(request); err != nil {
+		return nil, stateError(err, nil)
+	}
 	current, err := n.routeTarget(request.GetTarget())
 	if err != nil {
 		return nil, err
