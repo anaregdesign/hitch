@@ -35,6 +35,27 @@ throughput, primary and secondary proposal counts, rejected attempts and
 the time to drain intents. The table counts commands for one successful
 attempt without retries. It excludes Catalog, recovery and maintenance.
 
+## Separating the optimizations
+
+[Issue #122](https://github.com/anaregdesign/hitch/issues/122) requires
+independent comparisons of two opportunities. A speculative timestamp
+can save a Catalog call. A combined durable decision can save a primary
+command. Neither implies one fewer sequential data quorum round.
+Keep the current receipt restricted to the two effects it authenticates.
+Never drop checks, publications, replay IDs or extra keys to obtain it.
+
+For a proposed broader timestamp optimization, separate reservation from
+receipt eligibility. Use only fresh attempts without a replay ID. Require
+all votes and the maximum of every participant minimum before considering
+the second timestamp. Revalidate every read, source and ownership fence,
+discard the tentative value on rollback or retry and retain the ordinary
+allocation whenever a bound invalidates it. Preserve the primary commit
+and recovery protocol. Generalization requires an independent proof
+covering delayed votes, read pushes and duplicate resolution before any
+runtime change. Compare the independent switches on one- and many-key
+transactions, guarded pairs, hot data and cold routes. Never infer the
+benefit of either switch solely from their joint result.
+
 ## Evidence and authority
 
 Use the existing crash-only trust model. Each request authenticates the

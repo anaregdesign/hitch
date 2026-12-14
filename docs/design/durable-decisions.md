@@ -251,11 +251,20 @@ a second counterexample when a missing participant durably rejects. Finally,
 an admission-based receipt timeout can expire before a delayed operation
 completes. These failures motivate distinct progress, vote and expiry rules.
 
+[Issue #122](https://github.com/anaregdesign/hitch/issues/122) separates
+the four development targets below from the release decision. Preserve
+and report misses. Require [independent workload evidence](../../benchmarks/README.md#independent-workloads)
+for any performance claim or change to shipping defaults. Keep the
+healthy-run safety rules, integration, sustained and failure tests below
+and [artifact qualification](../release-qualification.md). A downstream
+client has its own adoption test and cannot substitute for Hitch workloads.
+
 Run the short profiles on the same three-Store, two-data-shard, one-Catalog
 Linux arm64 VM with fixed leaders, direct SDK, mTLS and 1 KiB per key.
 Each two-shard operation updates one key per shard. Alternate the baseline
 and candidate five times, 60 seconds after warm-up, including completion
-drain. Require all three thresholds together in four of five runs with
+drain. Meeting a development target requires all three thresholds together
+in four of five runs with
 zero errors, unknowns and mismatches in all healthy uncontended runs.
 
 | Profile | Successes/s | p95 ms | p99 ms |
@@ -268,7 +277,7 @@ zero errors, unknowns and mismatches in all healthy uncontended runs.
 Report scheduled, unsent, attempted, successful, conflicts, busy, timeout,
 unknown, retries, p99.9 and maximum separately. Investigate p99 regressions
 above 5% at matched actual input, including Get, misses, failing conditions,
-hot keys, mixed and Scan. Test Flashlight's unindexed and covering writes,
+hot keys, mixed and Scan. For downstream adoption test Flashlight's unindexed and covering writes,
 composites, unchanged tuples, delete/recreate and multiple servers. Compare
 complete document and query results. Test messaging off, on, multiple groups,
 stalled consumer, failed relay and catch-up with separate confirmation times.

@@ -1,4 +1,5 @@
 import Lean
+import Hitch.Benchmark
 import Hitch.ConcurrentPipeline
 import Hitch.Replication
 import Hitch.AtomicCommit

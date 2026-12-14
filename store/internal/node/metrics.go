@@ -529,7 +529,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeType(&output, ageMetric, "gauge")
 	fmt.Fprintf(&output, "%s %g\n", ageMetric, oldestPending.Seconds())
 	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.node.admission.diskRejected.Load())
-	writeScalar(&output, "hitch_store_write_backlog_rejected_total", "counter", o.node.admission.queueRejected.Load())
+	o.node.admission.writeBacklogMetrics(&output)
 	if o.node.cfg.Messaging != nil {
 		writeScalar(&output, "hitch_store_outbox_bytes", "gauge", outboxBytes)
 		writeScalar(&output, "hitch_store_outbox_unsampled_leaders", "gauge", pendingCensus)
@@ -619,6 +619,41 @@ func (o *Operations) renderMetrics() []byte {
 		sampler.writeMetrics(&output)
 	}
 	return output.Bytes()
+}
+
+var pressureLabels = func() [mvcc.PressureLimit]string {
+	var labels [mvcc.PressureLimit]string
+	for mask := mvcc.PersistencePressure(1); mask < mvcc.PressureLimit; mask++ {
+		var names []string
+		for _, reason := range []struct {
+			bit  mvcc.PersistencePressure
+			name string
+		}{
+			{mvcc.PressureFailed, "failed"}, {mvcc.PressureFrames, "frames"},
+			{mvcc.PressureBytes, "bytes"}, {mvcc.PressureEntries, "entries"},
+			{mvcc.PressureOldest, "oldest"},
+		} {
+			if mask&reason.bit != 0 {
+				names = append(names, reason.name)
+			}
+		}
+		labels[mask] = strings.Join(names, "+")
+	}
+	return labels
+}()
+
+func (a *writeAdmission) writeBacklogMetrics(output *bytes.Buffer) {
+	const name = "hitch_store_write_backlog_rejected_by_reason_total"
+	writeType(output, name, "counter")
+	// Each rejection hits one bucket. Sum exactly the values exposed in
+	// this scrape, even if admission proceeds while metrics are rendered.
+	var total uint64
+	for mask := mvcc.PersistencePressure(1); mask < mvcc.PressureLimit; mask++ {
+		count := a.queueRejected[mask].Load()
+		total += count
+		fmt.Fprintf(output, "%s{reasons=%q} %d\n", name, pressureLabels[mask], count)
+	}
+	writeScalar(output, "hitch_store_write_backlog_rejected_total", "counter", total)
 }
 
 func requestMetricKeys[V any](data map[rpcMetricKey]V) []rpcMetricKey {

@@ -19,7 +19,7 @@ type writeAdmission struct {
 	spent         uint64
 	inflight      uint64
 	diskRejected  atomic.Uint64
-	queueRejected atomic.Uint64
+	queueRejected [mvcc.PressureLimit]atomic.Uint64
 }
 
 func (a *writeAdmission) reserve(now time.Time, dir string, reserve, charge uint64, space func(string) (uint64, error)) bool {
@@ -48,9 +48,17 @@ func (a *writeAdmission) finish(charge uint64) {
 	a.mu.Unlock()
 }
 
+func (a *writeAdmission) rejectBacklog(debt mvcc.PersistenceDebt) bool {
+	reasons := debt.Pressure()
+	if reasons == 0 {
+		return false
+	}
+	a.queueRejected[reasons].Add(1)
+	return true
+}
+
 func (n *Node) admitWrite(m *mvcc.Machine, size int) (func(), error) {
-	if m.PersistenceDebt().Pressured() {
-		n.admission.queueRejected.Add(1)
+	if n.admission.rejectBacklog(m.PersistenceDebt()) {
 		return nil, rpcError(connect.CodeResourceExhausted, "persistence backlog, dispatch not admitted")
 	}
 	// Estimate local journal and materialized bytes plus fixed metadata.

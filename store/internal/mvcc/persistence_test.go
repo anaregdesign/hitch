@@ -15,6 +15,37 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
+func TestPersistencePressureBoundaries(t *testing.T) {
+	// Check every combination both at the original admission limits and
+	// beyond them. All inactive dimensions stay immediately below the limit.
+	for want := PersistencePressure(0); want < PressureLimit; want++ {
+		for _, step := range []int{1, 2} {
+			d := PersistenceDebt{
+				Failed:  want&PressureFailed != 0,
+				Frames:  47,
+				Bytes:   (24 << 20) - 1,
+				Entries: 49150,
+				Oldest:  250*time.Millisecond - time.Nanosecond,
+			}
+			if want&PressureFrames != 0 {
+				d.Frames += step
+			}
+			if want&PressureBytes != 0 {
+				d.Bytes += step
+			}
+			if want&PressureEntries != 0 {
+				d.Entries += step
+			}
+			if want&PressureOldest != 0 {
+				d.Oldest += time.Duration(step)
+			}
+			if got := d.Pressure(); got != want || d.Pressured() != (want != 0) {
+				t.Fatalf("debt %+v reported %b, want %b", d, got, want)
+			}
+		}
+	}
+}
+
 // Hold the physical write until the test releases it. A successful
 // application must make progress even if the storage worker cannot.
 func suspendStorage(t *testing.T, m *Machine, fail error) (func(), <-chan struct{}, *atomic.Int32) {

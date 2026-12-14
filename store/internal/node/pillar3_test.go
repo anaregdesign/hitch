@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -26,7 +27,26 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+type snapshotProgressProbe struct {
+	clusterv1connect.RaftTransportServiceClient
+	manifest, root int
+}
+
+func (p *snapshotProgressProbe) QuerySnapshotProgress(ctx context.Context, req *connect.Request[cluster.QuerySnapshotProgressRequest]) (*connect.Response[cluster.QuerySnapshotProgressResponse], error) {
+	resp, err := p.RaftTransportServiceClient.QuerySnapshotProgress(ctx, req)
+	if err == nil {
+		p.manifest, p.root = len(resp.Msg.BaseChunkSha256), len(resp.Msg.BaseSha256)
+	}
+	return resp, err
+}
+
 func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
+	testChunkedSnapshot(t, false, false, nil)
+}
+
+// The optional observer times only the second, independent checkpoint transfer.
+func testChunkedSnapshot(t *testing.T, forgetBase, changeTail bool, start func() func()) {
+	t.Helper()
 	ensureTestPKI(t)
 	f := openQualificationCluster(t, "off", false, "secondary:")
 	f.balanceLeaders()
@@ -199,7 +219,17 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	}
 
 	// A new index invalidates same-image resume. Exercise the production
-	// sender and receiver with only the metadata chunk changed.
+	// sender and receiver with and without reusable data.
+	if forgetBase {
+		base, ok := r.raft.SelectedCheckpoint()
+		if !ok || base.Sum != sum {
+			t.Fatal("missing resumed base")
+		}
+		recipient.node.snapshotResume.ForgetBase(base)
+	}
+	if changeTail {
+		f.apply(group, f.onePhase(target, []byte("zz-control"), bytes.Repeat([]byte{1}, 1024)))
+	}
 	if _, err := s.raft.Propose(f.ctx, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -217,8 +247,17 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	}
 	raftSnapMsg.Snapshot.Metadata.Index = proto.Uint64(newIndex)
 	raftSnapMsg.Snapshot.Data = d.Encode()
-	peer := &storePeer{storeID: recipient.ID, raft: peerClient}
-	if err := source.node.sendSnapshot(peer, delivery{group: group, local: s, msg: &raftSnapMsg}); err != nil {
+	probe := &snapshotProgressProbe{RaftTransportServiceClient: peerClient}
+	peer := &storePeer{storeID: recipient.ID, raft: probe}
+	var finish func()
+	if start != nil {
+		finish = start()
+	}
+	err = source.node.sendSnapshot(peer, delivery{group: group, local: s, msg: &raftSnapMsg})
+	if finish != nil {
+		finish()
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	metric := &source.node.raftCheckpoint
@@ -226,11 +265,21 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	sent := metric.sizes[raftRole(group)][consensus.CheckpointSend]
 	metric.mu.Unlock()
 	installed, ok := r.raft.SelectedCheckpoint()
-	if !ok || installed != d || sent != snapshotChunk || r.raft.Applied() != newIndex {
+	wantLiteral, manifestBytes, rootBytes := uint64(snapshotChunk), int(totalChunks)*sha256.Size, sha256.Size
+	if changeTail || forgetBase {
+		wantLiteral = d.Size
+	}
+	if forgetBase {
+		manifestBytes, rootBytes = 0, 0
+	}
+	if probe.manifest != manifestBytes || probe.root != rootBytes {
+		t.Fatalf("manifest=%d root=%d want %d and %d bytes", probe.manifest, probe.root, manifestBytes, rootBytes)
+	}
+	if !ok || installed != d || sent != wantLiteral || r.raft.Applied() != newIndex {
 		t.Fatalf("incremental install at %d, selected=%+v want=%+v sent=%d", r.raft.Applied(), installed, d, sent)
 	}
-	t.Logf("new index %d after resumed index %d, image=%d literal=%d reused=%d manifest=%d",
-		newIndex, index, d.Size, sent, d.Size-sent, totalChunks*sha256.Size)
+	t.Logf("new index %d after resumed index %d, image=%d literal=%d reused=%d manifest=%d root=%d",
+		newIndex, index, d.Size, sent, d.Size-sent, probe.manifest, probe.root)
 
 	// Resume staging directory must be cleaned up after final verification and atomic commit.
 	resumeDir := filepath.Join(recipient.cfg.DataDir, "checkpoint-resume")

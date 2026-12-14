@@ -7,6 +7,18 @@
 | Claim physical-host HA, production capacity or automatic `execute` support | [Tier 3 independent-host qualification](#tier-3-independent-domain-production-capacity-and-execute). |
 | Look up a prior release | [Hosted v0.3.0 evidence](#hosted-evidence), [v0.4.0 qualification](#hitch-v040-qualification), or [v0.1.0 qualification](#hitch-v010-qualification). |
 
+## Independent performance evidence
+
+For [#122](https://github.com/anaregdesign/hitch/issues/122), keep the
+four short [development targets](design/durable-decisions.md) as engineering
+objectives. Require independent [workloads](../benchmarks/README.md#independent-workloads)
+before accepting an optimization. Failure to establish a general gain
+restricts the claim to the tested cases. Block a default change on
+unresolved regressions, untested affected controls or unknown outcomes.
+The next release also retains the sustained, overload, messaging and
+fault requirements of #119. Record downstream compatibility separately.
+An earlier candidate cannot qualify retroactively under a new workload plan.
+
 ## Qualification tiers
 
 Every tier preserves the same safety contract: **zero lost acknowledged

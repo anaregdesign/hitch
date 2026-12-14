@@ -512,6 +512,17 @@ post-reply samples to account for delayed application persistence and recovery
 work. To count physical syncs, measure file and directory sync operations
 on the relevant volumes over the same interval.
 
+For admission pressure, compare `hitch_store_write_disk_rejected_total`
+with `hitch_store_write_backlog_rejected_total`. A rejected admission
+increments exactly one bucket of
+`hitch_store_write_backlog_rejected_by_reason_total`. Its `reasons` label
+is the ordered combination of `failed`, `frames`, `bytes`, `entries` and
+`oldest` that held on that observation, joined with a plus sign.
+For example, `frames+oldest` means both the frame count and the age
+reached the admission limits. Sum across the 31 possible combinations
+to recover the total. Never infer the cause of a past rejection from
+a later gauge sample.
+
 Recovery duration includes queue time and uses the source of the admitted
 work. A `decision` sample starts when the Store observes a local durable
 terminal reply. A `scan` sample starts when the Store discovers work through

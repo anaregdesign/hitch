@@ -13,6 +13,144 @@
 Use [Recording benchmark results](#recording-benchmark-results) to track the
 question, review the comparison and retain its evidence.
 
+## Independent workloads
+
+[Issue #122](https://github.com/anaregdesign/hitch/issues/122) measures
+Hitch independently of application request shapes. Before measurements,
+freeze the candidate, baseline, workload generator, comparison rules,
+conditions, order and trial count. Keep inputs and results outside Git.
+Use a single persistent exposure registry across candidates. Treat missing
+registry history as unknown. Reserve fresh holdout shapes before exposing
+them to an operator. Once observed, keep the plan as a regression fixture.
+A different seed or name alone cannot make a familiar case independent.
+Retire failed trials as well. A recorded plan supports exact replay of
+parameters and input streams. OS scheduling and conflict outcomes may vary.
+
+| Stage | Selection and purpose |
+| --- | --- |
+| Development | Short, fixed controls for 1PC, two ordinary puts and a guarded pair. Isolate stage cost with one change per comparison. |
+| Regression | Exercise 1PC, adjacent two and three key transactions, checks, failed checks, deletes, real contention, reads, scans, payload and cache-sensitive behavior. Supplement with feasible parameter pairs and retired plans. |
+| Holdout | Generate unseen shapes only after freezing the candidate. Use the same plan on both arms. Continue optimizing only on a new campaign with a fresh holdout. |
+| Endurance | Use the [independent-host requirements](../docs/design/durable-decisions.md#acceptance-and-counterexamples) for sustained throughput, bounded debt, faults and recovery. |
+
+Separate an unpaced concurrency sweep from fixed offered load.
+Compare a named row at identical topology, placement, input, path,
+resources, measurement interval, durability assumptions and alternated
+arm order. Count successful operations after drain. Distinguish write ACKs,
+reads, expected rejections, conflicts, busy, retries, timeouts, unknowns
+and unsubmitted work. Record SDK path events and per-operation latency.
+Inspect missed arrivals even where all submitted requests succeeded.
+A skipped slot has no response time. Include scheduled-to-completion
+latency for attempted paced requests and report completion over all offers.
+
+Use paired trials with matching scheduled and attempted counts, positive
+samples and no unexpected outcomes for tail comparisons. Investigate
+p99 increases above 5% at matched input. A loss, missing pair or unmatched
+arm cannot establish non-regression. Report repeated paired differences,
+their dispersion and per-shape regressions separately. Predeclare a
+meaningful margin and replication count for confirmatory testing. Do not
+average away a regression, promote one short observation to a statistical
+claim, or gate on a weighted total. A speedup must reproduce on independent
+shapes within the claimed scope. Test ordinary settings separately from
+qualified hardware experiments. Verify final data, retention, recovery and
+correctness separately under the [release rules](../docs/release-qualification.md).
+The [formal model](../docs/design/benchmark-verification.md) covers
+selection and measurement invariants. It cannot predict runtime performance.
+
+### Generate and run a matrix
+
+Run from the repository root. Choose a durable, backed-up directory for
+the ledger. Every operator working on one campaign needs the same ledger.
+Start with the regression suite. Use the optional placement list to set
+the Catalog leader and each data leader on a fresh local three-voter fixture.
+Use the same plan on both revisions, including the benchmark source if the
+older checkout predates the driver. Keep the SDK, PB and Store under test
+at their respective revisions. Retain the patches, toolchains and hashes.
+
+```sh
+D=$(mktemp -d)
+ledger="$HOME/.local/state/hitch/workloads"
+python3 benchmarks/matrix.py regression "$D/plan.json" --registry "$ledger" --seed 122
+export HITCH_WORKLOAD_SUITE=matrix HITCH_WORKLOAD_PATH=direct
+export HITCH_WORKLOAD_DURATION=60s HITCH_WORKLOAD_REPEATS=1
+export HITCH_MATRIX_PLACEMENT=3,1,2
+export HITCH_WORKLOAD_MATRIX="$(cat "$D/plan.json")"
+./benchmarks/run.sh "$D/a1"
+```
+
+After collecting the other arms, compare the complete pairs. For example,
+use order A, B, B, A on fresh clusters for a diagnostic. For confirmatory
+comparisons record the trial count and an order-balanced design in the
+tracking Issue beforehand. Each pair argument takes baseline first.
+Set `--trials` to the predeclared pair count and `--repeats` to match the number of repeats **within** each fixture.
+Do not treat repeats on one volume as independent trials.
+
+```sh
+python3 benchmarks/matrix_report.py "$D/plan.json" --trials 2 \
+  --pair "$D/a1" "$D/b1" --pair "$D/a2" "$D/b2" >"$D/comparison.json"
+python3 benchmarks/matrix.py holdout "$D/blind.json" --registry "$ledger" --count 8
+```
+
+Reserve the holdout only after freezing the experiment. Record the printed
+seed, canonical hash and complete JSON. Export that JSON in
+`HITCH_WORKLOAD_MATRIX` for **both** arms. Archive the JSON for replay,
+including after a failed trial. The generator reserves shapes via exclusive
+file creation and refuses to draw a previously exposed holdout. Reusing a
+plan means repeating a known test. A deleted ledger, modified generator or
+unrecorded manual tuning invalidates the independence claim. This is a
+local accounting mechanism, with no protection against deliberate tampering.
+
+| Plan | What varies |
+| --- | --- |
+| `development` | Three controls for the [six mechanisms](controls.md). |
+| `regression` | Twelve fixed cases, including Check success/failure, shared CAS, mixed operations, scans and 64 KiB writes. |
+| `pairwise` | Greedy coverage of every feasible pair of values in the seven declared axes in [matrix.py](matrix.py). The (keys, shards) tuple is one axis. |
+| `fanout` | Eight keys across 1, 2, 3, 4 or 8 participants. Use placement `3,1,2,3,1,2,3,1,2` for eight data groups. |
+| `sessions` | Reused versus fresh Direct SDK clients. Cold timing includes construction, mTLS and Close. Route hits and misses help interpret it. |
+| `holdout` | Fresh samples of nonstandard sizes, concurrency, distributions, transaction shapes and read/write mixes. Its declared domain covers one or two shards. |
+
+The optional placement override uses local bootstrap voters and mTLS.
+Leave it unset when testing natural leader placement. For an experimental
+clock policy, set `HITCH_MATRIX_CLOCK_UNCERTAINTY_US` to the same value as
+the separately configured Stores so that transfer requests identify the
+policy. This option configures only the transfer client. With custom
+messaging policies provision and verify placement independently.
+
+### Matrix inputs and evidence
+
+Each JSON array contains 1–256 uniquely named rows. Use the complete
+generated rows as templates. The driver rejects unsupported bounds. Keep
+the JSON small enough for one environment variable. All rows in a fixture
+share the data group count. The runner creates evenly spaced splits on
+bootstrap, probes every band and rejects an unexpected route map. Seed
+each band before measurement and wait for recovery idle and the configured
+quiet period. Seeding alone does not establish a steady state.
+
+| Row fields | Contract |
+| --- | --- |
+| `name`, `seed` | Unique `matrix-` name and nonnegative signed 64-bit seed. Repetition selects a stream. Paced operations use the slot independent of worker assignment. |
+| `groups`, `shards`, `keys` | 2 (default), 4 or 8 groups, 1..groups participants and at least that many distinct keys. At most 128 mutations and checks combined. |
+| `key_bytes`, `value_bytes`, `records` | Key 8 B–16 KiB, value 0–512 KiB, keys..1,000,000 seeded records per group. Limit seed payload to 256 MiB per row and reserve space for request metadata. |
+| `mutation` | `put`, `delete`, alternating `mixed` Put/Delete, first-key `checked` (present), `reject` (absent against seeded data), or `cas` with Get and revision check. Repeated Delete may find an absent key. |
+| `distribution` | `uniform`, `sequential`, `hot` (90% share a single starting key) or `zipf` (exponent 1.2 within a band). Measure actual conflict rates. |
+| `workers`, `offer_rate` | 1–256 workers. Zero rate uses closed-loop clients. Positive rates schedule up to 200,000 operations/s subject to the runner's window limits. |
+| `read_percent`, `scan_percent` | Shares of all operations. Scans are part of reads. The remainder of reads are Get. |
+| `cold` | Optional boolean. A fresh Direct SDK session per logical operation, including both phases of a CAS. |
+
+The comparator checks the raw driver stream against the collected windows,
+outcomes, plan order, observed placement, election/loss counters and driver
+status. It reports successful operations/s separately from write ACKs/s.
+Review `operation_tails` for every mixed workload. A `clear` result refers
+only to one eligible p99 comparison. A dropped offer, unmatched inputs or
+absent successful responses cannot clear a comparison. Report failed
+conditions with their all-attempt distribution. Under open-loop pacing the
+driver skips expired/busy slots and records those counts separately.
+Counters cover the surrounding scrapes and can include maintenance.
+Missing event series provide no proof of exposure. Record hardware, clock,
+media, dataset, source hashes, binary flags and response correctness
+independently. This tool does not establish causal attribution, statistical
+significance, correctness after restart or production readiness.
+
 ## Recording benchmark results
 
 1. **Open or reuse a GitHub Issue.** Describe the question, the baseline and
@@ -440,6 +578,10 @@ sum by (group, phase) (rate(hitch_store_raft_proposal_duration_seconds_count[5m]
 ```
 
 ## Verification
+
+- `Hitch.Benchmark.selectionFresh` excludes previously exposed shapes.
+- `Hitch.Benchmark.completeCoverage` checks the pairwise stopping condition.
+- `Hitch.Benchmark.cleanHasNoLoss` rules out missing offers in a clean paired check.
 
 - `Hitch.Documentation.Evidence.acknowledgedLeAttemptedLeOffered` bounds acknowledged operations by attempts and attempts by offers.
 - `Hitch.Documentation.Evidence.followUpPreservesTimedOutcomes` preserves the timed outcome stream when follow-up receipts are collected.

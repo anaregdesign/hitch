@@ -384,7 +384,7 @@ def summarize(results, windows, data, rtt, offset, allow_partial=False, readback
 
 
 def is_crud_window(window):
-    return window.get('suite') in ('crud', 'crud-mixed', 'crud-openloop', 'scaleout', 'capacity') or bool(window.get('crud_category'))
+    return window.get('suite') in ('matrix', 'crud', 'crud-mixed', 'crud-openloop', 'scaleout', 'capacity') or bool(window.get('crud_category'))
 
 
 def read_workload_metadata(path):

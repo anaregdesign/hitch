@@ -77,6 +77,19 @@ type PersistenceDebt struct {
 	Failed                 bool
 }
 
+// PersistencePressure is the set of foreground admission limits reached by
+// one observation. Several limits can be reached during one stalled write.
+type PersistencePressure uint8
+
+const (
+	PressureFailed PersistencePressure = 1 << iota
+	PressureFrames
+	PressureBytes
+	PressureEntries
+	PressureOldest
+	PressureLimit // exclusive upper bound on the set mask
+)
+
 func (m *Machine) PersistenceDebt() PersistenceDebt {
 	m.readMu.Lock()
 	defer m.readMu.Unlock()
@@ -104,8 +117,27 @@ func (d PersistenceDebt) YieldMaintenance() bool {
 // Foreground proposals yield before apply runs out of space. Already
 // committed entries, rollbacks and resolutions must still be able to drain.
 func (d PersistenceDebt) Pressured() bool {
-	return d.Failed || d.Frames >= maxPendingBatches*3/4 || d.Bytes >= maxPendingBytes*3/4 ||
-		d.Entries >= maxPendingEntries*3/4 || d.Oldest >= 250*time.Millisecond
+	return d.Pressure() != 0
+}
+
+func (d PersistenceDebt) Pressure() PersistencePressure {
+	var reasons PersistencePressure
+	if d.Failed {
+		reasons |= PressureFailed
+	}
+	if d.Frames >= maxPendingBatches*3/4 {
+		reasons |= PressureFrames
+	}
+	if d.Bytes >= maxPendingBytes*3/4 {
+		reasons |= PressureBytes
+	}
+	if d.Entries >= maxPendingEntries*3/4 {
+		reasons |= PressureEntries
+	}
+	if d.Oldest >= 250*time.Millisecond {
+		reasons |= PressureOldest
+	}
+	return reasons
 }
 
 // EnablePersistence must run before handing a machine to consensus. Only a
