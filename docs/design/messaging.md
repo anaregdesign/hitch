@@ -140,7 +140,7 @@ delivery or an empty readiness frame. While idle, the Store checks its
 Neither an empty frame nor receiving a delivery advances a Group.
 
 After every frame the stream can act on a pending wake immediately.
-An ACK or append during a send stays latched. The next read uses the
+Any relevant wake during a send stays latched. The next read uses the
 durable Group cursor and batches already available events up to the
 event and byte limits. Never delay a recheck to collect future writes.
 The only scheduled waits on an open subscription are idle lease renewal
