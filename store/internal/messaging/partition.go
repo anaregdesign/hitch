@@ -44,9 +44,9 @@ func (t *Topic) OpenForUpdate(topic *cluster.TopicPartition, raw []byte, now int
 }
 
 // Append requires the current source head, verified AFTER reading this
-// partition revision. A second receipt may replace the previous one only
-// after the peer confirms source retirement. The revision CAS fences a
-// delayed append that was verified against the old receipt.
+// append position and receipt. The caller checks both again on a fresh
+// revision after source verification. Only confirmed retirement permits
+// receipt replacement. The final CAS also protects concurrent Group state.
 func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, retired bool) (uint64, error) {
 	if len(e.GetEventId()) != 32 || len(e.GetTransactionId()) != 32 || e.GetPublication().GetTopicId() != t.ID || len(e.GetPublication().GetKey()) == 0 || e.Offset != 0 || e.AcceptedUnixMillis != 0 || e.CommitTs == 0 || !proto.Equal(s.Topic, t.Route(e.Publication.Key)) {
 		return 0, ErrInvalid

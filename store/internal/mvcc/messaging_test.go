@@ -29,7 +29,7 @@ func TestMessagingWakeSeesAppliedOutboxBeforePersistence(t *testing.T) {
 	m := openTestMachine(t, t.TempDir())
 	messagesForTest(t, m)
 	var wakes int
-	m.ObserveMessages(func(topic *cluster.TopicPartition) {
+	m.ObserveMessages(func(topic *cluster.TopicPartitionState) {
 		if topic != nil {
 			t.Fatal("source signaled a partition change")
 		}
@@ -67,6 +67,42 @@ func TestMessagingWakeSeesAppliedOutboxBeforePersistence(t *testing.T) {
 	requireNoError(t, err)
 	if len(keys) != 1 || wakes != 1 {
 		t.Fatalf("duplicate or skipped source after drain: %x, %d wakes", keys, wakes)
+	}
+}
+
+func TestMessagingNoticeOnlyForPublishedPartition(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	topic := m.policy.Topic("default", "events")
+	key := []byte("c")
+	state, err := topic.OpenPartition(topic.Route(key), nil, 1)
+	requireNoError(t, err)
+	_, err = topic.Append(state, &cluster.TopicEvent{
+		EventId: bytes.Repeat([]byte{1}, 32), TransactionId: bytes.Repeat([]byte{2}, 32), CommitTs: 1,
+		Publication: &kv.Publication{TopicId: "events", Key: key},
+	}, false)
+	requireNoError(t, err)
+	var calls int
+	m.ObserveMessages(func(got *cluster.TopicPartitionState) {
+		calls++
+		if !proto.Equal(got, state) {
+			t.Fatal("wakeup did not describe the published partition")
+		}
+	})
+	cmd := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(state.Topic),
+		ExpectedDigest: messaging.Digest(nil), CommitTs: 2, Operation: &cluster.MessageCommand_Topic{Topic: state}}
+	applyMessageTest(t, m, cmd)
+	if calls != 1 || m.state.messages.partition != nil {
+		t.Fatal("missing publication or retained history")
+	}
+	// The same preimage is now stale. A rejected CAS must not wake anyone.
+	cmd.CommitTs++
+	raw, err := MessageCommand(cmd)
+	requireNoError(t, err)
+	out, err := m.Apply(m.Applied()+1, raw)
+	requireNoError(t, err)
+	if !errors.Is(CheckOutcome(out), ErrTxnConflict) || calls != 1 {
+		t.Fatalf("stale proposal: outcome %v, notices %d", CheckOutcome(out), calls)
 	}
 }
 

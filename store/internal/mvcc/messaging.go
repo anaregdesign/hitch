@@ -36,13 +36,14 @@ func (m *Machine) ConfigureMessaging(p *messaging.Policy) { m.policy = p }
 // A batch can coalesce several source updates. Partition transitions are
 // single-entry barriers. Rejected staging never reaches publishState.
 type messageNotice struct {
-	index uint64
-	topic *cluster.TopicPartition
+	index     uint64
+	partition *cluster.TopicPartitionState
 }
 
 // ObserveMessages is installed before consensus starts. The callback
-// must not block or reenter the machine. Nil topic means Outbox work.
-func (m *Machine) ObserveMessages(notify func(*cluster.TopicPartition)) {
+// borrows the published state only for this call. It must not retain it,
+// block or reenter the machine. Nil partition means Outbox work.
+func (m *Machine) ObserveMessages(notify func(*cluster.TopicPartitionState)) {
 	m.messageApplied = notify
 }
 
@@ -270,7 +271,7 @@ func (m *Machine) applyMessage(batch *tarp.WriteBatch, next *state, payload []by
 		if len(data) > messaging.MaxStateBytes {
 			return ErrTooLarge
 		}
-		next.messages = messageNotice{index: next.applied, topic: topic.Topic}
+		next.messages = messageNotice{index: next.applied, partition: topic}
 	} else {
 		lock, e := loadIntent(ctx, view, c.Keyspace, c.Key)
 		if e != nil {

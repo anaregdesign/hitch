@@ -23,7 +23,8 @@ func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	m.init()
 	policy := &messaging.Topic{Partitions: 2}
 	gate := m.gate(policy, 0)
-	if cap(gate) != 1 || m.gate(policy, 0) != gate || m.gate(policy, 1) == gate ||
+	if cap(gate.relay) != 1 || cap(gate.write) != 1 || gate.write == gate.relay ||
+		m.gate(policy, 0) != gate || m.gate(policy, 1) == gate ||
 		m.gate(&messaging.Topic{Partitions: 2}, 0) == gate {
 		t.Fatal("the gate must serialize only the same partition of the same topic")
 	}
@@ -42,7 +43,7 @@ func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	c, ctxC := newWaiter(3, &cluster.TopicPartition{Keyspace: "default", TopicId: "events", Partition: 1})
 	for range 3 {
 		m.applied(nil)
-		m.applied(topic)
+		m.applied(&cluster.TopicPartitionState{Topic: topic})
 	}
 	if len(m.relay) != 1 || len(a.wake) != 1 || len(b.wake) != 1 || len(c.wake) != 0 {
 		t.Fatal("wakeups were lost, duplicated or sent to the wrong partition")
@@ -59,6 +60,97 @@ func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	}
 	m.remove(a)
 	newWaiter(3, topic)
+}
+
+func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
+	var m messageSignals
+	m.init()
+	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
+	workers := &cluster.GroupPosition{Group: "workers", Epoch: 1, LeaseUntilMillis: 100, Token: []byte{1}, Sent: 1}
+	audit := &cluster.GroupPosition{Group: "audit", Epoch: 1, LeaseUntilMillis: 100, Next: 1}
+	state := &cluster.TopicPartitionState{Topic: topic, NowMillis: 1, Next: 1,
+		History: []*cluster.TopicEvent{{Offset: 0}}, Groups: []*cluster.GroupPosition{workers, audit}}
+	subscribe := func(g *cluster.GroupPosition) *subscriptionWaiter {
+		w := &subscriptionWaiter{topic: topic, group: g.Group, wake: make(chan struct{}, 1)}
+		if !m.register(w) {
+			t.Fatal("subscription rejected")
+		}
+		m.arm(w, g)
+		return w
+	}
+	held, idle := subscribe(workers), subscribe(audit)
+	check := func(change string, wantHeld, wantIdle bool) {
+		t.Helper()
+		m.applied(state)
+		gotHeld, gotIdle := len(held.wake) != 0, len(idle.wake) != 0
+		if gotHeld != wantHeld || gotIdle != wantIdle {
+			t.Fatalf("%s woke workers=%t audit=%t, want %t %t", change, gotHeld, gotIdle, wantHeld, wantIdle)
+		}
+		if gotHeld {
+			<-held.wake
+		}
+		if gotIdle {
+			<-idle.wake
+		}
+	}
+	check("own assignment", false, false)
+	audit.LeaseUntilMillis++
+	check("sibling stream renewed its assignment", false, true)
+	m.arm(idle, audit)
+	check("own renewal", false, false)
+	state.Next++
+	state.History = append(state.History, &cluster.TopicEvent{Offset: 1})
+	check("append", false, true)
+	audit.Token, audit.Sent = []byte{2}, 2
+	m.arm(idle, audit)
+	check("both ranges outstanding", false, false)
+	audit.Next, audit.Token = 2, nil
+	check("tail ACK with no backlog", false, true)
+	m.arm(idle, audit)
+	workers.Next, workers.Token = 1, nil
+	state.History = state.History[1:]
+	check("ACK with backlog", true, false)
+	workers.Token, workers.Sent = []byte{3}, 2
+	m.arm(held, workers)
+	state.History = nil
+	check("timed or byte expiry of held range", true, false)
+	state.History = []*cluster.TopicEvent{{Offset: 1}}
+	state.NowMillis = workers.LeaseUntilMillis
+	check("lease deadline", true, false)
+	state.NowMillis = 2
+	workers.Epoch++
+	check("reassignment", true, false)
+	state.Groups = state.Groups[1:]
+	check("missing assignment", true, false)
+}
+
+func TestMessagingSignalsKeepRacingPublicationLatched(t *testing.T) {
+	var m messageSignals
+	m.init()
+	g := &cluster.GroupPosition{Group: "workers", Epoch: 1, LeaseUntilMillis: 100}
+	state := &cluster.TopicPartitionState{
+		Topic: &cluster.TopicPartition{Keyspace: "default", TopicId: "events"},
+		Next:  1, History: []*cluster.TopicEvent{{}}, Groups: []*cluster.GroupPosition{g},
+	}
+	// Registration precedes the initial read. An append can race arming
+	// the observed empty cut. Neither interleaving can lose the wake.
+	for range 32 {
+		w := &subscriptionWaiter{topic: state.Topic, group: g.Group, wake: make(chan struct{}, 1)}
+		if !m.register(w) {
+			t.Fatal("subscription rejected")
+		}
+		done := make(chan struct{})
+		go func() {
+			m.applied(state)
+			close(done)
+		}()
+		m.arm(w, g)
+		<-done
+		if len(w.wake) != 1 {
+			t.Fatal("lost a concurrent append while arming")
+		}
+		m.remove(w)
+	}
 }
 
 // Run against the same disposable mTLS fixtures used for topology qualification.
