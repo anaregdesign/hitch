@@ -97,3 +97,4 @@ Public Connect caller (hitch://client/<id>) ──► Gateway ──► Store 1.
 The Go and integration suites check the actual SDK, Store, and Gateway. Published
 images and Go modules require the [published-artifact gate](docs/release-qualification.md#published-artifact-gate).
 
+- `Hitch.Messaging.Protected.protected_trace` bounds retention and protects the cursors of provisioned Groups under modeled transitions.
