@@ -50,7 +50,7 @@ func TestGatewayCompose(t *testing.T) {
 		batch.Results[1].Record != nil || batch.Results[2].Record == nil {
 		t.Fatalf("batch duplicates and miss = %v, %v", batch, err)
 	}
-	if _, err := left.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{{0x7f}, boundaryKey}}); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if rows, err := left.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{{0x7f}, boundaryKey}}); err != nil || len(rows.GetResults()) != 2 {
 		t.Fatalf("cross-shard BatchGet = %v", err)
 	}
 	page, err := left.Scan(ctx, &kv.ScanRequest{})

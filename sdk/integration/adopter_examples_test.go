@@ -91,7 +91,7 @@ func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
 	flashlightRecord(t, ctx, space, resource, []byte(id))
 
 	left, boundary := []byte{0x90}, []byte{0xa0}
-	if _, err := space.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{left, boundary}}); !errors.Is(err, sdk.ErrCrossShard) {
+	if rows, err := space.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{left, boundary}}); err != nil || len(rows.GetResults()) != 2 {
 		t.Fatalf("BatchGet across the split returned %v", err)
 	}
 	bounds := &kv.KeyRange{Start: []byte{0x9f}, End: []byte{0xa1}}

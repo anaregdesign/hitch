@@ -10,6 +10,7 @@ import (
 )
 
 var (
+	ErrOperationExpired       = errors.New("operation ID expired")
 	ErrUnknownCommit          = errors.New("Apply may have committed")
 	ErrReadViewChanged        = errors.New("read view changed")
 	ErrCrossShard             = errors.New("the keys span more than one shard")
@@ -40,6 +41,8 @@ func (e *RPCError) Unwrap() error {
 
 func (e *RPCError) Is(target error) bool {
 	switch e.Reason {
+	case pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED:
+		return target == ErrOperationExpired
 	case pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
 		return target == ErrUnknownCommit
 	case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
@@ -95,6 +98,8 @@ func connectError(err error) error {
 
 func connectCode(code kv.Code) connect.Code {
 	switch code {
+	case kv.CodePermissionDenied:
+		return connect.CodePermissionDenied
 	case kv.CodeInvalidArgument:
 		return connect.CodeInvalidArgument
 	case kv.CodeResourceExhausted:

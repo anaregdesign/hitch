@@ -20,6 +20,7 @@ const (
 	CodeUnavailable
 	CodeDeadlineExceeded
 	CodeCanceled
+	CodePermissionDenied
 )
 
 // Failure carries the error information used by KV operations. The adapter

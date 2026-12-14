@@ -161,12 +161,12 @@ func (s *Keyspace) GetRaw(ctx context.Context, request *pb.GetRequest) (*RawResp
 	return &RawResponse{buf: buf}, nil
 }
 
-// BatchGet reads a logical batch from one shard and preserves the request order.
+// BatchGet reads a logical batch at a common serialization point and preserves the request order.
 func (s *Keyspace) BatchGet(ctx context.Context, request *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
 	return executeShallow(ctx, s, request, bindBatchGetRequest, (*kv.Coordinator).BatchGet)
 }
 
-// BatchGetRaw reads a logical batch from one shard and returns its serialized
+// BatchGetRaw reads a consistent logical batch and returns its serialized
 // hitch.kv.v1.BatchGetResponse bytes in a pooled RawResponse.
 func (s *Keyspace) BatchGetRaw(ctx context.Context, request *pb.BatchGetRequest) (*RawResponse, error) {
 	buf, err := executeShallow(ctx, s, request, bindBatchGetRequest, (*kv.Coordinator).BatchGetRaw)

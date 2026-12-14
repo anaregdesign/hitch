@@ -31,6 +31,64 @@ func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetRes
 }
 
 func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
+	result, err := h.batchGetShard(ctx, input)
+	if f := failureOf(err); f == nil || f.Reason != pb.ErrorReason_ERROR_REASON_CROSS_SHARD {
+		return result, err
+	}
+	return h.consistentBatch(ctx, input)
+}
+
+// The validation point of the guard-only transaction is the linearization
+// point. A second point read of every key would permit ABA on absent rows.
+// Never expose provisional results when the validation transaction fails.
+func (h *Coordinator) consistentBatch(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
+	if len(input.ReadView) > 0 {
+		return nil, detail(CodeAborted, pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, "a shard read view cannot span owners")
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		results, err := h.BatchGetKeys(ctx, input.Keyspace, input.Keys)
+		if err != nil {
+			return nil, err
+		}
+		out := &pb.BatchGetResponse{Results: results}
+		if proto.Size(out) > MaxMessageBytes {
+			return nil, status(CodeResourceExhausted, "BatchGet response exceeds the encoded budget")
+		}
+		request := &pb.ApplyRequest{Keyspace: input.Keyspace}
+		seen := make(map[string]bool, len(results))
+		for i, result := range results {
+			key := input.Keys[i]
+			if seen[string(key)] {
+				continue
+			}
+			seen[string(key)] = true
+			check := &pb.Check{Key: key, Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}
+			if record := result.GetRecord(); record != nil {
+				if !bytes.Equal(record.Key, key) || len(record.Revision) == 0 {
+					return nil, status(CodeInternal, "Store returned an uncertifiable record")
+				}
+				check.Condition = &pb.Check_Revision{Revision: record.Revision}
+			}
+			request.Checks = append(request.Checks, check)
+		}
+		result, err := h.Apply(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if result.GetApplied() != nil {
+			return out, nil
+		}
+		if result.GetConditionFailed() == nil {
+			return nil, status(CodeInternal, "missing read validation result")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, unavailable(ctx)
+		}
+	}
+	return nil, detail(CodeAborted, pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED, "BatchGet changed during validation")
+}
+
+func (h *Coordinator) batchGetShard(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
 	if err := validateRequest(input.GetKeyspace(), input); err != nil {
 		return nil, err
 	}

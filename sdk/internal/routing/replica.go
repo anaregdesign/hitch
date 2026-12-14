@@ -139,6 +139,8 @@ func storeFailure(err error) error {
 
 func storeCode(code connect.Code) kv.Code {
 	switch code {
+	case connect.CodePermissionDenied:
+		return kv.CodePermissionDenied
 	case connect.CodeInvalidArgument:
 		return kv.CodeInvalidArgument
 	case connect.CodeResourceExhausted:

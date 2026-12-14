@@ -50,6 +50,7 @@ type storeEndpointKey struct {
 type storeClients struct {
 	http         *http.Client
 	placement    clusterv1connect.PlacementServiceClient
+	snapshot     clusterv1connect.SnapshotServiceClient
 	storeKV      clusterv1connect.StoreKVServiceClient
 	transactions clusterv1connect.TransactionServiceClient
 	rawGet       *connect.Client[cluster.GetRequest, kv.RawBufferSlot]
@@ -193,6 +194,7 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 	result := storeClients{
 		http:         &direct,
 		placement:    clusterv1connect.NewPlacementServiceClient(&direct, key.origin, opts...),
+		snapshot:     clusterv1connect.NewSnapshotServiceClient(&direct, key.origin, opts...),
 		storeKV:      clusterv1connect.NewStoreKVServiceClient(&direct, key.origin, opts...),
 		transactions: clusterv1connect.NewTransactionServiceClient(&direct, key.origin, opts...),
 		rawGet:       connect.NewClient[cluster.GetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceGetProcedure, rawOpts...),
@@ -561,7 +563,10 @@ func validateTimestampIncarnation(expected, received []byte) error {
 	return nil
 }
 
-func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) (err error) {
+func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(context.Context, clusterv1connect.PlacementServiceClient) error) error {
+	return r.callSeed(ctx, operation, func(hop context.Context, c storeClients) error { return invoke(hop, c.placement) })
+}
+func (r *Router) callSeed(ctx context.Context, operation string, invoke func(context.Context, storeClients) error) (err error) {
 	if r.observe.Catalog != nil {
 		start := time.Now()
 		defer func() {
@@ -603,7 +608,7 @@ func (r *Router) callCatalog(ctx context.Context, operation string, invoke func(
 				timeout = min(timeout, time.Until(deadline)/time.Duration(count-offset))
 			}
 			attempt, cancel := context.WithTimeout(ctx, timeout)
-			err = invoke(attempt, client.placement)
+			err = invoke(attempt, client)
 			cancel()
 		}
 		switch {
