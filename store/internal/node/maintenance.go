@@ -32,6 +32,7 @@ const (
 	historyWorkPeriod                = 2 * time.Second
 	maintenanceBacklogInterval       = 25 * time.Millisecond
 	maintenanceRetryInterval         = time.Second
+	maintenanceMutationThreshold     = 1024
 	maintenanceSliceDuration         = 200 * time.Millisecond
 	maintenanceIdlePages             = 128
 	maintenanceForegroundPages       = 32
@@ -188,6 +189,7 @@ type completedSort struct {
 }
 
 type historySweep struct {
+	next       time.Time
 	generation string
 	target     *cluster.ShardTarget
 	mutations  uint64
@@ -201,7 +203,7 @@ type historySweep struct {
 	terminal   terminalSweep
 }
 
-// Each round visits every local data replica once. A busy shard gets one
+// Each round visits every due local data leader once. A busy shard gets one
 // bounded slice of each kind, leaving the same opportunity for later shards.
 // Pruning progress and physical ordering have independent schedules.
 func (o *Operations) runMaintenance() {
@@ -243,22 +245,35 @@ func (o *Operations) runMaintenance() {
 				delete(history, machine)
 			}
 		}
-		delay := o.options.Interval
+		wake := time.Now().Add(o.options.Interval)
 		for _, replica := range candidates {
 			if o.node.ctx.Err() != nil {
 				return
 			}
+			machine := replica.shardState
 			if !replica.raft.IsLeader() {
+				delete(history, machine)
 				continue
 			}
-			machine := replica.shardState
 			stats := machine.MaintenanceStats()
 			if stats.Generation == "" || stats.Mutations == 0 && !o.node.cfg.ReclaimTransactions {
+				delete(history, machine)
 				continue
 			}
-			sweep, err := o.pruneShard(replica, stats, history[machine])
+			previousSweep := history[machine]
+			if previousSweep.waitingUntilVisit(time.Now(), stats.Generation, machine.Target()) {
+				if previousSweep.next.Before(wake) {
+					wake = previousSweep.next
+				}
+				continue
+			}
+			sweep, err := o.pruneShard(replica, stats, previousSweep)
+			delay := sweep.delay(o.options.Interval, machine.MaintenanceStats(), err)
+			sweep.next = time.Now().Add(delay)
 			history[machine] = sweep
-			delay = min(delay, sweep.delay(o.options.Interval, machine.MaintenanceStats(), err))
+			if sweep.next.Before(wake) {
+				wake = sweep.next
+			}
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
 				!errors.Is(err, consensus.ErrNotLeader) && !errors.Is(err, mvcc.ErrStaleTarget) {
 				log.Printf("Store %d MVCC history maintenance: %v", o.node.cfg.StoreID, err)
@@ -272,7 +287,7 @@ func (o *Operations) runMaintenance() {
 			nextSort = time.Now().Add(o.options.Interval)
 			o.maintainOrder(replica.shardState, completed, pressure)
 		}
-		timer.Reset(delay)
+		timer.Reset(time.Until(wake))
 	}
 }
 
@@ -297,14 +312,26 @@ func (o *Operations) maintainOrder(machine *mvcc.Machine, completed map[*mvcc.Ma
 	}
 }
 
+func (s historySweep) waitingUntilVisit(now time.Time, generation string, target *cluster.ShardTarget) bool {
+	return now.Before(s.next) && s.generation == generation && proto.Equal(s.target, target)
+}
+
 func (s historySweep) delay(idle time.Duration, stats mvcc.MaintenanceStats, err error) time.Duration {
 	switch {
 	case s.deferred || err != nil && !errors.Is(err, context.DeadlineExceeded):
 		return min(idle, maintenanceRetryInterval)
-	case s.started && !s.complete || s.review || s.mutations != stats.Mutations ||
-		s.terminal.certified != 0 && !s.terminal.complete || s.terminal.newer:
+	case s.started && !s.complete || s.terminal.certified != 0 && !s.terminal.complete:
 		return min(idle, maintenanceBacklogInterval)
-	case s.terminal.waiting || err != nil:
+	case stats.Mutations != s.mutations:
+		// A fresh floor starts at the beginning and subsumes any review.
+		// A counter reset must not wrap into a large apparent backlog.
+		if stats.Mutations > s.mutations && stats.Mutations-s.mutations >= maintenanceMutationThreshold {
+			return min(idle, maintenanceBacklogInterval)
+		}
+		return min(idle, maintenanceRetryInterval)
+	case s.review:
+		return min(idle, maintenanceBacklogInterval)
+	case s.terminal.waiting || s.terminal.newer || err != nil:
 		return min(idle, maintenanceRetryInterval)
 	default:
 		return idle

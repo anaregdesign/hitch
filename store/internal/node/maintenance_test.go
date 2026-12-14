@@ -26,6 +26,53 @@ type conditionFailureStore struct {
 	clusterv1connect.UnimplementedStoreKVServiceHandler
 }
 
+func TestCompletedSweepCoalescesFreshMutations(t *testing.T) {
+	const idle = 30 * time.Second
+	const fast = 25 * time.Millisecond
+	s := historySweep{started: true, complete: true, mutations: 42}
+	check := func(count uint64, want time.Duration) {
+		t.Helper()
+		stats := mvcc.MaintenanceStats{Mutations: count}
+		for _, interval := range []time.Duration{idle, 10 * time.Millisecond} {
+			if got := s.delay(interval, stats, nil); got != min(want, interval) {
+				t.Fatalf("sweep %+v with %d mutations, interval %v: wait %v, want %v", s, count, interval, got, min(want, interval))
+			}
+		}
+	}
+	check(42, idle)
+	s.review = true
+	check(42, fast)
+	check(0, time.Second)
+	for n := uint64(1); n < 1024; n++ {
+		check(42+n, time.Second)
+	}
+	check(42+1024, fast)
+	s.review, s.complete = false, false
+	check(43, fast)
+	s.complete = true
+	s.terminal = terminalSweep{certified: 20, newer: true}
+	check(43, fast)
+	s.terminal.complete = true
+	check(42, time.Second)
+	s.deferred = true
+	check(42+1024, time.Second)
+}
+
+func TestSweepDeadlineSurvivesOtherShardWakeups(t *testing.T) {
+	start := time.Now()
+	s := historySweep{generation: "g", target: &cluster.ShardTarget{RangeEpoch: 1}, next: start.Add(time.Second)}
+	for elapsed := 25 * time.Millisecond; elapsed < time.Second; elapsed += 25 * time.Millisecond {
+		if !s.waitingUntilVisit(start.Add(elapsed), "g", &cluster.ShardTarget{RangeEpoch: 1}) {
+			t.Fatalf("early wakeup advanced visit at %v", elapsed)
+		}
+	}
+	if s.waitingUntilVisit(start.Add(time.Second), "g", s.target) ||
+		s.waitingUntilVisit(start, "g", &cluster.ShardTarget{RangeEpoch: 2}) ||
+		s.waitingUntilVisit(start, "replacement", s.target) {
+		t.Fatal("deadline delayed a due visit or survived a changed shard identity")
+	}
+}
+
 func (conditionFailureStore) Apply(_ context.Context, _ *connect.Request[cluster.ApplyRequest]) (*connect.Response[cluster.ApplyResponse], error) {
 	return connect.NewResponse(&cluster.ApplyResponse{Result: &cluster.ApplyResponse_Response{
 		Response: &kv.ApplyResponse{Result: &kv.ApplyResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{}}},
