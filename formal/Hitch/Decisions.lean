@@ -289,6 +289,15 @@ theorem resolvingLastLock (locks : Nat) (p : locks > 0) :
 theorem staleClockClosed (issued now retry : Nat) (closed : issued + 60000 ≤ now) :
     ¬ max now retry < issued + 60000 := by omega
 
+/-- Reverting a rejected command's clock along with its mutations would
+    let a slower leader admit the same ID in the following log position. -/
+theorem rejectedClockRollback :
+    1000 + 60000 ≤ max 0 61000 ∧ max 0 60000 < 1000 + 60000 := by decide
+
+theorem rejectionFence (issued prior now retry : Nat) (closed : issued + 60000 ≤ max prior now) :
+    ¬ max (max prior now) retry < issued + 60000 :=
+  staleClockClosed issued (max prior now) retry closed
+
 theorem certifiedFloorAfterMerge (start localCut remoteCut : Nat)
     (closed : start ≤ localCut ∨ start ≤ remoteCut) :
     ¬ max localCut remoteCut < start := by omega

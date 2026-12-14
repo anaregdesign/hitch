@@ -803,7 +803,10 @@ need measurement.
    `backup_ts` as `expected_backup_ts` on every renewal and release.
    The Catalog checks both the ID and cut. A stale owner receives
    `FailedPrecondition` if another cut now owns the ID. A repeated release
-   with no active pin succeeds. While the pin is active,
+   with no active pin succeeds. Export checks the active incarnation,
+   backup ID and timestamp at a Catalog quorum before proposing a shard
+   read fence and again before sending the completion frame. Discard a
+   streamed prefix without that frame. While the pin is active,
    `ReconcileStore` propagates `min_active_backup_ts` so every shard holds its
    MVCC `readFloor <= min_active_backup_ts` (and deterministically reclaims the
    hold on lease expiry if the backup process crashes). Each shard applies a
@@ -904,6 +907,7 @@ fixture budget prescribes production sizing.
 ## Verification
 
 - `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` protects a replacement cut from delayed renewals and releases.
+- `Hitch.Operations.OnlineBackup.export_requires_live_cut` excludes stale or expired pins at each export check.
 
 - `Hitch.CapacityBoundaries.cooldown_reached_iff` checks saturated ages and leader term changes.
 - `Hitch.CapacityBoundaries.projection_stable_across_promotion` covers conversion of a reservation to a voter.

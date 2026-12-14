@@ -155,6 +155,11 @@ time in the replicated command. Do not derive an expiry verdict from the SDK
 clock. Carry the replicated time and certified retirement floor through
 reopen, split and merge. Reject obsolete attempts and delayed rollbacks when
 the receipt has been collected. Clock uncertainty suspends retirement.
+For a first dispatch that is already expired, publish the replicated
+clock observation with the rejection and applied index. Discard staged
+mutations. This includes rejected primary prewrites. A later leader with
+a clock one second behind cannot admit the same ID, even after restart.
+Preserve the rollback path required to resolve orphaned secondaries.
 
 ## Read and collection semantics
 
@@ -288,6 +293,8 @@ delayed proposals, split, merge, restore and duplicate deliveries.
 - `Hitch.Decisions.chargedWithinSample` bounds cumulative reservations between volume probes.
 - `Hitch.Decisions.observationRetention` accounts for both clocks in the post-decision window.
 - `Hitch.Decisions.staleClockClosed` rules out reopening a retired operation with a stale log entry.
+- `Hitch.Decisions.rejectedClockRollback` exhibits a slower leader admitting a previously rejected operation if the clock is discarded.
+- `Hitch.Decisions.rejectionFence` preserves rejection with the clock included in the applied prefix.
 - `Hitch.Decisions.certifiedFloorAfterMerge` transfers the closed prefix through a merge.
 - `Hitch.Decisions.noPhantomBeforeDecision` excludes mutations and splits while the guard is reserved.
 - `Hitch.Decisions.resolvingLastLock` identifies the exact release boundary.

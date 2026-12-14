@@ -27,6 +27,14 @@ structure BackupCatalog where
   pins : List BackupPin
   deriving DecidableEq, Repr
 
+def exportAllowed (pin : BackupPin) (id : String) (cut now : Nat) : Bool :=
+  pin.id == id && pin.backupTs == cut && now < pin.expiresAt
+
+theorem export_requires_live_cut (pin : BackupPin) (id : String) (cut now : Nat)
+    (authorized : exportAllowed pin id cut now = true) :
+    pin.id = id ∧ pin.backupTs = cut ∧ now < pin.expiresAt := by
+  simpa [exportAllowed, and_assoc] using authorized
+
 def beginOnlineBackup (catalog : BackupCatalog) (id : String) (now ttl : Nat) :
     Option (BackupCatalog × BackupPin) :=
   if 0 < ttl && catalog.pins.all (fun pin => pin.id != id) then
