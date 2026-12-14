@@ -29,6 +29,8 @@ const (
 	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_METADATA SnapshotChunkKind = 1
 	// Ascending storage entries streamed into a sorted Tarp bulk writer.
 	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES SnapshotChunkKind = 2
+	// Read a matching noninitial chunk from the base named by the header.
+	SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_REFERENCE SnapshotChunkKind = 3
 )
 
 // Enum value maps for SnapshotChunkKind.
@@ -37,11 +39,13 @@ var (
 		0: "SNAPSHOT_CHUNK_KIND_UNSPECIFIED",
 		1: "SNAPSHOT_CHUNK_KIND_METADATA",
 		2: "SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES",
+		3: "SNAPSHOT_CHUNK_KIND_REFERENCE",
 	}
 	SnapshotChunkKind_value = map[string]int32{
 		"SNAPSHOT_CHUNK_KIND_UNSPECIFIED":    0,
 		"SNAPSHOT_CHUNK_KIND_METADATA":       1,
 		"SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES": 2,
+		"SNAPSHOT_CHUNK_KIND_REFERENCE":      3,
 	}
 )
 
@@ -334,7 +338,10 @@ type SnapshotHeader struct {
 	// verified_bytes when resuming).
 	StartOffsetBytes uint64 `protobuf:"varint,12,opt,name=start_offset_bytes,json=startOffsetBytes,proto3" json:"start_offset_bytes,omitempty"`
 	// Total number of storage entries across the checkpoint image.
-	TotalEntries  uint64 `protobuf:"varint,13,opt,name=total_entries,json=totalEntries,proto3" json:"total_entries,omitempty"`
+	TotalEntries uint64 `protobuf:"varint,13,opt,name=total_entries,json=totalEntries,proto3" json:"total_entries,omitempty"`
+	// Optional 32-byte root of the receiver's installed shard image. References
+	// are valid only at the same 1 MiB chunk positions in this exact base.
+	BaseSha256    []byte `protobuf:"bytes,14,opt,name=base_sha256,json=baseSha256,proto3" json:"base_sha256,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -460,14 +467,21 @@ func (x *SnapshotHeader) GetTotalEntries() uint64 {
 	return 0
 }
 
+func (x *SnapshotHeader) GetBaseSha256() []byte {
+	if x != nil {
+		return x.BaseSha256
+	}
+	return nil
+}
+
 type SnapshotChunk struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	ChunkIndex  uint64                 `protobuf:"varint,1,opt,name=chunk_index,json=chunkIndex,proto3" json:"chunk_index,omitempty"`
 	OffsetBytes uint64                 `protobuf:"varint,2,opt,name=offset_bytes,json=offsetBytes,proto3" json:"offset_bytes,omitempty"`
 	Kind        SnapshotChunkKind      `protobuf:"varint,3,opt,name=kind,proto3,enum=hitch.cluster.v1.SnapshotChunkKind" json:"kind,omitempty"`
-	// Required 32-byte SHA-256 digest of data.
+	// Required 32-byte SHA-256 digest of the reconstructed target chunk.
 	ChunkSha256 []byte `protobuf:"bytes,4,opt,name=chunk_sha256,json=chunkSha256,proto3" json:"chunk_sha256,omitempty"`
-	// Nonempty chunk payload bounded below the internal RPC message limit.
+	// Empty for a reference. Otherwise a nonempty bounded literal chunk.
 	Data          []byte `protobuf:"bytes,5,opt,name=data,proto3" json:"data,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -628,8 +642,13 @@ type QuerySnapshotProgressResponse struct {
 	// for this exact snapshot binding and payload_sha256.
 	VerifiedChunks uint64 `protobuf:"varint,1,opt,name=verified_chunks,json=verifiedChunks,proto3" json:"verified_chunks,omitempty"`
 	VerifiedBytes  uint64 `protobuf:"varint,2,opt,name=verified_bytes,json=verifiedBytes,proto3" json:"verified_bytes,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// An optional older installed shard image in the same recipient and epoch.
+	BaseSha256 []byte `protobuf:"bytes,3,opt,name=base_sha256,json=baseSha256,proto3" json:"base_sha256,omitempty"`
+	// Concatenated SHA-256 digests of the 1 MiB chunks of base_sha256 in order,
+	// with a possibly short final chunk. At most 2 MiB of advisory hashes.
+	BaseChunkSha256 []byte `protobuf:"bytes,4,opt,name=base_chunk_sha256,json=baseChunkSha256,proto3" json:"base_chunk_sha256,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *QuerySnapshotProgressResponse) Reset() {
@@ -674,6 +693,20 @@ func (x *QuerySnapshotProgressResponse) GetVerifiedBytes() uint64 {
 		return x.VerifiedBytes
 	}
 	return 0
+}
+
+func (x *QuerySnapshotProgressResponse) GetBaseSha256() []byte {
+	if x != nil {
+		return x.BaseSha256
+	}
+	return nil
+}
+
+func (x *QuerySnapshotProgressResponse) GetBaseChunkSha256() []byte {
+	if x != nil {
+		return x.BaseChunkSha256
+	}
+	return nil
 }
 
 type InstallSnapshotRequest struct {
@@ -840,7 +873,7 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\bRaftPeer\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\x04R\astoreId\x12\x1d\n" +
 	"\n" +
-	"replica_id\x18\x02 \x01(\x04R\treplicaId\"\xbd\x04\n" +
+	"replica_id\x18\x02 \x01(\x04R\treplicaId\"\xde\x04\n" +
 	"\x0eSnapshotHeader\x123\n" +
 	"\x05shard\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x05shard\x122\n" +
 	"\x06source\x18\x02 \x01(\v2\x1a.hitch.cluster.v1.RaftPeerR\x06source\x122\n" +
@@ -856,7 +889,9 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	" \x01(\x04R\vtotalChunks\x12*\n" +
 	"\x11start_chunk_index\x18\v \x01(\x04R\x0fstartChunkIndex\x12,\n" +
 	"\x12start_offset_bytes\x18\f \x01(\x04R\x10startOffsetBytes\x12#\n" +
-	"\rtotal_entries\x18\r \x01(\x04R\ftotalEntries\"\xc3\x01\n" +
+	"\rtotal_entries\x18\r \x01(\x04R\ftotalEntries\x12\x1f\n" +
+	"\vbase_sha256\x18\x0e \x01(\fR\n" +
+	"baseSha256\"\xc3\x01\n" +
 	"\rSnapshotChunk\x12\x1f\n" +
 	"\vchunk_index\x18\x01 \x01(\x04R\n" +
 	"chunkIndex\x12!\n" +
@@ -870,10 +905,13 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\x13last_included_index\x18\x03 \x01(\x04R\x11lastIncludedIndex\x12,\n" +
 	"\x12last_included_term\x18\x04 \x01(\x04R\x10lastIncludedTerm\x12%\n" +
 	"\x0epayload_sha256\x18\x05 \x01(\fR\rpayloadSha256\x12%\n" +
-	"\x0eformat_version\x18\x06 \x01(\rR\rformatVersion\"o\n" +
+	"\x0eformat_version\x18\x06 \x01(\rR\rformatVersion\"\xbc\x01\n" +
 	"\x1dQuerySnapshotProgressResponse\x12'\n" +
 	"\x0fverified_chunks\x18\x01 \x01(\x04R\x0everifiedChunks\x12%\n" +
-	"\x0everified_bytes\x18\x02 \x01(\x04R\rverifiedBytes\"\x96\x01\n" +
+	"\x0everified_bytes\x18\x02 \x01(\x04R\rverifiedBytes\x12\x1f\n" +
+	"\vbase_sha256\x18\x03 \x01(\fR\n" +
+	"baseSha256\x12*\n" +
+	"\x11base_chunk_sha256\x18\x04 \x01(\fR\x0fbaseChunkSha256\"\x96\x01\n" +
 	"\x16InstallSnapshotRequest\x12:\n" +
 	"\x06header\x18\x01 \x01(\v2 .hitch.cluster.v1.SnapshotHeaderH\x00R\x06header\x127\n" +
 	"\x05chunk\x18\x02 \x01(\v2\x1f.hitch.cluster.v1.SnapshotChunkH\x00R\x05chunkB\a\n" +
@@ -881,11 +919,12 @@ const file_hitch_cluster_v1_raft_proto_rawDesc = "" +
 	"\x17InstallSnapshotResponse\x12.\n" +
 	"\x13last_included_index\x18\x01 \x01(\x04R\x11lastIncludedIndex\x12'\n" +
 	"\x0fverified_chunks\x18\x02 \x01(\x04R\x0everifiedChunks\x12%\n" +
-	"\x0everified_bytes\x18\x03 \x01(\x04R\rverifiedBytes*\x82\x01\n" +
+	"\x0everified_bytes\x18\x03 \x01(\x04R\rverifiedBytes*\xa5\x01\n" +
 	"\x11SnapshotChunkKind\x12#\n" +
 	"\x1fSNAPSHOT_CHUNK_KIND_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cSNAPSHOT_CHUNK_KIND_METADATA\x10\x01\x12&\n" +
-	"\"SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES\x10\x022\xd9\x02\n" +
+	"\"SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES\x10\x02\x12!\n" +
+	"\x1dSNAPSHOT_CHUNK_KIND_REFERENCE\x10\x032\xd9\x02\n" +
 	"\x14RaftTransportService\x12]\n" +
 	"\fSendMessages\x12%.hitch.cluster.v1.SendMessagesRequest\x1a&.hitch.cluster.v1.SendMessagesResponse\x12x\n" +
 	"\x15QuerySnapshotProgress\x12..hitch.cluster.v1.QuerySnapshotProgressRequest\x1a/.hitch.cluster.v1.QuerySnapshotProgressResponse\x12h\n" +

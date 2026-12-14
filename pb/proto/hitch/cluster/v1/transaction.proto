@@ -62,29 +62,49 @@ message TxnWriteSet {
 
 message PrimaryPrewrite {
   // All distinct logical check and mutation keys in the transaction, including
-  // the primary. The primary persists the list and authenticated coordinator
-  // identity before any secondary is prepared.
+  // the primary. The primary persists this list for recovery.
   repeated bytes participant_keys = 1;
+  // Set only for the two-put protocol. Decide in this command or reject it.
+  CombinedDecision combined = 2;
+}
+
+message CombinedDecision {
+  uint64 commit_ts = 1;
+  SecondaryReceipt receipt = 2;
+}
+
+// Relayed by the trusted coordinator after the secondary's durable prewrite.
+// The digest binds the attempt, both effects and the timestamp bound.
+message SecondaryReceipt {
+  bytes secondary_key = 1;
+  bytes secondary_put_digest = 2;
+  uint64 min_commit_ts = 3;
+  bytes binding = 4;
 }
 
 message PrewriteRequest {
   ShardTarget target = 1;
   TxnRef transaction = 2;
   TxnWriteSet write_set = 3;
-  // Present only at the primary owner. Prepare it before secondary requests.
+  // Present only at the primary owner.
   PrimaryPrewrite primary = 4;
+  // Set only on the secondary of a two-put combined decision.
+  bytes primary_put_digest = 5;
 }
 
 message PrewriteResponse {
   oneof result {
     Prepared prepared = 1;
     hitch.kv.v1.ConditionFailed condition_failed = 2;
+    // Only a terminal decision can acknowledge a combined primary command.
+    PrimaryStatus decision = 3;
   }
 }
 
 message Prepared {
   // A lower bound on the commit timestamp established by the participant.
   uint64 min_commit_ts = 1;
+  SecondaryReceipt receipt = 2;
 }
 
 message CommitPrimary {
