@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -22,6 +23,51 @@ func messagesForTest(t *testing.T, m *Machine) {
 	p, err := messaging.Parse(`[{"keyspace":"default","id":"events","partitions":1,"publishers":["gateway-a"],"groups":{"workers":["subscriber"]},"retention_bytes":1048576,"retention_millis":60000,"cdc":{"start":"Yw==","end":"ZA=="}}]`)
 	requireNoError(t, err)
 	m.ConfigureMessaging(p)
+}
+
+func TestMessagingWakeSeesAppliedOutboxBeforePersistence(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	var wakes int
+	m.ObserveMessages(func(topic *cluster.TopicPartition) {
+		if topic != nil {
+			t.Fatal("source signaled a partition change")
+		}
+		wakes++
+	})
+	release, started, _ := suspendStorage(t, m, nil)
+	key := []byte("c") // Registered CDC range.
+	cmd, err := ApplyCommand(singlePut(m, "default", key, []byte("body"), 1), 2)
+	requireNoError(t, err)
+	results, err := m.ApplyBatch([]BatchEntry{{Index: 1, Data: cmd}})
+	requireNoError(t, err)
+	requireNoError(t, CheckOutcome(results[0]))
+	<-started
+	timer := time.AfterFunc(5*time.Second, release)
+	defer timer.Stop()
+	if wakes != 1 {
+		t.Fatalf("source wakeups %d", wakes)
+	}
+	keys, err := m.PendingKeys(t.Context(), m.Target(), nil)
+	requireNoError(t, err)
+	if len(keys) != 1 || !bytes.Equal(keys[0], PhysicalPosition("default", key)) {
+		t.Fatalf("applied source missing before persistence: %x", keys)
+	}
+	more, err := m.PendingKeys(t.Context(), m.Target(), keys[0])
+	requireNoError(t, err)
+	if len(more) > 0 {
+		t.Fatal("Outbox cursor repeated a key")
+	}
+	if !timer.Stop() {
+		t.Fatal("scan waited for storage")
+	}
+	release()
+	requireNoError(t, m.FlushApplied(1))
+	keys, err = m.PendingKeys(t.Context(), m.Target(), nil)
+	requireNoError(t, err)
+	if len(keys) != 1 || wakes != 1 {
+		t.Fatalf("duplicate or skipped source after drain: %x, %d wakes", keys, wakes)
+	}
 }
 
 func queued(t *testing.T, m *Machine, key []byte) (*cluster.MessageQueue, []byte) {

@@ -96,7 +96,7 @@ func (i storeInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 func (o *Operations) startRequest(operation string) (time.Time, func()) {
 	start := time.Now()
 	switch operation {
-	case "send_messages", "lookup_shard", "reconcile_store", "get_topology_change":
+	case "send_messages", "lookup_shard", "reconcile_store", "get_topology_change", "subscribe":
 		// Routine heartbeats and topology polling should leave an idle
 		// Store eligible for occasional checkpointing.
 		return start, func() {}
@@ -536,6 +536,9 @@ func (o *Operations) renderMetrics() []byte {
 		writeScalar(&output, "hitch_store_outbox_oldest_observed_unix_millis", "gauge", o.node.relayOldest.Load())
 		writeScalar(&output, "hitch_store_relay_failed_attempts_total", "counter", o.node.relayFailures.Load())
 		writeScalar(&output, "hitch_store_relay_handoffs_total", "counter", o.node.relayHandoffs.Load())
+		writeScalar(&output, "hitch_store_relay_scans_total", "counter", o.node.messages.scans.Load())
+		writeScalar(&output, "hitch_store_subscription_checks_total", "counter", o.node.messages.checks.Load())
+		writeScalar(&output, "hitch_store_subscription_streams", "gauge", o.node.messages.active())
 	}
 	poolMetrics := o.node.CachePoolMetrics()
 	if o.node.cachePool != nil {

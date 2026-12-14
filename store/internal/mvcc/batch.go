@@ -70,7 +70,7 @@ type overlayEntry struct {
 type frameIndex struct {
 	records  map[string]overlayEntry
 	versions map[string][]version // increasing commit timestamp per key
-	work     []string             // unique work keys, including deletes, sorted at publication
+	work     []string             // recovery and Outbox keys, including deletes, sorted at publication
 }
 
 type batchOverlayView struct {
@@ -141,7 +141,7 @@ func (v *batchOverlayView) latestVersion(ctx context.Context, keyspace string, k
 func (v *batchOverlayView) applyStaged(ops []stagedOp) {
 	for _, op := range ops {
 		key := string(op.key)
-		if len(key) > 0 && key[0] == workFamily {
+		if len(key) > 0 && (key[0] == workFamily || key[0] == outboxFamily) {
 			if _, seen := v.records[key]; !seen {
 				v.work = append(v.work, key)
 			}

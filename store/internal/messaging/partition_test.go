@@ -19,6 +19,50 @@ func testPolicy(t *testing.T) *Policy {
 	return p
 }
 
+func TestStreamIdleRenewalAndFixedOutstandingDeadline(t *testing.T) {
+	topic := testPolicy(t).Topic("shop", "orders")
+	e := testEvent(1, 16)
+	part := topic.Route(e.Publication.Key)
+	s, err := topic.OpenPartition(part, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := &cluster.SubscribeRequest{Topic: part, Target: &cluster.ShardTarget{ClusterIncarnation: []byte("current")},
+		Group: "billing", Consumer: "first", MaxEvents: 1, MaxBytes: 256}
+	poll := func() *cluster.SubscribeResponse {
+		t.Helper()
+		d, err := topic.Subscribe(s, sub, "bank")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	if d := poll(); len(d.AckToken) > 0 || len(d.Events) > 0 {
+		t.Fatal("empty readiness consumed a delivery")
+	}
+	g := FindGroup(s, sub.Group)
+	s.NowMillis += AssignmentMillis / 2
+	if d := poll(); g.LeaseUntilMillis != s.NowMillis+AssignmentMillis || len(d.Events) > 0 {
+		t.Fatal("idle assignment did not renew")
+	}
+	s.NowMillis += 123
+	if _, err := topic.Append(s, e, true); err != nil {
+		t.Fatal(err)
+	}
+	first := poll()
+	deadline := s.NowMillis + AssignmentMillis
+	s.NowMillis = deadline - 1
+	if again := poll(); !proto.Equal(first, again) || g.LeaseUntilMillis != deadline {
+		t.Fatal("reconnect altered range or extended an outstanding deadline")
+	}
+	s.NowMillis = deadline
+	sub.Consumer = "next"
+	next := poll()
+	if len(next.Events) != 1 || next.NextOffset != 0 || bytes.Equal(next.AckToken, first.AckToken) {
+		t.Fatal("expired assignment was not replaced from the durable ACK")
+	}
+}
+
 func TestAdmissionAndCDCProjection(t *testing.T) {
 	p := testPolicy(t)
 	tx := &cluster.TxnRef{Keyspace: "shop", CoordinatorId: "merchant", PrimaryKey: []byte("a"), StartTs: 1, ClusterIncarnation: []byte("A")}

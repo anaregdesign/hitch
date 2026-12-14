@@ -9,7 +9,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const assignmentMillis = 30_000
+const AssignmentMillis = 30_000
 
 // OpenPartition returns a private copy. A failed transition is discarded,
 // and only the resulting deterministic bytes are proposed to Raft.
@@ -20,7 +20,7 @@ func (t *Topic) OpenPartition(topic *cluster.TopicPartition, raw []byte, now int
 
 // OpenForUpdate also reports whether expiry itself needs to be persisted.
 func (t *Topic) OpenForUpdate(topic *cluster.TopicPartition, raw []byte, now int64) (*cluster.TopicPartitionState, bool, error) {
-	if t == nil || t.Keyspace != topic.GetKeyspace() || topic.GetTopicId() != t.ID || topic.GetPartition() >= t.Partitions || now <= 0 || now > math.MaxInt64-assignmentMillis {
+	if t == nil || t.Keyspace != topic.GetKeyspace() || topic.GetTopicId() != t.ID || topic.GetPartition() >= t.Partitions || now <= 0 || now > math.MaxInt64-AssignmentMillis {
 		return nil, false, ErrInvalid
 	}
 	s := &cluster.TopicPartitionState{Topic: topic, PolicyDigest: bytes.Clone(t.policyDigest)}
@@ -92,7 +92,7 @@ func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, re
 	return event.Offset, nil
 }
 
-func findGroup(s *cluster.TopicPartitionState, group string) *cluster.GroupPosition {
+func FindGroup(s *cluster.TopicPartitionState, group string) *cluster.GroupPosition {
 	for _, g := range s.Groups {
 		if g.Group == group {
 			return g
@@ -106,7 +106,7 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		return nil, ErrInvalid
 	}
 	low := s.Next - uint64(len(s.History))
-	g := findGroup(s, in.Group)
+	g := FindGroup(s, in.Group)
 	if g == nil {
 		if t.RetainUntilAck && in.GetStartOffset() != 0 {
 			return nil, ErrInvalid
@@ -149,8 +149,10 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		g.Token, g.LastAck = nil, nil
 		g.Sent = g.Next
 	}
-	if !current || g.LeaseUntilMillis <= s.NowMillis+assignmentMillis/2 {
-		g.LeaseUntilMillis = s.NowMillis + assignmentMillis
+	// Idle streams renew at half the lease. Reconnecting or waking while
+	// a batch is outstanding must never extend its original ACK deadline.
+	if !current || len(g.Token) == 0 && g.LeaseUntilMillis <= s.NowMillis+AssignmentMillis/2 {
+		g.LeaseUntilMillis = s.NowMillis + AssignmentMillis
 	}
 	size := 0
 	stop := s.Next
@@ -180,13 +182,14 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 			return nil, err
 		}
 		g.Sent = end
+		g.LeaseUntilMillis = s.NowMillis + AssignmentMillis
 	}
 	out.AckToken = bytes.Clone(g.Token)
 	return out, nil
 }
 
-// Each authorized Group gets a single durable position on its first poll.
-// Until all Groups have polled the missing positions pin offset zero.
+// Each authorized Group gets a durable position on its first subscription.
+// Missing positions pin offset zero.
 func (t *Topic) ackFloor(s *cluster.TopicPartitionState) uint64 {
 	if len(s.Groups) < len(t.Groups) {
 		return 0
@@ -199,7 +202,7 @@ func (t *Topic) ackFloor(s *cluster.TopicPartitionState) uint64 {
 }
 
 func (t *Topic) Ack(s *cluster.TopicPartitionState, in *cluster.AckRequest, principal string) (*cluster.AckResponse, error) {
-	g := findGroup(s, in.Group)
+	g := FindGroup(s, in.Group)
 	if g == nil || g.Owner != in.Consumer || g.Principal != principal || len(in.AckToken) != 32 ||
 		!bytes.Equal(g.Incarnation, in.Target.ClusterIncarnation) || g.LeaseUntilMillis <= s.NowMillis {
 		return nil, ErrFenced

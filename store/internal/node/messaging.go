@@ -52,8 +52,8 @@ func (n *Node) storeMessage(ctx context.Context, r *raftReplica, term uint64, c 
 	return stateError(err, r)
 }
 
-// Read the exact partition version BEFORE checking source authority. A
-// concurrent append or receipt replacement invalidates this proposal.
+// Serialize one partition's read, update and proposal on this replica.
+// The durable digest CAS still fences leadership and ownership changes.
 func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic *cluster.TopicPartition, t *messaging.Topic, update func(*cluster.TopicPartitionState) error) error {
 	// Preserve the exact cut throughout isolated restore and inspection.
 	if n.cfg.RestoreBackupDir != "" {
@@ -63,6 +63,21 @@ func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic
 	if err != nil {
 		return err
 	}
+	if topic.Partition >= t.Partitions {
+		return messageFailure(messaging.ErrInvalid)
+	}
+	gate := n.messages.gate(t, topic.Partition)
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return proposalError(ctx.Err())
+	}
+	if err := ctx.Err(); err != nil {
+		return proposalError(err)
+	}
+	// Obtain authority after waiting and take the snapshot before source
+	// verification. Release before any response or stream send.
 	term, err := r.raft.QuorumLeaderTerm(ctx)
 	if err != nil {
 		return proposalError(err)
@@ -76,7 +91,7 @@ func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic
 	if err != nil {
 		return messageFailure(err)
 	}
-	// Empty polls, duplicate receipts and repeated ACKs can linearize at
+	// Idle checks, duplicate receipts and repeated ACKs can linearize at
 	// the quorum read. An append advances Next. Other transitions only
 	// modify Group positions or trim expired history.
 	before := proto.CloneOf(&cluster.TopicPartitionState{Next: state.Next, Groups: state.Groups})
@@ -87,28 +102,6 @@ func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic
 		return nil
 	}
 	return n.storeMessage(ctx, r, term, &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: digest, Operation: &cluster.MessageCommand_Topic{Topic: state}})
-}
-
-func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.SubscribeRequest]) (*connect.Response[cluster.SubscribeResponse], error) {
-	id, err := permit(ctx, identity.CoordinatorRole)
-	if err != nil {
-		return nil, err
-	}
-	in := req.Msg
-	t, err := n.cfg.Messaging.Authorize(in.Topic, in.Group, id.ID)
-	if err != nil {
-		return nil, messageFailure(err)
-	}
-	var out *cluster.SubscribeResponse
-	err = n.partition(ctx, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
-		var e error
-		out, e = t.Subscribe(s, in, id.ID)
-		return e
-	})
-	if err != nil {
-		return nil, err
-	}
-	return connect.NewResponse(out), nil
 }
 
 func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]) (*connect.Response[cluster.AckResponse], error) {
@@ -286,21 +279,12 @@ func earlierAdmission(a, b uint64) uint64 {
 }
 
 func (n *Node) runRelay() {
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer tick.Stop()
 	cursors := make(map[uint64]relayProgress)
-	// Rate-limit idle polling and unsuccessful retries. While there is
-	// progress, keep draining bounded pages across all owned shards.
-	draining := false
+	// Scan on startup. A one-slot latch armed before the scan retains a
+	// concurrent change. Never clear it between a scan and the next wait.
 	for n.ctx.Err() == nil {
-		if !draining {
-			select {
-			case <-n.ctx.Done():
-				return
-			case <-tick.C:
-			}
-		}
-		draining = false
+		n.messages.scans.Add(1)
+		draining, failed := false, false
 		next := make(map[uint64]relayProgress)
 		var oldest uint64
 		for _, r := range n.localReplicas() {
@@ -320,6 +304,7 @@ func (n *Node) runRelay() {
 			}
 			if err != nil {
 				n.relayFailures.Add(1)
+				failed = true
 				progress.cursor = nil
 			}
 			for _, key := range keys {
@@ -329,6 +314,7 @@ func (n *Node) runRelay() {
 				ctx, cancel := context.WithTimeout(n.ctx, transactionRPCBudget)
 				if err := n.relayHead(ctx, r, target, key, &progress); err != nil {
 					n.relayFailures.Add(1)
+					failed = true
 				}
 				cancel()
 				progress.cursor = key
@@ -339,5 +325,23 @@ func (n *Node) runRelay() {
 		}
 		n.relayOldest.Store(oldest)
 		cursors = next
+		if draining {
+			continue
+		}
+		// The destination may be on a different Store. Retry a failed
+		// attempt or a full partition even without a local apply.
+		delay := 5 * time.Second
+		if failed {
+			delay = 100 * time.Millisecond
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-n.ctx.Done():
+			timer.Stop()
+			return
+		case <-n.messages.relay:
+			timer.Stop()
+		case <-timer.C:
+		}
 	}
 }
