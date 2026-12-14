@@ -72,7 +72,6 @@ type Observers struct {
 }
 
 type tsWaiter struct {
-	pair                bool
 	ctx                 context.Context
 	expectedIncarnation []byte
 	minAfterTs          uint64
@@ -345,21 +344,6 @@ func (r *Router) PeekCachedRoute(position []byte) (*cluster.ShardRoute, bool) {
 	return cloneCachedRoute(entry.route), true
 }
 
-// HasCachedRoute reports whether position currently hits a valid non-expired
-// cached route without mutating cache metrics.
-func (r *Router) HasCachedRoute(position []byte) bool {
-	_, ok := r.PeekCachedRoute(position)
-	return ok
-}
-
-// CachedIncarnation returns the cluster incarnation observed by the route cache,
-// or nil when no route has been cached yet.
-func (r *Router) CachedIncarnation() []byte {
-	r.routesMu.RLock()
-	defer r.routesMu.RUnlock()
-	return bytes.Clone(r.routeCacheIncarnation)
-}
-
 func (r *Router) AllocateTimestamp(ctx context.Context, expectedIncarnation []byte) (uint64, error) {
 	ts, _, err := r.AllocateTimestampWithIncarnation(ctx, expectedIncarnation, 0)
 	return ts, err
@@ -371,17 +355,6 @@ func (r *Router) AllocateTimestampAfter(ctx context.Context, expectedIncarnation
 }
 
 func (r *Router) AllocateTimestampWithIncarnation(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, []byte, error) {
-	return r.takeTimestamps(ctx, expectedIncarnation, minAfterTs, false)
-}
-
-// AllocateTimestampPair gives one request both adjacent positions. An
-// unused second position is burned, never returned to the pending queue.
-func (r *Router) AllocateTimestampPair(ctx context.Context, incarnation []byte) (uint64, error) {
-	first, _, err := r.takeTimestamps(ctx, incarnation, 0, true)
-	return first, err
-}
-
-func (r *Router) takeTimestamps(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64, pair bool) (uint64, []byte, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, nil, err
 	}
@@ -389,7 +362,6 @@ func (r *Router) takeTimestamps(ctx context.Context, expectedIncarnation []byte,
 		return 0, nil, ErrInvalidRoute
 	}
 	waiter := &tsWaiter{
-		pair:                pair,
 		ctx:                 ctx,
 		expectedIncarnation: expectedIncarnation,
 		minAfterTs:          minAfterTs,
@@ -507,13 +479,9 @@ func (r *Router) executeTimestampBatch(batch []*tsWaiter) {
 	defer cancel()
 
 	var maxMinAfter uint64
-	wantCount := uint64(len(batch))
 	var commonExpected []byte
 	uniformExpected := true
 	for _, w := range batch {
-		if w.pair {
-			wantCount++
-		}
 		if w.minAfterTs > maxMinAfter {
 			maxMinAfter = w.minAfterTs
 		}
@@ -529,9 +497,10 @@ func (r *Router) executeTimestampBatch(batch []*tsWaiter) {
 		commonExpected = nil
 	}
 	req := &cluster.AllocateTimestampRequest{MinAfterTs: maxMinAfter}
-	if wantCount > 1 {
-		req.Count = uint32(wantCount)
+	if len(batch) > 1 {
+		req.Count = uint32(len(batch))
 	}
+	wantCount := uint64(len(batch))
 
 	var first uint64
 	var receivedIncarnation []byte
@@ -552,7 +521,7 @@ func (r *Router) executeTimestampBatch(batch []*tsWaiter) {
 		receivedIncarnation = bytes.Clone(inc)
 		return nil
 	})
-	for _, w := range batch {
+	for i, w := range batch {
 		if err != nil {
 			if wErr := w.ctx.Err(); wErr != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				w.err = wErr
@@ -562,13 +531,8 @@ func (r *Router) executeTimestampBatch(batch []*tsWaiter) {
 		} else if incErr := validateTimestampIncarnation(w.expectedIncarnation, receivedIncarnation); incErr != nil {
 			w.err = incErr
 		} else {
-			w.ts = first
+			w.ts = first + uint64(i)
 			w.incarnation = receivedIncarnation
-		}
-		// A failed incarnation check also consumes both positions.
-		first++
-		if w.pair {
-			first++
 		}
 		close(w.done)
 	}

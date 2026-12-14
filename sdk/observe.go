@@ -90,9 +90,6 @@ func storeOperation(request connect.AnyRequest) string {
 		return "apply"
 	case clusterv1connect.TransactionServicePrewriteProcedure:
 		if prewrite, ok := request.Any().(*cluster.PrewriteRequest); ok {
-			if prewrite.GetPrimary().GetCombined() != nil {
-				return "combined_primary"
-			}
 			if prewrite.GetPrimary() != nil {
 				return "prewrite_primary"
 			}

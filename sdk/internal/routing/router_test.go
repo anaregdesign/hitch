@@ -538,7 +538,7 @@ func TestRouterActiveProtocolVersionMonotonic(t *testing.T) {
 	}
 }
 
-func TestMixedTimestampPairsBurnFailedWaiters(t *testing.T) {
+func TestTimestampBatchPreservesSlotsAcrossIncarnationMismatch(t *testing.T) {
 	inc := []byte("current")
 	var calls atomic.Int32
 	server := serveCatalog(t, &catalogFixture{allocateReq: func(_ context.Context, req *cluster.AllocateTimestampRequest) (*cluster.AllocateTimestampResponse, error) {
@@ -546,19 +546,16 @@ func TestMixedTimestampPairsBurnFailedWaiters(t *testing.T) {
 		return &cluster.AllocateTimestampResponse{FirstTimestamp: 10, LastTimestamp: 9 + uint64(req.Count), ClusterIncarnation: inc}, nil
 	}})
 	router := newFixtureRouter(t, server)
-	batch := []*tsWaiter{}
-	for i, pair := range []bool{false, true, true, false, true} {
-		w := &tsWaiter{ctx: t.Context(), done: make(chan struct{}), pair: pair, expectedIncarnation: inc}
-		if i == 2 {
-			w.expectedIncarnation = []byte("other")
-		}
-		batch = append(batch, w)
+	batch := make([]*tsWaiter, 3)
+	for i := range batch {
+		batch[i] = &tsWaiter{ctx: t.Context(), done: make(chan struct{}), expectedIncarnation: inc}
 	}
+	batch[1].expectedIncarnation = []byte("other")
 	router.executeTimestampBatch(batch)
 	if calls.Load() != 1 {
 		t.Fatal("expected one batched operation")
 	}
-	for i, want := range []uint64{10, 11, 0, 15, 16} {
+	for i, want := range []uint64{10, 0, 12} {
 		w := batch[i]
 		if w.ts != want || (want == 0) != errors.Is(w.err, ErrClusterIncarnationChanged) {
 			t.Fatalf("slot %d: %v %v", i, w.ts, w.err)

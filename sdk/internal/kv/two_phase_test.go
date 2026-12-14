@@ -120,6 +120,67 @@ func finishRoutingError(reason cluster.RoutingFailureReason, hint *cluster.Shard
 		Routing: &cluster.RoutingFailure{Reason: reason, RouteHint: hint}}
 }
 
+type cachedTransactionRouter struct{ *transactionRouter }
+
+func (r cachedTransactionRouter) PeekCachedRoute(key []byte) (*cluster.ShardRoute, bool) {
+	route, err := r.Lookup(context.Background(), key)
+	return route, err == nil
+}
+
+func (r cachedTransactionRouter) AllocateTimestampWithIncarnation(context.Context, []byte, uint64) (uint64, []byte, error) {
+	return r.allocate(), r.shardRoutes[0].Target.ClusterIncarnation, nil
+}
+
+var _ routeCacheInspector = cachedTransactionRouter{}
+
+func TestCachedTwoShardPutsPrepareBeforeCommitAllocation(t *testing.T) {
+	r := cachedTransactionRouter{&transactionRouter{testRouter: testRouter{shardRoutes: secondaryTestRoutes("m")}}}
+	var primary, secondary, allocations, finishes atomic.Int32
+	r.allocate = func() uint64 {
+		if allocations.Add(1) == 1 {
+			return 10
+		}
+		if primary.Load() != 1 || secondary.Load() != 1 {
+			t.Error("allocated commit timestamp before both participants prepared")
+		}
+		return 30
+	}
+	r.transactions.prewrite = func(req *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+		if req.Transaction.StartTs != 10 || string(req.Transaction.PrimaryKey) != "a" {
+			t.Errorf("incorrect transaction identity: %v", req.Transaction)
+		}
+		if req.Target.ShardId == 2 {
+			if !proto.Equal(req.Primary, &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{[]byte("a"), []byte("z")}}) {
+				t.Errorf("incorrect manifest: %v", req.Primary)
+			}
+			primary.Add(1)
+			return prepared(11), nil
+		}
+		if req.Target.ShardId != 3 || req.Primary != nil {
+			t.Errorf("incorrect secondary prewrite: %v", req)
+		}
+		secondary.Add(1)
+		return prepared(30), nil
+	}
+	r.transactions.finish = func(req *cluster.FinishPrimaryRequest) (*cluster.PrimaryStatus, error) {
+		if req.Target.ShardId != 2 || req.GetCommit().GetCommitTs() != 30 || allocations.Load() != 2 {
+			t.Errorf("incorrect primary commit: %v", req)
+		}
+		finishes.Add(1)
+		return committed(30), nil
+	}
+	h := New(r, "gateway-a")
+	t.Cleanup(h.Close)
+	h.SetParallelSecondaryPrewriteLimit(8)
+	h.SetCachedPrimaryFinishRoute(true)
+	in := secondaryApply("z", "a")
+	in.Checks = nil
+	got, err := h.Apply(t.Context(), in)
+	if err != nil || got.GetApplied() == nil || finishes.Load() != 1 {
+		t.Fatalf("Apply = %v, %v after %d primary completions", got, err, finishes.Load())
+	}
+}
+
 func TestTwoPhaseApplyGroupsPrimaryShard(t *testing.T) {
 	const keyspace = "ks-22"
 	boundary := physicalPosition(keyspace, []byte("m"))

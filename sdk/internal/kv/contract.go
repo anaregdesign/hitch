@@ -43,8 +43,6 @@ type causalTimestampAllocator interface {
 
 type routeCacheInspector interface {
 	PeekCachedRoute(position []byte) (*cluster.ShardRoute, bool)
-	HasCachedRoute(position []byte) bool
-	CachedIncarnation() []byte
 	AllocateTimestampWithIncarnation(ctx context.Context, expectedIncarnation []byte, minAfterTs uint64) (uint64, []byte, error)
 }
 
