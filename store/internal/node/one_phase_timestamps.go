@@ -43,6 +43,9 @@ type timestampGroup struct {
 type rangeAllocator func(context.Context, uint32, uint64) (uint64, error)
 
 func (n *Node) allocateOnePhaseRange(ctx context.Context, count uint32, floor uint64) (uint64, error) {
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		return n.localTimeRange(ctx, count, floor)
+	}
 	return n.timestamps.turns.allocate(n.ctx, ctx, count, floor, n.allocateRange)
 }
 

@@ -16,7 +16,7 @@ const maxOnePhaseBatch = 64
 
 // onePhaseBatcher coalesces concurrent 1PC Apply requests on a Data Shard Leader
 // into bounded turns (B = 1..64), allocates one contiguous timestamp range per turn
-// from the Catalog Leader, and enqueues the commands into the Shard's Raft log in
+// from its time lane or the Catalog Leader, and enqueues the commands into the Shard's Raft log in
 // exact timestamp order without stalling the next TSO turn on Raft replication.
 type onePhaseBatcher struct {
 	node    *Node

@@ -222,3 +222,23 @@ func lookup(env map[string]string) func(string) (string, bool) {
 		return value, ok
 	}
 }
+
+func TestClockProfileIsExplicit(t *testing.T) {
+	env := commonEnv()
+	const key = "HITCH_STORE_CLOCK_UNCERTAINTY_US"
+	for _, v := range []string{"", "0", "01", "-1", "5001", "1s"} {
+		env[key] = v
+		if _, err := Parse(nil, lookup(env)); err == nil {
+			t.Fatalf("accepted %q", v)
+		}
+	}
+	env[key] = "10"
+	cfg, err := Parse(nil, lookup(env))
+	if err != nil || cfg.ClockUncertaintyMicros != 10 {
+		t.Fatal(cfg, err)
+	}
+	env["HITCH_STORE_ID"] = "2049"
+	if _, err := Parse(nil, lookup(env)); err == nil {
+		t.Fatal("overlapping lane accepted")
+	}
+}

@@ -9,10 +9,13 @@ import (
 	"hash"
 	"io"
 	"os"
+	"slices"
 	"sync"
 )
 
 const DefaultMaxResumeSessions = 8
+const ChunkBytes = 1 << 20
+const MaxManifestBytes = (MaxBytes / ChunkBytes) * sha256.Size
 
 var (
 	ErrResumeActive     = errors.New("checkpoint transfer session is already active")
@@ -45,9 +48,16 @@ type resumeSession struct {
 	verifiedChunks uint64
 	verifiedBytes  uint64
 	hashState      []byte
+	chunkSums      []byte
 	seq            uint64
 	active         bool
 	evicted        bool
+}
+
+type installedBase struct {
+	key       ResumeKey
+	size      uint64
+	chunkSums []byte
 }
 
 // ResumeStore retains bounded, chunk-verified partial checkpoint transfers on
@@ -60,6 +70,33 @@ type ResumeStore struct {
 	seq         uint64
 	closed      bool
 	sessions    map[ResumeKey]*resumeSession
+	bases       []installedBase
+}
+
+// BaseManifest advertises a previously installed image only while the
+// Journal still selects it. No cached hint pins a file or a generation.
+func (s *ResumeStore) BaseManifest(target ResumeKey, selected Descriptor) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, base := range s.bases {
+		k := base.key
+		if k.ShardID == target.ShardID && k.TargetReplicaID == target.TargetReplicaID &&
+			k.Incarnation == target.Incarnation && k.RangeEpoch == target.RangeEpoch &&
+			k.MembershipVersion == target.MembershipVersion && k.FormatVersion == target.FormatVersion &&
+			k.LastIncludedIndex < target.LastIncludedIndex && k.LastIncludedTerm <= target.LastIncludedTerm &&
+			k.PayloadSHA256 == selected.Sum && base.size == selected.Size && k.PayloadSHA256 != target.PayloadSHA256 {
+			return bytes.Clone(base.chunkSums)
+		}
+	}
+	return nil
+}
+
+// ForgetBase ensures an unreadable or damaged image will not be advertised
+// again on the next attempt. A newer image for the shard remains eligible.
+func (s *ResumeStore) ForgetBase(selected Descriptor) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bases = slices.DeleteFunc(s.bases, func(b installedBase) bool { return b.key.PayloadSHA256 == selected.Sum })
 }
 
 func NewResumeStore(dir string, maxSessions int) *ResumeStore {
@@ -96,6 +133,7 @@ func (s *ResumeStore) PruneShard(shardID uint64) error {
 	}
 	var paths []string
 	s.mu.Lock()
+	s.bases = slices.DeleteFunc(s.bases, func(b installedBase) bool { return b.key.ShardID == shardID })
 	for key, session := range s.sessions {
 		if key.ShardID != shardID {
 			continue
@@ -125,6 +163,7 @@ func (s *ResumeStore) Close() error {
 	var paths []string
 	s.mu.Lock()
 	s.closed = true
+	s.bases = nil
 	for key, session := range s.sessions {
 		delete(s.sessions, key)
 		session.evicted = true
@@ -280,6 +319,7 @@ func (s *ResumeStore) Begin(
 		session.verifiedChunks = 0
 		session.verifiedBytes = 0
 		session.hashState = nil
+		session.chunkSums = nil
 		session.seq = s.seq
 		session.active = true
 	}
@@ -359,6 +399,7 @@ type ResumeWriter struct {
 	verifiedBytes  uint64
 	nextCheck      uint64
 	closed         bool
+	committed      bool
 }
 
 func (w *ResumeWriter) VerifiedChunks() uint64 { return w.verifiedChunks }
@@ -411,6 +452,16 @@ func (w *ResumeWriter) AppendChunk(ctx context.Context, chunkIndex, offsetBytes 
 	w.session.verifiedChunks = nextChunks
 	w.session.verifiedBytes = nextBytes
 	w.session.hashState = marshaled
+	// Record only canonical chunk boundaries. The maximum allocation is
+	// derived from the bounded image size, never a peer-supplied frame count.
+	if w.maxChunkBytes == ChunkBytes && w.session.totalChunks == (w.session.sizeBytes+ChunkBytes-1)/ChunkBytes &&
+		offsetBytes == chunkIndex*ChunkBytes && dataLen == min(ChunkBytes, w.session.sizeBytes-offsetBytes) &&
+		uint64(len(w.session.chunkSums)) == chunkIndex*sha256.Size {
+		if chunkIndex == 0 {
+			w.session.chunkSums = make([]byte, 0, w.session.totalChunks*sha256.Size)
+		}
+		w.session.chunkSums = append(w.session.chunkSums, sum[:]...)
+	}
 	w.store.mu.Unlock()
 	return nil
 }
@@ -454,10 +505,29 @@ func (w *ResumeWriter) Commit(ctx context.Context) (*Artifact, uint64, error) {
 		_ = os.Remove(path)
 		return nil, w.verifiedChunks, ErrDigestMismatch
 	}
+	w.committed = true
 	return &Artifact{
 		Descriptor: Descriptor{Size: w.verifiedBytes, Sum: sum},
 		path:       path,
 	}, w.verifiedChunks, nil
+}
+
+// RememberBase is called only after a successful shard install. Transfer
+// the completed manifest to a bounded FIFO, including any resumed prefix.
+func (w *ResumeWriter) RememberBase() {
+	s := w.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := w.session
+	if !w.committed || s.closed || b.evicted || b.totalChunks < 2 ||
+		uint64(len(b.chunkSums)) != b.totalChunks*sha256.Size {
+		return
+	}
+	s.bases = slices.DeleteFunc(s.bases, func(old installedBase) bool { return old.key.ShardID == b.key.ShardID })
+	if len(s.bases) >= s.maxSessions {
+		s.bases = slices.Delete(s.bases, 0, 1)
+	}
+	s.bases = append(s.bases, installedBase{key: b.key, size: b.sizeBytes, chunkSums: b.chunkSums})
 }
 
 // Close releases an uncommitted writer while preserving any verified chunk

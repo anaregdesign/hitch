@@ -31,7 +31,7 @@ import (
 
 const (
 	snapshotFormat     = storeCompatibility
-	snapshotChunk      = 1024 * 1024
+	snapshotChunk      = checkpoint.ChunkBytes
 	snapshotFrame      = snapshotChunk + (64 << 10)
 	maxCatalogSnapshot = catalog.MaxSnapshotBytes
 	maxRaftBatch       = 128
@@ -480,6 +480,20 @@ func validSnapshotChunkKind(kind cluster.SnapshotChunkKind) bool {
 		kind == cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES
 }
 
+func (n *Node) snapshotBase(local *raftReplica, target checkpoint.ResumeKey) (checkpoint.Descriptor, []byte) {
+	if local.shardState != nil {
+		if d, ok := local.raft.SelectedCheckpoint(); ok {
+			return d, n.snapshotResume.BaseManifest(target, d)
+		}
+	}
+	return checkpoint.Descriptor{}, nil
+}
+
+func matchesSnapshotChunk(manifest []byte, index uint64, sum []byte) bool {
+	return index > 0 && index < uint64(len(manifest)/sha256.Size) &&
+		bytes.Equal(sum, manifest[index*sha256.Size:(index+1)*sha256.Size])
+}
+
 func (n *Node) QuerySnapshotProgress(ctx context.Context, req *connect.Request[cluster.QuerySnapshotProgressRequest]) (*connect.Response[cluster.QuerySnapshotProgressResponse], error) {
 	caller, err := permit(ctx, identity.StoreRole)
 	if err != nil {
@@ -511,10 +525,14 @@ func (n *Node) QuerySnapshotProgress(ctx context.Context, req *connect.Request[c
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot progress query")
 	}
 	verifiedChunks, verifiedBytes := n.snapshotResume.Progress(key)
-	return connect.NewResponse(&cluster.QuerySnapshotProgressResponse{
+	response := &cluster.QuerySnapshotProgressResponse{
 		VerifiedChunks: verifiedChunks,
 		VerifiedBytes:  verifiedBytes,
-	}), nil
+	}
+	if base, sums := n.snapshotBase(local, key); len(sums) != 0 {
+		response.BaseSha256, response.BaseChunkSha256 = base.Sum[:], sums
+	}
+	return connect.NewResponse(response), nil
 }
 
 func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
@@ -571,6 +589,7 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 	targetPeer := &cluster.RaftPeer{StoreId: p.storeID, ReplicaId: entry.msg.GetTo()}
 
 	var startChunk, startOffset uint64
+	var baseRoot, manifest []byte
 	if totalChunks > 1 {
 		queryCtx, queryCancel := context.WithTimeout(ctx, 2*time.Second)
 		progress, progressErr := p.raft.QuerySnapshotProgress(queryCtx, connect.NewRequest(&cluster.QuerySnapshotProgressRequest{
@@ -582,6 +601,13 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 			FormatVersion:     snapshotFormat,
 		}))
 		queryCancel()
+		if progressErr == nil && entry.local.shardState != nil {
+			root, sums := progress.Msg.BaseSha256, progress.Msg.BaseChunkSha256
+			if len(root) == sha256.Size && !bytes.Equal(root, descriptor.Sum[:]) &&
+				len(sums) >= 2*sha256.Size && len(sums) <= checkpoint.MaxManifestBytes && len(sums)%sha256.Size == 0 {
+				baseRoot, manifest = root, sums
+			}
+		}
 		if progressErr == nil && progress.Msg.VerifiedChunks > 0 && progress.Msg.VerifiedChunks < totalChunks &&
 			progress.Msg.VerifiedBytes == progress.Msg.VerifiedChunks*snapshotChunk && progress.Msg.VerifiedBytes < descriptor.Size {
 			if _, seekErr := source.Seek(int64(progress.Msg.VerifiedBytes), io.SeekStart); seekErr == nil {
@@ -602,12 +628,14 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 		RaftMessage: raftWire, SizeBytes: descriptor.Size, PayloadSha256: descriptor.Sum[:],
 		FormatVersion: snapshotFormat, TotalChunks: totalChunks,
 		StartChunkIndex: startChunk, StartOffsetBytes: startOffset,
+		BaseSha256: baseRoot,
 	}
 	if err := stream.Send(&cluster.InstallSnapshotRequest{Frame: &cluster.InstallSnapshotRequest_Header{Header: header}}); err != nil {
 		return err
 	}
 	buffer := make([]byte, snapshotChunk)
 	chunkIndex, offset := startChunk, startOffset
+	var sent uint64
 	for remaining := descriptor.Size - startOffset; remaining > 0; {
 		if err := ctx.Err(); err != nil || n.localReplica(entry.group) != entry.local {
 			return errors.Join(err, errors.New("snapshot send interrupted"))
@@ -621,6 +649,11 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 			kind = cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_SORTED_ENTRIES
 		}
 		chunkSum := sha256.Sum256(chunk)
+		data := chunk
+		if matchesSnapshotChunk(manifest, chunkIndex, chunkSum[:]) {
+			kind = cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_REFERENCE
+			data = nil
+		}
 		if err := stream.Send(&cluster.InstallSnapshotRequest{
 			Frame: &cluster.InstallSnapshotRequest_Chunk{
 				Chunk: &cluster.SnapshotChunk{
@@ -628,12 +661,13 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 					OffsetBytes: offset,
 					Kind:        kind,
 					ChunkSha256: chunkSum[:],
-					Data:        chunk,
+					Data:        data,
 				},
 			},
 		}); err != nil {
 			return err
 		}
+		sent += uint64(len(data))
 		chunkIndex++
 		offset += uint64(len(chunk))
 		remaining -= uint64(len(chunk))
@@ -650,8 +684,50 @@ func (n *Node) sendSnapshot(p *storePeer, entry delivery) (err error) {
 	if resp.Msg.LastIncludedIndex != header.LastIncludedIndex {
 		return fmt.Errorf("snapshot receiver returned index %d, want %d", resp.Msg.LastIncludedIndex, header.LastIncludedIndex)
 	}
-	n.raftCheckpoint.size(group, consensus.CheckpointSend, descriptor.Size-startOffset)
+	n.raftCheckpoint.size(group, consensus.CheckpointSend, sent)
 	return nil
+}
+
+type snapshotBaseReader struct {
+	file     *os.File
+	base     checkpoint.Descriptor
+	manifest []byte
+	buffer   []byte
+}
+
+func (n *Node) openSnapshotBase(local *raftReplica, key checkpoint.ResumeKey, header *cluster.SnapshotHeader) (*snapshotBaseReader, error) {
+	if local.shardState == nil || len(header.BaseSha256) != sha256.Size ||
+		header.TotalChunks != (header.SizeBytes+snapshotChunk-1)/snapshotChunk ||
+		header.StartChunkIndex >= header.TotalChunks || header.StartOffsetBytes != header.StartChunkIndex*snapshotChunk {
+		return nil, rpcError(connect.CodeInvalidArgument, "invalid incremental snapshot header")
+	}
+	base, manifest := n.snapshotBase(local, key)
+	if len(manifest) == 0 || !bytes.Equal(base.Sum[:], header.BaseSha256) {
+		return nil, rpcError(connect.CodeFailedPrecondition, "snapshot base was superseded")
+	}
+	file, _, err := local.raft.OpenCheckpoint(base.Encode())
+	if err != nil {
+		n.snapshotResume.ForgetBase(base)
+		return nil, rpcError(connect.CodeFailedPrecondition, "snapshot base is unavailable")
+	}
+	return &snapshotBaseReader{file: file, base: base, manifest: manifest}, nil
+}
+
+func (b *snapshotBaseReader) read(chunk *cluster.SnapshotChunk, size uint64) ([]byte, error) {
+	if b == nil || len(chunk.Data) != 0 || !matchesSnapshotChunk(b.manifest, chunk.ChunkIndex, chunk.ChunkSha256) ||
+		chunk.OffsetBytes != chunk.ChunkIndex*snapshotChunk || chunk.OffsetBytes >= size || chunk.OffsetBytes >= b.base.Size {
+		return nil, checkpoint.ErrChunkFrame
+	}
+	length := min(snapshotChunk, size-chunk.OffsetBytes)
+	if length != min(snapshotChunk, b.base.Size-chunk.OffsetBytes) {
+		return nil, checkpoint.ErrChunkFrame
+	}
+	if b.buffer == nil {
+		b.buffer = make([]byte, snapshotChunk)
+	}
+	data := b.buffer[:length]
+	_, err := b.file.ReadAt(data, int64(chunk.OffsetBytes))
+	return data, err
 }
 
 func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream[cluster.InstallSnapshotRequest]) (_ *connect.Response[cluster.InstallSnapshotResponse], err error) {
@@ -718,6 +794,14 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	if err := checkpoint.CheckSpace(n.snapshotStaging, required); err != nil {
 		return nil, snapshotStageError(err)
 	}
+	var base *snapshotBaseReader
+	if len(header.BaseSha256) != 0 {
+		base, err = n.openSnapshotBase(current, resumeKey, header)
+		if err != nil {
+			return nil, err
+		}
+		defer base.file.Close()
+	}
 	writer, err := n.snapshotResume.Begin(
 		ctx,
 		resumeKey,
@@ -744,10 +828,25 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 	paced := n.paceWriter(ctx, io.Discard)
 	for stream.Receive() {
 		chunk := stream.Msg().GetChunk()
-		if chunk == nil || !validSnapshotChunkKind(chunk.Kind) {
+		reference := chunk.GetKind() == cluster.SnapshotChunkKind_SNAPSHOT_CHUNK_KIND_REFERENCE
+		if chunk == nil || !reference && !validSnapshotChunkKind(chunk.Kind) {
 			return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot chunk frame")
 		}
-		if err := writer.AppendChunk(ctx, chunk.ChunkIndex, chunk.OffsetBytes, chunk.ChunkSha256, chunk.Data); err != nil {
+		data := chunk.Data
+		if reference {
+			data, err = base.read(chunk, header.SizeBytes)
+			if errors.Is(err, checkpoint.ErrChunkFrame) {
+				return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot reference")
+			}
+			if err != nil {
+				n.snapshotResume.ForgetBase(base.base)
+				return nil, rpcError(connect.CodeDataLoss, "unreadable snapshot base")
+			}
+		}
+		if err := writer.AppendChunk(ctx, chunk.ChunkIndex, chunk.OffsetBytes, chunk.ChunkSha256, data); err != nil {
+			if reference && errors.Is(err, checkpoint.ErrChunkDigest) {
+				n.snapshotResume.ForgetBase(base.base)
+			}
 			switch {
 			case errors.Is(err, checkpoint.ErrChunkFrame):
 				return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot chunk frame")
@@ -757,7 +856,7 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 				return nil, snapshotStageError(err)
 			}
 		}
-		if _, err := paced.Write(chunk.Data); err != nil {
+		if _, err := paced.Write(data); err != nil {
 			return nil, proposalError(err)
 		}
 	}
@@ -812,6 +911,9 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 			local, err := n.assignedReplica(header.Shard.ShardId, header.Source.StoreId, header.Source.ReplicaId, header.Target.ReplicaId)
 			return err == nil && local == current
 		})
+		if err == nil {
+			writer.RememberBase()
+		}
 	} else {
 		err = current.raft.InstallVerified(ctx, message, current.joining)
 	}

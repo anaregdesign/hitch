@@ -170,11 +170,12 @@ type Node struct {
 }
 
 type storeIdentity struct {
-	Messaging   []byte
-	Format      int
-	StoreID     uint64
-	Incarnation []byte
-	Bootstrap   bool
+	ClockUncertaintyMicros uint64
+	Messaging              []byte
+	Format                 int
+	StoreID                uint64
+	Incarnation            []byte
+	Bootstrap              bool
 }
 
 type replicaAssignment struct {
@@ -337,7 +338,7 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		if err := json.Unmarshal(raw, &stored); err != nil {
 			return err
 		}
-		if stored.Format != storeCompatibility || !bytes.Equal(stored.Messaging, n.cfg.Messaging.Fingerprint()) || stored.StoreID != n.cfg.StoreID ||
+		if stored.ClockUncertaintyMicros != n.cfg.ClockUncertaintyMicros || stored.Format != storeCompatibility || !bytes.Equal(stored.Messaging, n.cfg.Messaging.Fingerprint()) || stored.StoreID != n.cfg.StoreID ||
 			stored.Bootstrap != n.cfg.Bootstrap || len(stored.Incarnation) != 16 ||
 			(n.cfg.Bootstrap && !bytes.Equal(stored.Incarnation, n.cfg.Incarnation)) {
 			return errors.New("Store startup identity disagrees with the data directory")
@@ -366,8 +367,9 @@ func (n *Node) bindIdentity(ctx context.Context) error {
 		n.cfg.Incarnation = incarnation
 	}
 	record := storeIdentity{
-		Messaging: n.cfg.Messaging.Fingerprint(),
-		Format:    storeCompatibility, StoreID: n.cfg.StoreID,
+		ClockUncertaintyMicros: n.cfg.ClockUncertaintyMicros,
+		Messaging:              n.cfg.Messaging.Fingerprint(),
+		Format:                 storeCompatibility, StoreID: n.cfg.StoreID,
 		Incarnation: n.cfg.Incarnation, Bootstrap: n.cfg.Bootstrap,
 	}
 	data, err := json.Marshal(record)
@@ -584,7 +586,7 @@ func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 		}
 		return nil
 	}
-	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT, hex.EncodeToString(n.cfg.Messaging.Fingerprint()))
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT, n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint())))
 	n.storePeers[endpoint.StoreId] = peer
 	n.startStorePeer(peer)
 	return nil
@@ -1198,7 +1200,7 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("GET "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+internalLeaderBalancePath, n.serveInternalLeaderBalance)
-	policy := hex.EncodeToString(n.cfg.Messaging.Fingerprint())
+	policy := n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint()))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)
 		if err != nil {
@@ -1208,7 +1210,7 @@ func (n *Node) Handler() http.Handler {
 		// Peers must run the same deterministic publication policy before
 		// exchanging replicated commands or proving a source retirement.
 		if caller.Role == identity.StoreRole && r.Header.Get(policyHeader) != policy {
-			http.Error(w, "messaging policy mismatch", http.StatusForbidden)
+			http.Error(w, "Store policy mismatch", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/metrics" && caller.Role != identity.OperatorRole {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/config"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"go.etcd.io/raft/v3/raftpb"
@@ -59,6 +61,10 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	tailKey := []byte("resume-tail-key")
 	wantTailRev := f.apply(group, f.onePhase(target, tailKey, []byte("after-pause")))
 
+	// Keep the encoded result length stable across the two different cuts.
+	if _, err := s.raft.Propose(f.ctx, nil); err != nil {
+		t.Fatal(err)
+	}
 	index := s.raft.Applied()
 	state, err := s.raft.Status(f.ctx)
 	if err != nil {
@@ -191,6 +197,40 @@ func TestPillar3ChunkedSnapshotResumeSkipsVerifiedChunks(t *testing.T) {
 	if r.raft.Applied() != index {
 		t.Fatalf("recipient applied=%d after resumed install, want %d", r.raft.Applied(), index)
 	}
+
+	// A new index invalidates same-image resume. Exercise the production
+	// sender and receiver with only the metadata chunk changed.
+	if _, err := s.raft.Propose(f.ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	newIndex := s.raft.Applied()
+	f.wait("transferable checkpoint at the newer index", func() bool {
+		err := s.raft.EnsureCheckpoint(f.ctx, newIndex)
+		if err != nil && !errors.Is(err, consensus.ErrCheckpointBusy) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
+	d, ok := s.raft.SelectedCheckpoint()
+	if !ok || d.Sum == sum || newIndex <= index {
+		t.Fatalf("expected an independent newer shard image at %d", newIndex)
+	}
+	raftSnapMsg.Snapshot.Metadata.Index = proto.Uint64(newIndex)
+	raftSnapMsg.Snapshot.Data = d.Encode()
+	peer := &storePeer{storeID: recipient.ID, raft: peerClient}
+	if err := source.node.sendSnapshot(peer, delivery{group: group, local: s, msg: &raftSnapMsg}); err != nil {
+		t.Fatal(err)
+	}
+	metric := &source.node.raftCheckpoint
+	metric.mu.Lock()
+	sent := metric.sizes[raftRole(group)][consensus.CheckpointSend]
+	metric.mu.Unlock()
+	installed, ok := r.raft.SelectedCheckpoint()
+	if !ok || installed != d || sent != snapshotChunk || r.raft.Applied() != newIndex {
+		t.Fatalf("incremental install at %d, selected=%+v want=%+v sent=%d", r.raft.Applied(), installed, d, sent)
+	}
+	t.Logf("new index %d after resumed index %d, image=%d literal=%d reused=%d manifest=%d",
+		newIndex, index, d.Size, sent, d.Size-sent, totalChunks*sha256.Size)
 
 	// Resume staging directory must be cleaned up after final verification and atomic commit.
 	resumeDir := filepath.Join(recipient.cfg.DataDir, "checkpoint-resume")

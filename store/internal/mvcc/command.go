@@ -38,6 +38,7 @@ const (
 	commitMergeAbsorb
 	fenceBackup
 	messageUpdate
+	combinedPrewrite
 )
 
 const MaxCommandBytes = 7 << 20
@@ -181,7 +182,7 @@ func PrewriteCommand(request *cluster.PrewriteRequest) ([]byte, error) {
 	if err := validatePrewrite(request); err != nil {
 		return nil, err
 	}
-	return command(prewrite, binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMilli())), request)
+	return command(prewriteKind(request), binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMilli())), request)
 }
 
 func DecodePrewrite(outcome []byte) (*cluster.PrewriteResponse, error) {
@@ -251,7 +252,7 @@ func unmarshalCommand(raw []byte, message proto.Message) error {
 // The leader records admission time once in the command. Replicas and
 // recovery must never consult their clocks while replaying the log.
 func admissionTime(next *state, kind byte, payload []byte) ([]byte, error) {
-	if kind != onePhase && kind != prewrite {
+	if kind != onePhase && kind != prewrite && kind != combinedPrewrite {
 		return payload, nil
 	}
 	if len(payload) < 8 {

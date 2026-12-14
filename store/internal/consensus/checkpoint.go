@@ -421,6 +421,20 @@ func (g *Replica) finishCheckpoint(result checkpointResult) (err error) {
 	return nil
 }
 
+// SelectedCheckpoint identifies the immutable shard image available for
+// reuse. A local cut or Catalog payload is never a transfer base. Opening
+// this descriptor can still fail if a newer checkpoint retires the file.
+func (g *Replica) SelectedCheckpoint() (checkpoint.Descriptor, bool) {
+	if g.cfg.PinCheckpoint == nil {
+		return checkpoint.Descriptor{}, false
+	}
+	_, sum, size := g.journal.snapshotInfo()
+	if len(sum) != sha256.Size || size == 0 || size > checkpoint.MaxBytes {
+		return checkpoint.Descriptor{}, false
+	}
+	return checkpoint.Descriptor{Size: size, Sum: [sha256.Size]byte(sum)}, true
+}
+
 func (g *Replica) OpenCheckpoint(data []byte) (*os.File, checkpoint.Descriptor, error) {
 	d, err := checkpoint.Decode(data)
 	if err != nil {

@@ -485,6 +485,10 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, err
 	}
+	if resp.GetDecision().GetCommitted() != nil {
+		n.txnRecovery.forget(current, req.Msg.Transaction)
+		n.notifyRecovery(current, req.Msg.Transaction)
+	}
 	if observation.sampler != nil {
 		var span splitKeySpan
 		set := req.Msg.WriteSet
@@ -495,7 +499,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 			span.add(mutation.GetKey())
 		}
 		writes := 0
-		if resp.GetPrepared() != nil {
+		if resp.GetPrepared() != nil || resp.GetDecision().GetCommitted() != nil {
 			writes = len(set.Mutations)
 		}
 		observation.keys(splitParticipant, req.Msg.Transaction.Keyspace, span, len(set.Checks), writes, len(command))

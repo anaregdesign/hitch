@@ -339,6 +339,7 @@ func (s historySweep) delay(idle time.Duration, stats mvcc.MaintenanceStats, err
 }
 
 type maintenanceSlice struct {
+	debt    func() mvcc.PersistenceDebt
 	started time.Time
 	pages   int
 }
@@ -352,6 +353,10 @@ func (s *maintenanceSlice) admit(ctx context.Context, o *Operations) (bool, erro
 	if s.pages == 0 {
 		s.started = time.Now()
 	} else {
+		if s.debt != nil && s.debt().YieldMaintenance() {
+			o.recordDeferral("persistence_debt")
+			return false, nil
+		}
 		limit := maintenanceIdlePages
 		var pace time.Duration
 		if o.resourceBusy.Load() {
@@ -475,7 +480,7 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 		sweep.started, sweep.complete, sweep.mutations, sweep.heldFloor, sweep.before = true, false, stats.Mutations, heldFloor, nil
 		sweep.sealed, sweep.review = sealed, false
 	}
-	var slice maintenanceSlice
+	slice := maintenanceSlice{debt: machine.PersistenceDebt}
 	for {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)

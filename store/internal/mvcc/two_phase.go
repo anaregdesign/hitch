@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/tarp"
@@ -68,6 +69,11 @@ func validatePrewrite(request *cluster.PrewriteRequest) error {
 	primaryKey := string(request.Transaction.PrimaryKey)
 	if (request.Primary != nil) != (checks[primaryKey] || mutations[primaryKey]) {
 		return ErrInvalid
+	}
+	if prewriteKind(request) == combinedPrewrite {
+		if err := validateCombined(request); err != nil {
+			return err
+		}
 	}
 	if request.Primary == nil {
 		return nil
@@ -171,6 +177,10 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 		if err != nil {
 			return PrewritePrecheck{}, err
 		}
+		if existing != nil && request.Primary.Combined != nil {
+			// Replay and rollback races are resolved by the ordered command.
+			return PrewritePrecheck{}, nil
+		}
 		if existing != nil && (existing.mode != twoPhaseMode || existing.status.GetRolledBack() != nil ||
 			!proto.Equal(existing.manifest, manifest)) {
 			return PrewritePrecheck{}, ErrTxnConflict
@@ -188,7 +198,7 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 	for _, key := range keys {
 		op := ops[key]
 		keyBytes := []byte(key)
-		hash, err := hashFields(txn, op.check, op.mutation)
+		hash, err := prewriteHash(request, op)
 		if err != nil {
 			return PrewritePrecheck{}, err
 		}
@@ -275,6 +285,9 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 		if err != nil {
 			return nil, err
 		}
+		if request.Primary.Combined != nil {
+			return m.applyCombined(batch, next, snapshot, request, existing)
+		}
 		if existing != nil && (existing.mode != twoPhaseMode || existing.status.GetRolledBack() != nil ||
 			!proto.Equal(existing.manifest, manifest)) {
 			return nil, ErrTxnConflict
@@ -300,7 +313,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 	observed := *next
 	for _, key := range keys {
 		op := ops[key]
-		hash, err := hashFields(txn, op.check, op.mutation)
+		hash, err := prewriteHash(request, op)
 		if err != nil {
 			return nil, err
 		}
@@ -363,9 +376,14 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			return nil, err
 		}
 	}
-	return &cluster.PrewriteResponse{
-		Result: &cluster.PrewriteResponse_Prepared{Prepared: &cluster.Prepared{MinCommitTs: responseMinimum}},
-	}, nil
+	prepared := &cluster.Prepared{MinCommitTs: responseMinimum}
+	if len(request.PrimaryPutDigest) != 0 {
+		prepared.Receipt = contract.SecondaryReceipt(txn, request.PrimaryPutDigest, request.WriteSet.Mutations[0], responseMinimum)
+		if prepared.Receipt == nil {
+			return nil, ErrInvalid
+		}
+	}
+	return &cluster.PrewriteResponse{Result: &cluster.PrewriteResponse_Prepared{Prepared: prepared}}, nil
 }
 
 func validateFinish(request *cluster.FinishPrimaryRequest) error {
@@ -590,6 +608,12 @@ type txnWrites interface {
 	Reset()
 }
 
+func storeKeyDecision(batch txnWrites, decided []byte, timestamp, minimum uint64, hash [32]byte) {
+	outcome := binary.BigEndian.AppendUint64([]byte{1}, timestamp)
+	outcome = binary.BigEndian.AppendUint64(outcome, minimum)
+	batch.Put(decided, append(outcome, hash[:]...))
+}
+
 func (m *Machine) resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
 	ctx := context.Background()
 	decided := decidedKey(txn, key)
@@ -655,9 +679,7 @@ func (m *Machine) resolveKey(batch txnWrites, next *state, snapshot mvccReader, 
 		minimum, hash = hold.minimum, hold.hash
 	}
 	if timestamp != 0 || txn.StartTs > next.phaseFloor {
-		outcome := binary.BigEndian.AppendUint64([]byte{1}, timestamp)
-		outcome = binary.BigEndian.AppendUint64(outcome, minimum)
-		batch.Put(decided, append(outcome, hash[:]...))
+		storeKeyDecision(batch, decided, timestamp, minimum, hash)
 	}
 	return nil
 }

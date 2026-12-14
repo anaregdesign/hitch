@@ -523,6 +523,7 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_unresolved_intents", "gauge", intents)
 	writeScalar(&output, "hitch_store_persistence_pending_bytes", "gauge", pendingBytes)
 	writeScalar(&output, "hitch_store_persistence_pending_frames", "gauge", pendingFrames)
+	writeScalar(&output, "hitch_store_one_phase_local_timestamps_total", "counter", o.node.timestamps.clock.granted.Load())
 	writeScalar(&output, "hitch_store_persistence_max_lag_entries", "gauge", maxPersistenceLag)
 	const ageMetric = "hitch_store_persistence_oldest_seconds"
 	writeType(&output, ageMetric, "gauge")

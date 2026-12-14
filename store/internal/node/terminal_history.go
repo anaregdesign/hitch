@@ -65,7 +65,13 @@ func (n *Node) phaseFloor(ctx context.Context, store uint64, input phaseFloorInp
 		return current, nil
 	}
 	request := catalog.PhaseRequest{Store: store, Target: input.Target, Through: input.Through}
-	if input.Target == nil && n.cfg.CatalogTimestampWindow > 1 {
+	if input.Target == nil && n.cfg.ClockUncertaintyMicros != 0 {
+		cut, err := n.allocateTimestamps(ctx, 1, current.Through)
+		if err != nil {
+			return catalog.PhaseFloor{}, err
+		}
+		request.HasMaxThrough, request.MaxThrough = true, cut
+	} else if input.Target == nil && n.cfg.CatalogTimestampWindow > 1 {
 		term, err := local.raft.QuorumLeaderTerm(ctx)
 		if err != nil {
 			return catalog.PhaseFloor{}, err
@@ -161,7 +167,7 @@ func (o *Operations) pruneTerminal(ctx context.Context, replica *raftReplica, ta
 		return nil
 	}
 	sweep.begin(floor.Certified, time.Now())
-	var slice maintenanceSlice
+	slice := maintenanceSlice{debt: machine.PersistenceDebt}
 	for !sweep.complete {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)

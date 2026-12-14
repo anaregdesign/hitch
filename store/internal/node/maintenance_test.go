@@ -378,3 +378,24 @@ func TestMaintenanceRevisitsDeletedAnchorAfterPredecessorsAndSeal(t *testing.T) 
 		})
 	}
 }
+
+func TestMaintenancePreservesFirstPageWhileDraining(t *testing.T) {
+	o := &Operations{deferrals: make(map[string]uint64)}
+	debt := mvcc.PersistenceDebt{Frames: 32}
+	if debt.Pressured() {
+		t.Fatal("early warning rejected foreground work")
+	}
+	for _, d := range []mvcc.PersistenceDebt{debt, {Bytes: 16 << 20}, {Entries: 32768}, {Oldest: 25 * time.Millisecond}, {Failed: true}} {
+		slice := maintenanceSlice{debt: func() mvcc.PersistenceDebt { return d }}
+		if ok, err := slice.admit(t.Context(), o); !ok || err != nil {
+			t.Fatal("first page", d, err)
+		}
+		if ok, err := slice.admit(t.Context(), o); ok || err != nil {
+			t.Fatal("unbounded slice", d, err)
+		}
+		d = mvcc.PersistenceDebt{}
+		if ok, err := slice.admit(t.Context(), o); !ok || err != nil {
+			t.Fatal("did not resume", err)
+		}
+	}
+}

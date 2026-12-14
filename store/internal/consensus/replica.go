@@ -1750,8 +1750,9 @@ func (g *Replica) appendLoop() {
 					rejectApplies()
 					continue
 				}
-				g.durableTerm.Store(hard.GetTerm())
 				g.durableVote.Store(hard.GetVote())
+				// Publish the term last for tryPipelineAppend's term fence.
+				g.durableTerm.Store(hard.GetTerm())
 				g.committed.Store(hard.GetCommit())
 			}
 			if len(merged) > 0 {
@@ -2388,6 +2389,52 @@ func (g *Replica) processReady() error {
 	return g.processReadyWithRestore(nil)
 }
 
+// tryPipelineAppend gives the ordered Journal worker a head start while the
+// RawNode owner copies and submits peer messages. Responses, including the
+// leader's own vote for replication, stay attached to the storage request.
+func (g *Replica) tryPipelineAppend(msg *raftpb.Message, peers []*raftpb.Message) bool {
+	if len(msg.GetEntries()) == 0 || msg.GetType() != raftpb.MsgStorageAppend ||
+		!raft.IsEmptySnap(msg.GetSnapshot()) || !g.stateLeader.Load() ||
+		g.hasPendingConf || g.pendingConfMaxIndex > g.Applied() || g.Err() != nil {
+		return false
+	}
+	term := g.term.Load()
+	if term == 0 || g.durableTerm.Load() != term || g.durableVote.Load() != g.cfg.ID {
+		return false
+	}
+	if h := extractAppendHardState(msg); h != nil && (h.GetTerm() != term || h.GetVote() != g.cfg.ID) {
+		return false
+	}
+	for _, entry := range msg.GetEntries() {
+		if entry.GetType() != raftpb.EntryNormal || entry.GetTerm() != term {
+			return false
+		}
+	}
+	for _, response := range msg.GetResponses() {
+		if response.GetTo() != g.cfg.ID || response.GetReject() ||
+			(response.GetType() != raftpb.MsgAppResp && response.GetType() != raftpb.MsgStorageAppendResp) {
+			return false
+		}
+	}
+	replicating := false
+	for _, peer := range peers {
+		if peer.GetType() != raftpb.MsgApp || peer.GetFrom() != g.cfg.ID || peer.GetTerm() != term {
+			return false
+		}
+		replicating = replicating || len(peer.GetEntries()) > 0
+	}
+	if !replicating {
+		return false
+	}
+	select {
+	case g.appendCh <- appendTask{msg: msg}:
+		return true
+	default:
+		// A full Journal queue must never stall immediately sendable traffic.
+		return false
+	}
+}
+
 func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 	g.flushTurnReads()
 	for g.raw.HasReady() {
@@ -2426,10 +2473,16 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 				if peerMsgs == nil {
 					peerMsgs = make([]*raftpb.Message, 0, len(ready.Messages))
 				}
-				peerMsgs = append(peerMsgs, proto.CloneOf(message))
+				peerMsgs = append(peerMsgs, message)
 			}
 		}
 		if len(peerMsgs) > 0 && g.cfg.Send != nil {
+			if applyMsg == nil && g.tryPipelineAppend(appendMsg, peerMsgs) {
+				appendMsg = nil
+			}
+			for i, message := range peerMsgs {
+				peerMsgs[i] = proto.CloneOf(message)
+			}
 			g.cfg.Send(peerMsgs)
 		}
 		g.acceptReadStates(ready.ReadStates)

@@ -47,10 +47,18 @@ func (n *Node) OpenSnapshot(ctx context.Context, req *connect.Request[cluster.Op
 	}
 	// Use the same ordering as a backup cut. Allocation cannot hand out
 	// unused slots below this cut once the open has returned.
-	n.timestamps.drainForBackup(term)
-	applied, err := local.raft.ProposeIfTerm(ctx, term, cmd)
-	if err != nil {
-		return nil, proposalError(err)
+	var applied []byte
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		applied, err = n.proposeTimeCut(ctx, local, term, cmd)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		n.timestamps.drainForBackup(term)
+		applied, err = local.raft.ProposeIfTerm(ctx, term, cmd)
+		if err != nil {
+			return nil, proposalError(err)
+		}
 	}
 	opened, err := catalog.DecodeOpenSnapshot(applied)
 	if err != nil {

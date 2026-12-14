@@ -69,7 +69,16 @@ func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[clust
 		return nil, topologyError(err)
 	}
 	var applied []byte
-	if n.cfg.CatalogTimestampWindow > 1 {
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		term, err := local.raft.QuorumLeaderTerm(ctx)
+		if err != nil {
+			return nil, proposalError(err)
+		}
+		applied, err = n.proposeTimeCut(ctx, local, term, command)
+		if err != nil {
+			return nil, err
+		}
+	} else if n.cfg.CatalogTimestampWindow > 1 {
 		term, err := local.raft.QuorumLeaderTerm(ctx)
 		if err != nil {
 			return nil, proposalError(err)

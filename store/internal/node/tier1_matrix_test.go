@@ -231,7 +231,7 @@ func (r *tier1Trace) hooks(store uint64) *appliedTrialConfig {
 				if stage != "" {
 					if err := mvcc.CheckOutcome(result); err != nil {
 						outcome = err.Error()
-					} else if stage == "finish_primary" {
+					} else if stage == "finish_primary" || stage == "combined_primary" {
 						start, commit, err = mvcc.TrialPrimaryDecision(command, result)
 						if err != nil {
 							r.record(tier1Event{Store: store, Group: group, Index: index, Kind: "invalid_applied", Outcome: err.Error(), EndNS: r.ns()})

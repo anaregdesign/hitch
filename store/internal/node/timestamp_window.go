@@ -18,6 +18,7 @@ const (
 )
 
 type timestampWindow struct {
+	clock    boundedTime
 	turns    timestampTurns
 	qmu      sync.Mutex
 	quorumWG sync.WaitGroup
@@ -165,6 +166,9 @@ func (n *Node) allocateTimestamps(ctx context.Context, count, minAfter uint64) (
 	}
 	if n.isShuttingDown() {
 		return 0, proposalError(consensus.ErrNotLeader)
+	}
+	if n.cfg.ClockUncertaintyMicros != 0 {
+		return n.catalogTimeRange(ctx, current, count, minAfter)
 	}
 	size := min(n.cfg.CatalogTimestampWindow, catalog.MaxTimestampWindow)
 	if size <= 1 {

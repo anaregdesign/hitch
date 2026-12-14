@@ -13,9 +13,9 @@ const (
 	maxPendingBytes     = 32 << 20
 	maxPendingBatches   = 64
 	maxPendingEntries   = tarp.MaxWriteBatchEntries
-	targetPersistFrames = 8
+	targetPersistFrames = 16
 	targetPersistBytes  = 256 << 10
-	maxPersistAge       = 3 * time.Millisecond
+	maxPersistAge       = 6 * time.Millisecond
 )
 
 // A frame is immutable after publication. The Raft log, not this queue,
@@ -92,6 +92,13 @@ func (m *Machine) PersistenceDebt() PersistenceDebt {
 		d.Lag = p.queue[d.Frames-1].end - p.queue[0].begin + 1
 	}
 	return d
+}
+
+// YieldMaintenance reserves I/O for draining the shard before admission
+// is throttled. Every eligible cursor still gets its first page.
+func (d PersistenceDebt) YieldMaintenance() bool {
+	return d.Failed || d.Frames >= maxPendingBatches/2 || d.Bytes >= maxPendingBytes/2 ||
+		d.Entries >= (maxPendingEntries+1)/2 || d.Oldest >= 25*time.Millisecond
 }
 
 // Foreground proposals yield before apply runs out of space. Already
@@ -282,7 +289,7 @@ func (p *persistence) waitForProgress() {
 }
 
 func (p *persistence) ready() bool {
-	return p.waiters != 0 || len(p.queue) >= targetPersistFrames || p.bytes >= targetPersistBytes
+	return p.waiters != 0 || len(p.queue) >= targetPersistFrames || p.bytes >= targetPersistBytes || p.entries >= (maxPendingEntries+3)/4
 }
 
 func (p *persistence) interrupt() {

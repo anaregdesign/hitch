@@ -472,7 +472,7 @@ func TestPendingPrechecksAndIntentPinsObserveOnePrefix(t *testing.T) {
 }
 
 func TestCollectionStopsAtOldestDeadlineOrDemand(t *testing.T) {
-	for _, trigger := range []string{"age", "bytes", "frames", "barrier"} {
+	for _, trigger := range []string{"age", "bytes", "frames", "entries", "barrier"} {
 		t.Run(trigger, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now()
@@ -498,6 +498,8 @@ func TestCollectionStopsAtOldestDeadlineOrDemand(t *testing.T) {
 					switch trigger {
 					case "bytes":
 						p.bytes = targetPersistBytes
+					case "entries":
+						p.entries = (maxPendingEntries + 3) / 4
 					case "frames":
 						p.queue = append(p.queue, make([]stateFrame, targetPersistFrames-2)...)
 					case "age":

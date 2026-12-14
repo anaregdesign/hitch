@@ -56,6 +56,7 @@ type Config struct {
 	ResolveTerminalIntentsOnRead bool
 	BatchTerminalResolution      bool
 	CheckBeforePropose           bool
+	ClockUncertaintyMicros       uint64
 	CatalogTimestampWindow       int
 	BenchmarkNetworkRTT          time.Duration
 	BenchmarkWALSyncDelay        time.Duration
@@ -219,6 +220,13 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		cfg.Bootstrap = true
 	default:
 		return Config{}, errors.New("HITCH_STORE_BOOTSTRAP must be true or false")
+	}
+	if raw, ok := lookup("HITCH_STORE_CLOCK_UNCERTAINTY_US"); ok {
+		d, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || d == 0 || d > 5000 || strconv.FormatUint(d, 10) != raw || cfg.StoreID > 2048 {
+			return Config{}, errors.New("HITCH_STORE_CLOCK_UNCERTAINTY_US requires 1..5000 and Store ID 1..2048")
+		}
+		cfg.ClockUncertaintyMicros = d
 	}
 	incarnationText, hasIncarnation := lookup("HITCH_CLUSTER_INCARNATION")
 	splitsText, hasSplits := valueOrDefault(lookup, "HITCH_STORE_SPLITS", defaultSplit)
