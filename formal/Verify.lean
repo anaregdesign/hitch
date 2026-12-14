@@ -1,5 +1,8 @@
 import Lean
 import Hitch.CapacityBoundaries
+import Hitch.Decisions
+import Hitch.Journal
+import Hitch.Messaging
 import Hitch.Documentation.Client
 import Hitch.Documentation.Deployment
 import Hitch.Documentation.Evidence

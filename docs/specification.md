@@ -1,5 +1,7 @@
 # Hitch Specification
 
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the next release. The descriptions below document the published baseline wherever its guarantees differ. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
@@ -568,6 +570,8 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
 
 ## Verification
+
+- `Hitch.Decisions.crashDuringFlush` checks atomic state and progress publication in the adopted design.
 
 - `Hitch.DurableWrite.crash_prefix` proves that every modeled interruption selects a complete synchronized prefix covering every acknowledged batch.
 - `Hitch.DurableWrite.singleton_iff` requires one validated marker.
