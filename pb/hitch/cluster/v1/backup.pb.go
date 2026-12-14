@@ -221,9 +221,11 @@ type RenewOnlineBackupRequest struct {
 	ClusterIncarnation []byte                 `protobuf:"bytes,1,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
 	BackupId           []byte                 `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
 	// Positive lease extension in milliseconds from renewal time.
-	TtlMs         uint64 `protobuf:"varint,3,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	TtlMs uint64 `protobuf:"varint,3,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	// Required nonzero backup_ts returned by BeginOnlineBackup.
+	ExpectedBackupTs uint64 `protobuf:"varint,4,opt,name=expected_backup_ts,json=expectedBackupTs,proto3" json:"expected_backup_ts,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RenewOnlineBackupRequest) Reset() {
@@ -277,6 +279,13 @@ func (x *RenewOnlineBackupRequest) GetTtlMs() uint64 {
 	return 0
 }
 
+func (x *RenewOnlineBackupRequest) GetExpectedBackupTs() uint64 {
+	if x != nil {
+		return x.ExpectedBackupTs
+	}
+	return 0
+}
+
 type RenewOnlineBackupResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Pin           *OnlineBackupPin       `protobuf:"bytes,1,opt,name=pin,proto3" json:"pin,omitempty"`
@@ -325,8 +334,10 @@ type ReleaseOnlineBackupRequest struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	ClusterIncarnation []byte                 `protobuf:"bytes,1,opt,name=cluster_incarnation,json=clusterIncarnation,proto3" json:"cluster_incarnation,omitempty"`
 	BackupId           []byte                 `protobuf:"bytes,2,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	// Required nonzero backup_ts returned by BeginOnlineBackup.
+	ExpectedBackupTs uint64 `protobuf:"varint,3,opt,name=expected_backup_ts,json=expectedBackupTs,proto3" json:"expected_backup_ts,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ReleaseOnlineBackupRequest) Reset() {
@@ -371,6 +382,13 @@ func (x *ReleaseOnlineBackupRequest) GetBackupId() []byte {
 		return x.BackupId
 	}
 	return nil
+}
+
+func (x *ReleaseOnlineBackupRequest) GetExpectedBackupTs() uint64 {
+	if x != nil {
+		return x.ExpectedBackupTs
+	}
+	return 0
 }
 
 type ReleaseOnlineBackupResponse struct {
@@ -977,16 +995,18 @@ const file_hitch_cluster_v1_backup_proto_rawDesc = "" +
 	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12\x15\n" +
 	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\"P\n" +
 	"\x19BeginOnlineBackupResponse\x123\n" +
-	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\x7f\n" +
+	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\xad\x01\n" +
 	"\x18RenewOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +
 	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12\x15\n" +
-	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\"P\n" +
+	"\x06ttl_ms\x18\x03 \x01(\x04R\x05ttlMs\x12,\n" +
+	"\x12expected_backup_ts\x18\x04 \x01(\x04R\x10expectedBackupTs\"P\n" +
 	"\x19RenewOnlineBackupResponse\x123\n" +
-	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"j\n" +
+	"\x03pin\x18\x01 \x01(\v2!.hitch.cluster.v1.OnlineBackupPinR\x03pin\"\x98\x01\n" +
 	"\x1aReleaseOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +
-	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\"\x1d\n" +
+	"\tbackup_id\x18\x02 \x01(\fR\bbackupId\x12,\n" +
+	"\x12expected_backup_ts\x18\x03 \x01(\x04R\x10expectedBackupTs\"\x1d\n" +
 	"\x1bReleaseOnlineBackupResponse\"f\n" +
 	"\x16GetOnlineBackupRequest\x12/\n" +
 	"\x13cluster_incarnation\x18\x01 \x01(\fR\x12clusterIncarnation\x12\x1b\n" +

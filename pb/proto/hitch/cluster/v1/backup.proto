@@ -13,10 +13,11 @@ service BackupAdminService {
   // lease-bounded MVCC retention hold. Identical retries while active return
   // the existing OnlineBackupPin.
   rpc BeginOnlineBackup(BeginOnlineBackupRequest) returns (BeginOnlineBackupResponse);
-  // Extend an active OnlineBackupPin lease. Fails deterministically if the pin
-  // has already expired or been released.
+  // Extend only the specified cut. A missing, expired or replaced pin fails
+  // with FailedPrecondition.
   rpc RenewOnlineBackup(RenewOnlineBackupRequest) returns (RenewOnlineBackupResponse);
-  // Idempotently release an OnlineBackupPin so shard MVCC GC can advance.
+  // Idempotently release the specified cut. A reused backup_id with a
+  // different active cut fails with FailedPrecondition.
   rpc ReleaseOnlineBackup(ReleaseOnlineBackupRequest) returns (ReleaseOnlineBackupResponse);
   // Inspect one active OnlineBackupPin or list all active pins and the catalog's
   // effective min_active_backup_ts.
@@ -54,6 +55,8 @@ message RenewOnlineBackupRequest {
   bytes backup_id = 2;
   // Positive lease extension in milliseconds from renewal time.
   uint64 ttl_ms = 3;
+  // Required nonzero backup_ts returned by BeginOnlineBackup.
+  uint64 expected_backup_ts = 4;
 }
 
 message RenewOnlineBackupResponse {
@@ -63,6 +66,8 @@ message RenewOnlineBackupResponse {
 message ReleaseOnlineBackupRequest {
   bytes cluster_incarnation = 1;
   bytes backup_id = 2;
+  // Required nonzero backup_ts returned by BeginOnlineBackup.
+  uint64 expected_backup_ts = 3;
 }
 
 message ReleaseOnlineBackupResponse {}
