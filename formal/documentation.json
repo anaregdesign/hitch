@@ -1,9 +1,9 @@
 {
-  "README.md": "5d8bdb797feed050815da373e27f002fad697be2",
+  "README.md": "df264ee4d8d0fb81f56c9108a409c41ba94aeed6",
   "benchmarks/README.md": "7e23d4931a7a513c4817f9727863cb011e811d47",
   "benchmarks/controls.md": "d3103c21311efc68284eb27a87f922f92b556092",
-  "deploy/README.md": "470fd1b9b7d29feecc1f67c1591cbbafc97010fc",
-  "deploy/compose/README.md": "384c8d883b835dd17fc2af4c3b595fb8a7ddb4e7",
+  "deploy/README.md": "888b191bd3bc62b49fbcb27cea82058fb094691a",
+  "deploy/compose/README.md": "a13c219a7fc446785981a1ddb6772ad84010ba1a",
   "deploy/kubernetes/README.md": "2a193a3902d283073839127703e1459718ff1f3f",
   "docs/README.md": "0e70afdbcedefc29eb1664e490dd5a869e9bae42",
   "docs/adopting.md": "ec1bc4f8be8a79d0b8cdc4aeeddb4e1466555618",
@@ -22,10 +22,10 @@
   "docs/operations.md": "518b00920a0b7dd29be32d5cca56af89419a3d70",
   "docs/release-qualification.md": "cd9fb59cfd6bca6e87aabd7e0a269df30cc17fb7",
   "docs/rpc-contract.md": "02e14af0177072efad0d1ee7d65b36b692b3647d",
-  "docs/specification.md": "9d951ec98bbcdd3cd395d4468d42108a593ce7e2",
+  "docs/specification.md": "285ee7d22ac58bb8681532193c7d8c96bdab50dd",
   "formal/README.md": "539a0713a88eaf6dd700f72e15a14abb862afee2",
   "gateway/README.md": "641fc8636848a3e509919bce0d5875ea462e236e",
-  "pb/README.md": "cbf2ef033691d50a9faa058ba78daa2505f2af48",
-  "sdk/README.md": "8a8a41bf513efdc46be981c85a60b788189bc229",
+  "pb/README.md": "87266ee4b4c512e53eb9cabaf47e3737eb99bfdb",
+  "sdk/README.md": "ca9582c11302785f0d986fe5764d86505e94d00c",
   "store/README.md": "70796f7f46b74513169fbacf69d4a4a4711a5c0a"
 }

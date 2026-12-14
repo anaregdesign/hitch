@@ -7,7 +7,7 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.11.0` beta service and matching SDK
+### 1. Use the `v0.12.0` beta service and matching SDK
 
 Install the matching Go SDK (`sdk@v0.8.0`, which selects `pb@v0.9.0`) in your Go `1.26.11+` module:
 
@@ -15,7 +15,7 @@ Install the matching Go SDK (`sdk@v0.8.0`, which selects `pb@v0.9.0`) in your Go
 go get github.com/anaregdesign/hitch/sdk@v0.8.0
 ```
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.11.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.11.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.12.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.12.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
 This beta uses Store format 8. The [optimization policy](docs/specification.md#optimization-policy)
 keeps one protocol for cross-shard transactions. Independent three-host
@@ -28,12 +28,15 @@ before bootstrap. Every configured Group pins its unacknowledged prefix.
 Provision consumers and monitor the outbox because a full Topic can
 eventually apply backpressure to publishing writes.
 
-Subscribe is now a server stream with a unary ACK. Upgrade the messaging
-clients and Stores together. See [stream recovery](docs/design/messaging.md)
+Subscribe uses a server stream and a unary ACK. It batches events already
+available within the requested limits. The Store no longer pauses after
+a short delivery. This can increase ACK traffic during bursts. See the
+[measurements](https://github.com/anaregdesign/hitch/issues/134)
+and [stream recovery](docs/design/messaging.md)
 for the retention requirements and the [SDK](sdk/README.md#subscribe-to-a-topic)
 for the client lifecycle.
 
-Use fresh volumes for v0.11.0. Before upgrading, quiesce application writes
+Before upgrading, quiesce application writes
 and restore a verified logical backup to a new cluster. See the
 [storage transition](docs/specification.md#durable-write-path).
 
