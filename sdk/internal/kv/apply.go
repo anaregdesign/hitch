@@ -383,6 +383,9 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 				}
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 				result := resp.GetStatus()
+				if result.GetUnknown().GetExpired() {
+					return nil, false, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED, "operation ID expired; outcome unavailable")
+				}
 				if result.GetUnknown() != nil {
 					hop, cancel = context.WithTimeout(ctx, replicaDeadline)
 					rolledBack, err := store.FinishPrimary(hop, &cluster.FinishPrimaryRequest{

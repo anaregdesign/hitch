@@ -92,7 +92,7 @@ func (h *Coordinator) LookupApply(ctx context.Context, in *pb.ApplyRequest) (*pb
 		return result, nil
 	}
 	if answer.GetRolledBack() != nil {
-		return nil, status(CodeAborted, "operation was rolled back")
+		return nil, detail(CodeAborted, pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT, "operation was rolled back")
 	}
 	if answer.GetUnknown().GetExpired() {
 		return nil, detail(CodeFailedPrecondition, pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED, "operation ID expired; outcome unavailable")

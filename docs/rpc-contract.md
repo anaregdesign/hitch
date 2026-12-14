@@ -211,7 +211,7 @@ intersect the interval with the current owner. Pass the intersection as
 in the selected Keyspace, an end in that Keyspace or its exclusive sentinel,
 and `start < end` within the shard range. The Store returns logical record keys.
 
-To continue after a delivered record, pass its physical key in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
+To continue inside a shard, pass the last fully consumed candidate in `physical_after_key` as an exclusive position. When an exhausted shard ends inside the scan interval, resume inclusively at its exact physical boundary. Re-resolve each position under the current route and stop at the Keyspace or requested upper bound. The SDK budgets the entire response page. If it trims records, it resumes after the last delivered record.
 
 ### Raft transport
 
@@ -235,7 +235,7 @@ deadline. Retired pending messages release queue capacity when a replacement
 replica begins sending, while already-sent messages retain their charge and
 order until the active RPC completes.
 
-An incoming Raft snapshot stream (`format_version = 6`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
+An incoming Raft snapshot stream (`format_version = 8`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
 
@@ -255,7 +255,7 @@ ownership. Resume by the original topology operation ID.
 
 Store KV Apply is the 1PC path. The transaction reference carries
 `string keyspace` at field 1, cluster incarnation, logical primary key
-and stable coordinator identity. A 1PC reference carries an attempt ID,
+and stable coordinator identity. A 1PC reference carries its attempt ID and operation binding,
 and a 2PC reference carries its start timestamp. Write sets, manifests and
 resolution lists carry raw logical keys in that Keyspace. Use the original
 Keyspace name and logical primary key for every status lookup, including

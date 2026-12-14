@@ -605,7 +605,12 @@ markers and records the first eligible observation of a terminal outcome.
 Keep compact primary receipts, committed prewrite manifests and per-key
 commit replay records through the replay window. The minimum is ten
 minutes from observation plus twice the five-second clock error allowance.
-A primary must also be fenced against a new admission of the same operation.
+Keep every Store clock within five seconds of UTC. If a planning Store
+detects a wall-clock jump greater than five seconds against its process
+monotonic baseline, it suspends receipt retirement. This check cannot
+certify absolute UTC at startup. Pause retirement on all Stores when
+time synchronization is unreliable. A primary must also be fenced against
+a new admission of the same operation.
 The next pass can start one minute after a pass finishes even if the
 certified cut is unchanged. A newer cut can start a fresh pass sooner.
 A rising cut never resets an unfinished cursor. Expiry is an eligibility
