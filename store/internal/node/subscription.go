@@ -23,7 +23,7 @@ const maxSubscriptionStreams = 256
 type messageSignals struct {
 	mu            sync.Mutex
 	streams       map[*subscriptionWaiter]struct{}
-	gates         map[partitionKey]chan struct{}
+	gates         map[partitionKey]*partitionGates
 	relay         chan struct{}
 	scans, checks atomic.Uint64
 }
@@ -35,12 +35,12 @@ type partitionKey struct {
 
 // The immutable Store policy owns the Topic pointers. Only validated
 // partition numbers reach this map, so the policy bounds its size.
-func (m *messageSignals) gate(t *messaging.Topic, partition uint32) chan struct{} {
+func (m *messageSignals) gate(t *messaging.Topic, partition uint32) *partitionGates {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := partitionKey{t, partition}
 	if m.gates[k] == nil {
-		m.gates[k] = make(chan struct{}, 1)
+		m.gates[k] = &partitionGates{relay: make(chan struct{}, 1), write: make(chan struct{}, 1)}
 	}
 	return m.gates[k]
 }
@@ -48,13 +48,20 @@ func (m *messageSignals) gate(t *messaging.Topic, partition uint32) chan struct{
 type subscriptionWaiter struct {
 	shard uint64
 	topic *cluster.TopicPartition
+	group string
 	wake  chan struct{}
 	lost  context.CancelCauseFunc
+
+	// Only hints for deciding when to recheck under quorum. Protected by
+	// messageSignals.mu. Zero epoch means the first read is still pending.
+	epoch, next uint64
+	lease       int64
+	pending     bool
 }
 
 func (m *messageSignals) init() {
 	m.streams = make(map[*subscriptionWaiter]struct{})
-	m.gates = make(map[partitionKey]chan struct{})
+	m.gates = make(map[partitionKey]*partitionGates)
 	m.relay = make(chan struct{}, 1)
 }
 
@@ -87,15 +94,47 @@ func signal(ch chan struct{}) {
 	}
 }
 
-func (m *messageSignals) applied(topic *cluster.TopicPartition) {
-	if topic == nil {
+// Arm before proposing the assignment so that publishing it does not wake
+// this stream. Failed proposals close the stream. Never clear an earlier
+// signal: a publication may have raced the read or a previous Send.
+func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition) {
+	m.mu.Lock()
+	w.epoch, w.next, w.lease, w.pending = g.Epoch, g.Next, g.LeaseUntilMillis, len(g.Token) != 0
+	m.mu.Unlock()
+}
+
+func (w *subscriptionWaiter) needsCheck(s *cluster.TopicPartitionState, g *cluster.GroupPosition) bool {
+	if w.epoch == 0 || g == nil || g.Epoch != w.epoch || g.Next != w.next ||
+		g.LeaseUntilMillis != w.lease || s.NowMillis >= w.lease {
+		return true
+	}
+	// Retention can invalidate even an outstanding range. Otherwise only
+	// an idle stream can use newly appended events.
+	oldest := s.Next - uint64(len(s.History))
+	return oldest > w.next || (!w.pending && s.Next > w.next)
+}
+
+func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
+	if s == nil {
 		signal(m.relay)
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Index the bounded Group list once, only for a matching subscription.
+	var groups map[string]*cluster.GroupPosition
+	topic := s.Topic
 	for w := range m.streams {
-		if w.topic.Keyspace == topic.Keyspace && w.topic.TopicId == topic.TopicId && w.topic.Partition == topic.Partition {
+		if w.topic.Keyspace != topic.Keyspace || w.topic.TopicId != topic.TopicId || w.topic.Partition != topic.Partition {
+			continue
+		}
+		if groups == nil {
+			groups = make(map[string]*cluster.GroupPosition, len(s.Groups))
+			for _, g := range s.Groups {
+				groups[g.Group] = g
+			}
+		}
+		if w.needsCheck(s, groups[w.group]) {
 			signal(w.wake)
 		}
 	}
@@ -135,7 +174,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	w := &subscriptionWaiter{shard: in.Target.GetShardId(), topic: in.Topic, wake: make(chan struct{}, 1), lost: cancel}
+	w := &subscriptionWaiter{shard: in.Target.GetShardId(), topic: in.Topic, group: in.Group, wake: make(chan struct{}, 1), lost: cancel}
 	if !n.messages.register(w) {
 		return rpcError(connect.CodeResourceExhausted, "subscription stream limit")
 	}
@@ -155,7 +194,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		var out *cluster.SubscribeResponse
 		var confirmedEpoch uint64
 		var confirmedLease int64
-		err = n.partition(check, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
+		err = n.partition(check, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
 			n.messages.checks.Add(1)
 			if epoch != 0 {
 				g := messaging.FindGroup(s, in.Group)
@@ -169,6 +208,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 			if e == nil && !out.OffsetExpired {
 				g := messaging.FindGroup(s, in.Group)
 				confirmedEpoch, confirmedLease = g.Epoch, g.LeaseUntilMillis
+				n.messages.arm(w, g)
 			}
 			return e
 		})
@@ -202,34 +242,33 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 				return nil
 			}
 			sent = end
-			// A partial range at the tail would otherwise turn a burst
-			// into one replicated assignment and ACK per event per Group.
-			// Leave the wake latched. Arrivals cannot restart this wait.
-			if hasEvents && end == out.EndOffset && len(out.Events) < int(in.MaxEvents) {
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(min(75*time.Millisecond, time.Until(time.UnixMilli(confirmedLease)))):
-				}
-			}
 		}
 		in.StartOffset = nil
 		epoch, lease = confirmedEpoch, confirmedLease
-		wakeAt := lease
-		if !hasEvents {
-			wakeAt -= messaging.AssignmentMillis / 2
+		if err := w.wait(ctx, lease, hasEvents); err != nil {
+			return err
 		}
-		timer := time.NewTimer(time.Until(time.UnixMilli(wakeAt)))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-w.wake:
-			timer.Stop()
-		case <-timer.C:
-			if hasEvents {
-				return rpcError(connect.CodeDeadlineExceeded, "subscription ACK overdue")
-			}
+	}
+}
+
+// Already committed work takes precedence over waiting for more arrivals.
+// A quiet stream only needs a timer for renewal or ACK expiry.
+func (w *subscriptionWaiter) wait(ctx context.Context, lease int64, outstanding bool) error {
+	wakeAt := lease
+	if !outstanding {
+		wakeAt -= messaging.AssignmentMillis / 2
+	}
+	timer := time.NewTimer(time.Until(time.UnixMilli(wakeAt)))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-w.wake:
+		return nil
+	case <-timer.C:
+		if outstanding {
+			return rpcError(connect.CodeDeadlineExceeded, "subscription ACK overdue")
 		}
+		return nil
 	}
 }

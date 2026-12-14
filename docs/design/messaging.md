@@ -87,11 +87,31 @@ registration through the read. If the scan misses a racing change, a
 pending signal causes another check. Multiple signals can share one
 wakeup. Clearing a signal after the read could erase the only notification.
 
-Each Store serializes a partition's read, validation and proposal locally.
-The gate covers one configured partition. It never spans a stream write,
-the wait for an ACK or the wakeup delay. Source verification takes no
-partition gate. A quorum read after admission, the term check and the
-replicated digest comparison still fence conflicting or delayed work.
+Only a change that can affect a stream needs a quorum recheck. Before
+proposing a delivery, arm the waiter with its expected Group epoch,
+cursor, lease and pending status. A failed proposal ends that attempt.
+Never clear an earlier wake. Wake on initial uncertainty, missing Group,
+epoch, cursor or lease changes, elapsed lease, or a retention gap. Wake
+an idle stream on available history. An append beyond an outstanding
+range alone cannot change that range. An ACK must wake its own stream
+even at the tail so that idle lease renewal resumes. These hints confer
+no authority and keep no event payloads.
+
+Each partition admits one Relay at a time. It obtains a quorum read
+and records the tail and last receipt before verifying the previous
+retirement and the incoming source. This verification holds no writer
+gate, so a slow peer cannot exclude ACKs or new assignments. Source
+inspection takes neither gate. After acquiring the writer gate, check
+the same replica, target and term, reopen the latest applied state,
+and reject a changed tail or receipt (ID, digest or key). The tail
+cannot wrap. Every distinct append increments it. Assignment, ACK and
+retention changes preserve the receipt even when history empties.
+Reevaluate capacity and retention against the fresh state and preserve
+all intervening Group progress. The proposal checks the original term
+and the full digest of the fresh record. A new attempt always starts
+with new authority checks. The writer gate still serializes the local
+read, transition and proposal. It never spans a stream write or a wait
+for consumer input.
 
 Relay reads pages of up to 32 keys per shard. It continues immediately
 when making progress, schedules a retry after 100 ms for blocked or failed
@@ -119,13 +139,14 @@ delivery or an empty readiness frame. While idle, the Store checks its
 30-second lease and sends an empty heartbeat at the half-lease interval.
 Neither an empty frame nor receiving a delivery advances a Group.
 
-After sending a nonempty range that reached the tail below the event
-limit, the Store allows up to 75 ms for subsequent writes and ACKs to
-accumulate before checking again. Clamp the delay to the remaining lease.
-The waiter stays armed and new arrivals never restart this timer. There
-is no added delay before the first frame, after an empty or full frame,
-or while draining a known backlog. This trades some latency on closely
-spaced writes for fewer replicated assignments and ACKs.
+After every frame the stream can act on a pending wake immediately.
+Any relevant wake during a send stays latched. The next read uses the
+durable Group cursor and batches already available events up to the
+event and byte limits. Never delay a recheck to collect future writes.
+The only scheduled waits on an open subscription are idle lease renewal
+and the outstanding ACK deadline. Quorum reads, contention and network
+latency can still delay delivery. Short batches can require more
+replicated assignments and ACKs during a burst.
 
 The Store persists a single outstanding range and sends it once on that
 stream. The ACK token binds the authenticated owner, incarnation, Keyspace,
@@ -428,7 +449,10 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.recovery_needs_scan` shows why waiting for another signal after restart can strand durable work.
 - `Hitch.Messaging.Stream.seen_or_woken` covers concurrent signals between registration and the authoritative read.
 - `Hitch.Messaging.Stream.bounded_recheck` bounds the scheduled delays for idle, progressing and blocked work.
-- `Hitch.Messaging.Stream.bounded_batch` bounds the additional wait and preserves wakeups during it.
+- `Hitch.Messaging.Stream.wake_rechecks_now` makes a latched change eligible for immediate recheck independent of the lease timer.
+- `Hitch.Messaging.Stream.quiet_publication` shows which changes cannot affect a waiting Group.
+- `Hitch.Messaging.Stream.no_intervening_append` excludes a distinct append during successful source verification.
+- `Hitch.Messaging.Stream.relay_preserves_ack` preserves the latest Group cursor and requires the fresh revision when completing a handoff.
 - `Hitch.Messaging.Stream.optimistic_resume_skips` loses an unacknowledged event by resuming after the locally delivered range.
 - `Hitch.Messaging.Stream.naive_reoffer_extends_token` exhibits a second append invalidating the original delivery.
 - `Hitch.Messaging.Stream.bounded_issue` keeps the cursor and exact outstanding range within the two credit limits.

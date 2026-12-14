@@ -52,9 +52,30 @@ func (n *Node) storeMessage(ctx context.Context, r *raftReplica, term uint64, c 
 	return stateError(err, r)
 }
 
-// Serialize one partition's read, update and proposal on this replica.
-// The durable digest CAS still fences leadership and ownership changes.
-func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic *cluster.TopicPartition, t *messaging.Topic, update func(*cluster.TopicPartitionState) error) error {
+// Only a Relay needs the first gate. VerifySource reads the source
+// queue without taking either gate, including on a loopback call.
+type partitionGates struct {
+	relay, write chan struct{}
+}
+
+// ACKs, assignments and retention trims cannot change the last receipt.
+// Every new append advances the non-wrapping tail, even after reclamation.
+type relayReceipt struct {
+	tail            uint64
+	id, digest, key []byte
+}
+
+func receiptOf(s *cluster.TopicPartitionState) relayReceipt {
+	return relayReceipt{s.Next, s.PendingEventId, s.PendingDigest, s.PendingKey}
+}
+
+func (r relayReceipt) matches(s *cluster.TopicPartitionState) bool {
+	return r.tail == s.Next && bytes.Equal(r.id, s.PendingEventId) &&
+		bytes.Equal(r.digest, s.PendingDigest) && bytes.Equal(r.key, s.PendingKey)
+}
+
+func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic *cluster.TopicPartition, t *messaging.Topic,
+	verify func(relayReceipt) error, update func(*cluster.TopicPartitionState) error) error {
 	// Preserve the exact cut throughout isolated restore and inspection.
 	if n.cfg.RestoreBackupDir != "" {
 		return rpcError(connect.CodeFailedPrecondition, "messaging paused during isolated restore")
@@ -66,30 +87,70 @@ func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic
 	if topic.Partition >= t.Partitions {
 		return messageFailure(messaging.ErrInvalid)
 	}
-	gate := n.messages.gate(t, topic.Partition)
+	gates := n.messages.gate(t, topic.Partition)
+	if verify != nil {
+		select {
+		case gates.relay <- struct{}{}:
+			defer func() { <-gates.relay }()
+		case <-ctx.Done():
+			return proposalError(ctx.Err())
+		}
+	}
+
+	// A read barrier is independent of writer admission. The local
+	// snapshot below must include at least this confirmed prefix.
+	term, err := r.raft.QuorumLeaderTerm(ctx)
+	if err != nil {
+		return proposalError(err)
+	}
+	anchor := contract.TopicAnchor(topic)
+	read := func() (*cluster.TopicPartitionState, bool, []byte, error) {
+		raw, digest, err := r.shardState.MessageSnapshot(ctx, target, topic.Keyspace, anchor, true)
+		if err != nil {
+			return nil, false, nil, stateError(err, r)
+		}
+		s, expired, err := t.OpenForUpdate(topic, raw, time.Now().UnixMilli())
+		return s, expired, digest, messageFailure(err)
+	}
+	var prior relayReceipt
+	if verify != nil {
+		// Read the receipt BEFORE verifying source authority. Never hold
+		// a snapshot handle or the writer gate while waiting on a peer.
+		s, _, _, err := read()
+		if err != nil {
+			return err
+		}
+		prior = receiptOf(s)
+		if err := verify(prior); err != nil {
+			return messageFailure(err)
+		}
+	}
+
 	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
+	case gates.write <- struct{}{}:
+		defer func() { <-gates.write }()
 	case <-ctx.Done():
 		return proposalError(ctx.Err())
 	}
 	if err := ctx.Err(); err != nil {
 		return proposalError(err)
 	}
-	// Obtain authority after waiting and take the snapshot before source
-	// verification. Release before any response or stream send.
-	term, err := r.raft.QuorumLeaderTerm(ctx)
+	current, err := n.routeTarget(target)
 	if err != nil {
-		return proposalError(err)
+		return err
 	}
-	anchor := contract.TopicAnchor(topic)
-	raw, digest, err := r.shardState.MessageSnapshot(ctx, target, topic.Keyspace, anchor, true)
-	if err != nil {
-		return stateError(err, r)
+	if current != r || !r.raft.StillLeader(term) {
+		return rpcError(connect.CodeUnavailable, "messaging authority changed")
 	}
-	state, expired, err := t.OpenForUpdate(topic, raw, time.Now().UnixMilli())
+	// Always start the proposal at the latest applied state. ACKs and
+	// lease changes can commit during verification. Reusing the earlier
+	// state would lose them. The final CAS covers the entire fresh record.
+	state, expired, digest, err := read()
 	if err != nil {
-		return messageFailure(err)
+		return err
+	}
+	if verify != nil && !prior.matches(state) {
+		return rpcError(connect.CodeUnavailable, "messaging receipt changed")
 	}
 	// Idle checks, duplicate receipts and repeated ACKs can linearize at
 	// the quorum read. An append advances Next. Other transitions only
@@ -115,7 +176,7 @@ func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]
 		return nil, messageFailure(err)
 	}
 	var out *cluster.AckResponse
-	err = n.partition(ctx, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
+	err = n.partition(ctx, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
 		var e error
 		out, e = t.Ack(s, in, id.ID)
 		return e
@@ -192,10 +253,10 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 		return remote.messaging.VerifySource(ctx, request)
 	}
 	out := new(cluster.RelayResponse)
-	err = n.partition(ctx, in.Target, topic, t, func(s *cluster.TopicPartitionState) error {
-		if len(s.PendingEventId) > 0 && !bytes.Equal(s.PendingEventId, in.Event.EventId) {
-			old, err := callTxnOwner(ctx, n, txnMessaging, topic.Keyspace, s.PendingKey, txnOwnerRoute{}, func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*connect.Response[cluster.VerifySourceResponse], error) {
-				return verify(ctx, remote, route.Target, s.PendingKey, s.PendingEventId)
+	checkSource := func(prior relayReceipt) error {
+		if len(prior.id) > 0 && !bytes.Equal(prior.id, in.Event.EventId) {
+			old, err := callTxnOwner(ctx, n, txnMessaging, topic.Keyspace, prior.key, txnOwnerRoute{}, func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*connect.Response[cluster.VerifySourceResponse], error) {
+				return verify(ctx, remote, route.Target, prior.key, prior.id)
 			})
 			if err != nil {
 				return err
@@ -222,6 +283,9 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 		if proof.Msg.Term != in.SourceTerm || !bytes.Equal(proof.Msg.HeadDigest, hash) {
 			return messaging.ErrFenced
 		}
+		return nil
+	}
+	err = n.partition(ctx, in.Target, topic, t, checkSource, func(s *cluster.TopicPartitionState) error {
 		out.Offset, err = t.Append(s, in.Event, true)
 		return err
 	})

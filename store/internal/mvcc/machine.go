@@ -93,7 +93,7 @@ func decodeState(raw []byte) (state, error) {
 
 type Machine struct {
 	policy         *messaging.Policy
-	messageApplied func(*cluster.TopicPartition)
+	messageApplied func(*cluster.TopicPartitionState)
 	persist        *persistence
 	mu             sync.Mutex
 	readMu         sync.Mutex
@@ -256,7 +256,11 @@ func (m *Machine) openState(fresh bool) error {
 // Callers either own both mu and readMu or are opening the machine.
 func (m *Machine) publishState(next state) {
 	changed := m.state.intents != next.intents
-	notify := next.messages.index > m.state.applied
+	notice := next.messages
+	notify := notice.index > m.state.applied
+	// The decoded partition belongs to this transition. Do not pin history
+	// in the machine or carry the notification into a later frame.
+	next.messages = messageNotice{}
 	m.state = next
 	m.readIntents = next.intents != 0
 	if changed {
@@ -264,7 +268,7 @@ func (m *Machine) publishState(next state) {
 	}
 	m.notifyStateWaiters()
 	if notify && m.messageApplied != nil {
-		m.messageApplied(next.messages.topic)
+		m.messageApplied(notice.partition)
 	}
 }
 

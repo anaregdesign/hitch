@@ -333,18 +333,102 @@ theorem bounded_recheck (dirty progressing blocked : Bool) (retry idle : Nat)
     (dirty || progressing → scanDelay dirty progressing blocked retry idle = 0) := by
   cases dirty <;> cases progressing <;> cases blocked <;> simp [scanDelay, shorter]
 
--- Delay one recheck after catching up with a partial frame. More appends
--- cannot postpone it. An idle stream, a backlog and a full frame add zero.
-def batchDelay (size credit sent tail remaining : Nat) : Nat :=
-  if 0 < size ∧ size < credit ∧ sent = tail then min 75 remaining else 0
+-- The next scheduled check is governed by the lease only while quiet.
+-- Any number of changes during a read or send latch a single wake.
+-- This describes eligibility, not execution time or RPC latency.
+def subscriptionDelay (s : Waiter) (untilLeaseAction : Nat) : Nat :=
+  if s.dirty then 0 else untilLeaseAction
 
-theorem bounded_batch (size credit sent tail remaining : Nat) (s : Waiter) (n : Nat) :
-    let d := batchDelay size credit sent tail remaining
-    d ≤ 75 ∧ d ≤ remaining ∧
-    (size = 0 ∨ credit ≤ size ∨ sent < tail → d = 0) ∧
-    (0 < n → (changes (arm s) n).dirty = true) := by
-  have h := (registration_survives_scan s n).2.2.mpr
-  unfold batchDelay
-  split <;> exact ⟨by omega, by omega, by omega, h⟩
+theorem wake_rechecks_now (s : Waiter) (n remaining : Nat) :
+    subscriptionDelay (changes (arm s) n) remaining =
+      if 0 < n then 0 else remaining := by
+  simp [subscriptionDelay, (registration_survives_scan s n).2.2]
+
+-- A stream remembers only the scope of its most recent check. An
+-- unrelated Group may change freely. A pending delivery already covers
+-- the next offset until ACK, fencing or retention loss.
+structure Watch where
+  epoch : Nat
+  cursor : Nat
+  lease : Nat
+  pending : Bool
+
+structure Published where
+  epoch : Nat
+  cursor : Nat
+  lease : Nat
+  now : Nat
+  oldest : Nat
+  tail : Nat
+
+def relevant (w : Watch) (c : Published) : Prop :=
+  w.epoch = 0 ∨ c.epoch ≠ w.epoch ∨ c.cursor ≠ w.cursor ∨
+  c.lease ≠ w.lease ∨ w.lease ≤ c.now ∨ w.cursor < c.oldest ∨
+  (w.pending = false ∧ w.cursor < c.tail)
+
+-- Missing Groups and leader loss are unconditional wakes. If the Group
+-- is present, ignoring a publication cannot hide a new deliverable range,
+-- a completed ACK, changed authority or a retention gap.
+theorem quiet_publication (w : Watch) (c : Published)
+    (valid : c.cursor ≤ c.tail) (quiet : ¬ relevant w c) :
+    0 < w.epoch ∧ c.epoch = w.epoch ∧ c.cursor = w.cursor ∧
+    c.lease = w.lease ∧ c.now < w.lease ∧ c.oldest ≤ w.cursor ∧
+    (w.pending = true ∨ c.tail = w.cursor) := by
+  unfold relevant at quiet
+  cases h : w.pending <;> simp [h] at quiet ⊢ <;> omega
+
+-- The destination takes one quorum cut, verifies the source, and then
+-- reopens the partition under the writer gate. Scope includes replica,
+-- term and target incarnation. Receipt denotes the exact ID, digest and
+-- key. Revision covers the entire record, including all Group positions.
+structure Cut where
+  scope : Nat
+  tail : Nat
+  receipt : Nat
+  revision : Nat
+  cursor : Nat
+
+def sameAppend (a b : Cut) : Prop :=
+  a.scope = b.scope ∧ a.tail = b.tail ∧ a.receipt = b.receipt
+
+-- A new append increments tail without wrapping. An ACK, a new
+-- assignment or retention trim can update the revision but not the tail.
+inductive Interleaving (a : Cut) : Cut → Nat → Prop where
+  | refl : Interleaving a a 0
+  | progress {b : Cut} {k : Nat} (h : Interleaving a b k) (rev cur : Nat) :
+      Interleaving a {b with revision := rev, cursor := cur} k
+  | append {b : Cut} {k : Nat} (h : Interleaving a b k) (rev id : Nat) :
+      Interleaving a {b with tail := b.tail + 1, receipt := id, revision := rev} (k+1)
+
+theorem no_intervening_append {a b : Cut} {k : Nat}
+    (trace : Interleaving a b k) (ok : sameAppend a b) : k = 0 := by
+  have grows : b.tail = a.tail + k := by
+    clear ok
+    induction trace with
+    | refl => rfl
+    | progress _ _ _ ih => exact ih
+    | append _ _ _ ih => simp [ih, Nat.add_assoc]
+  have := ok.2.1
+  omega
+
+-- Replacing the pre-verification snapshot would undo a concurrent ACK.
+-- Build the append from the fresh state, guarded by its exact digest.
+def finishRelay (checked fresh : Cut) (actualRevision id : Nat) : Option Cut :=
+  if checked.scope == fresh.scope && checked.tail == fresh.tail &&
+      checked.receipt == fresh.receipt && actualRevision == fresh.revision then
+    some {fresh with tail := fresh.tail + 1, receipt := id, revision := fresh.revision + 1}
+  else none
+
+theorem relay_preserves_ack {a b out : Cut} {k rev id : Nat}
+    (trace : Interleaving a b k) (ok : finishRelay a b rev id = some out) :
+    k = 0 ∧ rev = b.revision ∧ out.cursor = b.cursor ∧ out.tail = a.tail + 1 := by
+  unfold finishRelay at ok
+  split at ok
+  · rename_i checks
+    simp only [Bool.and_eq_true, beq_iff_eq] at checks
+    obtain ⟨⟨⟨scope, tail⟩, receipt⟩, version⟩ := checks
+    cases ok
+    exact ⟨no_intervening_append trace ⟨scope, tail, receipt⟩, version, rfl, by simp [tail]⟩
+  · contradiction
 
 end Hitch.Messaging.Stream

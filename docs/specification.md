@@ -47,6 +47,15 @@ following policy for the Store, SDK and Gateway.
    Document an accepted downside and its affected users. Do not add a
    branch just to make every row faster. Separate engineering targets
    from the [release criteria](release-qualification.md).
+6. Identify the shared source of work or contention before tuning it.
+   Reject changes that improve a particular benchmark by delaying ready
+   work, moving cost to other requests or matching the test's timing,
+   batch size or concurrency. A configuration flag does not justify such
+   a change. Batch work already available within the protocol limits.
+   If contention remains, track the underlying design problem and report
+   the regression. [#134](https://github.com/anaregdesign/hitch/issues/134)
+   removes a subscription delay. [#135](https://github.com/anaregdesign/hitch/issues/135)
+   addresses the work shared by competing Groups.
 
 ## First integration
 

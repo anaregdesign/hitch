@@ -15,8 +15,11 @@ four short [development targets](design/durable-decisions.md) as engineering
 objectives. Record misses and investigate regressions at comparable input.
 Report results for the tested cases when broader gains are unproven.
 Require [independent workloads](../benchmarks/README.md#independent-workloads)
-before adopting a specialization. Record the decision, measured cost and
-affected workloads in the tracking Issue. An unexplained correctness
+before adopting a specialization. Identify the shared cost removed and
+check whether the change shifts delay or contention to other operations.
+Reject benchmark-specific scheduling even if it improves a target.
+Record the decision, measured cost and affected workloads in the
+tracking Issue. An unexplained correctness
 failure, lost ACK or incomplete commit can never be a performance tradeoff.
 
 ### Beta scope
