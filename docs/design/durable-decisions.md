@@ -208,6 +208,18 @@ Catalog. The implementation uses the durable primary route for 2PC because
 prewrites are provisional. Removing either quorum check requires a separate
 ownership or final-vote proof.
 
+Recovery tracks at most 64 tasks per Store and 17 per shard, including
+running work. Reserve four Store slots and one shard slot for scans. The
+other 16 shard slots fit one running batch of eight and one queued batch
+of eight. A dropped notification leaves the work marker intact and requests
+a refill on successful completion. Continue discoveries after scan batches
+and retain the 150 ms periodic cursor across missed notifications. No hint
+or queue entry authorizes a decision. Scan the union of the pinned Tarp
+work keys and pending changes in byte order. Apply the latest operation per
+key before pagination. Look up the matching primary in the same view and
+revalidate authority and decision before acting. This avoids forcing a
+flush solely to refill the recovery queue.
+
 A range guard reserves the whole shard when the first protected prewrite
 arrives. Require zero pre-existing intents and refuse new writes and splits
 until all original intents on that shard resolve. Save that reservation in
@@ -265,6 +277,11 @@ results externally and inject interrupted recovery, ENOSPC, torn tails,
 delayed proposals, split, merge, restore and duplicate deliveries.
 
 ## Verification
+
+- `Hitch.Decisions.reservedScanCounterexample` shows why a reserved slot prevents a full batch in an eight-slot queue.
+- `Hitch.Decisions.pipelinedRecovery` gives the minimum capacity for two batches and a scan.
+- `Hitch.Decisions.recoveryOverlaySplit` preserves the pointwise result through any publication boundary.
+- `Hitch.Decisions.completionShadowsWork` removes a completed marker even when the base still contains it.
 
 - `Hitch.Decisions.oldestDeadline` bounds collection even if arrivals continue.
 - `Hitch.Decisions.demandDrains` removes deliberate delay on pressure or a fence.

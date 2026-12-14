@@ -180,6 +180,37 @@ theorem chargedWithinSample (free reserve inflight spent next : Nat)
     (allowed : next ≤ free - reserve - inflight - spent) :
     reserve + inflight + spent + next ≤ free := by omega
 
+/-- Recovery slots include both running and queued transactions. -/
+def canQueue (capacity running queued reserved : Nat) : Prop :=
+  running + queued + reserved ≤ capacity
+
+theorem reservedScanCounterexample : ¬ canQueue 8 0 8 1 := by
+  unfold canQueue
+  omega
+
+theorem pipelinedRecovery (batch capacity : Nat) :
+    canQueue capacity batch batch 1 ↔ 2 * batch + 1 ≤ capacity := by
+  unfold canQueue
+  omega
+
+/-- The work marker and its matching primary are resolved at the same
+    prefix. Overlaying the newest absolute operations agrees with replay
+    at every key, including deletes and the no-write case. -/
+def overlay {K V : Type} [DecidableEq K] (base : K → Option V)
+    (writes : List (K × Option V)) (key : K) : Option V :=
+  writes.foldl (fun value w => if w.1 = key then w.2 else value) (base key)
+
+theorem recoveryOverlaySplit {K V : Type} [DecidableEq K] (base : K → Option V)
+    (published pending : List (K × Option V)) (key : K) :
+    overlay (overlay base published) pending key =
+      overlay base (published ++ pending) key := by
+  simp [overlay, List.foldl_append]
+
+theorem completionShadowsWork {K V : Type} [DecidableEq K] (base : K → Option V)
+    (pending : List (K × Option V)) (key : K) :
+    overlay base (pending ++ [(key, none)]) key = none := by
+  simp [overlay, List.foldl_append]
+
 theorem drain (debt incoming service : Nat) (occupied : 0 < debt)
     (surplus : incoming < service) : debt + incoming - service < debt := by omega
 
