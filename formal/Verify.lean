@@ -1,4 +1,7 @@
 import Lean
+import Hitch.ConcurrentPipeline
+import Hitch.Replication
+import Hitch.AtomicCommit
 import Hitch.CapacityBoundaries
 import Hitch.Decisions
 import Hitch.Snapshot

@@ -1,5 +1,7 @@
 # Hitch Specification
 
+[Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, the combined primary command, Journal scheduling, persistence budgets and incremental transfer.
+
 The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the next release. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.

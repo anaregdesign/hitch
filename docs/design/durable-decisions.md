@@ -28,13 +28,9 @@ index and changes no business data. All puts share an equality-only revision
 that never repeats across delete, recreate, move, split, merge or restore.
 
 In stable, uncontended single-shard operation require one durable quorum
-decision. Reserve disjoint timestamp intervals ahead of demand in a Catalog
-quorum and burn unused numbers on handover. Order local assignments above
-the causal lower bound, read fence, phase floor and previous commit. Invalidate
-blocks on ownership change. Before publishing a global cut, fence all active
-owners past the cut, including late assignments, or abandon the cut. A
-reserved interval alone does not prove real-time order. Keep an explicit
-quorum path where no fence can be proven. Do not require a separate precheck
+decision. Follow the [clock and ownership contract](concurrent-pipeline.md)
+for local assignments, Catalog cuts and quorum mode. A reserved interval
+alone cannot prove real-time order. Do not require a separate precheck
 barrier on successful proposals.
 
 For cross-shard commit, fix the participant set, digest of checks, effects
@@ -78,8 +74,8 @@ the RAM index as durable evidence. Keep recovery generation and stale worker
 writes mutually exclusive.
 
 Start the materialization deadline at the enqueue time of the oldest
-pending frame. Wait at most three milliseconds for more work. Stop waiting
-at eight frames, 256 KiB charged, any drain barrier or any producer blocked
+pending frame. Wait at most six milliseconds for more work. Stop waiting
+at 16 frames, 256 KiB charged, one quarter of the entry limit, any drain barrier or any producer blocked
 by capacity. The deadline bounds deliberate coalescing only. Count scheduler
 and storage stalls separately. Tarp adds no delay for an isolated writer.
 
@@ -214,12 +210,15 @@ with external effects.
 
 ## Implementation choices
 
-Catalog retains authority over timestamp assignment. In one Store the first
+In the default profile Catalog retains timestamp authority. In one Store the first
 two concurrent 1PC turns proceed directly. Later arrivals can share a range
 when an earlier call completes, at 64 turns or after 100 microseconds.
 Allocate only for requests already waiting and discard cancelled assignments.
 There is no speculative per-shard lease. An isolated turn still contacts
-Catalog. The implementation uses the durable primary route for 2PC because
+Catalog. The bounded clock profile assigns each 1PC turn locally.
+See [two-shard commit](atomic-commit.md) for the combined primary command
+and [replication](replication.md) for dispatch and image transfer.
+The implementation uses the durable primary route for 2PC because
 prewrites are provisional. Removing either quorum check requires a separate
 ownership or final-vote proof.
 
