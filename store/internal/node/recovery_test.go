@@ -71,7 +71,7 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	var published bytes.Buffer
 	recovery.writeMetrics(&published)
 	for _, line := range []string{
-		`hitch_store_recovery_admissions_total{source="decision",outcome="queued"} 7`,
+		`hitch_store_recovery_admissions_total{source="decision",outcome="queued"} 16`,
 		`hitch_store_recovery_admissions_total{source="decision",outcome="full"} 1`,
 		`hitch_store_recovery_admissions_total{source="scan",outcome="duplicate"} 1`,
 		`hitch_store_recovery_admissions_total{source="scan",outcome="queued"} 2`,
@@ -92,6 +92,51 @@ func TestRecoveryQueueBoundsAndShardFairness(t *testing.T) {
 	if len(recovery.active) != recoveryQueueLimit || len(recovery.queue)+len(running) != recoveryQueueLimit ||
 		recovery.queued[recoveryScan][recoveryFull] == 0 {
 		t.Fatalf("unbounded Store queue: active=%d queue=%d running=%d", len(recovery.active), len(recovery.queue), len(running))
+	}
+}
+
+func TestRecoveryCanQueueAFullBatchDuringResolution(t *testing.T) {
+	var r recoveryState
+	r.prepare()
+	shard := new(raftReplica)
+	now := time.Now()
+	add := func(i int, source recoverySource) {
+		r.schedule(recoveryTask{replica: shard, source: source, queuedAt: now,
+			txn: &cluster.TxnRef{StartTs: uint64(i)}})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for i := 1; i <= recoveryBatch; i++ {
+		add(i, recoveryDecision)
+	}
+	first := r.nextBatch(ctx)
+	if len(first) != recoveryBatch || needsRecoveryRefill(first) {
+		t.Fatalf("first batch of %d should need no scan", len(first))
+	}
+	for i := recoveryBatch + 1; i <= 2*recoveryBatch; i++ {
+		add(i, recoveryDecision)
+	}
+	if len(r.queue) != recoveryBatch || r.queued[recoveryDecision][recoveryFull] != 0 {
+		t.Fatalf("second batch blocked with %d waiting", len(r.queue))
+	}
+	add(2*recoveryBatch+1, recoveryDecision)
+	if !needsRecoveryRefill(first) || needsRecoveryRefill(first) {
+		t.Fatal("overflow must request one refill")
+	}
+	add(2*recoveryBatch+1, recoveryScan)
+	for _, task := range first {
+		r.finishTurn(task, false, nil)
+	}
+	second := r.nextBatch(ctx)
+	if len(second) != recoveryBatch || needsRecoveryRefill(second) {
+		t.Fatal("lost second batch")
+	}
+	for _, task := range second {
+		r.finishTurn(task, false, nil)
+	}
+	last := r.nextBatch(ctx)
+	if len(last) != 1 || !needsRecoveryRefill(last) || last[0].txn.StartTs != 2*recoveryBatch+1 {
+		t.Fatal("lost reserved scan or continuation")
 	}
 }
 
@@ -560,6 +605,7 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 		ctx: ctx,
 		cfg: config.Config{
 			StoreID:                      1,
+			DataDir:                      t.TempDir(),
 			Incarnation:                  incarnation,
 			ResolveTerminalIntentsOnRead: true,
 			BatchTerminalResolution:      true,
@@ -669,4 +715,3 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 		t.Fatalf("expected clean empty read on secondary after orphan recovery, got %v, %v", got, err)
 	}
 }
-

@@ -352,7 +352,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if err := current.shardState.ValidateApply(req.Msg); err != nil {
 		return nil, stateError(err, current)
 	}
-	finish, err := n.operations.admitWrite(current.shardState, requestBytes)
+	finish, err := n.admitWrite(current.shardState, requestBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +476,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, stateError(err, current)
 	}
-	finish, err := n.operations.admitWrite(current.shardState, len(command))
+	finish, err := n.admitWrite(current.shardState, len(command))
 	if err != nil {
 		return nil, err
 	}

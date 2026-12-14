@@ -51,6 +51,7 @@ type raftReplica struct {
 	raft            *consensus.Replica
 	shardState      *mvcc.Machine
 	onePhase        onePhaseBatcher
+	recoveryScanDue atomic.Bool
 	prewriteLatches keyLatchTable
 	replicaID       uint64
 	joining         bool
@@ -90,6 +91,7 @@ func (r *raftReplica) hasStore(storeID uint64) bool {
 
 // Node runs a Store and serves its internal RPCs.
 type Node struct {
+	admission writeAdmission
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTopologyAdminServiceHandler
 	clusterv1connect.UnimplementedBackupAdminServiceHandler

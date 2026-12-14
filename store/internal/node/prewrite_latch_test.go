@@ -104,6 +104,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 		ctx: ctx,
 		cfg: config.Config{
 			StoreID:                      1,
+			DataDir:                      t.TempDir(),
 			Incarnation:                  incarnation,
 			ResolveTerminalIntentsOnRead: true,
 			BatchTerminalResolution:      true,

@@ -48,16 +48,20 @@ func (a *writeAdmission) finish(charge uint64) {
 	a.mu.Unlock()
 }
 
-func (o *Operations) admitWrite(m *mvcc.Machine, size int) (func(), error) {
+func (n *Node) admitWrite(m *mvcc.Machine, size int) (func(), error) {
 	if m.PersistenceDebt().Pressured() {
-		o.admission.queueRejected.Add(1)
+		n.admission.queueRejected.Add(1)
 		return nil, rpcError(connect.CodeResourceExhausted, "persistence backlog, dispatch not admitted")
 	}
 	// Estimate local journal and materialized bytes plus fixed metadata.
 	// Replication and other users of this volume can still consume space.
 	charge := 2*uint64(size) + 4096
-	if !o.admission.reserve(time.Now(), o.node.cfg.DataDir, o.options.MinFreeBytes, charge, filesystemFree) {
+	reserve := uint64(defaultMinFreeBytes)
+	if o := n.operations; o != nil && o.options.MinFreeBytes != 0 {
+		reserve = o.options.MinFreeBytes
+	}
+	if !n.admission.reserve(time.Now(), n.cfg.DataDir, reserve, charge, filesystemFree) {
 		return nil, rpcError(connect.CodeResourceExhausted, "disk reserve, dispatch not admitted")
 	}
-	return func() { o.admission.finish(charge) }, nil
+	return func() { n.admission.finish(charge) }, nil
 }

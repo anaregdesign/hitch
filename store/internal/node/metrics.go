@@ -527,8 +527,8 @@ func (o *Operations) renderMetrics() []byte {
 	const ageMetric = "hitch_store_persistence_oldest_seconds"
 	writeType(&output, ageMetric, "gauge")
 	fmt.Fprintf(&output, "%s %g\n", ageMetric, oldestPending.Seconds())
-	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.admission.diskRejected.Load())
-	writeScalar(&output, "hitch_store_write_backlog_rejected_total", "counter", o.admission.queueRejected.Load())
+	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.node.admission.diskRejected.Load())
+	writeScalar(&output, "hitch_store_write_backlog_rejected_total", "counter", o.node.admission.queueRejected.Load())
 	if o.node.cfg.Messaging != nil {
 		writeScalar(&output, "hitch_store_outbox_bytes", "gauge", outboxBytes)
 		writeScalar(&output, "hitch_store_outbox_unsampled_leaders", "gauge", pendingCensus)

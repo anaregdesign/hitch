@@ -2,7 +2,10 @@ package mvcc
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
+	"iter"
+	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/tarp"
@@ -155,19 +158,21 @@ func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]
 	if limit < 1 || limit > maxRecovery || (after != nil && (len(after) > maxTimestampedKeyBytes || len(after) < minTimestampedKeyBytes || after[0] != workFamily)) {
 		return nil, nil, ErrInvalid
 	}
-	m.mu.Lock()
+	// Capture the applied range and the matching base and frame indexes.
+	// A producer waiting for persistence may hold mu throughout a slow sync.
+	m.readMu.Lock()
 	if m.db == nil {
-		m.mu.Unlock()
+		m.readMu.Unlock()
 		return nil, nil, tarp.ErrClosed
 	}
 	lower := workBound(m.bounds.GetStart(), workFamily)
 	upper := workBound(m.bounds.GetEnd(), workFamily+1)
-	snapshot, err := m.persistedSnapshot()
-	m.mu.Unlock()
+	snapshot, err := m.appliedView()
+	m.readMu.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
 	if after != nil && bytes.Compare(after, lower) >= 0 {
 		lower = append(bytes.Clone(after), 0)
 	}
@@ -176,7 +181,7 @@ func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]
 	}
 	var cursor []byte
 	items := make([]RecoveryItem, 0, limit)
-	for key, err := range snapshot.KeysRange(ctx, lower, upper) {
+	for key, err := range snapshot.recoveryKeys(ctx, lower, upper) {
 		if err != nil {
 			return nil, nil, err
 		}
@@ -200,6 +205,97 @@ func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]
 		cursor = bytes.Clone(key)
 	}
 	return items, nil, nil
+}
+
+// One sorted run per pending frame. Equal keys take the newest frame's
+// effect, including a tombstone that suppresses an older put or base row.
+type workRun struct {
+	keys  []string
+	frame int
+}
+
+type workRuns []workRun
+
+func (r workRuns) Len() int { return len(r) }
+func (r workRuns) Less(i, j int) bool {
+	a, b := r[i].keys[0], r[j].keys[0]
+	return a < b || a == b && r[i].frame > r[j].frame
+}
+func (r workRuns) Swap(i, j int) { r[i], r[j] = r[j], r[i] }
+func (r *workRuns) Push(x any)   { *r = append(*r, x.(workRun)) }
+func (r *workRuns) Pop() any {
+	last := len(*r) - 1
+	out := (*r)[last]
+	*r = (*r)[:last]
+	return out
+}
+
+func (r *workRuns) take() (string, int) {
+	key, frame := (*r)[0].keys[0], (*r)[0].frame
+	for len(*r) > 0 && (*r)[0].keys[0] == key {
+		head := &(*r)[0]
+		if len(head.keys) == 1 {
+			heap.Pop(r)
+		} else {
+			head.keys = head.keys[1:]
+			heap.Fix(r, 0)
+		}
+	}
+	return key, frame
+}
+
+// Seek each immutable run to the requested interval. A page holds at most
+// maxPendingBatches heads and visits only the required prefix plus shadowed
+// rows, bounded by maxPendingEntries. The durable iterator remains streaming.
+func (v *batchOverlayView) recoveryKeys(ctx context.Context, lower, upper []byte) iter.Seq2[[]byte, error] {
+	base := v.base.KeysRange(ctx, lower, upper)
+	if len(v.pending) == 0 {
+		return base
+	}
+	return func(yield func([]byte, error) bool) {
+		var runs workRuns
+		lo, hi := string(lower), string(upper)
+		for i, frame := range v.pending {
+			if len(frame.work) == 0 {
+				continue
+			}
+			start, _ := slices.BinarySearch(frame.work, lo)
+			end, _ := slices.BinarySearch(frame.work, hi)
+			if start < end {
+				runs = append(runs, workRun{keys: frame.work[start:end], frame: i})
+			}
+		}
+		heap.Init(&runs)
+		// Emit pending keys through the next base key, or all remaining
+		// keys at EOF. Consume a matching base key even on a deletion.
+		emit := func(through []byte) (shadowed, more bool) {
+			for len(runs) > 0 && (through == nil || runs[0].keys[0] <= string(through)) {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+					return false, false
+				}
+				key, frame := runs.take()
+				if !v.pending[frame].records[key].deleted && !yield([]byte(key), nil) {
+					return false, false
+				}
+				if key == string(through) {
+					return true, true
+				}
+			}
+			return false, true
+		}
+		for key, err := range base {
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			shadowed, more := emit(key)
+			if !more || !shadowed && !yield(key, nil) {
+				return
+			}
+		}
+		emit(nil)
+	}
 }
 
 func makeRecoveryItem(record *primaryRecord) RecoveryItem {

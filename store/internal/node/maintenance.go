@@ -62,7 +62,6 @@ type MaintenanceOptions struct {
 
 // Operations owns the Store's operational metrics and background sorter.
 type Operations struct {
-	admission         writeAdmission
 	node              *Node
 	options           MaintenanceOptions
 	started           time.Time
