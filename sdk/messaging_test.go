@@ -92,6 +92,88 @@ func TestMessagingDirectPublishAndSubscribe(t *testing.T) {
 	}
 }
 
+type pipelinedTopic struct {
+	clusterv1connect.UnimplementedMessagingServiceHandler
+	acks atomic.Int32
+}
+
+func (s *pipelinedTopic) Subscribe(ctx context.Context, req *connect.Request[cluster.SubscribeRequest], stream *connect.ServerStream[cluster.SubscribeResponse]) error {
+	if req.Msg.MaxInFlight != 3 || req.Msg.MaxEvents != 7 || req.Msg.MaxBytes != 2048 {
+		return connect.NewError(connect.CodeInvalidArgument, errors.New("window limits changed"))
+	}
+	for offset := uint64(10); offset <= 12; offset++ {
+		if err := stream.Send(&cluster.SubscribeResponse{
+			Events: []*cluster.TopicEvent{{Offset: offset}}, NextOffset: 10, EndOffset: 13,
+			AckToken: bytes.Repeat([]byte{byte(offset)}, 32),
+		}); err != nil {
+			return err
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *pipelinedTopic) Ack(_ context.Context, req *connect.Request[cluster.AckRequest]) (*connect.Response[cluster.AckResponse], error) {
+	r := req.Msg
+	attempt := s.acks.Add(1)
+	if attempt <= 2 && bytes.Equal(r.AckToken, bytes.Repeat([]byte{12}, 32)) &&
+		len(r.AdditionalTokens) == 1 && bytes.Equal(r.AdditionalTokens[0], bytes.Repeat([]byte{10}, 32)) {
+		if attempt == 1 {
+			return nil, connect.NewError(connect.CodeUnavailable, errors.New("lost ACK reply"))
+		}
+		return connect.NewResponse(&cluster.AckResponse{NextOffset: 11}), nil
+	}
+	if attempt == 3 && bytes.Equal(r.AckToken, bytes.Repeat([]byte{11}, 32)) && len(r.AdditionalTokens) == 0 {
+		return connect.NewResponse(&cluster.AckResponse{NextOffset: 13}), nil
+	}
+	return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("unexpected ACK vector or order"))
+}
+
+func TestSubscriptionPipelinesAndRetriesOneAtomicAck(t *testing.T) {
+	p := newTestPKI(t)
+	source, topic := &testStore{}, &pipelinedTopic{}
+	mux := http.NewServeMux()
+	mux.Handle("/", source.handler())
+	mux.Handle(clusterv1connect.NewMessagingServiceHandler(topic))
+	seed := p.seed(t, 1, mux)
+	source.route.Store(testShard(seed))
+	space, err := p.client(t, nil, seed).Keyspace("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sub := sdk.Subscription{TopicID: "orders", Group: "jobs", Consumer: "one", MaxInFlight: 17}
+	if _, err := space.Subscribe(ctx, sub, nil, 7, 2048); err == nil {
+		t.Fatal("accepted too many outstanding ranges")
+	}
+	sub.MaxInFlight = 3
+	stream, err := space.Subscribe(ctx, sub, nil, 7, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	var tokens [][]byte
+	for offset := uint64(10); offset <= 12; offset++ {
+		d, err := stream.Receive()
+		if err != nil || d.NextOffset != 10 || len(d.Events) != 1 || d.Events[0].Offset != offset {
+			t.Fatalf("frame %d: %+v %v", offset, d, err)
+		}
+		tokens = append(tokens, d.AckToken)
+	}
+	for _, bad := range [][][]byte{nil, {tokens[0], nil}, {tokens[0], tokens[0]}, make([][]byte, 17)} {
+		if _, err := space.AckCompleted(ctx, sub, bad); err == nil || topic.acks.Load() != 0 {
+			t.Fatalf("invalid tokens dispatched: %v, %v", bad, err)
+		}
+	}
+	if next, err := space.AckCompleted(ctx, sub, [][]byte{tokens[2], tokens[0]}); err != nil || next != 11 || topic.acks.Load() != 2 {
+		t.Fatalf("ACK retry: next=%d attempts=%d err=%v", next, topic.acks.Load(), err)
+	}
+	if next, err := space.Ack(ctx, sub, tokens[1]); err != nil || next != 13 || topic.acks.Load() != 3 {
+		t.Fatalf("closed gap: next=%d err=%v", next, err)
+	}
+}
+
 type reconnectTopic struct {
 	clusterv1connect.UnimplementedMessagingServiceHandler
 	calls atomic.Int32
