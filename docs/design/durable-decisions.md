@@ -110,6 +110,21 @@ permanent tombstone. Use a trusted monotone time bound for retirement and
 stop collection on clock uncertainty. Preserve live evidence for intents,
 readers, backup, and Outbox independently of response expiration.
 
+The concrete operation ID is 64 bytes. Encode issue time and start time as
+two big-endian uint64 values, then a 16-byte random nonce and a 32-byte
+SHA-256 digest. Start zero selects 1PC. Bind the authenticated coordinator,
+incarnation and deterministic public body excluding its ID. The coordinator
+is trusted to use only Catalog-issued nonzero starts. Its identity is
+verified by mTLS. The digest alone grants no authority.
+
+Assume clocks remain within five seconds of UTC. Account for both endpoint
+errors with a 610-second minimum between observing a final outcome and
+retiring it. Re-evaluate eligibility on every replica using the observation
+time in the replicated command. Do not derive an expiry verdict from the SDK
+clock. Carry the replicated time and certified retirement floor through
+reopen, split and merge. Reject obsolete attempts and delayed rollbacks when
+the receipt has been collected. Clock uncertainty suspends retirement.
+
 ## Read and collection semantics
 
 Get is linearizable. BatchGet returns all keys at one serialization point,
@@ -150,6 +165,24 @@ Outbox, Topic and Group state at a consistent cut. Restore under a fresh
 incarnation and reject old credentials for operation replay, revisions,
 cursors and delivery tokens. Preserve existing Event IDs for reconciliation
 with external effects.
+
+## Implementation choices
+
+Catalog retains authority over timestamp assignment. In one Store the first
+two concurrent 1PC turns proceed directly. Later arrivals can share a range
+when an earlier call completes, at 64 turns or after 100 microseconds.
+Allocate only for requests already waiting and discard cancelled assignments.
+There is no speculative per-shard lease. An isolated turn still contacts
+Catalog. The implementation uses the durable primary route for 2PC because
+prewrites are provisional. Removing either quorum check requires a separate
+ownership or final-vote proof.
+
+A range guard reserves the whole shard when the first protected prewrite
+arrives. Require zero pre-existing intents and refuse new writes and splits
+until all original intents on that shard resolve. Save that reservation in
+the same state record, including during recovery. This trades concurrency
+for a bounded representation with explicit protection of gaps. A guarded
+scan accepts up to 128 pages with an aggregate 4 MiB encoded budget.
 
 ## Acceptance and counterexamples
 
@@ -201,6 +234,12 @@ results externally and inject interrupted recovery, ENOSPC, torn tails,
 delayed proposals, split, merge, restore and duplicate deliveries.
 
 ## Verification
+
+- `Hitch.Decisions.observationRetention` accounts for both clocks in the post-decision window.
+- `Hitch.Decisions.staleClockClosed` rules out reopening a retired operation with a stale log entry.
+- `Hitch.Decisions.certifiedFloorAfterMerge` transfers the closed prefix through a merge.
+- `Hitch.Decisions.noPhantomBeforeDecision` excludes mutations and splits while the guard is reserved.
+- `Hitch.Decisions.resolvingLastLock` identifies the exact release boundary.
 
 - `Hitch.Decisions.crashDuringFlush` gives replay equivalence for either atomic publication outcome under deterministic evaluation.
 - `Hitch.Decisions.flushPreserves` preserves the pending-prefix accounting invariant and the visible state.

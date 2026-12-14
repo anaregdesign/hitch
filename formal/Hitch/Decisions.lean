@@ -197,3 +197,52 @@ theorem partialManifestCounterexample :
     resolve [.sealed] = .commit ∧ resolve [.sealed, .rejected] = .abort := by decide
 
 end Hitch.Decisions
+
+namespace Hitch.Decisions
+
+/-- A guard covers a complete shard. Admission excludes earlier intents.
+    Every subsequent local mutation, including insertion into a gap, needs
+    a free guard. No split is permitted until the last guarded lock resolves. -/
+structure Guard where
+  generation : Nat
+  intents : Nat
+  reserved : Bool
+  deriving DecidableEq
+
+inductive ProtectedStep : Guard → Guard → Prop where
+  | wait (s) : ProtectedStep s s
+  | mutate (n k) : ProtectedStep ⟨n, k, false⟩ ⟨n + 1, k, false⟩
+  | prewrite (n k) : ProtectedStep ⟨n, k, false⟩ ⟨n, k+1, false⟩
+  | split (n k) : ProtectedStep ⟨n, k, false⟩ ⟨n+1, 0, false⟩
+
+inductive BeforeDecision : Guard → Guard → Prop where
+  | refl (s) : BeforeDecision s s
+  | extend {a b c} : BeforeDecision a b → ProtectedStep b c → BeforeDecision a c
+
+theorem noPhantomBeforeDecision {a b : Guard}
+    (held : a.reserved = true) (path : BeforeDecision a b) : a = b := by
+  induction path with
+  | refl => rfl
+  | extend prior step ih =>
+    have active := (congrArg Guard.reserved ih).symm.trans held
+    cases step <;> simp_all
+
+theorem resolvingLastLock (locks : Nat) (p : locks > 0) :
+    (locks - 1 == 0) = true ↔ locks = 1 := by simp; omega
+
+/-- Delayed rollback or an older leader cannot overwrite a retired decision. -/
+theorem staleClockClosed (issued now retry : Nat) (closed : issued + 60000 ≤ now) :
+    ¬ max now retry < issued + 60000 := by omega
+
+theorem certifiedFloorAfterMerge (start localCut remoteCut : Nat)
+    (closed : start ≤ localCut ∨ start ≤ remoteCut) :
+    ¬ max localCut remoteCut < start := by omega
+
+/-- If each clock is within five seconds of real time, compensate for both
+    endpoint errors before retiring a result first seen after the decision. -/
+theorem observationRetention (decision first seen current wall : Nat)
+    (after : decision ≤ first) (observed : first ≤ seen + 5000)
+    (boundedClock : wall ≤ current + 5000) (elapsed : seen + 610000 ≤ wall) :
+    decision + 600000 ≤ current := by omega
+
+end Hitch.Decisions

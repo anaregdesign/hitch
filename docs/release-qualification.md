@@ -114,7 +114,7 @@ transaction history over an unbounded run. Keep the per-gate `summary.json`
 files, run log and exact source revision or patch. The workload budgets
 apply to this fixture only; no local result claims independent-host HA.
 
-`BatchGet` and a Scan page are single-shard reads. The history fixture
+A Scan page is shard-local. A public `BatchGet` can certify multiple shards in one call. The history fixture
 checks cross-shard 2PC with a committed-pair ledger, observations bracketed
 by reads on one participant, and a real two-shard revision guard. It does
 not assume a public cross-shard snapshot token or order opaque Read Views.

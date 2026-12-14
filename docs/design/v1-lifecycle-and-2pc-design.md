@@ -1,6 +1,6 @@
 # v1 Lifecycle, Shard Scale, Shared Tarp Memory, and Zero-Tradeoff 2PC Design
 
-> This historical design describes format 6. The [current storage contract](../specification.md#durable-write-path) requires format 7 and a fresh restore across that boundary.
+> This historical design describes format 6. The [current storage contract](../specification.md#durable-write-path) requires format 8 and a fresh restore across that boundary.
 >
 > **Status: Implemented in `Hitch v0.6.0` ([Issue #99](https://github.com/anaregdesign/hitch/issues/99)).**
 > All five pillars (`pb@v0.7.0`, `sdk@v0.5.0`, `tarp@v0.22.0` — online non-blocking

@@ -102,6 +102,163 @@ must record the event identity with its business effect or use an
 idempotent downstream operation. Losing an ACK after a successful charge
 can cause the consumer to receive that event again.
 
+## Store policy
+
+Leave `HITCH_STORE_MESSAGING` unset to disable messaging. To enable it,
+set the same JSON array on every Store before bootstrap. For example,
+the following policy authorizes the `merchant` coordinator to publish to
+`orders` and two independent Groups to consume it. The optional CDC
+registration also captures keys in the half-open byte range `[a,c)`.
+The example uses one partition so each Group needs only one worker.
+
+```json
+[
+  {
+    "keyspace": "shop",
+    "id": "orders",
+    "partitions": 1,
+    "publishers": ["merchant"],
+    "groups": {"billing": ["bank"], "audit": ["auditor"]},
+    "retention_bytes": 1048576,
+    "retention_millis": 60000,
+    "cdc": {"start": "YQ==", "end": "Yw=="}
+  }
+]
+```
+
+Use the coordinator IDs in the mTLS credentials. A CDC registration
+exposes committed values in its range to every authorized Group. Omit
+`cdc` for explicit publications only, use `{}` for the entire Keyspace
+or supply base64 endpoints. Omit publishers for a CDC-only Topic. The
+policy supports up to 64 Topics, 1–256 partitions and 1–128 Groups per
+Topic. Choose 1–1,572,864 retained event bytes per partition and 1 ms
+to 365 days of history. Keep Store clocks synchronized. The partition
+leader applies time expiry on access and byte expiry on append.
+
+Store identity binds the parsed policy fingerprint. Keep array order
+stable. Every Store checks that fingerprint on peer RPCs, including
+Raft messages. A mismatched voter cannot participate with matching
+peers. An agreeing quorum can keep serving. Restart with the original
+policy. Online policy changes, Topic deletion and partition resizing
+are unsupported. Use the original policy on every restore voter.
+The restore mount pauses Relay, Subscribe and Ack through
+[isolated verification](../operations.md#online-backup-and-isolated-restore).
+Reconcile external effects before restarting without the mount and
+reopening consumer access. Reissue subscriptions in the new incarnation.
+
+## Direct SDK examples
+
+Here `space` is the Direct SDK Keyspace handle for `shop`. Import
+`github.com/anaregdesign/hitch/sdk` and alias
+`github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. In these snippets
+`save` durably stores the complete prepared protobuf request before
+dispatch. Use the publisher credential for the write.
+
+```go
+key := []byte("orders/42")
+pub := &kv.Publication{TopicId: "orders", Key: key, Payload: []byte("paid")}
+op, err := space.PrepareApply(ctx, &kv.ApplyRequest{
+    Mutations:    []*kv.Mutation{sdk.PutMutation(key, []byte("paid"))},
+    Publications: []*kv.Publication{pub},
+})
+if err != nil {
+    return err
+}
+if err := save(op); err != nil {
+    return err
+}
+result, err := space.Apply(ctx, op)
+```
+
+Inspect the Apply result for an applied decision. A failed condition
+produces no events. For a standalone message use
+`op, err := space.PreparePublish(ctx, pub)`, save `op`, then call
+`space.Publish(ctx, op.OperationId, pub)`. For either form use
+`space.LookupApply(ctx, op)` with the saved request and the same identity
+after an uncertain reply. An expired or unknown result does not authorize
+a fresh operation. BulkApply runs independent Apply requests, so
+each publication belongs to its own request. There is no ordering
+between those requests. Explicit publication through ApplyMutations
+and the Gateway is unsupported. Registered CDC follows the underlying committed
+mutations regardless of the write entry point.
+
+Use the `bank` credential for this consumer. Persist each Event ID
+atomically with its downstream effect in `processOnce`. A CDC event
+has a non-nil `Change` containing the committed mutation. A Publication
+has an application payload. An empty poll requires no ACK.
+
+```go
+sub := sdk.Subscription{TopicID: "orders", Partition: 0, Group: "billing", Consumer: "worker-1"}
+d, err := space.Subscribe(ctx, sub, nil, 32, 1<<20)
+if err != nil {
+    return err
+}
+for _, e := range d.Events {
+    if err := processOnce(e.EventId, e.Publication, e.Change); err != nil {
+        return err
+    }
+}
+if len(d.Events) != 0 {
+    _, err = space.Ack(ctx, sub, d.AckToken)
+}
+return err
+```
+
+Poll each zero-based partition. Routing takes the first four bytes
+of SHA-256 of the key as a big-endian integer modulo the partition
+count. Each poll offers 1–128 events and 1 byte to 4 MiB of encoded
+event credit. A retry must fit the full outstanding delivery. Repeat
+Subscribe with the same Consumer to renew its 30-second assignment.
+Use a unique Consumer name per worker. An expired assignment rotates
+the token even if that worker returns. The last ACK can be retried
+within the current assignment.
+
+A nil initial offset starts at the oldest retained event. A pointer to
+zero requires complete history. Subsequent calls resume the durable
+Group position. If `errors.Is(err, sdk.ErrOffsetExpired)`, compare
+`d.NextOffset` and `d.OldestOffset` and reconcile missing effects from
+an external archive. There is no automatic reset or built-in archive.
+
+## Implementation limits
+
+All Topics sharing a logical key share its source queue. This gives
+stronger ordering across Topics on that key and can introduce head-of-line
+blocking. Outbox admission budgets pending and reserved bytes together
+at 64 MiB per shard. A queue and the total private rewrite work of a
+participant each have a 1.5 MiB ceiling. Encoded headers, previous queue
+images and reservation sizing can limit an operation before the public
+request limit. Individual events must fit the configured retention
+including offset and time metadata. A full queue requires backoff.
+
+Relay walks bounded pages of pending keys. A partition retains a single
+outstanding handoff receipt until the source advances. A stalled source
+can therefore delay other keys on that partition. The implementation
+replicates a bounded partition image on each change. Its prior images
+use MVCC history space until the backup and read floors permit GC.
+Budget for this write amplification separately from retained event bytes.
+Retention governs replay visibility. It does not guarantee physical
+erasure at the deadline.
+
+## Observability
+
+Use `Delivery.EndOffset - Delivery.NextOffset` for Group lag at each
+poll, `Delivery.OutstandingBytes` for the unacknowledged encoded bytes
+in that delivery and `Delivery.OldestOffset` for the retained floor.
+These values stay scoped to the authorized Group and partition.
+
+On each Store, `hitch_store_outbox_bytes` sums reserved and pending
+bytes on local shard leaders. Check `hitch_store_outbox_unsampled_leaders`
+after restart and changes of ownership. A nonzero value indicates
+incomplete accounting until the first scan.
+`hitch_store_outbox_oldest_observed_unix_millis` reports the oldest
+source admission time observed at queue heads in the previous or current
+Relay scan, or zero when there is no observation. For 2PC this includes
+time spent prepared. Check `hitch_store_relay_failed_attempts_total`
+and `hitch_store_relay_handoffs_total` for failed scans or retries and
+confirmed source retirements. Checkpoint family samples separate Topic,
+Outbox, reservations and private history. Group, key and payload contents
+never appear as metric labels.
+
 ## Verification
 
 - `Hitch.Messaging.obligations_iff` characterizes the ordered explicit and registered CDC projection.

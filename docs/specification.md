@@ -1,6 +1,6 @@
 # Hitch Specification
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the next release. The descriptions below document the published baseline wherever its guarantees differ. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the next release. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
@@ -98,18 +98,18 @@ Validate both formats and reject obsolete tokens. See the
 
 | Public operation | Guarantee |
 | --- | --- |
-| `Get`, `BatchGet` | One linearizable read point per call. A batch preserves input order, duplicates and misses. A batch spanning current shards produces a typed rejection. |
+| `Get`, `BatchGet` | One linearizable read point per call. A batch preserves input order, duplicates and misses. Across shards certify all revisions and absences together. A shard-scoped view cannot span shards. |
 | `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or client restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply persists the user effects and terminal receipt atomically. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For Percolator 2PC, the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. Applications needing reconciliation can guard and write a unique receipt in the same transaction. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply publishes the user effects and terminal receipt atomically. The committed log can reconstruct both before local materialization finishes. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For Percolator 2PC, the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. The Direct SDK can prepare and save a scoped operation before dispatch for subsequent lookup. Applications can extend the replay horizon with their own receipt. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
 - Order physical positions lexicographically. A shard owns a contiguous half-open range `[start, end)`. Support splitting those ranges on a running cluster as data volume or load changes.
 - Give each shard an independent Raft group and an elected leader. A single Store can host leader replicas for some shard Raft groups and follower replicas for others. Distribute replicas and leaders across Stores. [TiKV Multi-Raft](https://tikv.org/deep-dive/scalability/multi-raft/)
 - The SDK caches shard routes and leader hints in memory. It resolves target ranges and contacts the Store hosting the shard leader, refreshing stale routes after a leader election or range change.
-- Persist Raft state and the KV state machine using Tarp. A 1PC write is acknowledged after quorum commit and durable local apply. For 2PC, all participants must durably prewrite and the primary decision must durably commit before acknowledgement. A single Store failure must preserve acknowledged writes.
+- Persist Raft in the segmented Journal and materialized KV state in Tarp. A 1PC write is acknowledged after durable quorum commit and ordered application. For 2PC, all participants must durably prewrite and the primary decision must durably commit before acknowledgement. A single Store failure must preserve acknowledged writes.
 - Use spare CPU and disk I/O for background physical key ordering in Tarp. Prioritize foreground reads and writes and Raft replication when resources are contested. Shard boundaries follow physical key order independently of Tarp's physical sort progress.
 
 ### Bootstrap, placement, and scale-out
@@ -305,16 +305,26 @@ File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/
 ### Shared Raft journal and recovery
 
 A Store owns one ordered append stream and one ordered apply stream per
-replica. The shared journal batches independent groups in a durable Tarp
-write. Keep the group namespace and writer assignment stable across restarts.
-Use the shared journal by default. Reopening requires the same journal mode.
-A new shared journal uses one writer by default. A fresh Store may select
-1–8 stripes. Open the recorded layout on restart and during offline
-inspection. Refuse an explicit mismatch, incomplete layout or unknown stripe
-metadata before serving any replica. For 2–8 stripes, require the exact
-ASCII width followed by LF in `STRIPES`. Read at most three bytes to detect
-trailing data. Dedicated journals retain their own
-append and apply ordering. See [Store configuration](configuration.md).
+replica. The [sequential journal](design/journal.md) combines writes from
+independent groups into complete checksummed frames. Preserve the group
+namespace, writer assignment and journal mode across restarts. The shared
+journal defaults to one writer. A fresh Store can choose 1–8 stripes.
+Reopen the recorded layout during restart and offline inspection. Reject
+an explicit mismatch, incomplete layout or unknown stripe metadata. For
+2–8 stripes require the exact ASCII width followed by LF in `STRIPES`.
+Read at most three bytes to detect trailing data. Dedicated replicas each
+own a separate writer. See [Store configuration](configuration.md).
+
+Each writer locks its directory. A checksummed `SEGMENTS` selector names
+the first and last segment and a nonce that identifies the directory.
+Append immutable frames to the active segment, update its checksummed
+end and sync the file before releasing dependent responses. Reject
+damaged boundaries and incomplete selected frames. Only the active
+segment can have an unselected tail. Reclaim a sealed segment only after
+relocating every surviving row from every group and durably advancing the
+selector. A range operation can trim a group's covered entries or replace
+an uncommitted suffix. An uncertain publication stops the writer until
+verified recovery.
 
 **Durability before response.** Persist entries, snapshot metadata, membership,
 term and vote changes before releasing dependent responses. For an async
@@ -329,92 +339,125 @@ log. A storage error stops the affected replica. Reopen and reconcile its
 durable state before serving again.
 
 **Ordered apply.** A normal committed batch may bypass the append queue
-only when the entire batch is in the stable local prefix, the Store can
-recover the applied index, and no older apply is waiting for append handoff.
-Otherwise queue the batch behind earlier work. Drain the queues at snapshot
-and membership barriers. Publish user effects, transaction metadata and the
-applied index together in a durable Tarp batch. Complete successful 1PC and
-2PC requests only at the [specified transaction boundaries](#storage-and-routing).
+only when its entire prefix is stable locally, a shared journal can
+recover the applied position, and no older application work awaits append
+handoff. Otherwise queue it behind the earlier work. An asynchronous data
+shard can atomically publish the effects and their applied index in
+memory after a durable quorum decision. Complete 1PC and 2PC requests at
+the [specified transaction boundaries](#storage-and-routing). Strong
+reads require authority and the covering applied prefix.
 
-**Reopen.** Let `S`, `A`, `H` and `L` be the persisted snapshot, applied,
-commit and last indices. Require `max(S,A) ≤ H ≤ L`. When `RecoverApplied`
-returns a marker `R` from this replica's durable state, apply all these checks
-before trusting it as evidence of a committed prefix.
+Publish each contiguous persistence batch's user effects, transaction
+outcomes, internal metadata and new durable position together in Tarp.
+The journal's application marker may lag this durable position. Never
+advance it based on a RAM-only callback. Flush through the applicable
+index before publishing membership, recording a local checkpoint or
+closing a healthy replica. A failed persistence barrier stops the
+replica. The Catalog uses synchronous application.
 
-| State | Required marker bound | Action |
+**Checkpoints.** A local data-shard cut records the index, term and
+membership of the verified application state. Trim through the cut only
+after its publication. When a peer needs a snapshot, report temporary
+unavailability until an immutable transfer image is staged and selected.
+A local cut can become transferable at its existing index. A higher index
+requires its own matching state and configuration. Snapshot installation
+drains earlier append and apply work before publishing the new generation.
+The normal trigger is applied-index growth or 64 MiB of applied payload.
+Limit new proposals and follower appends under retention pressure at
+512 MiB or 16,384 scheduled entries. These thresholds leave separate
+space requirements for queued work and segment reclamation.
+
+**Reopen.** Let `S` be the selected checkpoint index, `J` the journal's
+application marker, `H` its persisted commit and `L` the last log index.
+Require `max(S,J) ≤ H ≤ L`. Let `P` be the verified position returned by
+`RecoverApplied` for this replica. Use the following checks before
+trusting it as evidence of a committed prefix.
+
+| State | Required bound | Action |
 | --- | --- | --- |
-| Any journal | `R ≤ L` | Reject application effects beyond the log. |
-| Dedicated journal | `R ≤ H` | Only a recoverable shared journal can recover a deferred commit as `max(H,R)`. |
-| Installation finished (`S ≤ A`) | `A ≤ R` | Reject a regression. |
-| Installation interrupted (`A < S`) | `R ≤ S` | Finish installation at `S`. A marker at `S` already covers publication. Suffix effects require persisted snapshot membership. |
+| Any journal | `P ≤ L` | Reject application effects beyond the log. |
+| Dedicated journal | `P ≤ H` | Only a recoverable shared journal can reconstruct a deferred commit as `max(H,P)`. |
+| Installation finished (`S ≤ J`) | `J ≤ P` | Reject a regression. Local cuts must always satisfy this case. |
+| Installation interrupted (`J < S`) | `P ≤ S` | Finish installing the selected transfer image at `S`. A marker at `S` already covers publication. Persist snapshot membership before applying the suffix. |
 
-After installation let `A₀ = max(A,S)`. Keep the journal's durable applied
-index at `A₀` until a successful write. Advance the in-memory replay cursor
-through already published normal entries up to `max(A₀,R)`, stopping just
-before the first missing membership change. Replay that change and skip
-duplicate user effects. On a healthy close, flush any newer commit or
-applied progress even if there has been no new append. Comparing the cursor
-to itself misses the case `A < R ≤ H` after an ordinary restart. A stopped
+After installation let `J₀ = max(J,S)`. Advance the in-memory replay cursor
+through already published normal entries up to `max(J₀,P)`, stopping before
+the first missing membership change. Replay that change and skip duplicate
+user effects. Reapply the confirmed committed suffix in order. Obtain fresh
+commit evidence before exposing any further entries. On healthy close,
+flush newer progress even if there has been no new append. A stopped
 backup cut requires `Applied = Commit = Last > 0` plus the replica, term,
 snapshot and membership checks in `InspectCut`.
 
-**Replica scheduling.** For [#116](https://github.com/anaregdesign/hitch/issues/116),
-drain the bounded FIFO of ready work before starting persistence. Stop at
-urgent work or a barrier. Do not start a timer for leader append, leader
-apply or follower entry append. Proposals awaiting a reply can already be
-in the log, and a sequential client cannot issue its next request while its
-own reply is blocked. A follower can still batch background apply and
-dedicated-journal commit-only updates. Maintain response barriers and
-per-replica ordering regardless of batch size.
+**Replica scheduling.** Drain ready FIFO work up to the group limits before
+persistence. Stop at urgent work, a barrier or a non-fitting payload.
+Combining separate append or apply batches respects a 32 MiB payload
+budget and preserves a Ready's entries and dependent responses together.
+Leader append and apply, follower entry append and asynchronous follower
+apply introduce no collection timer. A synchronous follower can still
+batch background application. A dedicated follower can wait briefly for
+the next entry on a commit-only update. Preserve response barriers and
+per-replica order at every batch size.
 
-**Shared writer scheduling.** Bound intentional waiting by a single adaptive timer per
-batch (250 µs–2.5 ms). Flush when the active-group target is reached, when
-the next request cannot fit, or on urgent work. One active group needs no
-timer. For a single request require evidence of overlapping writers on
-this stripe within 25 ms. An initial drain of at least two requests or
-a nonempty queue at sync completion establishes overlap. A solo timeout
-clears it until new evidence arrives. Joining a timed batch never renews
-the observation. A request that did not fit starts the next batch. An urgent write
-signals through the queue exactly once. Reserve the separate wake for a
-read that needs the append worker. Preserve FIFO and return a result to
-every admitted writer, including on failure. The timer
-bounds intentional coalescing. Filesystem sync, scheduler delays and queue
-backlog can extend end-to-end latency. Observe queue, coalescing, batch
-persistence and application costs separately using the
+**Shared writer scheduling.** Drain ready requests in FIFO order, up to
+128 requests and 64 MiB per frame. Carry the first non-fitting request to
+the next frame. If no request fits, fail that request without appending a
+partial frame. Permit at most one adaptive timer per batch (250 µs–2.5 ms).
+The timer target is the lesser of the group count, 24 and the count of
+recently streaming slots, with a minimum of one. Reaching the target,
+encountering a carry or receiving urgent work bypasses further waiting.
+
+Require evidence of overlapping writers on this stripe within 25 ms
+before a single request can wait. An initial drain of at least two
+requests or a nonempty queue at sync completion establishes overlap. A
+solo timeout without new evidence clears it. Joining a timed batch never
+renews the observation. Urgent writes signal through the queue exactly
+once. Reserve the separate wake for a read that needs the append worker.
+Return a result to every admitted writer, including on failure. The timer
+bounds intentional waiting. Sync, segment rotation, reclamation, scheduling
+and backlog can extend end-to-end latency. Observe queue, coalescing,
+batch persistence and application costs separately using the
 [operator metrics](operations.md).
 
 #### Durable write path
 
-[Tarp #226](https://github.com/anaregdesign/tarp/issues/226) replaces an
-ordinary commit's private file sync with a rename of the existing empty
-marker inside `CURRENT/`. Sync DATA before rename and sync that directory
-before publishing success. Exactly one canonical marker must select the
-complete batch. Reject malformed, ambiguous and unsupported layouts. After
-an uncertain rename, stop writing. On reopen, validate the selected state
-and synchronize the directory before truncating unselected data.
+The ordinary journal batch needs one file sync per participating writer.
+A rotation or retirement also publishes a new segment range and syncs its
+directory. A three-voter decision needs evidence from a majority. The
+application still evaluates the committed command and publishes the
+result before a successful reply. The asynchronous worker can then
+persist a covering prefix of application state. If its queue fills,
+admission waits for space. Measure this backpressure separately from the
+normal path.
 
-The [model](../formal/Hitch/DurableWrite.lean) assumes a single writer,
-crash-atomic same-directory rename, durable completed syncs, valid decoding
-and immutable committed prefixes. It covers ordinary append boundaries.
-Initial creation, rotation, error propagation and host storage behavior
-need implementation tests. Assume a three-voter path waiting for the local
-append and either follower. Let `L` be local persistence time and `F` be
-the faster follower's time without a timer. If both followers wait `W`,
-removing that delay saves `max(0, W - max(0, L - F))` on this path.
-Under equal remaining costs, add the removed journal and apply file sync
-times. Queueing and smaller batches can consume these savings. For a fixed
-workload the ordinary sync count falls only if the new batch count stays
-below 1.5 times the old count. Compare matched throughput, tails, outcome
-counts, replication and apply timings on persistent volumes.
+The [journal model](../formal/Hitch/Journal.lean) relates the local cut,
+durable application, visible prefix, confirmed commit and available log.
+The separate [durable write model](../formal/Hitch/DurableWrite.lean)
+describes the application storage publication protocol studied in
+[Tarp #226](https://github.com/anaregdesign/tarp/issues/226). Its assumptions
+include a single writer, crash-atomic same-directory rename, durable
+completed syncs, valid decoding and immutable committed prefixes.
+Its marker and sync-count results apply to that protocol. The sequential
+journal's end update, segment replacement, rotation, error handling and
+host storage behavior require separate implementation tests.
 
-**Storage transition.** Use format 7 for Store identity, bootstrap layout,
+For a three-voter path waiting for a local append and either follower,
+let `L` be local persistence time and `F` the faster follower's time
+without a timer. If both followers wait `W`, removing that delay saves
+`max(0, W - max(0, L - F))` under otherwise equal costs. Queueing and
+smaller batches can consume these savings. Compare matched throughput,
+tails, outcome counts, replication and apply timings on persistent
+volumes. Count journal file and directory syncs separately from Tarp
+application persistence, including delayed work after the final reply.
+
+**Storage transition.** Use format 8 for Store identity, bootstrap layout,
 replica assignments, Raft transport and chunked snapshots. Reject incompatible
-formats before opening Tarp. Advertise only format 7. Every `ReconcileStore`
-request must include capabilities with the exact range [7, 7] before
+formats before opening Tarp. Advertise only format 8. Every `ReconcileStore`
+request must include capabilities with the exact range [8, 8] before
 recording contact or assigning work. A Store
-from v0.7.2 cannot reopen this layout. Reject the retired Catalog barrier
+from an earlier format cannot reopen this layout. Reject the retired Catalog barrier
 and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10)
-and MVCC state v1.
+and every unsupported MVCC state encoding.
 Keep retired opcode numbers unassigned. Use timestamp reservation for pairs
 and require a generation-bound proof for a split.
 Before upgrading, quiesce writers, create and verify a logical cluster

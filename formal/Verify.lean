@@ -1,6 +1,7 @@
 import Lean
 import Hitch.CapacityBoundaries
 import Hitch.Decisions
+import Hitch.Snapshot
 import Hitch.Journal
 import Hitch.Messaging
 import Hitch.Documentation.Client
