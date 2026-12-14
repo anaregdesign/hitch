@@ -97,6 +97,8 @@ message RollbackPrimary {
   // according to the requested mode before recording a rollback.
   RollbackMode mode = 1;
   hitch.kv.v1.ConditionFailed condition_failed = 2;
+  // Coordinator-reported conflict. Mutually exclusive with condition_failed.
+  bool transaction_conflict = 3;
 }
 
 enum RollbackMode {
@@ -148,6 +150,8 @@ message Committed {
 
 message RolledBack {
   hitch.kv.v1.ConditionFailed condition_failed = 1;
+  // Replay the original verdict even if a later dispatch saw a different error.
+  bool transaction_conflict = 2;
 }
 
 message Unknown {

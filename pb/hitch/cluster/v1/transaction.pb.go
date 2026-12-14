@@ -576,8 +576,10 @@ type RollbackPrimary struct {
 	// according to the requested mode before recording a rollback.
 	Mode            RollbackMode        `protobuf:"varint,1,opt,name=mode,proto3,enum=hitch.cluster.v1.RollbackMode" json:"mode,omitempty"`
 	ConditionFailed *v1.ConditionFailed `protobuf:"bytes,2,opt,name=condition_failed,json=conditionFailed,proto3" json:"condition_failed,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Coordinator-reported conflict. Mutually exclusive with condition_failed.
+	TransactionConflict bool `protobuf:"varint,3,opt,name=transaction_conflict,json=transactionConflict,proto3" json:"transaction_conflict,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *RollbackPrimary) Reset() {
@@ -622,6 +624,13 @@ func (x *RollbackPrimary) GetConditionFailed() *v1.ConditionFailed {
 		return x.ConditionFailed
 	}
 	return nil
+}
+
+func (x *RollbackPrimary) GetTransactionConflict() bool {
+	if x != nil {
+		return x.TransactionConflict
+	}
+	return false
 }
 
 type FinishPrimaryRequest struct {
@@ -1070,8 +1079,10 @@ func (x *Committed) GetCommitTs() uint64 {
 type RolledBack struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	ConditionFailed *v1.ConditionFailed    `protobuf:"bytes,1,opt,name=condition_failed,json=conditionFailed,proto3" json:"condition_failed,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Replay the original verdict even if a later dispatch saw a different error.
+	TransactionConflict bool `protobuf:"varint,2,opt,name=transaction_conflict,json=transactionConflict,proto3" json:"transaction_conflict,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *RolledBack) Reset() {
@@ -1109,6 +1120,13 @@ func (x *RolledBack) GetConditionFailed() *v1.ConditionFailed {
 		return x.ConditionFailed
 	}
 	return nil
+}
+
+func (x *RolledBack) GetTransactionConflict() bool {
+	if x != nil {
+		return x.TransactionConflict
+	}
+	return false
 }
 
 type Unknown struct {
@@ -1488,10 +1506,11 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\bPrepared\x12\"\n" +
 	"\rmin_commit_ts\x18\x01 \x01(\x04R\vminCommitTs\",\n" +
 	"\rCommitPrimary\x12\x1b\n" +
-	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"\x8e\x01\n" +
+	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"\xc1\x01\n" +
 	"\x0fRollbackPrimary\x122\n" +
 	"\x04mode\x18\x01 \x01(\x0e2\x1e.hitch.cluster.v1.RollbackModeR\x04mode\x12G\n" +
-	"\x10condition_failed\x18\x02 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\"\x91\x02\n" +
+	"\x10condition_failed\x18\x02 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\x121\n" +
+	"\x14transaction_conflict\x18\x03 \x01(\bR\x13transactionConflict\"\x91\x02\n" +
 	"\x14FinishPrimaryRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12:\n" +
 	"\vtransaction\x18\x02 \x01(\v2\x18.hitch.cluster.v1.TxnRefR\vtransaction\x129\n" +
@@ -1516,10 +1535,11 @@ const file_hitch_cluster_v1_transaction_proto_rawDesc = "" +
 	"\x05state\"\t\n" +
 	"\aPending\"(\n" +
 	"\tCommitted\x12\x1b\n" +
-	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"U\n" +
+	"\tcommit_ts\x18\x01 \x01(\x04R\bcommitTs\"\x88\x01\n" +
 	"\n" +
 	"RolledBack\x12G\n" +
-	"\x10condition_failed\x18\x01 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\"#\n" +
+	"\x10condition_failed\x18\x01 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedR\x0fconditionFailed\x121\n" +
+	"\x14transaction_conflict\x18\x02 \x01(\bR\x13transactionConflict\"#\n" +
 	"\aUnknown\x12\x18\n" +
 	"\aexpired\x18\x01 \x01(\bR\aexpired\"\x96\x01\n" +
 	"\x1fGetTerminalPrimaryStatusRequest\x125\n" +
