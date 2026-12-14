@@ -12,7 +12,7 @@ retention pins the Raft journal.
 
 Use a dedicated authenticated Direct SDK coordinator for each messaging
 principal. A deployment declares immutable Topic identities, partitions,
-publishers, Group membership, CDC ranges, capacity and retention before
+publishers, bootstrap Group membership, CDC ranges, capacity and retention before
 traffic. All voters must agree on that policy. Reject unauthorized
 combinations of principal, Keyspace, Topic and Group. Keep peer handoff
 RPCs restricted to Store identities. A credential shared by several
@@ -160,6 +160,11 @@ post-cut writes separately before resuming delivery.
 
 ## Consumption and retention
 
+See [durable subscriptions](subscriptions.md) for mixed protection, dynamic
+Group grants, assignment, replay, filtering, NACK and local atomic effects.
+The following bootstrap examples assume no administrative overrides or
+quarantines.
+
 `Subscribe` is a server-streaming RPC for one Group and one partition.
 `Ack` remains a separate unary RPC. The first response confirms the
 assignment as soon as the Store checks it. It carries either a bounded
@@ -236,8 +241,8 @@ append without changing the history, receipt or end offset. The source
 keeps the committed obligation and retries. A successful Apply need not
 wait for partition space. A stalled Group can eventually exhaust the
 bounded Outbox and cause new writes carrying obligations to fail. Resume
-**all** delayed consumers to free capacity. There is no timeout or
-administrative skip. A slow Group can block an entire partition, other
+**all** delayed consumers to free capacity. There is no timeout skip. Administrative release requires
+an explicit, audited cursor check. A slow Group can block an entire partition, other
 Topics on the same source key and other writers sharing the shard budget.
 Relay continues scanning other keys after a rejected append. This provides
 no throughput guarantee for an individual key under sustained contention.

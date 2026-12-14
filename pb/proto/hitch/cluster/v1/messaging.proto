@@ -14,6 +14,9 @@ service MessagingService {
   // Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
   rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
   rpc Ack(AckRequest) returns (AckResponse);
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+  rpc Control(ControlRequest) returns (ControlResponse);
+  rpc Nack(NackRequest) returns (NackResponse);
   rpc Relay(RelayRequest) returns (RelayResponse);
   rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);
 }
@@ -50,6 +53,7 @@ message SubscribeRequest {
   // Capacity in ranges (1..16, zero selects one). Max events and bytes
   // apply across all outstanding ranges, including completed gaps.
   uint32 max_in_flight = 8;
+  uint64 generation = 9;
 }
 
 message SubscribeResponse {
@@ -71,6 +75,8 @@ message AckRequest {
   bytes ack_token = 5;
   // Acknowledge up to 16 distinct tokens atomically including ack_token.
   repeated bytes additional_tokens = 6;
+  // Optional atomic, shard-local conditional KV update with the first range.
+  hitch.kv.v1.ApplyRequest effects = 7;
 }
 
 message AckResponse {
@@ -130,6 +136,9 @@ message GroupPosition {
   repeated DeliveryRange ranges = 7;
   bytes last_ack = 8;
   int64 lease_until_millis = 9;
+  GroupControl control = 10;
+  NegativeAck nack = 11;
+  DeadLetter dead_letter = 12;
 }
 
 message TopicPartitionState {
@@ -164,4 +173,162 @@ message MessageCommand {
   uint64 oldest = 8;
   // Exact confirmed prefix length for a source retirement.
   uint32 retire_count = 9;
+  AckRequest effect_ack = 10;
+  string effect_principal = 11;
+}
+
+// Operator controls are conditional on one partition, its incarnation and
+// its last administrative revision. A new generation fences old readers.
+message SubscriptionPolicy {
+  repeated string principals = 1;
+  bool protected = 2;
+  bytes key_prefix = 3;
+  EventKind kind = 4;
+  // Positive enables single-event delivery and one durable quarantine slot.
+  uint32 max_nacks = 5;
+  // Zero inherits the partition limit. Overrides only restrict replay.
+  uint32 replay_bytes = 6;
+  int64 replay_millis = 7;
+}
+
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  EVENT_KIND_PUBLICATION = 1;
+  EVENT_KIND_PUT = 2;
+  EVENT_KIND_DELETE = 3;
+}
+
+message Assignment {
+  uint64 revision = 1;
+  // Both empty parks the subscription until a later assignment.
+  string principal = 2;
+  string consumer = 3;
+}
+
+message ControlAudit {
+  string actor = 1;
+  ControlAction action = 2;
+  string reason = 3;
+  int64 unix_millis = 4;
+  uint64 previous_offset = 5;
+  uint64 next_offset = 6;
+  bytes digest = 7;
+  uint64 revision = 8;
+  bytes incarnation = 9;
+}
+
+enum ControlAction {
+  CONTROL_ACTION_UNSPECIFIED = 0;
+  CONTROL_ACTION_CREATE = 1;
+  CONTROL_ACTION_UPDATE = 2;
+  CONTROL_ACTION_DELETE = 3;
+  CONTROL_ACTION_SEEK = 4;
+  CONTROL_ACTION_ASSIGN = 5;
+  CONTROL_ACTION_RELEASE_DEAD_LETTER = 6;
+}
+
+message ControlRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+  bytes expected_incarnation = 4;
+  uint64 expected_revision = 5;
+  ControlAction action = 6;
+  string reason = 7;
+  SubscriptionPolicy policy = 8;
+  Assignment assignment = 9;
+  // CREATE or SEEK. Time selects the first retained event accepted at or after it.
+  oneof start {
+    uint64 offset = 10;
+    int64 unix_millis = 11;
+    bool latest = 12;
+    bool earliest = 13;
+  }
+  optional uint64 expected_next = 14;
+  bool release_protection = 15;
+  bytes dead_letter_id = 16;
+}
+
+message ControlResponse {
+  uint64 revision = 1;
+  uint64 generation = 2;
+}
+
+message InspectRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+}
+
+message InspectResponse {
+  bytes incarnation = 1;
+  bool exists = 2;
+  uint64 revision = 3;
+  uint64 generation = 4;
+  uint64 next_offset = 5;
+  uint64 oldest_offset = 6;
+  uint64 end_offset = 7;
+  uint64 pending_bytes = 8;
+  int64 oldest_age_millis = 9;
+  uint32 outstanding_ranges = 10;
+  uint32 completed_ranges = 11;
+  uint64 epoch = 12;
+  int64 lease_until_millis = 13;
+  bool offset_expired = 14;
+  uint32 nack_count = 15;
+  string last_reason = 16;
+  SubscriptionPolicy policy = 17;
+  Assignment assignment = 18;
+  ControlAudit audit = 19;
+  TopicEvent dead_letter = 20;
+  uint64 retained_bytes = 21;
+  uint64 capacity_bytes = 22;
+  string owner = 23;
+  uint32 partitions = 24;
+  bytes policy_digest = 25;
+  DeadLetter dead_letter_info = 26;
+}
+
+message NackRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+  string consumer = 4;
+  bytes ack_token = 5;
+  string reason = 6;
+}
+
+message NackResponse {
+  uint64 next_offset = 1;
+  uint32 attempts = 2;
+  bool quarantined = 3;
+}
+
+// Durable lifecycle, including a tombstone after deletion.
+message GroupControl {
+  SubscriptionPolicy policy = 1;
+  bool deleted = 2;
+  uint64 generation = 3;
+  Assignment assignment = 4;
+  ControlAudit audit = 5;
+}
+
+message NegativeAck {
+  bytes digest = 1;
+  uint32 attempts = 2;
+  string reason = 3;
+  string principal = 4;
+  string consumer = 5;
+  bytes incarnation = 6;
+  bool quarantined = 7;
+  uint64 next_offset = 8;
+  int64 unix_millis = 9;
+}
+
+message DeadLetter {
+  uint64 offset = 1;
+  string reason = 2;
+  string principal = 3;
+  uint32 attempts = 4;
+  int64 unix_millis = 5;
 }

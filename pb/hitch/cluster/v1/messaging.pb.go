@@ -22,6 +22,119 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type EventKind int32
+
+const (
+	EventKind_EVENT_KIND_UNSPECIFIED EventKind = 0
+	EventKind_EVENT_KIND_PUBLICATION EventKind = 1
+	EventKind_EVENT_KIND_PUT         EventKind = 2
+	EventKind_EVENT_KIND_DELETE      EventKind = 3
+)
+
+// Enum value maps for EventKind.
+var (
+	EventKind_name = map[int32]string{
+		0: "EVENT_KIND_UNSPECIFIED",
+		1: "EVENT_KIND_PUBLICATION",
+		2: "EVENT_KIND_PUT",
+		3: "EVENT_KIND_DELETE",
+	}
+	EventKind_value = map[string]int32{
+		"EVENT_KIND_UNSPECIFIED": 0,
+		"EVENT_KIND_PUBLICATION": 1,
+		"EVENT_KIND_PUT":         2,
+		"EVENT_KIND_DELETE":      3,
+	}
+)
+
+func (x EventKind) Enum() *EventKind {
+	p := new(EventKind)
+	*p = x
+	return p
+}
+
+func (x EventKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (EventKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_messaging_proto_enumTypes[0].Descriptor()
+}
+
+func (EventKind) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_messaging_proto_enumTypes[0]
+}
+
+func (x EventKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use EventKind.Descriptor instead.
+func (EventKind) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{0}
+}
+
+type ControlAction int32
+
+const (
+	ControlAction_CONTROL_ACTION_UNSPECIFIED         ControlAction = 0
+	ControlAction_CONTROL_ACTION_CREATE              ControlAction = 1
+	ControlAction_CONTROL_ACTION_UPDATE              ControlAction = 2
+	ControlAction_CONTROL_ACTION_DELETE              ControlAction = 3
+	ControlAction_CONTROL_ACTION_SEEK                ControlAction = 4
+	ControlAction_CONTROL_ACTION_ASSIGN              ControlAction = 5
+	ControlAction_CONTROL_ACTION_RELEASE_DEAD_LETTER ControlAction = 6
+)
+
+// Enum value maps for ControlAction.
+var (
+	ControlAction_name = map[int32]string{
+		0: "CONTROL_ACTION_UNSPECIFIED",
+		1: "CONTROL_ACTION_CREATE",
+		2: "CONTROL_ACTION_UPDATE",
+		3: "CONTROL_ACTION_DELETE",
+		4: "CONTROL_ACTION_SEEK",
+		5: "CONTROL_ACTION_ASSIGN",
+		6: "CONTROL_ACTION_RELEASE_DEAD_LETTER",
+	}
+	ControlAction_value = map[string]int32{
+		"CONTROL_ACTION_UNSPECIFIED":         0,
+		"CONTROL_ACTION_CREATE":              1,
+		"CONTROL_ACTION_UPDATE":              2,
+		"CONTROL_ACTION_DELETE":              3,
+		"CONTROL_ACTION_SEEK":                4,
+		"CONTROL_ACTION_ASSIGN":              5,
+		"CONTROL_ACTION_RELEASE_DEAD_LETTER": 6,
+	}
+)
+
+func (x ControlAction) Enum() *ControlAction {
+	p := new(ControlAction)
+	*p = x
+	return p
+}
+
+func (x ControlAction) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ControlAction) Descriptor() protoreflect.EnumDescriptor {
+	return file_hitch_cluster_v1_messaging_proto_enumTypes[1].Descriptor()
+}
+
+func (ControlAction) Type() protoreflect.EnumType {
+	return &file_hitch_cluster_v1_messaging_proto_enumTypes[1]
+}
+
+func (x ControlAction) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ControlAction.Descriptor instead.
+func (ControlAction) EnumDescriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{1}
+}
+
 type TopicPartition struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
@@ -198,6 +311,7 @@ type SubscribeRequest struct {
 	// Capacity in ranges (1..16, zero selects one). Max events and bytes
 	// apply across all outstanding ranges, including completed gaps.
 	MaxInFlight   uint32 `protobuf:"varint,8,opt,name=max_in_flight,json=maxInFlight,proto3" json:"max_in_flight,omitempty"`
+	Generation    uint64 `protobuf:"varint,9,opt,name=generation,proto3" json:"generation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -284,6 +398,13 @@ func (x *SubscribeRequest) GetMaxBytes() uint32 {
 func (x *SubscribeRequest) GetMaxInFlight() uint32 {
 	if x != nil {
 		return x.MaxInFlight
+	}
+	return 0
+}
+
+func (x *SubscribeRequest) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
 	}
 	return 0
 }
@@ -390,8 +511,10 @@ type AckRequest struct {
 	AckToken []byte                 `protobuf:"bytes,5,opt,name=ack_token,json=ackToken,proto3" json:"ack_token,omitempty"`
 	// Acknowledge up to 16 distinct tokens atomically including ack_token.
 	AdditionalTokens [][]byte `protobuf:"bytes,6,rep,name=additional_tokens,json=additionalTokens,proto3" json:"additional_tokens,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Optional atomic, shard-local conditional KV update with the first range.
+	Effects       *v1.ApplyRequest `protobuf:"bytes,7,opt,name=effects,proto3" json:"effects,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AckRequest) Reset() {
@@ -462,6 +585,13 @@ func (x *AckRequest) GetAckToken() []byte {
 func (x *AckRequest) GetAdditionalTokens() [][]byte {
 	if x != nil {
 		return x.AdditionalTokens
+	}
+	return nil
+}
+
+func (x *AckRequest) GetEffects() *v1.ApplyRequest {
+	if x != nil {
+		return x.Effects
 	}
 	return nil
 }
@@ -916,6 +1046,9 @@ type GroupPosition struct {
 	Ranges           []*DeliveryRange       `protobuf:"bytes,7,rep,name=ranges,proto3" json:"ranges,omitempty"`
 	LastAck          []byte                 `protobuf:"bytes,8,opt,name=last_ack,json=lastAck,proto3" json:"last_ack,omitempty"`
 	LeaseUntilMillis int64                  `protobuf:"varint,9,opt,name=lease_until_millis,json=leaseUntilMillis,proto3" json:"lease_until_millis,omitempty"`
+	Control          *GroupControl          `protobuf:"bytes,10,opt,name=control,proto3" json:"control,omitempty"`
+	Nack             *NegativeAck           `protobuf:"bytes,11,opt,name=nack,proto3" json:"nack,omitempty"`
+	DeadLetter       *DeadLetter            `protobuf:"bytes,12,opt,name=dead_letter,json=deadLetter,proto3" json:"dead_letter,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1011,6 +1144,27 @@ func (x *GroupPosition) GetLeaseUntilMillis() int64 {
 		return x.LeaseUntilMillis
 	}
 	return 0
+}
+
+func (x *GroupPosition) GetControl() *GroupControl {
+	if x != nil {
+		return x.Control
+	}
+	return nil
+}
+
+func (x *GroupPosition) GetNack() *NegativeAck {
+	if x != nil {
+		return x.Nack
+	}
+	return nil
+}
+
+func (x *GroupPosition) GetDeadLetter() *DeadLetter {
+	if x != nil {
+		return x.DeadLetter
+	}
+	return nil
 }
 
 type TopicPartitionState struct {
@@ -1148,9 +1302,11 @@ type MessageCommand struct {
 	// New inclusive retention floor for a Topic delta.
 	Oldest uint64 `protobuf:"varint,8,opt,name=oldest,proto3" json:"oldest,omitempty"`
 	// Exact confirmed prefix length for a source retirement.
-	RetireCount   uint32 `protobuf:"varint,9,opt,name=retire_count,json=retireCount,proto3" json:"retire_count,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RetireCount     uint32      `protobuf:"varint,9,opt,name=retire_count,json=retireCount,proto3" json:"retire_count,omitempty"`
+	EffectAck       *AckRequest `protobuf:"bytes,10,opt,name=effect_ack,json=effectAck,proto3" json:"effect_ack,omitempty"`
+	EffectPrincipal string      `protobuf:"bytes,11,opt,name=effect_principal,json=effectPrincipal,proto3" json:"effect_principal,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *MessageCommand) Reset() {
@@ -1257,6 +1413,20 @@ func (x *MessageCommand) GetRetireCount() uint32 {
 	return 0
 }
 
+func (x *MessageCommand) GetEffectAck() *AckRequest {
+	if x != nil {
+		return x.EffectAck
+	}
+	return nil
+}
+
+func (x *MessageCommand) GetEffectPrincipal() string {
+	if x != nil {
+		return x.EffectPrincipal
+	}
+	return ""
+}
+
 type isMessageCommand_Operation interface {
 	isMessageCommand_Operation()
 }
@@ -1273,6 +1443,1244 @@ type MessageCommand_RetireEventId struct {
 func (*MessageCommand_Topic) isMessageCommand_Operation() {}
 
 func (*MessageCommand_RetireEventId) isMessageCommand_Operation() {}
+
+// Operator controls are conditional on one partition, its incarnation and
+// its last administrative revision. A new generation fences old readers.
+type SubscriptionPolicy struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Principals []string               `protobuf:"bytes,1,rep,name=principals,proto3" json:"principals,omitempty"`
+	Protected  bool                   `protobuf:"varint,2,opt,name=protected,proto3" json:"protected,omitempty"`
+	KeyPrefix  []byte                 `protobuf:"bytes,3,opt,name=key_prefix,json=keyPrefix,proto3" json:"key_prefix,omitempty"`
+	Kind       EventKind              `protobuf:"varint,4,opt,name=kind,proto3,enum=hitch.cluster.v1.EventKind" json:"kind,omitempty"`
+	// Positive enables single-event delivery and one durable quarantine slot.
+	MaxNacks uint32 `protobuf:"varint,5,opt,name=max_nacks,json=maxNacks,proto3" json:"max_nacks,omitempty"`
+	// Zero inherits the partition limit. Overrides only restrict replay.
+	ReplayBytes   uint32 `protobuf:"varint,6,opt,name=replay_bytes,json=replayBytes,proto3" json:"replay_bytes,omitempty"`
+	ReplayMillis  int64  `protobuf:"varint,7,opt,name=replay_millis,json=replayMillis,proto3" json:"replay_millis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubscriptionPolicy) Reset() {
+	*x = SubscriptionPolicy{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubscriptionPolicy) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubscriptionPolicy) ProtoMessage() {}
+
+func (x *SubscriptionPolicy) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubscriptionPolicy.ProtoReflect.Descriptor instead.
+func (*SubscriptionPolicy) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *SubscriptionPolicy) GetPrincipals() []string {
+	if x != nil {
+		return x.Principals
+	}
+	return nil
+}
+
+func (x *SubscriptionPolicy) GetProtected() bool {
+	if x != nil {
+		return x.Protected
+	}
+	return false
+}
+
+func (x *SubscriptionPolicy) GetKeyPrefix() []byte {
+	if x != nil {
+		return x.KeyPrefix
+	}
+	return nil
+}
+
+func (x *SubscriptionPolicy) GetKind() EventKind {
+	if x != nil {
+		return x.Kind
+	}
+	return EventKind_EVENT_KIND_UNSPECIFIED
+}
+
+func (x *SubscriptionPolicy) GetMaxNacks() uint32 {
+	if x != nil {
+		return x.MaxNacks
+	}
+	return 0
+}
+
+func (x *SubscriptionPolicy) GetReplayBytes() uint32 {
+	if x != nil {
+		return x.ReplayBytes
+	}
+	return 0
+}
+
+func (x *SubscriptionPolicy) GetReplayMillis() int64 {
+	if x != nil {
+		return x.ReplayMillis
+	}
+	return 0
+}
+
+type Assignment struct {
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Revision uint64                 `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Both empty parks the subscription until a later assignment.
+	Principal     string `protobuf:"bytes,2,opt,name=principal,proto3" json:"principal,omitempty"`
+	Consumer      string `protobuf:"bytes,3,opt,name=consumer,proto3" json:"consumer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Assignment) Reset() {
+	*x = Assignment{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Assignment) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Assignment) ProtoMessage() {}
+
+func (x *Assignment) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Assignment.ProtoReflect.Descriptor instead.
+func (*Assignment) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *Assignment) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *Assignment) GetPrincipal() string {
+	if x != nil {
+		return x.Principal
+	}
+	return ""
+}
+
+func (x *Assignment) GetConsumer() string {
+	if x != nil {
+		return x.Consumer
+	}
+	return ""
+}
+
+type ControlAudit struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Actor          string                 `protobuf:"bytes,1,opt,name=actor,proto3" json:"actor,omitempty"`
+	Action         ControlAction          `protobuf:"varint,2,opt,name=action,proto3,enum=hitch.cluster.v1.ControlAction" json:"action,omitempty"`
+	Reason         string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	UnixMillis     int64                  `protobuf:"varint,4,opt,name=unix_millis,json=unixMillis,proto3" json:"unix_millis,omitempty"`
+	PreviousOffset uint64                 `protobuf:"varint,5,opt,name=previous_offset,json=previousOffset,proto3" json:"previous_offset,omitempty"`
+	NextOffset     uint64                 `protobuf:"varint,6,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
+	Digest         []byte                 `protobuf:"bytes,7,opt,name=digest,proto3" json:"digest,omitempty"`
+	Revision       uint64                 `protobuf:"varint,8,opt,name=revision,proto3" json:"revision,omitempty"`
+	Incarnation    []byte                 `protobuf:"bytes,9,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ControlAudit) Reset() {
+	*x = ControlAudit{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ControlAudit) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ControlAudit) ProtoMessage() {}
+
+func (x *ControlAudit) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ControlAudit.ProtoReflect.Descriptor instead.
+func (*ControlAudit) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *ControlAudit) GetActor() string {
+	if x != nil {
+		return x.Actor
+	}
+	return ""
+}
+
+func (x *ControlAudit) GetAction() ControlAction {
+	if x != nil {
+		return x.Action
+	}
+	return ControlAction_CONTROL_ACTION_UNSPECIFIED
+}
+
+func (x *ControlAudit) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ControlAudit) GetUnixMillis() int64 {
+	if x != nil {
+		return x.UnixMillis
+	}
+	return 0
+}
+
+func (x *ControlAudit) GetPreviousOffset() uint64 {
+	if x != nil {
+		return x.PreviousOffset
+	}
+	return 0
+}
+
+func (x *ControlAudit) GetNextOffset() uint64 {
+	if x != nil {
+		return x.NextOffset
+	}
+	return 0
+}
+
+func (x *ControlAudit) GetDigest() []byte {
+	if x != nil {
+		return x.Digest
+	}
+	return nil
+}
+
+func (x *ControlAudit) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *ControlAudit) GetIncarnation() []byte {
+	if x != nil {
+		return x.Incarnation
+	}
+	return nil
+}
+
+type ControlRequest struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Target              *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Topic               *TopicPartition        `protobuf:"bytes,2,opt,name=topic,proto3" json:"topic,omitempty"`
+	Group               string                 `protobuf:"bytes,3,opt,name=group,proto3" json:"group,omitempty"`
+	ExpectedIncarnation []byte                 `protobuf:"bytes,4,opt,name=expected_incarnation,json=expectedIncarnation,proto3" json:"expected_incarnation,omitempty"`
+	ExpectedRevision    uint64                 `protobuf:"varint,5,opt,name=expected_revision,json=expectedRevision,proto3" json:"expected_revision,omitempty"`
+	Action              ControlAction          `protobuf:"varint,6,opt,name=action,proto3,enum=hitch.cluster.v1.ControlAction" json:"action,omitempty"`
+	Reason              string                 `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	Policy              *SubscriptionPolicy    `protobuf:"bytes,8,opt,name=policy,proto3" json:"policy,omitempty"`
+	Assignment          *Assignment            `protobuf:"bytes,9,opt,name=assignment,proto3" json:"assignment,omitempty"`
+	// CREATE or SEEK. Time selects the first retained event accepted at or after it.
+	//
+	// Types that are valid to be assigned to Start:
+	//
+	//	*ControlRequest_Offset
+	//	*ControlRequest_UnixMillis
+	//	*ControlRequest_Latest
+	//	*ControlRequest_Earliest
+	Start             isControlRequest_Start `protobuf_oneof:"start"`
+	ExpectedNext      *uint64                `protobuf:"varint,14,opt,name=expected_next,json=expectedNext,proto3,oneof" json:"expected_next,omitempty"`
+	ReleaseProtection bool                   `protobuf:"varint,15,opt,name=release_protection,json=releaseProtection,proto3" json:"release_protection,omitempty"`
+	DeadLetterId      []byte                 `protobuf:"bytes,16,opt,name=dead_letter_id,json=deadLetterId,proto3" json:"dead_letter_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ControlRequest) Reset() {
+	*x = ControlRequest{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ControlRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ControlRequest) ProtoMessage() {}
+
+func (x *ControlRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ControlRequest.ProtoReflect.Descriptor instead.
+func (*ControlRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ControlRequest) GetTarget() *ShardTarget {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetTopic() *TopicPartition {
+	if x != nil {
+		return x.Topic
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+func (x *ControlRequest) GetExpectedIncarnation() []byte {
+	if x != nil {
+		return x.ExpectedIncarnation
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetExpectedRevision() uint64 {
+	if x != nil {
+		return x.ExpectedRevision
+	}
+	return 0
+}
+
+func (x *ControlRequest) GetAction() ControlAction {
+	if x != nil {
+		return x.Action
+	}
+	return ControlAction_CONTROL_ACTION_UNSPECIFIED
+}
+
+func (x *ControlRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *ControlRequest) GetPolicy() *SubscriptionPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetAssignment() *Assignment {
+	if x != nil {
+		return x.Assignment
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetStart() isControlRequest_Start {
+	if x != nil {
+		return x.Start
+	}
+	return nil
+}
+
+func (x *ControlRequest) GetOffset() uint64 {
+	if x != nil {
+		if x, ok := x.Start.(*ControlRequest_Offset); ok {
+			return x.Offset
+		}
+	}
+	return 0
+}
+
+func (x *ControlRequest) GetUnixMillis() int64 {
+	if x != nil {
+		if x, ok := x.Start.(*ControlRequest_UnixMillis); ok {
+			return x.UnixMillis
+		}
+	}
+	return 0
+}
+
+func (x *ControlRequest) GetLatest() bool {
+	if x != nil {
+		if x, ok := x.Start.(*ControlRequest_Latest); ok {
+			return x.Latest
+		}
+	}
+	return false
+}
+
+func (x *ControlRequest) GetEarliest() bool {
+	if x != nil {
+		if x, ok := x.Start.(*ControlRequest_Earliest); ok {
+			return x.Earliest
+		}
+	}
+	return false
+}
+
+func (x *ControlRequest) GetExpectedNext() uint64 {
+	if x != nil && x.ExpectedNext != nil {
+		return *x.ExpectedNext
+	}
+	return 0
+}
+
+func (x *ControlRequest) GetReleaseProtection() bool {
+	if x != nil {
+		return x.ReleaseProtection
+	}
+	return false
+}
+
+func (x *ControlRequest) GetDeadLetterId() []byte {
+	if x != nil {
+		return x.DeadLetterId
+	}
+	return nil
+}
+
+type isControlRequest_Start interface {
+	isControlRequest_Start()
+}
+
+type ControlRequest_Offset struct {
+	Offset uint64 `protobuf:"varint,10,opt,name=offset,proto3,oneof"`
+}
+
+type ControlRequest_UnixMillis struct {
+	UnixMillis int64 `protobuf:"varint,11,opt,name=unix_millis,json=unixMillis,proto3,oneof"`
+}
+
+type ControlRequest_Latest struct {
+	Latest bool `protobuf:"varint,12,opt,name=latest,proto3,oneof"`
+}
+
+type ControlRequest_Earliest struct {
+	Earliest bool `protobuf:"varint,13,opt,name=earliest,proto3,oneof"`
+}
+
+func (*ControlRequest_Offset) isControlRequest_Start() {}
+
+func (*ControlRequest_UnixMillis) isControlRequest_Start() {}
+
+func (*ControlRequest_Latest) isControlRequest_Start() {}
+
+func (*ControlRequest_Earliest) isControlRequest_Start() {}
+
+type ControlResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Revision      uint64                 `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"`
+	Generation    uint64                 `protobuf:"varint,2,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ControlResponse) Reset() {
+	*x = ControlResponse{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ControlResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ControlResponse) ProtoMessage() {}
+
+func (x *ControlResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ControlResponse.ProtoReflect.Descriptor instead.
+func (*ControlResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ControlResponse) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *ControlResponse) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+type InspectRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Topic         *TopicPartition        `protobuf:"bytes,2,opt,name=topic,proto3" json:"topic,omitempty"`
+	Group         string                 `protobuf:"bytes,3,opt,name=group,proto3" json:"group,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectRequest) Reset() {
+	*x = InspectRequest{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectRequest) ProtoMessage() {}
+
+func (x *InspectRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectRequest.ProtoReflect.Descriptor instead.
+func (*InspectRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *InspectRequest) GetTarget() *ShardTarget {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *InspectRequest) GetTopic() *TopicPartition {
+	if x != nil {
+		return x.Topic
+	}
+	return nil
+}
+
+func (x *InspectRequest) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+type InspectResponse struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Incarnation       []byte                 `protobuf:"bytes,1,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Exists            bool                   `protobuf:"varint,2,opt,name=exists,proto3" json:"exists,omitempty"`
+	Revision          uint64                 `protobuf:"varint,3,opt,name=revision,proto3" json:"revision,omitempty"`
+	Generation        uint64                 `protobuf:"varint,4,opt,name=generation,proto3" json:"generation,omitempty"`
+	NextOffset        uint64                 `protobuf:"varint,5,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
+	OldestOffset      uint64                 `protobuf:"varint,6,opt,name=oldest_offset,json=oldestOffset,proto3" json:"oldest_offset,omitempty"`
+	EndOffset         uint64                 `protobuf:"varint,7,opt,name=end_offset,json=endOffset,proto3" json:"end_offset,omitempty"`
+	PendingBytes      uint64                 `protobuf:"varint,8,opt,name=pending_bytes,json=pendingBytes,proto3" json:"pending_bytes,omitempty"`
+	OldestAgeMillis   int64                  `protobuf:"varint,9,opt,name=oldest_age_millis,json=oldestAgeMillis,proto3" json:"oldest_age_millis,omitempty"`
+	OutstandingRanges uint32                 `protobuf:"varint,10,opt,name=outstanding_ranges,json=outstandingRanges,proto3" json:"outstanding_ranges,omitempty"`
+	CompletedRanges   uint32                 `protobuf:"varint,11,opt,name=completed_ranges,json=completedRanges,proto3" json:"completed_ranges,omitempty"`
+	Epoch             uint64                 `protobuf:"varint,12,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	LeaseUntilMillis  int64                  `protobuf:"varint,13,opt,name=lease_until_millis,json=leaseUntilMillis,proto3" json:"lease_until_millis,omitempty"`
+	OffsetExpired     bool                   `protobuf:"varint,14,opt,name=offset_expired,json=offsetExpired,proto3" json:"offset_expired,omitempty"`
+	NackCount         uint32                 `protobuf:"varint,15,opt,name=nack_count,json=nackCount,proto3" json:"nack_count,omitempty"`
+	LastReason        string                 `protobuf:"bytes,16,opt,name=last_reason,json=lastReason,proto3" json:"last_reason,omitempty"`
+	Policy            *SubscriptionPolicy    `protobuf:"bytes,17,opt,name=policy,proto3" json:"policy,omitempty"`
+	Assignment        *Assignment            `protobuf:"bytes,18,opt,name=assignment,proto3" json:"assignment,omitempty"`
+	Audit             *ControlAudit          `protobuf:"bytes,19,opt,name=audit,proto3" json:"audit,omitempty"`
+	DeadLetter        *TopicEvent            `protobuf:"bytes,20,opt,name=dead_letter,json=deadLetter,proto3" json:"dead_letter,omitempty"`
+	RetainedBytes     uint64                 `protobuf:"varint,21,opt,name=retained_bytes,json=retainedBytes,proto3" json:"retained_bytes,omitempty"`
+	CapacityBytes     uint64                 `protobuf:"varint,22,opt,name=capacity_bytes,json=capacityBytes,proto3" json:"capacity_bytes,omitempty"`
+	Owner             string                 `protobuf:"bytes,23,opt,name=owner,proto3" json:"owner,omitempty"`
+	Partitions        uint32                 `protobuf:"varint,24,opt,name=partitions,proto3" json:"partitions,omitempty"`
+	PolicyDigest      []byte                 `protobuf:"bytes,25,opt,name=policy_digest,json=policyDigest,proto3" json:"policy_digest,omitempty"`
+	DeadLetterInfo    *DeadLetter            `protobuf:"bytes,26,opt,name=dead_letter_info,json=deadLetterInfo,proto3" json:"dead_letter_info,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *InspectResponse) Reset() {
+	*x = InspectResponse{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectResponse) ProtoMessage() {}
+
+func (x *InspectResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectResponse.ProtoReflect.Descriptor instead.
+func (*InspectResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *InspectResponse) GetIncarnation() []byte {
+	if x != nil {
+		return x.Incarnation
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetExists() bool {
+	if x != nil {
+		return x.Exists
+	}
+	return false
+}
+
+func (x *InspectResponse) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetNextOffset() uint64 {
+	if x != nil {
+		return x.NextOffset
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetOldestOffset() uint64 {
+	if x != nil {
+		return x.OldestOffset
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetEndOffset() uint64 {
+	if x != nil {
+		return x.EndOffset
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetPendingBytes() uint64 {
+	if x != nil {
+		return x.PendingBytes
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetOldestAgeMillis() int64 {
+	if x != nil {
+		return x.OldestAgeMillis
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetOutstandingRanges() uint32 {
+	if x != nil {
+		return x.OutstandingRanges
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetCompletedRanges() uint32 {
+	if x != nil {
+		return x.CompletedRanges
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetLeaseUntilMillis() int64 {
+	if x != nil {
+		return x.LeaseUntilMillis
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetOffsetExpired() bool {
+	if x != nil {
+		return x.OffsetExpired
+	}
+	return false
+}
+
+func (x *InspectResponse) GetNackCount() uint32 {
+	if x != nil {
+		return x.NackCount
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetLastReason() string {
+	if x != nil {
+		return x.LastReason
+	}
+	return ""
+}
+
+func (x *InspectResponse) GetPolicy() *SubscriptionPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetAssignment() *Assignment {
+	if x != nil {
+		return x.Assignment
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetAudit() *ControlAudit {
+	if x != nil {
+		return x.Audit
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetDeadLetter() *TopicEvent {
+	if x != nil {
+		return x.DeadLetter
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetRetainedBytes() uint64 {
+	if x != nil {
+		return x.RetainedBytes
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetCapacityBytes() uint64 {
+	if x != nil {
+		return x.CapacityBytes
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *InspectResponse) GetPartitions() uint32 {
+	if x != nil {
+		return x.Partitions
+	}
+	return 0
+}
+
+func (x *InspectResponse) GetPolicyDigest() []byte {
+	if x != nil {
+		return x.PolicyDigest
+	}
+	return nil
+}
+
+func (x *InspectResponse) GetDeadLetterInfo() *DeadLetter {
+	if x != nil {
+		return x.DeadLetterInfo
+	}
+	return nil
+}
+
+type NackRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        *ShardTarget           `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Topic         *TopicPartition        `protobuf:"bytes,2,opt,name=topic,proto3" json:"topic,omitempty"`
+	Group         string                 `protobuf:"bytes,3,opt,name=group,proto3" json:"group,omitempty"`
+	Consumer      string                 `protobuf:"bytes,4,opt,name=consumer,proto3" json:"consumer,omitempty"`
+	AckToken      []byte                 `protobuf:"bytes,5,opt,name=ack_token,json=ackToken,proto3" json:"ack_token,omitempty"`
+	Reason        string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NackRequest) Reset() {
+	*x = NackRequest{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NackRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NackRequest) ProtoMessage() {}
+
+func (x *NackRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NackRequest.ProtoReflect.Descriptor instead.
+func (*NackRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *NackRequest) GetTarget() *ShardTarget {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *NackRequest) GetTopic() *TopicPartition {
+	if x != nil {
+		return x.Topic
+	}
+	return nil
+}
+
+func (x *NackRequest) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
+}
+
+func (x *NackRequest) GetConsumer() string {
+	if x != nil {
+		return x.Consumer
+	}
+	return ""
+}
+
+func (x *NackRequest) GetAckToken() []byte {
+	if x != nil {
+		return x.AckToken
+	}
+	return nil
+}
+
+func (x *NackRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type NackResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	NextOffset    uint64                 `protobuf:"varint,1,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
+	Attempts      uint32                 `protobuf:"varint,2,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	Quarantined   bool                   `protobuf:"varint,3,opt,name=quarantined,proto3" json:"quarantined,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NackResponse) Reset() {
+	*x = NackResponse{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NackResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NackResponse) ProtoMessage() {}
+
+func (x *NackResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NackResponse.ProtoReflect.Descriptor instead.
+func (*NackResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *NackResponse) GetNextOffset() uint64 {
+	if x != nil {
+		return x.NextOffset
+	}
+	return 0
+}
+
+func (x *NackResponse) GetAttempts() uint32 {
+	if x != nil {
+		return x.Attempts
+	}
+	return 0
+}
+
+func (x *NackResponse) GetQuarantined() bool {
+	if x != nil {
+		return x.Quarantined
+	}
+	return false
+}
+
+// Durable lifecycle, including a tombstone after deletion.
+type GroupControl struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Policy        *SubscriptionPolicy    `protobuf:"bytes,1,opt,name=policy,proto3" json:"policy,omitempty"`
+	Deleted       bool                   `protobuf:"varint,2,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	Generation    uint64                 `protobuf:"varint,3,opt,name=generation,proto3" json:"generation,omitempty"`
+	Assignment    *Assignment            `protobuf:"bytes,4,opt,name=assignment,proto3" json:"assignment,omitempty"`
+	Audit         *ControlAudit          `protobuf:"bytes,5,opt,name=audit,proto3" json:"audit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupControl) Reset() {
+	*x = GroupControl{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupControl) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupControl) ProtoMessage() {}
+
+func (x *GroupControl) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupControl.ProtoReflect.Descriptor instead.
+func (*GroupControl) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *GroupControl) GetPolicy() *SubscriptionPolicy {
+	if x != nil {
+		return x.Policy
+	}
+	return nil
+}
+
+func (x *GroupControl) GetDeleted() bool {
+	if x != nil {
+		return x.Deleted
+	}
+	return false
+}
+
+func (x *GroupControl) GetGeneration() uint64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+func (x *GroupControl) GetAssignment() *Assignment {
+	if x != nil {
+		return x.Assignment
+	}
+	return nil
+}
+
+func (x *GroupControl) GetAudit() *ControlAudit {
+	if x != nil {
+		return x.Audit
+	}
+	return nil
+}
+
+type NegativeAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Digest        []byte                 `protobuf:"bytes,1,opt,name=digest,proto3" json:"digest,omitempty"`
+	Attempts      uint32                 `protobuf:"varint,2,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	Principal     string                 `protobuf:"bytes,4,opt,name=principal,proto3" json:"principal,omitempty"`
+	Consumer      string                 `protobuf:"bytes,5,opt,name=consumer,proto3" json:"consumer,omitempty"`
+	Incarnation   []byte                 `protobuf:"bytes,6,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Quarantined   bool                   `protobuf:"varint,7,opt,name=quarantined,proto3" json:"quarantined,omitempty"`
+	NextOffset    uint64                 `protobuf:"varint,8,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
+	UnixMillis    int64                  `protobuf:"varint,9,opt,name=unix_millis,json=unixMillis,proto3" json:"unix_millis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NegativeAck) Reset() {
+	*x = NegativeAck{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NegativeAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NegativeAck) ProtoMessage() {}
+
+func (x *NegativeAck) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NegativeAck.ProtoReflect.Descriptor instead.
+func (*NegativeAck) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *NegativeAck) GetDigest() []byte {
+	if x != nil {
+		return x.Digest
+	}
+	return nil
+}
+
+func (x *NegativeAck) GetAttempts() uint32 {
+	if x != nil {
+		return x.Attempts
+	}
+	return 0
+}
+
+func (x *NegativeAck) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *NegativeAck) GetPrincipal() string {
+	if x != nil {
+		return x.Principal
+	}
+	return ""
+}
+
+func (x *NegativeAck) GetConsumer() string {
+	if x != nil {
+		return x.Consumer
+	}
+	return ""
+}
+
+func (x *NegativeAck) GetIncarnation() []byte {
+	if x != nil {
+		return x.Incarnation
+	}
+	return nil
+}
+
+func (x *NegativeAck) GetQuarantined() bool {
+	if x != nil {
+		return x.Quarantined
+	}
+	return false
+}
+
+func (x *NegativeAck) GetNextOffset() uint64 {
+	if x != nil {
+		return x.NextOffset
+	}
+	return 0
+}
+
+func (x *NegativeAck) GetUnixMillis() int64 {
+	if x != nil {
+		return x.UnixMillis
+	}
+	return 0
+}
+
+type DeadLetter struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Offset        uint64                 `protobuf:"varint,1,opt,name=offset,proto3" json:"offset,omitempty"`
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Principal     string                 `protobuf:"bytes,3,opt,name=principal,proto3" json:"principal,omitempty"`
+	Attempts      uint32                 `protobuf:"varint,4,opt,name=attempts,proto3" json:"attempts,omitempty"`
+	UnixMillis    int64                  `protobuf:"varint,5,opt,name=unix_millis,json=unixMillis,proto3" json:"unix_millis,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeadLetter) Reset() {
+	*x = DeadLetter{}
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeadLetter) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeadLetter) ProtoMessage() {}
+
+func (x *DeadLetter) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeadLetter.ProtoReflect.Descriptor instead.
+func (*DeadLetter) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *DeadLetter) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetPrincipal() string {
+	if x != nil {
+		return x.Principal
+	}
+	return ""
+}
+
+func (x *DeadLetter) GetAttempts() uint32 {
+	if x != nil {
+		return x.Attempts
+	}
+	return 0
+}
+
+func (x *DeadLetter) GetUnixMillis() int64 {
+	if x != nil {
+		return x.UnixMillis
+	}
+	return 0
+}
 
 var File_hitch_cluster_v1_messaging_proto protoreflect.FileDescriptor
 
@@ -1292,7 +2700,7 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x06change\x18\x05 \x01(\v2\x15.hitch.kv.v1.MutationR\x06change\x12\x16\n" +
 	"\x06offset\x18\x06 \x01(\x04R\x06offset\x120\n" +
 	"\x14accepted_unix_millis\x18\a \x01(\x03R\x12acceptedUnixMillis\x12,\n" +
-	"\x12source_unix_millis\x18\b \x01(\x04R\x10sourceUnixMillis\"\xcc\x02\n" +
+	"\x12source_unix_millis\x18\b \x01(\x04R\x10sourceUnixMillis\"\xec\x02\n" +
 	"\x10SubscribeRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
 	"\x05topic\x18\x02 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
@@ -1302,7 +2710,10 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\n" +
 	"max_events\x18\x06 \x01(\rR\tmaxEvents\x12\x1b\n" +
 	"\tmax_bytes\x18\a \x01(\rR\bmaxBytes\x12\"\n" +
-	"\rmax_in_flight\x18\b \x01(\rR\vmaxInFlightB\x0f\n" +
+	"\rmax_in_flight\x18\b \x01(\rR\vmaxInFlight\x12\x1e\n" +
+	"\n" +
+	"generation\x18\t \x01(\x04R\n" +
+	"generationB\x0f\n" +
 	"\r_start_offset\"\x9f\x02\n" +
 	"\x11SubscribeResponse\x124\n" +
 	"\x06events\x18\x01 \x03(\v2\x1c.hitch.cluster.v1.TopicEventR\x06events\x12\x1b\n" +
@@ -1313,7 +2724,7 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x0eoffset_expired\x18\x05 \x01(\bR\roffsetExpired\x12\x1d\n" +
 	"\n" +
 	"end_offset\x18\x06 \x01(\x04R\tendOffset\x12+\n" +
-	"\x11outstanding_bytes\x18\a \x01(\rR\x10outstandingBytes\"\xf7\x01\n" +
+	"\x11outstanding_bytes\x18\a \x01(\rR\x10outstandingBytes\"\xac\x02\n" +
 	"\n" +
 	"AckRequest\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
@@ -1321,7 +2732,8 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x05group\x18\x03 \x01(\tR\x05group\x12\x1a\n" +
 	"\bconsumer\x18\x04 \x01(\tR\bconsumer\x12\x1b\n" +
 	"\tack_token\x18\x05 \x01(\fR\backToken\x12+\n" +
-	"\x11additional_tokens\x18\x06 \x03(\fR\x10additionalTokens\".\n" +
+	"\x11additional_tokens\x18\x06 \x03(\fR\x10additionalTokens\x123\n" +
+	"\aeffects\x18\a \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\aeffects\".\n" +
 	"\vAckResponse\x12\x1f\n" +
 	"\vnext_offset\x18\x01 \x01(\x04R\n" +
 	"nextOffset\"\x8b\x02\n" +
@@ -1354,7 +2766,7 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x05token\x18\x02 \x01(\fR\x05token\x12'\n" +
 	"\x0fdeadline_millis\x18\x03 \x01(\x03R\x0edeadlineMillis\x12\x1c\n" +
 	"\tcompleted\x18\x04 \x01(\bR\tcompleted\x12#\n" +
-	"\rencoded_bytes\x18\x05 \x01(\rR\fencodedBytes\"\xa7\x02\n" +
+	"\rencoded_bytes\x18\x05 \x01(\rR\fencodedBytes\"\xd3\x03\n" +
 	"\rGroupPosition\x12\x14\n" +
 	"\x05group\x18\x01 \x01(\tR\x05group\x12\x12\n" +
 	"\x04next\x18\x02 \x01(\x04R\x04next\x12\x1c\n" +
@@ -1364,7 +2776,12 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\vincarnation\x18\x06 \x01(\fR\vincarnation\x127\n" +
 	"\x06ranges\x18\a \x03(\v2\x1f.hitch.cluster.v1.DeliveryRangeR\x06ranges\x12\x19\n" +
 	"\blast_ack\x18\b \x01(\fR\alastAck\x12,\n" +
-	"\x12lease_until_millis\x18\t \x01(\x03R\x10leaseUntilMillis\"\xad\x03\n" +
+	"\x12lease_until_millis\x18\t \x01(\x03R\x10leaseUntilMillis\x128\n" +
+	"\acontrol\x18\n" +
+	" \x01(\v2\x1e.hitch.cluster.v1.GroupControlR\acontrol\x121\n" +
+	"\x04nack\x18\v \x01(\v2\x1d.hitch.cluster.v1.NegativeAckR\x04nack\x12=\n" +
+	"\vdead_letter\x18\f \x01(\v2\x1c.hitch.cluster.v1.DeadLetterR\n" +
+	"deadLetter\"\xad\x03\n" +
 	"\x13TopicPartitionState\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x12\n" +
 	"\x04next\x18\x02 \x01(\x04R\x04next\x126\n" +
@@ -1378,7 +2795,7 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"now_millis\x18\b \x01(\x03R\tnowMillis\x12#\n" +
 	"\rpolicy_digest\x18\t \x01(\fR\fpolicyDigest\x12#\n" +
 	"\rpending_count\x18\n" +
-	" \x01(\rR\fpendingCount\"\xec\x02\n" +
+	" \x01(\rR\fpendingCount\"\xd4\x03\n" +
 	"\x0eMessageCommand\x125\n" +
 	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x12\x1a\n" +
 	"\bkeyspace\x18\x02 \x01(\tR\bkeyspace\x12\x10\n" +
@@ -1388,11 +2805,172 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x05topic\x18\x06 \x01(\v2%.hitch.cluster.v1.TopicPartitionStateH\x00R\x05topic\x12(\n" +
 	"\x0fretire_event_id\x18\a \x01(\fH\x00R\rretireEventId\x12\x16\n" +
 	"\x06oldest\x18\b \x01(\x04R\x06oldest\x12!\n" +
-	"\fretire_count\x18\t \x01(\rR\vretireCountB\v\n" +
-	"\toperation2\xd7\x02\n" +
+	"\fretire_count\x18\t \x01(\rR\vretireCount\x12;\n" +
+	"\n" +
+	"effect_ack\x18\n" +
+	" \x01(\v2\x1c.hitch.cluster.v1.AckRequestR\teffectAck\x12)\n" +
+	"\x10effect_principal\x18\v \x01(\tR\x0feffectPrincipalB\v\n" +
+	"\toperation\"\x87\x02\n" +
+	"\x12SubscriptionPolicy\x12\x1e\n" +
+	"\n" +
+	"principals\x18\x01 \x03(\tR\n" +
+	"principals\x12\x1c\n" +
+	"\tprotected\x18\x02 \x01(\bR\tprotected\x12\x1d\n" +
+	"\n" +
+	"key_prefix\x18\x03 \x01(\fR\tkeyPrefix\x12/\n" +
+	"\x04kind\x18\x04 \x01(\x0e2\x1b.hitch.cluster.v1.EventKindR\x04kind\x12\x1b\n" +
+	"\tmax_nacks\x18\x05 \x01(\rR\bmaxNacks\x12!\n" +
+	"\freplay_bytes\x18\x06 \x01(\rR\vreplayBytes\x12#\n" +
+	"\rreplay_millis\x18\a \x01(\x03R\freplayMillis\"b\n" +
+	"\n" +
+	"Assignment\x12\x1a\n" +
+	"\brevision\x18\x01 \x01(\x04R\brevision\x12\x1c\n" +
+	"\tprincipal\x18\x02 \x01(\tR\tprincipal\x12\x1a\n" +
+	"\bconsumer\x18\x03 \x01(\tR\bconsumer\"\xb6\x02\n" +
+	"\fControlAudit\x12\x14\n" +
+	"\x05actor\x18\x01 \x01(\tR\x05actor\x127\n" +
+	"\x06action\x18\x02 \x01(\x0e2\x1f.hitch.cluster.v1.ControlActionR\x06action\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1f\n" +
+	"\vunix_millis\x18\x04 \x01(\x03R\n" +
+	"unixMillis\x12'\n" +
+	"\x0fprevious_offset\x18\x05 \x01(\x04R\x0epreviousOffset\x12\x1f\n" +
+	"\vnext_offset\x18\x06 \x01(\x04R\n" +
+	"nextOffset\x12\x16\n" +
+	"\x06digest\x18\a \x01(\fR\x06digest\x12\x1a\n" +
+	"\brevision\x18\b \x01(\x04R\brevision\x12 \n" +
+	"\vincarnation\x18\t \x01(\fR\vincarnation\"\xd1\x05\n" +
+	"\x0eControlRequest\x125\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
+	"\x05topic\x18\x02 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
+	"\x05group\x18\x03 \x01(\tR\x05group\x121\n" +
+	"\x14expected_incarnation\x18\x04 \x01(\fR\x13expectedIncarnation\x12+\n" +
+	"\x11expected_revision\x18\x05 \x01(\x04R\x10expectedRevision\x127\n" +
+	"\x06action\x18\x06 \x01(\x0e2\x1f.hitch.cluster.v1.ControlActionR\x06action\x12\x16\n" +
+	"\x06reason\x18\a \x01(\tR\x06reason\x12<\n" +
+	"\x06policy\x18\b \x01(\v2$.hitch.cluster.v1.SubscriptionPolicyR\x06policy\x12<\n" +
+	"\n" +
+	"assignment\x18\t \x01(\v2\x1c.hitch.cluster.v1.AssignmentR\n" +
+	"assignment\x12\x18\n" +
+	"\x06offset\x18\n" +
+	" \x01(\x04H\x00R\x06offset\x12!\n" +
+	"\vunix_millis\x18\v \x01(\x03H\x00R\n" +
+	"unixMillis\x12\x18\n" +
+	"\x06latest\x18\f \x01(\bH\x00R\x06latest\x12\x1c\n" +
+	"\bearliest\x18\r \x01(\bH\x00R\bearliest\x12(\n" +
+	"\rexpected_next\x18\x0e \x01(\x04H\x01R\fexpectedNext\x88\x01\x01\x12-\n" +
+	"\x12release_protection\x18\x0f \x01(\bR\x11releaseProtection\x12$\n" +
+	"\x0edead_letter_id\x18\x10 \x01(\fR\fdeadLetterIdB\a\n" +
+	"\x05startB\x10\n" +
+	"\x0e_expected_next\"M\n" +
+	"\x0fControlResponse\x12\x1a\n" +
+	"\brevision\x18\x01 \x01(\x04R\brevision\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x02 \x01(\x04R\n" +
+	"generation\"\x95\x01\n" +
+	"\x0eInspectRequest\x125\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
+	"\x05topic\x18\x02 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
+	"\x05group\x18\x03 \x01(\tR\x05group\"\xa4\b\n" +
+	"\x0fInspectResponse\x12 \n" +
+	"\vincarnation\x18\x01 \x01(\fR\vincarnation\x12\x16\n" +
+	"\x06exists\x18\x02 \x01(\bR\x06exists\x12\x1a\n" +
+	"\brevision\x18\x03 \x01(\x04R\brevision\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x04 \x01(\x04R\n" +
+	"generation\x12\x1f\n" +
+	"\vnext_offset\x18\x05 \x01(\x04R\n" +
+	"nextOffset\x12#\n" +
+	"\roldest_offset\x18\x06 \x01(\x04R\foldestOffset\x12\x1d\n" +
+	"\n" +
+	"end_offset\x18\a \x01(\x04R\tendOffset\x12#\n" +
+	"\rpending_bytes\x18\b \x01(\x04R\fpendingBytes\x12*\n" +
+	"\x11oldest_age_millis\x18\t \x01(\x03R\x0foldestAgeMillis\x12-\n" +
+	"\x12outstanding_ranges\x18\n" +
+	" \x01(\rR\x11outstandingRanges\x12)\n" +
+	"\x10completed_ranges\x18\v \x01(\rR\x0fcompletedRanges\x12\x14\n" +
+	"\x05epoch\x18\f \x01(\x04R\x05epoch\x12,\n" +
+	"\x12lease_until_millis\x18\r \x01(\x03R\x10leaseUntilMillis\x12%\n" +
+	"\x0eoffset_expired\x18\x0e \x01(\bR\roffsetExpired\x12\x1d\n" +
+	"\n" +
+	"nack_count\x18\x0f \x01(\rR\tnackCount\x12\x1f\n" +
+	"\vlast_reason\x18\x10 \x01(\tR\n" +
+	"lastReason\x12<\n" +
+	"\x06policy\x18\x11 \x01(\v2$.hitch.cluster.v1.SubscriptionPolicyR\x06policy\x12<\n" +
+	"\n" +
+	"assignment\x18\x12 \x01(\v2\x1c.hitch.cluster.v1.AssignmentR\n" +
+	"assignment\x124\n" +
+	"\x05audit\x18\x13 \x01(\v2\x1e.hitch.cluster.v1.ControlAuditR\x05audit\x12=\n" +
+	"\vdead_letter\x18\x14 \x01(\v2\x1c.hitch.cluster.v1.TopicEventR\n" +
+	"deadLetter\x12%\n" +
+	"\x0eretained_bytes\x18\x15 \x01(\x04R\rretainedBytes\x12%\n" +
+	"\x0ecapacity_bytes\x18\x16 \x01(\x04R\rcapacityBytes\x12\x14\n" +
+	"\x05owner\x18\x17 \x01(\tR\x05owner\x12\x1e\n" +
+	"\n" +
+	"partitions\x18\x18 \x01(\rR\n" +
+	"partitions\x12#\n" +
+	"\rpolicy_digest\x18\x19 \x01(\fR\fpolicyDigest\x12F\n" +
+	"\x10dead_letter_info\x18\x1a \x01(\v2\x1c.hitch.cluster.v1.DeadLetterR\x0edeadLetterInfo\"\xe3\x01\n" +
+	"\vNackRequest\x125\n" +
+	"\x06target\x18\x01 \x01(\v2\x1d.hitch.cluster.v1.ShardTargetR\x06target\x126\n" +
+	"\x05topic\x18\x02 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
+	"\x05group\x18\x03 \x01(\tR\x05group\x12\x1a\n" +
+	"\bconsumer\x18\x04 \x01(\tR\bconsumer\x12\x1b\n" +
+	"\tack_token\x18\x05 \x01(\fR\backToken\x12\x16\n" +
+	"\x06reason\x18\x06 \x01(\tR\x06reason\"m\n" +
+	"\fNackResponse\x12\x1f\n" +
+	"\vnext_offset\x18\x01 \x01(\x04R\n" +
+	"nextOffset\x12\x1a\n" +
+	"\battempts\x18\x02 \x01(\rR\battempts\x12 \n" +
+	"\vquarantined\x18\x03 \x01(\bR\vquarantined\"\xfa\x01\n" +
+	"\fGroupControl\x12<\n" +
+	"\x06policy\x18\x01 \x01(\v2$.hitch.cluster.v1.SubscriptionPolicyR\x06policy\x12\x18\n" +
+	"\adeleted\x18\x02 \x01(\bR\adeleted\x12\x1e\n" +
+	"\n" +
+	"generation\x18\x03 \x01(\x04R\n" +
+	"generation\x12<\n" +
+	"\n" +
+	"assignment\x18\x04 \x01(\v2\x1c.hitch.cluster.v1.AssignmentR\n" +
+	"assignment\x124\n" +
+	"\x05audit\x18\x05 \x01(\v2\x1e.hitch.cluster.v1.ControlAuditR\x05audit\"\x99\x02\n" +
+	"\vNegativeAck\x12\x16\n" +
+	"\x06digest\x18\x01 \x01(\fR\x06digest\x12\x1a\n" +
+	"\battempts\x18\x02 \x01(\rR\battempts\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1c\n" +
+	"\tprincipal\x18\x04 \x01(\tR\tprincipal\x12\x1a\n" +
+	"\bconsumer\x18\x05 \x01(\tR\bconsumer\x12 \n" +
+	"\vincarnation\x18\x06 \x01(\fR\vincarnation\x12 \n" +
+	"\vquarantined\x18\a \x01(\bR\vquarantined\x12\x1f\n" +
+	"\vnext_offset\x18\b \x01(\x04R\n" +
+	"nextOffset\x12\x1f\n" +
+	"\vunix_millis\x18\t \x01(\x03R\n" +
+	"unixMillis\"\x97\x01\n" +
+	"\n" +
+	"DeadLetter\x12\x16\n" +
+	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x16\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1c\n" +
+	"\tprincipal\x18\x03 \x01(\tR\tprincipal\x12\x1a\n" +
+	"\battempts\x18\x04 \x01(\rR\battempts\x12\x1f\n" +
+	"\vunix_millis\x18\x05 \x01(\x03R\n" +
+	"unixMillis*n\n" +
+	"\tEventKind\x12\x1a\n" +
+	"\x16EVENT_KIND_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16EVENT_KIND_PUBLICATION\x10\x01\x12\x12\n" +
+	"\x0eEVENT_KIND_PUT\x10\x02\x12\x15\n" +
+	"\x11EVENT_KIND_DELETE\x10\x03*\xdc\x01\n" +
+	"\rControlAction\x12\x1e\n" +
+	"\x1aCONTROL_ACTION_UNSPECIFIED\x10\x00\x12\x19\n" +
+	"\x15CONTROL_ACTION_CREATE\x10\x01\x12\x19\n" +
+	"\x15CONTROL_ACTION_UPDATE\x10\x02\x12\x19\n" +
+	"\x15CONTROL_ACTION_DELETE\x10\x03\x12\x17\n" +
+	"\x13CONTROL_ACTION_SEEK\x10\x04\x12\x19\n" +
+	"\x15CONTROL_ACTION_ASSIGN\x10\x05\x12&\n" +
+	"\"CONTROL_ACTION_RELEASE_DEAD_LETTER\x10\x062\xbe\x04\n" +
 	"\x10MessagingService\x12V\n" +
 	"\tSubscribe\x12\".hitch.cluster.v1.SubscribeRequest\x1a#.hitch.cluster.v1.SubscribeResponse0\x01\x12B\n" +
-	"\x03Ack\x12\x1c.hitch.cluster.v1.AckRequest\x1a\x1d.hitch.cluster.v1.AckResponse\x12H\n" +
+	"\x03Ack\x12\x1c.hitch.cluster.v1.AckRequest\x1a\x1d.hitch.cluster.v1.AckResponse\x12N\n" +
+	"\aInspect\x12 .hitch.cluster.v1.InspectRequest\x1a!.hitch.cluster.v1.InspectResponse\x12N\n" +
+	"\aControl\x12 .hitch.cluster.v1.ControlRequest\x1a!.hitch.cluster.v1.ControlResponse\x12E\n" +
+	"\x04Nack\x12\x1d.hitch.cluster.v1.NackRequest\x1a\x1e.hitch.cluster.v1.NackResponse\x12H\n" +
 	"\x05Relay\x12\x1e.hitch.cluster.v1.RelayRequest\x1a\x1f.hitch.cluster.v1.RelayResponse\x12]\n" +
 	"\fVerifySource\x12%.hitch.cluster.v1.VerifySourceRequest\x1a&.hitch.cluster.v1.VerifySourceResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
 
@@ -1408,60 +2986,106 @@ func file_hitch_cluster_v1_messaging_proto_rawDescGZIP() []byte {
 	return file_hitch_cluster_v1_messaging_proto_rawDescData
 }
 
-var file_hitch_cluster_v1_messaging_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_hitch_cluster_v1_messaging_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_hitch_cluster_v1_messaging_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_hitch_cluster_v1_messaging_proto_goTypes = []any{
-	(*TopicPartition)(nil),       // 0: hitch.cluster.v1.TopicPartition
-	(*TopicEvent)(nil),           // 1: hitch.cluster.v1.TopicEvent
-	(*SubscribeRequest)(nil),     // 2: hitch.cluster.v1.SubscribeRequest
-	(*SubscribeResponse)(nil),    // 3: hitch.cluster.v1.SubscribeResponse
-	(*AckRequest)(nil),           // 4: hitch.cluster.v1.AckRequest
-	(*AckResponse)(nil),          // 5: hitch.cluster.v1.AckResponse
-	(*RelayRequest)(nil),         // 6: hitch.cluster.v1.RelayRequest
-	(*RelayResponse)(nil),        // 7: hitch.cluster.v1.RelayResponse
-	(*VerifySourceRequest)(nil),  // 8: hitch.cluster.v1.VerifySourceRequest
-	(*VerifySourceResponse)(nil), // 9: hitch.cluster.v1.VerifySourceResponse
-	(*MessageQueue)(nil),         // 10: hitch.cluster.v1.MessageQueue
-	(*DeliveryRange)(nil),        // 11: hitch.cluster.v1.DeliveryRange
-	(*GroupPosition)(nil),        // 12: hitch.cluster.v1.GroupPosition
-	(*TopicPartitionState)(nil),  // 13: hitch.cluster.v1.TopicPartitionState
-	(*MessageCommand)(nil),       // 14: hitch.cluster.v1.MessageCommand
-	(*v1.Publication)(nil),       // 15: hitch.kv.v1.Publication
-	(*v1.Mutation)(nil),          // 16: hitch.kv.v1.Mutation
-	(*ShardTarget)(nil),          // 17: hitch.cluster.v1.ShardTarget
+	(EventKind)(0),               // 0: hitch.cluster.v1.EventKind
+	(ControlAction)(0),           // 1: hitch.cluster.v1.ControlAction
+	(*TopicPartition)(nil),       // 2: hitch.cluster.v1.TopicPartition
+	(*TopicEvent)(nil),           // 3: hitch.cluster.v1.TopicEvent
+	(*SubscribeRequest)(nil),     // 4: hitch.cluster.v1.SubscribeRequest
+	(*SubscribeResponse)(nil),    // 5: hitch.cluster.v1.SubscribeResponse
+	(*AckRequest)(nil),           // 6: hitch.cluster.v1.AckRequest
+	(*AckResponse)(nil),          // 7: hitch.cluster.v1.AckResponse
+	(*RelayRequest)(nil),         // 8: hitch.cluster.v1.RelayRequest
+	(*RelayResponse)(nil),        // 9: hitch.cluster.v1.RelayResponse
+	(*VerifySourceRequest)(nil),  // 10: hitch.cluster.v1.VerifySourceRequest
+	(*VerifySourceResponse)(nil), // 11: hitch.cluster.v1.VerifySourceResponse
+	(*MessageQueue)(nil),         // 12: hitch.cluster.v1.MessageQueue
+	(*DeliveryRange)(nil),        // 13: hitch.cluster.v1.DeliveryRange
+	(*GroupPosition)(nil),        // 14: hitch.cluster.v1.GroupPosition
+	(*TopicPartitionState)(nil),  // 15: hitch.cluster.v1.TopicPartitionState
+	(*MessageCommand)(nil),       // 16: hitch.cluster.v1.MessageCommand
+	(*SubscriptionPolicy)(nil),   // 17: hitch.cluster.v1.SubscriptionPolicy
+	(*Assignment)(nil),           // 18: hitch.cluster.v1.Assignment
+	(*ControlAudit)(nil),         // 19: hitch.cluster.v1.ControlAudit
+	(*ControlRequest)(nil),       // 20: hitch.cluster.v1.ControlRequest
+	(*ControlResponse)(nil),      // 21: hitch.cluster.v1.ControlResponse
+	(*InspectRequest)(nil),       // 22: hitch.cluster.v1.InspectRequest
+	(*InspectResponse)(nil),      // 23: hitch.cluster.v1.InspectResponse
+	(*NackRequest)(nil),          // 24: hitch.cluster.v1.NackRequest
+	(*NackResponse)(nil),         // 25: hitch.cluster.v1.NackResponse
+	(*GroupControl)(nil),         // 26: hitch.cluster.v1.GroupControl
+	(*NegativeAck)(nil),          // 27: hitch.cluster.v1.NegativeAck
+	(*DeadLetter)(nil),           // 28: hitch.cluster.v1.DeadLetter
+	(*v1.Publication)(nil),       // 29: hitch.kv.v1.Publication
+	(*v1.Mutation)(nil),          // 30: hitch.kv.v1.Mutation
+	(*ShardTarget)(nil),          // 31: hitch.cluster.v1.ShardTarget
+	(*v1.ApplyRequest)(nil),      // 32: hitch.kv.v1.ApplyRequest
 }
 var file_hitch_cluster_v1_messaging_proto_depIdxs = []int32{
-	15, // 0: hitch.cluster.v1.TopicEvent.publication:type_name -> hitch.kv.v1.Publication
-	16, // 1: hitch.cluster.v1.TopicEvent.change:type_name -> hitch.kv.v1.Mutation
-	17, // 2: hitch.cluster.v1.SubscribeRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 3: hitch.cluster.v1.SubscribeRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	1,  // 4: hitch.cluster.v1.SubscribeResponse.events:type_name -> hitch.cluster.v1.TopicEvent
-	17, // 5: hitch.cluster.v1.AckRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 6: hitch.cluster.v1.AckRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	17, // 7: hitch.cluster.v1.RelayRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	0,  // 8: hitch.cluster.v1.RelayRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	1,  // 9: hitch.cluster.v1.RelayRequest.events:type_name -> hitch.cluster.v1.TopicEvent
-	17, // 10: hitch.cluster.v1.RelayRequest.source:type_name -> hitch.cluster.v1.ShardTarget
-	17, // 11: hitch.cluster.v1.VerifySourceRequest.target:type_name -> hitch.cluster.v1.ShardTarget
-	1,  // 12: hitch.cluster.v1.MessageQueue.events:type_name -> hitch.cluster.v1.TopicEvent
-	11, // 13: hitch.cluster.v1.GroupPosition.ranges:type_name -> hitch.cluster.v1.DeliveryRange
-	0,  // 14: hitch.cluster.v1.TopicPartitionState.topic:type_name -> hitch.cluster.v1.TopicPartition
-	1,  // 15: hitch.cluster.v1.TopicPartitionState.history:type_name -> hitch.cluster.v1.TopicEvent
-	12, // 16: hitch.cluster.v1.TopicPartitionState.groups:type_name -> hitch.cluster.v1.GroupPosition
-	17, // 17: hitch.cluster.v1.MessageCommand.target:type_name -> hitch.cluster.v1.ShardTarget
-	13, // 18: hitch.cluster.v1.MessageCommand.topic:type_name -> hitch.cluster.v1.TopicPartitionState
-	2,  // 19: hitch.cluster.v1.MessagingService.Subscribe:input_type -> hitch.cluster.v1.SubscribeRequest
-	4,  // 20: hitch.cluster.v1.MessagingService.Ack:input_type -> hitch.cluster.v1.AckRequest
-	6,  // 21: hitch.cluster.v1.MessagingService.Relay:input_type -> hitch.cluster.v1.RelayRequest
-	8,  // 22: hitch.cluster.v1.MessagingService.VerifySource:input_type -> hitch.cluster.v1.VerifySourceRequest
-	3,  // 23: hitch.cluster.v1.MessagingService.Subscribe:output_type -> hitch.cluster.v1.SubscribeResponse
-	5,  // 24: hitch.cluster.v1.MessagingService.Ack:output_type -> hitch.cluster.v1.AckResponse
-	7,  // 25: hitch.cluster.v1.MessagingService.Relay:output_type -> hitch.cluster.v1.RelayResponse
-	9,  // 26: hitch.cluster.v1.MessagingService.VerifySource:output_type -> hitch.cluster.v1.VerifySourceResponse
-	23, // [23:27] is the sub-list for method output_type
-	19, // [19:23] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	29, // 0: hitch.cluster.v1.TopicEvent.publication:type_name -> hitch.kv.v1.Publication
+	30, // 1: hitch.cluster.v1.TopicEvent.change:type_name -> hitch.kv.v1.Mutation
+	31, // 2: hitch.cluster.v1.SubscribeRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 3: hitch.cluster.v1.SubscribeRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	3,  // 4: hitch.cluster.v1.SubscribeResponse.events:type_name -> hitch.cluster.v1.TopicEvent
+	31, // 5: hitch.cluster.v1.AckRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 6: hitch.cluster.v1.AckRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	32, // 7: hitch.cluster.v1.AckRequest.effects:type_name -> hitch.kv.v1.ApplyRequest
+	31, // 8: hitch.cluster.v1.RelayRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 9: hitch.cluster.v1.RelayRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	3,  // 10: hitch.cluster.v1.RelayRequest.events:type_name -> hitch.cluster.v1.TopicEvent
+	31, // 11: hitch.cluster.v1.RelayRequest.source:type_name -> hitch.cluster.v1.ShardTarget
+	31, // 12: hitch.cluster.v1.VerifySourceRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	3,  // 13: hitch.cluster.v1.MessageQueue.events:type_name -> hitch.cluster.v1.TopicEvent
+	13, // 14: hitch.cluster.v1.GroupPosition.ranges:type_name -> hitch.cluster.v1.DeliveryRange
+	26, // 15: hitch.cluster.v1.GroupPosition.control:type_name -> hitch.cluster.v1.GroupControl
+	27, // 16: hitch.cluster.v1.GroupPosition.nack:type_name -> hitch.cluster.v1.NegativeAck
+	28, // 17: hitch.cluster.v1.GroupPosition.dead_letter:type_name -> hitch.cluster.v1.DeadLetter
+	2,  // 18: hitch.cluster.v1.TopicPartitionState.topic:type_name -> hitch.cluster.v1.TopicPartition
+	3,  // 19: hitch.cluster.v1.TopicPartitionState.history:type_name -> hitch.cluster.v1.TopicEvent
+	14, // 20: hitch.cluster.v1.TopicPartitionState.groups:type_name -> hitch.cluster.v1.GroupPosition
+	31, // 21: hitch.cluster.v1.MessageCommand.target:type_name -> hitch.cluster.v1.ShardTarget
+	15, // 22: hitch.cluster.v1.MessageCommand.topic:type_name -> hitch.cluster.v1.TopicPartitionState
+	6,  // 23: hitch.cluster.v1.MessageCommand.effect_ack:type_name -> hitch.cluster.v1.AckRequest
+	0,  // 24: hitch.cluster.v1.SubscriptionPolicy.kind:type_name -> hitch.cluster.v1.EventKind
+	1,  // 25: hitch.cluster.v1.ControlAudit.action:type_name -> hitch.cluster.v1.ControlAction
+	31, // 26: hitch.cluster.v1.ControlRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 27: hitch.cluster.v1.ControlRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	1,  // 28: hitch.cluster.v1.ControlRequest.action:type_name -> hitch.cluster.v1.ControlAction
+	17, // 29: hitch.cluster.v1.ControlRequest.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
+	18, // 30: hitch.cluster.v1.ControlRequest.assignment:type_name -> hitch.cluster.v1.Assignment
+	31, // 31: hitch.cluster.v1.InspectRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 32: hitch.cluster.v1.InspectRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	17, // 33: hitch.cluster.v1.InspectResponse.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
+	18, // 34: hitch.cluster.v1.InspectResponse.assignment:type_name -> hitch.cluster.v1.Assignment
+	19, // 35: hitch.cluster.v1.InspectResponse.audit:type_name -> hitch.cluster.v1.ControlAudit
+	3,  // 36: hitch.cluster.v1.InspectResponse.dead_letter:type_name -> hitch.cluster.v1.TopicEvent
+	28, // 37: hitch.cluster.v1.InspectResponse.dead_letter_info:type_name -> hitch.cluster.v1.DeadLetter
+	31, // 38: hitch.cluster.v1.NackRequest.target:type_name -> hitch.cluster.v1.ShardTarget
+	2,  // 39: hitch.cluster.v1.NackRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	17, // 40: hitch.cluster.v1.GroupControl.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
+	18, // 41: hitch.cluster.v1.GroupControl.assignment:type_name -> hitch.cluster.v1.Assignment
+	19, // 42: hitch.cluster.v1.GroupControl.audit:type_name -> hitch.cluster.v1.ControlAudit
+	4,  // 43: hitch.cluster.v1.MessagingService.Subscribe:input_type -> hitch.cluster.v1.SubscribeRequest
+	6,  // 44: hitch.cluster.v1.MessagingService.Ack:input_type -> hitch.cluster.v1.AckRequest
+	22, // 45: hitch.cluster.v1.MessagingService.Inspect:input_type -> hitch.cluster.v1.InspectRequest
+	20, // 46: hitch.cluster.v1.MessagingService.Control:input_type -> hitch.cluster.v1.ControlRequest
+	24, // 47: hitch.cluster.v1.MessagingService.Nack:input_type -> hitch.cluster.v1.NackRequest
+	8,  // 48: hitch.cluster.v1.MessagingService.Relay:input_type -> hitch.cluster.v1.RelayRequest
+	10, // 49: hitch.cluster.v1.MessagingService.VerifySource:input_type -> hitch.cluster.v1.VerifySourceRequest
+	5,  // 50: hitch.cluster.v1.MessagingService.Subscribe:output_type -> hitch.cluster.v1.SubscribeResponse
+	7,  // 51: hitch.cluster.v1.MessagingService.Ack:output_type -> hitch.cluster.v1.AckResponse
+	23, // 52: hitch.cluster.v1.MessagingService.Inspect:output_type -> hitch.cluster.v1.InspectResponse
+	21, // 53: hitch.cluster.v1.MessagingService.Control:output_type -> hitch.cluster.v1.ControlResponse
+	25, // 54: hitch.cluster.v1.MessagingService.Nack:output_type -> hitch.cluster.v1.NackResponse
+	9,  // 55: hitch.cluster.v1.MessagingService.Relay:output_type -> hitch.cluster.v1.RelayResponse
+	11, // 56: hitch.cluster.v1.MessagingService.VerifySource:output_type -> hitch.cluster.v1.VerifySourceResponse
+	50, // [50:57] is the sub-list for method output_type
+	43, // [43:50] is the sub-list for method input_type
+	43, // [43:43] is the sub-list for extension type_name
+	43, // [43:43] is the sub-list for extension extendee
+	0,  // [0:43] is the sub-list for field type_name
 }
 
 func init() { file_hitch_cluster_v1_messaging_proto_init() }
@@ -1475,18 +3099,25 @@ func file_hitch_cluster_v1_messaging_proto_init() {
 		(*MessageCommand_Topic)(nil),
 		(*MessageCommand_RetireEventId)(nil),
 	}
+	file_hitch_cluster_v1_messaging_proto_msgTypes[18].OneofWrappers = []any{
+		(*ControlRequest_Offset)(nil),
+		(*ControlRequest_UnixMillis)(nil),
+		(*ControlRequest_Latest)(nil),
+		(*ControlRequest_Earliest)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_messaging_proto_rawDesc), len(file_hitch_cluster_v1_messaging_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   15,
+			NumEnums:      2,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_hitch_cluster_v1_messaging_proto_goTypes,
 		DependencyIndexes: file_hitch_cluster_v1_messaging_proto_depIdxs,
+		EnumInfos:         file_hitch_cluster_v1_messaging_proto_enumTypes,
 		MessageInfos:      file_hitch_cluster_v1_messaging_proto_msgTypes,
 	}.Build()
 	File_hitch_cluster_v1_messaging_proto = out.File

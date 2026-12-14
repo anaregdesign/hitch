@@ -38,6 +38,14 @@ const (
 	MessagingServiceSubscribeProcedure = "/hitch.cluster.v1.MessagingService/Subscribe"
 	// MessagingServiceAckProcedure is the fully-qualified name of the MessagingService's Ack RPC.
 	MessagingServiceAckProcedure = "/hitch.cluster.v1.MessagingService/Ack"
+	// MessagingServiceInspectProcedure is the fully-qualified name of the MessagingService's Inspect
+	// RPC.
+	MessagingServiceInspectProcedure = "/hitch.cluster.v1.MessagingService/Inspect"
+	// MessagingServiceControlProcedure is the fully-qualified name of the MessagingService's Control
+	// RPC.
+	MessagingServiceControlProcedure = "/hitch.cluster.v1.MessagingService/Control"
+	// MessagingServiceNackProcedure is the fully-qualified name of the MessagingService's Nack RPC.
+	MessagingServiceNackProcedure = "/hitch.cluster.v1.MessagingService/Nack"
 	// MessagingServiceRelayProcedure is the fully-qualified name of the MessagingService's Relay RPC.
 	MessagingServiceRelayProcedure = "/hitch.cluster.v1.MessagingService/Relay"
 	// MessagingServiceVerifySourceProcedure is the fully-qualified name of the MessagingService's
@@ -52,6 +60,9 @@ type MessagingServiceClient interface {
 	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.ServerStreamForClient[v1.SubscribeResponse], error)
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
+	Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error)
+	Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error)
+	Nack(context.Context, *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)
 }
@@ -79,6 +90,24 @@ func NewMessagingServiceClient(httpClient connect.HTTPClient, baseURL string, op
 			connect.WithSchema(messagingServiceMethods.ByName("Ack")),
 			connect.WithClientOptions(opts...),
 		),
+		inspect: connect.NewClient[v1.InspectRequest, v1.InspectResponse](
+			httpClient,
+			baseURL+MessagingServiceInspectProcedure,
+			connect.WithSchema(messagingServiceMethods.ByName("Inspect")),
+			connect.WithClientOptions(opts...),
+		),
+		control: connect.NewClient[v1.ControlRequest, v1.ControlResponse](
+			httpClient,
+			baseURL+MessagingServiceControlProcedure,
+			connect.WithSchema(messagingServiceMethods.ByName("Control")),
+			connect.WithClientOptions(opts...),
+		),
+		nack: connect.NewClient[v1.NackRequest, v1.NackResponse](
+			httpClient,
+			baseURL+MessagingServiceNackProcedure,
+			connect.WithSchema(messagingServiceMethods.ByName("Nack")),
+			connect.WithClientOptions(opts...),
+		),
 		relay: connect.NewClient[v1.RelayRequest, v1.RelayResponse](
 			httpClient,
 			baseURL+MessagingServiceRelayProcedure,
@@ -98,6 +127,9 @@ func NewMessagingServiceClient(httpClient connect.HTTPClient, baseURL string, op
 type messagingServiceClient struct {
 	subscribe    *connect.Client[v1.SubscribeRequest, v1.SubscribeResponse]
 	ack          *connect.Client[v1.AckRequest, v1.AckResponse]
+	inspect      *connect.Client[v1.InspectRequest, v1.InspectResponse]
+	control      *connect.Client[v1.ControlRequest, v1.ControlResponse]
+	nack         *connect.Client[v1.NackRequest, v1.NackResponse]
 	relay        *connect.Client[v1.RelayRequest, v1.RelayResponse]
 	verifySource *connect.Client[v1.VerifySourceRequest, v1.VerifySourceResponse]
 }
@@ -110,6 +142,21 @@ func (c *messagingServiceClient) Subscribe(ctx context.Context, req *connect.Req
 // Ack calls hitch.cluster.v1.MessagingService.Ack.
 func (c *messagingServiceClient) Ack(ctx context.Context, req *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error) {
 	return c.ack.CallUnary(ctx, req)
+}
+
+// Inspect calls hitch.cluster.v1.MessagingService.Inspect.
+func (c *messagingServiceClient) Inspect(ctx context.Context, req *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error) {
+	return c.inspect.CallUnary(ctx, req)
+}
+
+// Control calls hitch.cluster.v1.MessagingService.Control.
+func (c *messagingServiceClient) Control(ctx context.Context, req *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error) {
+	return c.control.CallUnary(ctx, req)
+}
+
+// Nack calls hitch.cluster.v1.MessagingService.Nack.
+func (c *messagingServiceClient) Nack(ctx context.Context, req *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error) {
+	return c.nack.CallUnary(ctx, req)
 }
 
 // Relay calls hitch.cluster.v1.MessagingService.Relay.
@@ -129,6 +176,9 @@ type MessagingServiceHandler interface {
 	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest], *connect.ServerStream[v1.SubscribeResponse]) error
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
+	Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error)
+	Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error)
+	Nack(context.Context, *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)
 }
@@ -152,6 +202,24 @@ func NewMessagingServiceHandler(svc MessagingServiceHandler, opts ...connect.Han
 		connect.WithSchema(messagingServiceMethods.ByName("Ack")),
 		connect.WithHandlerOptions(opts...),
 	)
+	messagingServiceInspectHandler := connect.NewUnaryHandler(
+		MessagingServiceInspectProcedure,
+		svc.Inspect,
+		connect.WithSchema(messagingServiceMethods.ByName("Inspect")),
+		connect.WithHandlerOptions(opts...),
+	)
+	messagingServiceControlHandler := connect.NewUnaryHandler(
+		MessagingServiceControlProcedure,
+		svc.Control,
+		connect.WithSchema(messagingServiceMethods.ByName("Control")),
+		connect.WithHandlerOptions(opts...),
+	)
+	messagingServiceNackHandler := connect.NewUnaryHandler(
+		MessagingServiceNackProcedure,
+		svc.Nack,
+		connect.WithSchema(messagingServiceMethods.ByName("Nack")),
+		connect.WithHandlerOptions(opts...),
+	)
 	messagingServiceRelayHandler := connect.NewUnaryHandler(
 		MessagingServiceRelayProcedure,
 		svc.Relay,
@@ -170,6 +238,12 @@ func NewMessagingServiceHandler(svc MessagingServiceHandler, opts ...connect.Han
 			messagingServiceSubscribeHandler.ServeHTTP(w, r)
 		case MessagingServiceAckProcedure:
 			messagingServiceAckHandler.ServeHTTP(w, r)
+		case MessagingServiceInspectProcedure:
+			messagingServiceInspectHandler.ServeHTTP(w, r)
+		case MessagingServiceControlProcedure:
+			messagingServiceControlHandler.ServeHTTP(w, r)
+		case MessagingServiceNackProcedure:
+			messagingServiceNackHandler.ServeHTTP(w, r)
 		case MessagingServiceRelayProcedure:
 			messagingServiceRelayHandler.ServeHTTP(w, r)
 		case MessagingServiceVerifySourceProcedure:
@@ -189,6 +263,18 @@ func (UnimplementedMessagingServiceHandler) Subscribe(context.Context, *connect.
 
 func (UnimplementedMessagingServiceHandler) Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Ack is not implemented"))
+}
+
+func (UnimplementedMessagingServiceHandler) Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Inspect is not implemented"))
+}
+
+func (UnimplementedMessagingServiceHandler) Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Control is not implemented"))
+}
+
+func (UnimplementedMessagingServiceHandler) Nack(context.Context, *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.MessagingService.Nack is not implemented"))
 }
 
 func (UnimplementedMessagingServiceHandler) Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error) {
