@@ -48,8 +48,8 @@ const (
 // MessagingServiceClient is a client for the hitch.cluster.v1.MessagingService service.
 type MessagingServiceClient interface {
 	// The first frame establishes the durable position. Empty frames can also
-	// signal lease renewal. At most one nonempty range awaits a whole-range
-	// Ack. Reopen with the same Group after disconnect to resume or redeliver.
+	// signal lease renewal. Whole ranges share event and byte credits.
+	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.ServerStreamForClient[v1.SubscribeResponse], error)
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
@@ -125,8 +125,8 @@ func (c *messagingServiceClient) VerifySource(ctx context.Context, req *connect.
 // MessagingServiceHandler is an implementation of the hitch.cluster.v1.MessagingService service.
 type MessagingServiceHandler interface {
 	// The first frame establishes the durable position. Empty frames can also
-	// signal lease renewal. At most one nonempty range awaits a whole-range
-	// Ack. Reopen with the same Group after disconnect to resume or redeliver.
+	// signal lease renewal. Whole ranges share event and byte credits.
+	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest], *connect.ServerStream[v1.SubscribeResponse]) error
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
