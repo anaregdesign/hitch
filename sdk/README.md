@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.9.0` uses `sdk@v0.7.0` with the tagged
-[Protobuf module](../pb/README.md) `pb@v0.8.0`.
+cluster over Connect. Hitch `v0.11.0` uses `sdk@v0.8.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.9.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.7.0
+go get github.com/anaregdesign/hitch/sdk@v0.8.0
 ```
 
 The unused `Config.CachedPrimaryFinishRoute` field has been removed.
@@ -109,6 +109,39 @@ for longer reconciliation.
 open `space.OpenSnapshot(ctx, ttl)` for up to one minute and release it with
 `Close(ctx)`. See [snapshots](../docs/design/snapshot.md) and
 [transactional messaging](../docs/design/messaging.md).
+
+## Subscribe to a Topic
+
+`Keyspace.Subscribe` returns a `*sdk.SubscriptionStream`. Call `Receive` from one
+goroutine until canceled. The first call opens a server stream to the partition
+owner. Route recovery and transport retries resume at the durable Group cursor
+after the first frame. Keep the subscription context alive and close the
+stream on exit. `Client.Close` also cancels open subscription contexts.
+`OperationTimeout` bounds individual connection attempts and unary calls.
+A silent receive is interrupted after 40 seconds.
+
+```go
+func consume(ctx context.Context, space *sdk.Keyspace, sub sdk.Subscription,
+    process func(context.Context, *sdk.Delivery) error) error {
+    stream, err := space.Subscribe(ctx, sub, nil, 32, 128<<10)
+    if err != nil { return err }
+    defer stream.Close()
+    for {
+        d, err := stream.Receive()
+        if err != nil { return err }
+        if len(d.Events) == 0 { continue }
+        if err := process(ctx, d); err != nil { return err }
+        if _, err := space.Ack(ctx, sub, d.AckToken); err != nil { return err }
+    }
+}
+```
+
+Durably deduplicate effects by event ID. A delivery may repeat if a connection
+breaks before its ACK. Retry only the same token within the same assignment.
+Use a pointer to zero to require complete history at creation. An expired
+replay cursor returns `sdk.ErrOffsetExpired` and the retained lower bound.
+For lossless recovery under the [stated assumptions](../docs/design/messaging.md),
+provision protected retention before accepting writes.
 
 ## Single-shard and bulk batch helpers
 

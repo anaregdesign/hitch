@@ -35,7 +35,8 @@ type Config struct {
 	SeedStores  []SeedStore
 	Credentials Credentials
 
-	// OperationTimeout bounds an entire SDK operation, including retries.
+	// OperationTimeout bounds a unary operation including retries, and each
+	// subscription setup attempt. The subscription lives until cancellation.
 	// Zero uses ten seconds. An earlier context deadline takes precedence.
 	OperationTimeout time.Duration
 
@@ -57,6 +58,8 @@ type Config struct {
 // Client owns route and connection state for one Hitch cluster. It is safe for
 // concurrent use.
 type Client struct {
+	streams          context.Context
+	stopStreams      context.CancelFunc
 	router           *routing.Router
 	coordinator      *kv.Coordinator
 	coordinatorID    string
@@ -96,7 +99,8 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Observe != nil {
 		configureObservers(router, coordinator, cfg.Observe)
 	}
-	return &Client{
+	streams, stopStreams := context.WithCancel(context.Background())
+	return &Client{streams: streams, stopStreams: stopStreams,
 		router: router, coordinator: coordinator, coordinatorID: credentials.id,
 		operationTimeout: cfg.OperationTimeout,
 	}, nil
@@ -170,6 +174,9 @@ func (c *Client) CloseIdleConnections() {
 func (c *Client) Close() {
 	if c == nil {
 		return
+	}
+	if c.stopStreams != nil {
+		c.stopStreams()
 	}
 	if c.coordinator != nil {
 		c.coordinator.Close()
