@@ -291,8 +291,7 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		keepWrites := failure == nil || errors.As(failure, &durable)
 		if !keepWrites {
 			staging.Reset()
-			next = workState
-			next.applied = index
+			next = workState.rejected(next, failure)
 		}
 		next.lastOutcome = outcome
 		encodedState := next.encode()

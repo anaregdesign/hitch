@@ -91,13 +91,29 @@ func (n *Node) CloseSnapshot(ctx context.Context, req *connect.Request[cluster.C
 	return connect.NewResponse(closed), nil
 }
 
-// Only authenticated Stores can check a forwarded coordinator identity.
-// Coordinators cannot inspect or renew other readers or operator backups.
+// Only authenticated Stores can forward a pin check. Reader and operator
+// pins share a quorum barrier but have distinct authorities and namespaces.
 const snapshotCheckPath = "/internal/v1/snapshot/check"
 
 type snapshotCheck struct {
-	Owner string                 `json:"owner"`
-	Lease *cluster.SnapshotLease `json:"lease"`
+	Owner  string                 `json:"owner,omitempty"`
+	Lease  *cluster.SnapshotLease `json:"lease,omitempty"`
+	Backup *backupPinCheck        `json:"backup,omitempty"`
+}
+
+// Called only after a Catalog quorum barrier, for both local and remote reads.
+func (n *Node) pinRemaining(input snapshotCheck) uint64 {
+	now := uint64(time.Now().UnixMilli())
+	if input.Backup != nil {
+		if input.Owner != "" || input.Lease != nil {
+			return 0
+		}
+		return input.Backup.remaining(n.catalog, now)
+	}
+	if input.Lease == nil || input.Owner == "" {
+		return 0
+	}
+	return n.catalog.SnapshotRemaining(input.Owner, input.Lease, now)
 }
 
 func (n *Node) serveSnapshotCheck(w http.ResponseWriter, r *http.Request) {
@@ -117,25 +133,29 @@ func (n *Node) serveSnapshotCheck(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Catalog unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	writeInspection(w, n.catalog.SnapshotRemaining(input.Owner, input.Lease, uint64(time.Now().UnixMilli())))
+	writeInspection(w, n.pinRemaining(input))
 }
 
-func (n *Node) snapshotDeadline(ctx context.Context, input snapshotCheck) (time.Time, error) {
+func (n *Node) pinDeadline(ctx context.Context, input snapshotCheck) (time.Time, error) {
 	start := time.Now()
 	var remaining uint64
 	if local := n.localReplica(catalogGroupID); local != nil && local.raft.IsLeader() {
 		if err := n.catalogBarrier(ctx); err != nil {
 			return time.Time{}, err
 		}
-		remaining = n.catalog.SnapshotRemaining(input.Owner, input.Lease, uint64(time.Now().UnixMilli()))
+		remaining = n.pinRemaining(input)
 	} else if err := n.callCatalogControl(ctx, snapshotCheckPath, input, &remaining); err != nil {
 		return time.Time{}, proposalError(err)
 	}
-	if remaining == 0 || remaining > catalog.MaxSnapshotTTLMillis {
-		return time.Time{}, snapshotExpired()
+	maxTTL := catalog.MaxSnapshotTTLMillis
+	if input.Backup != nil {
+		maxTTL = catalog.MaxBackupTTLMs
 	}
 	deadline := start.Add(time.Duration(remaining) * time.Millisecond)
-	if !time.Now().Before(deadline) {
+	if remaining == 0 || remaining > maxTTL || !time.Now().Before(deadline) {
+		if input.Backup != nil {
+			return time.Time{}, topologyError(catalog.ErrBackupPinExpired)
+		}
 		return time.Time{}, snapshotExpired()
 	}
 	return deadline, nil
@@ -188,7 +208,7 @@ func (n *Node) ReadSnapshot(ctx context.Context, req *connect.Request[cluster.Re
 		return nil, err
 	}
 	check := snapshotCheck{Owner: caller.ID, Lease: req.Msg.Lease}
-	deadline, err := n.snapshotDeadline(ctx, check)
+	deadline, err := n.pinDeadline(ctx, check)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +272,7 @@ func (n *Node) ReadSnapshot(ctx context.Context, req *connect.Request[cluster.Re
 	default:
 		return nil, rpcError(connect.CodeInvalidArgument, "invalid snapshot read")
 	}
-	if _, err := n.snapshotDeadline(ctx, check); err != nil {
+	if _, err := n.pinDeadline(ctx, check); err != nil {
 		return nil, err
 	}
 	if err := n.validateExactReadReplica(current, target); err != nil {

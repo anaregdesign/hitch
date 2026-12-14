@@ -412,8 +412,7 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	var durable durableFailure
 	if failure != nil && !errors.As(failure, &durable) {
 		batch.Reset()
-		next = m.state
-		next.applied = index
+		next = m.state.rejected(next, failure)
 	}
 	next.lastOutcome = outcome
 	batch.Put(stateKey, next.encode())
@@ -434,6 +433,16 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	}
 	m.readMu.Unlock()
 	return bytes.Clone(outcome), nil
+}
+
+// Reject all staged effects. An Expired verdict is itself a durable promise
+// that no later leader can re-open this admission window with an older clock.
+func (prior state) rejected(attempt state, failure error) state {
+	prior.applied = attempt.applied
+	if errors.Is(failure, ErrOperationExpired) {
+		prior.replayTime = max(prior.replayTime, attempt.replayTime)
+	}
+	return prior
 }
 
 func (m *Machine) evaluate(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) (proto.Message, uint64, error) {

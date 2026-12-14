@@ -590,6 +590,24 @@ func TestPillar1OnlineBackupReusedIDFencesPublicationAndCleanup(t *testing.T) {
 		status.Msg.ActivePins[0].ExpiresUnixMs != replacement.ExpiresUnixMs {
 		t.Fatalf("stale capture changed replacement pin: %v, %v", status, err)
 	}
+	leader := f.leader(2)
+	shard := leader.node.localReplica(2)
+	client := clusterv1connect.NewStoreBackupServiceClient(f.client(leader, f.operator), leader.origin)
+	for _, wrong := range []*cluster.ExportBackupRangeRequest{
+		{Target: shard.shardState.Target(), BackupId: id, BackupTs: replacement.BackupTs + 1},
+		{Target: shard.shardState.Target(), BackupId: bytes.Repeat([]byte{0xf1}, 16), BackupTs: replacement.BackupTs},
+	} {
+		stream, callErr := client.ExportBackupRange(f.ctx, connect.NewRequest(wrong))
+		if callErr == nil {
+			if stream.Receive() {
+				t.Fatal("uncertified cut returned a frame")
+			}
+			callErr = stream.Err()
+		}
+		if connect.CodeOf(callErr) != connect.CodeFailedPrecondition {
+			t.Fatalf("export of unpinned cut returned %v", callErr)
+		}
+	}
 }
 
 func TestPillar1OnlineBackupLeaseExpiryReclaimsMVCCReadFloor(t *testing.T) {

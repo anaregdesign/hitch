@@ -99,3 +99,73 @@ func TestUncertainClockCannotRetireReceipt(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiredFirstDispatchFencesSlowerLeader(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		for _, prewrite := range []bool{false, true} {
+			name := map[bool]string{true: "batch", false: "single"}[batched] + "/" + map[bool]string{true: "primary", false: "onePhase"}[prewrite]
+			t.Run(name, func(t *testing.T) {
+				const issued = 1_000_000
+				dir := t.TempDir()
+				m := openTestMachine(t, dir)
+				key := []byte("expired")
+				req := singlePut(m, "default", key, []byte("must not appear"), 1)
+				if prewrite {
+					req.Transaction = transaction(m, "default", key, 1)
+				}
+				txn := req.Transaction
+				id, err := contract.NewOperationID(req.Request, txn.CoordinatorId, m.target.ClusterIncarnation, issued, txn.StartTs)
+				requireNoError(t, err)
+				txn.OperationId = id
+				req.Request.OperationId = id
+				if !prewrite {
+					txn.AttemptId = id[32:48]
+				}
+				entry := func(index, now uint64) BatchEntry {
+					var cmd []byte
+					var err error
+					if prewrite {
+						cmd, err = PrewriteCommand(&cluster.PrewriteRequest{
+							Target: m.Target(), Transaction: txn,
+							WriteSet: &cluster.TxnWriteSet{Mutations: req.Request.Mutations},
+							Primary:  &cluster.PrimaryPrewrite{ParticipantKeys: [][]byte{key, []byte("secondary")}},
+						})
+					} else {
+						cmd, err = ApplyCommand(req, index+1)
+					}
+					requireNoError(t, err)
+					binary.BigEndian.PutUint64(cmd[2:], now)
+					return BatchEntry{Index: index, Data: cmd}
+				}
+				dispatch := func(entries ...BatchEntry) {
+					t.Helper()
+					var outcomes [][]byte
+					if batched {
+						m.EnablePersistence()
+						outcomes, err = m.ApplyBatch(entries)
+						requireNoError(t, err)
+					} else {
+						for _, entry := range entries {
+							out, err := m.Apply(entry.Index, entry.Data)
+							requireNoError(t, err)
+							outcomes = append(outcomes, out)
+						}
+					}
+					for i, out := range outcomes {
+						if !errors.Is(CheckOutcome(out), ErrOperationExpired) {
+							t.Fatalf("index %d outcome %v", entries[i].Index, CheckOutcome(out))
+						}
+					}
+					if m.state.replayTime != issued+admissionMillis || m.state.intents != 0 || m.state.mutations != 0 {
+						t.Fatalf("rejected command changed state or lost clock %+v", m.state)
+					}
+				}
+				const deadline = issued + admissionMillis
+				dispatch(entry(1, deadline), entry(2, deadline-1000))
+				requireNoError(t, m.Close())
+				m = openTestMachine(t, dir)
+				dispatch(entry(3, deadline-1000))
+			})
+		}
+	}
+}
