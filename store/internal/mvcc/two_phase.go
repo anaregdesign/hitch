@@ -379,10 +379,15 @@ func validateFinish(request *cluster.FinishPrimaryRequest) error {
 			return nil
 		}
 	case *cluster.FinishPrimaryRequest_Rollback:
-		if check := decision.Rollback.GetConditionFailed(); check != nil && (check.CheckIndex >= MaxOperations || txn.GetStartTs() == 0 || decision.Rollback.GetMode() != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR) {
+		mode := decision.Rollback.GetMode()
+		check := decision.Rollback.GetConditionFailed()
+		conflict := decision.Rollback.GetTransactionConflict()
+		if check != nil && (check.CheckIndex >= MaxOperations || conflict) {
 			return ErrInvalid
 		}
-		mode := decision.Rollback.GetMode()
+		if (check != nil || conflict) && (txn.GetStartTs() == 0 || mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR) {
+			return ErrInvalid
+		}
 		if mode == cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
 			return validateAnyTxn(request.GetTarget(), txn)
 		}
@@ -391,6 +396,13 @@ func validateFinish(request *cluster.FinishPrimaryRequest) error {
 		}
 	}
 	return ErrInvalid
+}
+
+func rollbackStatus(decision *cluster.RollbackPrimary) *cluster.PrimaryStatus {
+	status := abortedStatus()
+	status.GetRolledBack().ConditionFailed = decision.GetConditionFailed()
+	status.GetRolledBack().TransactionConflict = decision.GetTransactionConflict()
+	return status
 }
 
 func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
@@ -438,8 +450,7 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 		if txn.GetStartTs() == 0 {
 			minimum = max(next.readFence, next.lastCommit, next.phaseFloor)
 		}
-		record = &primaryRecord{txn: txn, minimum: minimum, status: abortedStatus()}
-		record.status.GetRolledBack().ConditionFailed = req.GetRollback().GetConditionFailed()
+		record = &primaryRecord{txn: txn, minimum: minimum, status: rollbackStatus(req.GetRollback())}
 		return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
 	}
 	if mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && !expired {
@@ -452,8 +463,7 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 		}
 		record.status = committedStatus(commit)
 	} else {
-		record.status = abortedStatus()
-		record.status.GetRolledBack().ConditionFailed = req.GetRollback().GetConditionFailed()
+		record.status = rollbackStatus(req.GetRollback())
 	}
 	if err := m.resolveKey(batch, next, snapshot, txn, txn.PrimaryKey, commit); err != nil {
 		return nil, err

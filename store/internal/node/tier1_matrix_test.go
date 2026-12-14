@@ -274,11 +274,14 @@ func tier1StartWith(t *testing.T, opt tier1Options, restore string, trace *tier1
 	if restore != "" {
 		splits = ""
 	}
-	f := newQualificationCluster(t, "off", false, splits)
+	f := newQualificationClusterFromDefaults(t, "off", splits, 4)
 	for _, p := range f.stores[1:4] {
 		if !opt.Shipping {
+			p.cfg.ReclaimTransactions = false
 			p.cfg.SharedStoreJournal, p.cfg.ResolveTerminalIntentsOnRead = opt.WAL, opt.Terminal
 			p.cfg.BatchTerminalResolution, p.cfg.CatalogTimestampWindow = opt.Batch, opt.Window
+		} else if !p.cfg.ReclaimTransactions || p.cfg.CheckBeforePropose {
+			t.Fatalf("unexpected Store defaults: reclaim=%t precheck=%t", p.cfg.ReclaimTransactions, p.cfg.CheckBeforePropose)
 		}
 		p.cfg.RestoreBackupDir = restore
 		var hooks *appliedTrialConfig

@@ -319,7 +319,7 @@ structure ShardIntent where
 
 def ShardIntent.validDecision (intent : ShardIntent) (decision : Terminal) : Prop :=
   match decision with
-  | .rolledBack => True
+  | .rolledBack _ => True
   | .committed commitTs => intent.startTs < commitTs ∧ intent.lowerBound ≤ commitTs
 
 def needsBackupResolution (backupTs : Nat) (intent : ShardIntent) : Bool :=

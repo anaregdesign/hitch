@@ -510,6 +510,17 @@ func newQualificationCluster(t *testing.T, mode string, reclaim bool, split stri
 
 func newQualificationClusterWithStores(t *testing.T, mode string, reclaim bool, split string, storeCount int) *qualificationCluster {
 	t.Helper()
+	f := newQualificationClusterFromDefaults(t, mode, split, storeCount)
+	for _, peer := range f.stores[1:] {
+		peer.cfg.ReclaimTransactions = reclaim
+	}
+	return f
+}
+
+// Leave all tuning parameters at their parsed defaults until a test explicitly
+// changes them. This also applies to nodes opened for a restore.
+func newQualificationClusterFromDefaults(t *testing.T, mode, split string, storeCount int) *qualificationCluster {
+	t.Helper()
 	if storeCount < 3 {
 		t.Fatalf("storeCount must be >= 3, got %d", storeCount)
 	}
@@ -556,7 +567,6 @@ func newQualificationClusterWithStores(t *testing.T, mode string, reclaim bool, 
 	for _, peer := range f.stores[1:] {
 		values := map[string]string{
 			"HITCH_STORE_SEEDS": seeds, "HITCH_STORE_TRAFFIC_SPLIT_MODE": mode,
-			"HITCH_STORE_RECLAIM_TRANSACTIONS": fmt.Sprint(reclaim),
 		}
 		if split != "" {
 			values["HITCH_STORE_SPLITS"] = split

@@ -100,6 +100,63 @@ func TestUncertainClockCannotRetireReceipt(t *testing.T) {
 	}
 }
 
+func TestSavedTwoPhaseConflictReplaysFirstDecision(t *testing.T) {
+	for _, prepared := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unprepared", true: "pending"}[prepared], func(t *testing.T) {
+			dir := t.TempDir()
+			m := openTestMachine(t, dir)
+			a, z := []byte("a"), []byte("z")
+			txn := transaction(m, "default", a, 10)
+			input := &kv.ApplyRequest{Keyspace: txn.Keyspace, Mutations: []*kv.Mutation{put(a, a), put(z, z)}}
+			id, err := contract.NewOperationID(input, txn.CoordinatorId, txn.ClusterIncarnation, uint64(time.Now().UnixMilli()), txn.StartTs)
+			requireNoError(t, err)
+			txn.OperationId = id
+			if prepared {
+				prepareTest(t, m, 1, txn, [][]byte{a, z}, &cluster.TxnWriteSet{Mutations: input.Mutations[:1]})
+			}
+			rollback := &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR, TransactionConflict: true}
+			req := &cluster.FinishPrimaryRequest{Target: m.Target(), Transaction: txn, Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: rollback}}
+			assertConflict := func(status *cluster.PrimaryStatus) {
+				t.Helper()
+				if !status.GetRolledBack().GetTransactionConflict() || status.GetRolledBack().GetConditionFailed() != nil {
+					t.Fatalf("expected the original conflict, got %v", status)
+				}
+			}
+			assertConflict(finishTest(t, m, m.Applied()+1, req, false))
+			rollback.TransactionConflict = false
+			assertConflict(finishTest(t, m, m.Applied()+1, req, false))
+			requireNoError(t, m.Close())
+			m = openTestMachine(t, dir)
+			status, err := m.TerminalPrimary(t.Context(), m.Target(), txn)
+			requireNoError(t, err)
+			assertConflict(status)
+			rollback.ConditionFailed = &kv.ConditionFailed{}
+			assertConflict(finishTest(t, m, m.Applied()+1, req, false))
+		})
+	}
+}
+
+func TestRejectInvalidConflictRollback(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	key := []byte("a")
+	rollback := &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR, TransactionConflict: true}
+	req := &cluster.FinishPrimaryRequest{Target: m.Target(), Transaction: transaction(m, "default", key, 10), Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: rollback}}
+	rollback.ConditionFailed = &kv.ConditionFailed{}
+	if _, err := FinishPrimaryCommand(req, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("conflict and condition failure: %v", err)
+	}
+	rollback.ConditionFailed = nil
+	rollback.Mode = cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED
+	if _, err := FinishPrimaryCommand(req, true); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expiry with conflict: %v", err)
+	}
+	rollback.Mode = cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR
+	req.Transaction = singlePut(m, "default", key, key, 1).Transaction
+	if _, err := FinishPrimaryCommand(req, false); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("one-phase rollback with conflict: %v", err)
+	}
+}
+
 func TestExpiredFirstDispatchFencesSlowerLeader(t *testing.T) {
 	for _, batched := range []bool{false, true} {
 		for _, prewrite := range []bool{false, true} {

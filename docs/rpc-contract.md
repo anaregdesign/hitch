@@ -132,6 +132,12 @@ A route cache hit may avoid a lookup. It cannot change the authority of a prewri
 3. Wait for durable prewrite acknowledgements covering every distinct logical key in the manifest. The SDK keeps that coverage across regrouping. Allocate a commit timestamp in the same incarnation only after those acknowledgements, then require it to exceed the start timestamp and satisfy every returned minimum. The minimum returned by a prewrite is the successor of the greater of the start timestamp and that participant's applied read fence. The SDK verifies its allocation against the returned minimum before sending the commit request. The primary admits commit only for the recorded coordinator and a matching pending 2PC record. Persist the decision and the primary's own effects in one Raft apply. That is the commit point. Apply can return success before secondary cleanup.
 4. Resolve secondary intents according to the primary decision. Route the primary status lookup using the current shard map, including after a shard split or replica move. On commit, give each put the shared revision and release every guard. On rollback, fence delayed prewrites at all participant keys, including keys that had yet to prepare. The transaction recovery worker on the Store serving the primary shard enumerates the persisted manifest and retries unresolved work with bounded backoff after coordinator loss. Keep primary decisions and per-key fences in v0.1 unless a durable reclamation watermark rejects every older phase and all affected intents have been resolved.
 
+For saved 2PC operations, the first durable rollback records at most one of
+the failed check index and a transaction conflict. Only the coordinator can
+supply either detail. Return the recorded verdict on dispatch and lookup,
+including when another dispatch observed a different conflict or condition.
+Expiry carries neither detail. Never infer a conflict from a bare rollback.
+
 The leader of the primary shard's Raft group controls expiry. For a transaction without a terminal decision, it uses its monotonic clock to wait a full transaction timeout from its first expiry observation under the current leadership. A successor or the leader of the new primary shard after a split starts a fresh wait before making its own proposal. Retries under one leader preserve the existing deadline. At application, check identity and ownership, and validate the proposing term against the expiry entry's term. An entry the old leader legitimately proposed can still apply after election. Followers never compare local clocks to an expiry deadline. After the full wait, the decision can fence a missing primary so that secondary intents from an overlapped prepare can be rolled back. An unreachable primary, missing status, or caller timeout cannot certify rollback. When expiry races commit, the first ordered terminal decision wins and both calls return it.
 
 Advance the catalog's durable timestamp high-water mark through Raft before
@@ -391,6 +397,7 @@ The Go module pins both generators. Regeneration must reproduce the committed ge
 
 ## Verification
 
+- `Hitch.AtomicCommit.replay_rollback_reason` preserves the winning rollback reason throughout the retention window.
 - `Hitch.CapacityBoundaries.fresh_learner_proposal_iff` checks freshness and membership before addition.
 - `Hitch.CapacityBoundaries.promotion_does_not_require_tail` distinguishes the committed learner-addition index from the latest log tail.
 - `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Limits client credentials to the modeled public KV procedure group.

@@ -1068,9 +1068,15 @@ structure PreparedKey where
   onPrimaryShard : Bool
   deriving DecidableEq
 
+inductive RollbackReason where
+  | unspecified
+  | conditionFailed (index : Nat)
+  | transactionConflict
+  deriving DecidableEq
+
 inductive Terminal where
   | committed (timestamp : Nat)
-  | rolledBack
+  | rolledBack (reason : RollbackReason)
   deriving DecidableEq
 
 structure TwoPhaseState where
@@ -1103,7 +1109,7 @@ def TwoPhaseState.primaryReady (s : TwoPhaseState) (timestamp : Nat) : Bool :=
 
 inductive Finish where
   | commit (coordinator timestamp : Nat)
-  | rollback (coordinator : Nat)
+  | rollback (coordinator : Nat) (reason : RollbackReason)
   | expire (proposalTerm entryTerm firstObserved now timeout : Nat)
 
 def TwoPhaseState.finish (s : TwoPhaseState) (proposal : Finish) : TwoPhaseState :=
@@ -1115,10 +1121,10 @@ def TwoPhaseState.finish (s : TwoPhaseState) (proposal : Finish) : TwoPhaseState
       if coordinator = s.attempt.coordinator && s.primaryReady timestamp then
         {s with decision := some (.committed timestamp)}
       else s
-    | .rollback coordinator =>
-      if coordinator = s.attempt.coordinator then {s with decision := some .rolledBack} else s
+    | .rollback coordinator reason =>
+      if coordinator = s.attempt.coordinator then {s with decision := some (.rolledBack reason)} else s
     | .expire proposed entry observed now timeout =>
-      if proposed = entry ∧ observed + timeout ≤ now then {s with decision := some .rolledBack} else s
+      if proposed = entry ∧ observed + timeout ≤ now then {s with decision := some (.rolledBack .unspecified)} else s
 
 /-- The SDK sends FinishPrimary only after independent durable prepare evidence. -/
 def TwoPhaseState.coordinatorCommit (s : TwoPhaseState) (coordinator timestamp : Nat) : TwoPhaseState :=
@@ -1240,7 +1246,7 @@ theorem phase_commit_requires_every_participant (s : TwoPhaseState) (coordinator
 theorem expiry_uses_proposal_term_after_election (s : TwoPhaseState) (proposalTerm observed elapsed : Nat)
     (pending : s.decision = none) :
     (s.finish (.expire proposalTerm proposalTerm observed (observed + elapsed) elapsed)).decision =
-      some .rolledBack := by
+      some (.rolledBack .unspecified) := by
   simp [TwoPhaseState.finish, pending]
 
 inductive PrimaryStatus where
@@ -1256,7 +1262,7 @@ def visibleIntent (previous : Option Record) (incarnation start readTime : Nat)
   else
     match status with
     | .pending | .missing | .unreachable => .error ()
-    | .terminal .rolledBack => .ok previous
+    | .terminal (.rolledBack _) => .ok previous
     | .terminal (.committed ts) =>
       if ts ≤ readTime then
         match provisional with
@@ -1276,9 +1282,9 @@ theorem primary_commit_visible_before_secondary_cleanup (previous : Option Recor
       .ok (mutation.record ⟨incarnation, commit⟩) := by
   simp [visibleIntent, Nat.not_le.mpr (Nat.lt_of_lt_of_le afterStart afterCommit), afterCommit]
 
-theorem rolled_back_intent_keeps_previous (previous : Option Record)
+theorem rolled_back_intent_keeps_previous (reason : RollbackReason) (previous : Option Record)
     (incarnation start readTime : Nat) (mutation : Mutation) :
-    visibleIntent previous incarnation start readTime (some mutation) (.terminal .rolledBack) =
+    visibleIntent previous incarnation start readTime (some mutation) (.terminal (.rolledBack reason)) =
       .ok previous := by
   unfold visibleIntent
   split <;> rfl
@@ -1412,7 +1418,8 @@ theorem phase_conflict_never_prepares_key (s : TwoPhaseState) (db : Database) (k
   simp [TwoPhaseState.prewrite]
 
 theorem phase_rollback_fences_delayed_prewrite (s : TwoPhaseState) (db : Database) (key : Key)
-    (latestKeyVersion readFence : Nat) (onPrimaryShard : Bool) (rollback : s.decision = some .rolledBack) :
+    (latestKeyVersion readFence : Nat) (onPrimaryShard : Bool) (reason : RollbackReason)
+    (rollback : s.decision = some (.rolledBack reason)) :
     s.prewrite db key latestKeyVersion readFence false onPrimaryShard = s := by
   simp [TwoPhaseState.prewrite, rollback]
 
@@ -1906,7 +1913,7 @@ structure PushedPrimaryProof where
 
 def SecondaryIntent.validTerminal (intent : SecondaryIntent) (decision : Terminal) : Bool :=
   match decision with
-  | .rolledBack => true
+  | .rolledBack _ => true
   | .committed commitTs => decide (intent.startTs < commitTs ∧ intent.lowerBound ≤ commitTs)
 
 def validPushedPrimaryProof (shardIncarnation : Nat) (intent : SecondaryIntent)
@@ -1919,7 +1926,7 @@ def validPushedPrimaryProof (shardIncarnation : Nat) (intent : SecondaryIntent)
 def applyTerminalResolution (prior : Option Record) (intent : SecondaryIntent)
     (decision : Terminal) : SecondaryKeyState :=
   match decision with
-  | .rolledBack => ⟨prior, none⟩
+  | .rolledBack _ => ⟨prior, none⟩
   | .committed commitTs =>
     let nextRecord := match intent.mutation with
       | none => prior
@@ -1939,7 +1946,7 @@ def resolveSecondaryPull (shardIncarnation : Nat) (state : SecondaryKeyState)
           applyTerminalResolution state.prior intent decision
         else
           state
-      | .missing => applyTerminalResolution state.prior intent .rolledBack
+      | .missing => applyTerminalResolution state.prior intent (.rolledBack .unspecified)
       | .pending | .unreachable => state
 
 def resolveSecondaryPushOrPull (shardIncarnation : Nat) (state : SecondaryKeyState)
@@ -2031,7 +2038,7 @@ theorem pushed_primary_resolution_matches_pull_and_preserves_immutability
 def resolvedSecondaryVersions (priorVersions : List Version) (intent : SecondaryIntent)
     (decision : Terminal) : List Version :=
   match decision with
-  | .rolledBack => priorVersions
+  | .rolledBack _ => priorVersions
   | .committed commitTs =>
     match intent.mutation with
     | none => priorVersions

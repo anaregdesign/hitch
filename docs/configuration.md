@@ -47,7 +47,7 @@ Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
 the form `hitch://store/1`, with its own Store ID.
 
 Size each Store's data filesystem using the [versioned capacity preflight](operations.md#store-capacity-preflight).
-Multi-chunk format-7 shard checkpoints and split/merge streams transfer in
+Multi-chunk format-8 shard checkpoints and split/merge streams transfer in
 bounded verified chunks rather than imposing a monolithic payload cap, and are
 not a data-directory size or capacity setting.
 

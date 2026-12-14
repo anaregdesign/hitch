@@ -43,8 +43,8 @@ inductive Step (a : Attempt) : State → State → Prop where
       Step a s {s with prepared := items}
   | finish (s : State) (ts : Nat) (free : s.slot = none) (ok : authorized a s ts) :
       Step a s {s with slot := some (.committed ts)}
-  | rollback (s : State) (free : s.slot = none) :
-      Step a s {s with slot := some .rolledBack}
+  | rollback (s : State) (reason : KV.RollbackReason) (free : s.slot = none) :
+      Step a s {s with slot := some (.rolledBack reason)}
   | resolve (s : State) (won : s.slot ≠ none) :
       Step a s {s with settled := true}
   | retire (s : State) (done : s.settled = true) :
@@ -75,7 +75,7 @@ theorem preserve (h : Consistent a s) (step : Step a s t) : Consistent a t := by
       exact ok
     · simp
     · exact h.collected
-  | rollback _ => exact ⟨by simp, by simp, h.collected⟩
+  | rollback _ _ => exact ⟨by simp, by simp, h.collected⟩
   | resolve won => exact ⟨h.committed, fun _ => won, fun _ => rfl⟩
   | retire done => exact ⟨h.committed, h.resolved, fun _ => done⟩
 
@@ -90,7 +90,14 @@ theorem stable {d : KV.Terminal} (won : s.slot = some d) (history : Trace a s t)
   | refl => exact ⟨won, rfl⟩
   | next _ step ih => cases step <;> simp_all
 
-theorem rollback_wins (aborted : s.slot = some .rolledBack) (history : Trace a s t) (ts : Nat) :
+theorem replay_rollback_reason {reason : KV.RollbackReason}
+    (aborted : s.slot = some (.rolledBack reason)) (history : Trace a s t)
+    (retained : t.retired = false) :
+    lookup t = some (.rolledBack reason) := by
+  simp [lookup, retained, (stable aborted history).1]
+
+theorem rollback_wins {reason : KV.RollbackReason}
+    (aborted : s.slot = some (.rolledBack reason)) (history : Trace a s t) (ts : Nat) :
     lookup t ≠ some (.committed ts) := by
   simp [lookup, (stable aborted history).1]
 
@@ -127,8 +134,8 @@ theorem ack_evidence (history : Trace a initial s) {ts : Nat}
 /-- Even a complete set of durable prewrites may lose to an authorized
 rollback before a primary decision. -/
 theorem prepared_is_not_ack (a : Attempt) (free : s.slot = none) :
-    lookup s = none ∧ ∃ t, Step a s t ∧ t.slot = some .rolledBack := by
-  exact ⟨by simp [lookup, free], _, .rollback s free, rfl⟩
+    lookup s = none ∧ ∃ t, Step a s t ∧ t.slot = some (.rolledBack .unspecified) := by
+  exact ⟨by simp [lookup, free], _, .rollback s .unspecified free, rfl⟩
 
 theorem no_early_retirement (history : Trace a initial s) (retired : s.retired = true) :
     s.settled = true ∧ s.slot ≠ none := by

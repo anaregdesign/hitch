@@ -489,8 +489,9 @@ formats before opening Tarp. Advertise only format 8. Every `ReconcileStore`
 request must include capabilities with the exact range [8, 8] before
 recording contact or assigning work. A Store
 from an earlier format cannot reopen this layout. Reject the retired Catalog barrier
-and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10)
-and every unsupported MVCC state encoding.
+and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10),
+the retired combined-primary opcode (25) and every unsupported MVCC state
+encoding.
 Keep retired opcode numbers unassigned. Require a generation-bound proof
 for a split.
 Before upgrading, quiesce writers, create and verify a logical cluster
