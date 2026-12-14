@@ -99,6 +99,25 @@ oldest age and release condition for each backlog. Keep per-shard fairness
 and stop admission when projected debt exceeds the reserved budget. Temporary
 overload must not require a full-store idle period to recover.
 
+Before proposing Apply or Prewrite, refuse this dispatch with
+`ResourceExhausted` if the replica's oldest unpersisted frame has waited
+250 ms, a persistence limit has reached 75%, or the volume lacks projected
+headroom. The client can still look up an earlier attempt. The refusal
+does not certify the outcome of that attempt. Never block decision
+resolution, replay, receipt lookup or maintenance on these admission checks.
+
+Charge twice the request or command size plus 4 KiB. Deduct the Store's
+minimum free-space reserve (64 MiB by default) and all outstanding charges
+when sampling available space. Refresh after 100 ms or 64 MiB of charges.
+Spend credit until the next sample even when a caller has returned.
+Failed sampling grants zero credit. This estimate cannot prevent disk
+exhaustion from follower replication, maintenance, write amplification or
+unrelated processes. Honor the same storage error fences in these cases.
+Expose `hitch_store_persistence_pending_bytes`, `_pending_frames`,
+`_max_lag_entries` and `_oldest_milliseconds` with the same prefix. Count
+`hitch_store_write_disk_rejected_total` and `hitch_store_write_backlog_rejected_total`
+separately. The lag counts entries from P through A, excluding P.
+
 ## Retry and retention
 
 Allocate an operation ID before dispatch, available to a replacement client.
@@ -249,6 +268,7 @@ delayed proposals, split, merge, restore and duplicate deliveries.
 
 - `Hitch.Decisions.oldestDeadline` bounds collection even if arrivals continue.
 - `Hitch.Decisions.demandDrains` removes deliberate delay on pressure or a fence.
+- `Hitch.Decisions.chargedWithinSample` bounds cumulative reservations between volume probes.
 - `Hitch.Decisions.observationRetention` accounts for both clocks in the post-decision window.
 - `Hitch.Decisions.staleClockClosed` rules out reopening a retired operation with a stale log entry.
 - `Hitch.Decisions.certifiedFloorAfterMerge` transfers the closed prefix through a merge.

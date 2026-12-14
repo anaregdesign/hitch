@@ -173,6 +173,13 @@ theorem bounded (cap reserve debt incoming : Nat) (ok : reserve + debt ≤ cap) 
   unfold admit
   omega
 
+/-- Each refresh accounts for in-flight RPCs, and no credit is refunded
+    merely because an RPC has returned. A failed probe grants no credit. -/
+theorem chargedWithinSample (free reserve inflight spent next : Nat)
+    (positive : next > 0)
+    (allowed : next ≤ free - reserve - inflight - spent) :
+    reserve + inflight + spent + next ≤ free := by omega
+
 theorem drain (debt incoming service : Nat) (occupied : 0 < debt)
     (surplus : incoming < service) : debt + incoming - service < debt := by omega
 

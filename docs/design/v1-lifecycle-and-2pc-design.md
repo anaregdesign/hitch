@@ -53,8 +53,8 @@ cluster-wide point-in-time consistent backup cut while `1PC`, `2PC`,
    active. No shard may compact historical versions required to evaluate
    `visibleVersion(..., backup_ts)`.
 3. **Lease renewal and deterministic crash reclamation**: The backup coordinator
-   renews `RenewOnlineBackup(id, ttl)` periodically while exporting shards and
-   calls `ReleaseOnlineBackup(id)` once the backup manifest is verified. If a
+   renews `RenewOnlineBackup(id, ttl, expected_backup_ts)` periodically while exporting shards and
+   calls `ReleaseOnlineBackup(id, expected_backup_ts)` once the backup manifest is verified. If a
    backup client crashes or loses connectivity, `Catalog` deterministically
    reclaims every pin with `expires_at <= now` (`reclaimExpiredBackupPins`),
    guaranteeing that an abandoned backup session cannot stall MVCC garbage
@@ -110,7 +110,7 @@ sequenceDiagram
         S-->>B: Ordered logical rows in [cursor, stop) @ backup_ts
         B->>B: Advance cursor := stop (renew lease as needed)
     end
-    B->>C: ReleaseOnlineBackup(id)
+    B->>C: ReleaseOnlineBackup(id, expected_backup_ts)
 ```
 
 ### Dynamic Mid-Backup `SplitShard` and `MergeShard` Cursor Assembly
@@ -523,6 +523,8 @@ should proceed in small, independently testable increments:
    `docs/adopting.md`, and `docs/configuration.md` as each capability ships.
 
 ## Verification
+
+- `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` excludes renewal or release of a new cut by a stale owner.
 
 - `Hitch.CapacityBoundaries.cycles_possible` constructs arbitrarily many reversals under the minimum valid hysteresis ratio.
 - `Hitch.Operations.OnlineBackup.begin_online_backup_allocates_above_high_water` proves that `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s high-water mark with a positive lease expiry.

@@ -118,21 +118,53 @@ theorem active_backup_pin_holds_mvcc_read_floor (pins : List BackupPin) (pin : B
   simp [readFloorPermitted, eqMin] at permitted
   exact Nat.le_trans permitted minLePin
 
-def renewOnlineBackup (catalog : BackupCatalog) (id : String) (now ttl : Nat) :
-    Option BackupCatalog :=
-  if 0 < ttl && catalog.pins.any (fun pin => pin.id == id && decide (now < pin.expiresAt)) then
-    some {
-      catalog with
-      pins := catalog.pins.map fun pin =>
-        if pin.id == id then { pin with expiresAt := max pin.expiresAt (now + ttl) } else pin
-    }
-  else none
-
-def completeOnlineBackup (catalog : BackupCatalog) (id : String) : BackupCatalog :=
-  { catalog with pins := catalog.pins.filter fun pin => pin.id != id }
-
 def reclaimExpiredPins (catalog : BackupCatalog) (now : Nat) : BackupCatalog :=
   { catalog with pins := catalog.pins.filter fun pin => decide (now < pin.expiresAt) }
+
+/-- The catalog represents a single incarnation. Compare the cut only after
+    reclaiming expired pins. A failed comparison rejects the command. -/
+def renewOnlineBackup (catalog : BackupCatalog) (id : String) (expected now ttl : Nat) :
+    Option BackupCatalog :=
+  let active := reclaimExpiredPins catalog now
+  match active.pins.find? (fun pin => pin.id == id) with
+  | none => none
+  | some pin =>
+    if pin.backupTs = expected ∧ 0 < expected ∧ 0 < ttl then
+      some { active with pins := active.pins.map fun p =>
+        if p = pin then { p with expiresAt := max p.expiresAt (now + ttl) } else p }
+    else none
+
+def completeOnlineBackup (catalog : BackupCatalog) (id : String) (expected now : Nat) :
+    Option BackupCatalog :=
+  let active := reclaimExpiredPins catalog now
+  match active.pins.find? (fun pin => pin.id == id) with
+  | none => if 0 < expected then some active else none
+  | some pin =>
+    if pin.backupTs = expected ∧ 0 < expected then
+      some { active with pins := active.pins.filter fun p => p != pin }
+    else none
+
+/-- Once an ID has been allocated a fresh cut, a delayed request from
+    any earlier cut cannot renew or release the replacement, even after
+    other pins have expired. -/
+theorem reused_backup_id_fences_stale_client (catalog next : BackupCatalog)
+    (id : String) (issued ttl stale now extension : Nat) (pin : BackupPin)
+    (started : beginOnlineBackup catalog id issued ttl = some (next, pin))
+    (oldCut : stale ≤ catalog.highWater) (active : now < pin.expiresAt) :
+    renewOnlineBackup next id stale now extension = none ∧
+      completeOnlineBackup next id stale now = none := by
+  have fresh := (begin_online_backup_allocates_above_high_water catalog next id issued ttl pin started).1
+  have different : pin.backupTs ≠ stale := Nat.ne_of_gt (Nat.lt_of_le_of_lt oldCut fresh)
+  unfold beginOnlineBackup at started
+  split at started
+  · cases alloc : reserveTimestamps catalog.highWater 0 1 with
+    | none => simp [alloc] at started
+    | some block =>
+      simp only [alloc, Option.some.injEq, Prod.mk.injEq] at started
+      rcases started with ⟨rfl, rfl⟩
+      dsimp only at active different
+      simp [renewOnlineBackup, completeOnlineBackup, reclaimExpiredPins, active, different]
+  · simp at started
 
 theorem expired_backup_pin_is_reclaimed (catalog : BackupCatalog) (pin : BackupPin) (now : Nat)
     (expired : pin.expiresAt ≤ now) :

@@ -799,7 +799,11 @@ need measurement.
    `BackupAdminService.BeginOnlineBackup` to pin `backup_ts` strictly above
    `Catalog`'s high-water mark with a bounded TTL (`HITCH_BACKUP_LEASE_TTL`,
    default `5m`), renews the lease automatically while streaming, and releases
-   it via `ReleaseOnlineBackup` on completion. While the pin is active,
+   it via `ReleaseOnlineBackup` on completion. Pass the original nonzero
+   `backup_ts` as `expected_backup_ts` on every renewal and release.
+   The Catalog checks both the ID and cut. A stale owner receives
+   `FailedPrecondition` if another cut now owns the ID. A repeated release
+   with no active pin succeeds. While the pin is active,
    `ReconcileStore` propagates `min_active_backup_ts` so every shard holds its
    MVCC `readFloor <= min_active_backup_ts` (and deterministically reclaims the
    hold on lease expiry if the backup process crashes). Each shard applies a
@@ -898,6 +902,8 @@ fixture budget prescribes production sizing.
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
 ## Verification
+
+- `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` protects a replacement cut from delayed renewals and releases.
 
 - `Hitch.CapacityBoundaries.cooldown_reached_iff` checks saturated ages and leader term changes.
 - `Hitch.CapacityBoundaries.projection_stable_across_promotion` covers conversion of a reservation to a voter.
