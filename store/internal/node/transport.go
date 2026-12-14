@@ -732,6 +732,9 @@ func (b *snapshotBaseReader) read(chunk *cluster.SnapshotChunk, size uint64) ([]
 
 func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream[cluster.InstallSnapshotRequest]) (_ *connect.Response[cluster.InstallSnapshotResponse], err error) {
 	if !stream.Receive() {
+		if err := stream.Err(); err != nil {
+			return nil, err
+		}
 		return nil, rpcError(connect.CodeInvalidArgument, "snapshot header required")
 	}
 	header := stream.Msg().GetHeader()
@@ -861,7 +864,8 @@ func (n *Node) InstallSnapshot(ctx context.Context, stream *connect.ClientStream
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return nil, proposalError(err)
+		// Preserve Connect's receive status, including the per-frame size limit.
+		return nil, err
 	}
 	artifact, verifiedChunks, err := writer.Commit(ctx)
 	if err != nil {

@@ -76,7 +76,8 @@ func TestFixedRangeStore(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	nilScan, err := f.setup[leaderStore(b)].kv.Scan(ctx, connect.NewRequest(&cluster.ScanRequest{
-		Target: b.Target, Keyspace: maxKeyspace, PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(maxKeyspace, nil)},
+		Target: b.Target, Keyspace: maxKeyspace,
+		PhysicalRange: &cluster.PhysicalKeyRange{Start: mvcc.PhysicalPosition(maxKeyspace, nil), End: mvcc.KeyspaceEnd(maxKeyspace)},
 	}))
 	cancel()
 	if err != nil || len(nilScan.Msg.Records) != 1 || !bytes.Equal(nilScan.Msg.Records[0].Key, key) {
@@ -87,9 +88,18 @@ func TestFixedRangeStore(t *testing.T) {
 		t.Fatalf("guarded Apply on an existing key = %v, %v", answer, err)
 	}
 	late := f.onePhase(b, "default", key, []byte("late"), nil)
-	// A primary status lookup establishes the durable read fence under test.
+	// An unknown status still allows delayed dispatch. Fence the attempt itself.
 	if f.status(b, late.Transaction).GetUnknown() == nil {
 		t.Fatal("the delayed transaction was already visible before dispatch")
+	}
+	rollbackCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	fenced, err := f.setup[leaderStore(b)].txn.FinishPrimary(rollbackCtx, connect.NewRequest(&cluster.FinishPrimaryRequest{
+		Target: b.Target, Transaction: late.Transaction,
+		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR}},
+	}))
+	stop()
+	if err != nil || fenced.Msg.GetStatus().GetRolledBack() == nil {
+		t.Fatalf("coordinator failed to fence delayed dispatch: %v, %v", fenced, err)
 	}
 	if answer, err := f.storeApply(b, late); err != nil || answer.GetRetry() == nil {
 		t.Fatalf("delayed 1PC did not return its durable rejection: %v, %v", answer, err)
@@ -109,7 +119,7 @@ func TestFixedRangeStore(t *testing.T) {
 		t.Fatalf("recovered condition failure = %v, want index zero", check)
 	}
 	if f.status(next, late.Transaction).GetRolledBack() == nil {
-		t.Fatal("read-fence rollback marker did not survive leader loss")
+		t.Fatal("coordinator rollback marker did not survive leader loss")
 	}
 	f.compose("start", fmt.Sprintf("store-%d", victim))
 	high := f.allocate()
