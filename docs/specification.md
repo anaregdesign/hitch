@@ -492,10 +492,10 @@ tails, outcome counts, replication and apply timings on persistent
 volumes. Count journal file and directory syncs separately from Tarp
 application persistence, including delayed work after the final reply.
 
-**Storage transition.** Use format 8 for Store identity, bootstrap layout,
+**Storage transition.** Use format 9 for Store identity, bootstrap layout,
 replica assignments, Raft transport and chunked snapshots. Reject incompatible
-formats before opening Tarp. Advertise only format 8. Every `ReconcileStore`
-request must include capabilities with the exact range [8, 8] before
+formats before opening Tarp. Advertise only format 9. Every `ReconcileStore`
+request must include capabilities with the exact range [9, 9] before
 recording contact or assigning work. A Store
 from an earlier format cannot reopen this layout. Reject the retired Catalog barrier
 and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10),
@@ -503,13 +503,16 @@ the retired combined-primary opcode (25) and every unsupported MVCC state
 encoding.
 Keep retired opcode numbers unassigned. Require a generation-bound proof
 for a split.
-Before upgrading, quiesce writers, create and verify a logical cluster
-backup with the source version and retain the old volumes. Restore to a
-fresh incarnation on new volumes. Verify restored values and perform a
-guarded write with a revision from the new incarnation before cutover.
-There is no in-place conversion or mixed-version rollout across this
-boundary. Returning to the retained cluster loses subsequent writes
-unless separately reconciled.
+Store format 9 requires a fresh cluster. Reject earlier layouts and
+backup manifests. Format 3 logical backups reconstruct immutable rows
+and positions with the same messaging policy under a new incarnation.
+For a move from an older release, stop writes, drain all Groups and
+verify their final cursors. Keep the source volumes and a verified
+source backup. Export application data using the source service, import
+it into an empty cluster and verify values before cutover. Establish
+new subscriptions at the new origin. There is no cross-format replay,
+mixed rollout or automatic migration of private messaging state.
+Reconcile post-cut writes and external effects before rollback.
 
 #### StoreWAL decision boundaries
 
@@ -594,9 +597,9 @@ For v0.1, report healthy throughput and p50/p95/p99 latency separately for reads
 
 ## Cluster backup and restore
 
-Hitch captures online, snapshot-consistent cluster backups at a pinned `backup_ts`. Before returning a pin, [fence every current owner](design/snapshot.md#scope-and-ordering) at the cut and revalidate routing and pin lifetime. Foreground commits above the cut continue during export (`BackupAdminService` + `StoreBackupService`). `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s `TimestampHighWater` under a bounded-TTL `BackupPin` lease (`expires_unix_ms`) and propagates `min_active_backup_ts` via `ReconcileStore` so every shard holds its MVCC `readFloor <= min_active_backup_ts` while active pins exist, deterministically reclaiming expired leases if a backup coordinator crashes. Each shard exports its clipped physical range `[start, end)` at `backup_ts` after applying a non-blocking `ReadFence(backup_ts)` barrier (`t > backup_ts` `1PC` and `2PC` commits proceed unblocked), resolving only pre-existing intents with `start_ts <= backup_ts` and `lowerBound <= backup_ts`. The backup coordinator renews its lease in the background and advances a physical `[cursor, end)` cursor across `covered_end` boundaries so concurrent `SplitShard` and `MergeShard` transitions produce an exact, duplicate-free, gap-free ordered format-2 cut, releasing the pin via `ReleaseOnlineBackup` once `manifest.json` is durably published.
+Hitch captures online, snapshot-consistent cluster backups at a pinned `backup_ts`. Before returning a pin, [fence every current owner](design/snapshot.md#scope-and-ordering) at the cut and revalidate routing and pin lifetime. Foreground commits above the cut continue during export (`BackupAdminService` + `StoreBackupService`). `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s `TimestampHighWater` under a bounded-TTL `BackupPin` lease (`expires_unix_ms`) and propagates `min_active_backup_ts` via `ReconcileStore` so every shard holds its MVCC `readFloor <= min_active_backup_ts` while active pins exist, deterministically reclaiming expired leases if a backup coordinator crashes. Each shard exports its clipped physical range `[start, end)` at `backup_ts` after applying a non-blocking `ReadFence(backup_ts)` barrier (`t > backup_ts` `1PC` and `2PC` commits proceed unblocked), resolving only pre-existing intents with `start_ts <= backup_ts` and `lowerBound <= backup_ts`. The backup coordinator renews its lease in the background and advances a physical `[cursor, end)` cursor across `covered_end` boundaries so concurrent `SplitShard` and `MergeShard` transitions produce an exact, duplicate-free, gap-free ordered format-3 cut, releasing the pin via `ReleaseOnlineBackup` once `manifest.json` is durably published.
 
-Publish a versioned format-2 manifest last, after all range images and directory entries are verified and durable. Include the source incarnation, catalog state, pinned `backup_ts` / timestamp high-water mark, full contiguous set of exported physical ranges, and the size and SHA-256 digest of each immutable image. A cut with its published manifest remains identifiable after an interruption. A collection of uncoordinated local Store snapshots without a Catalog-pinned `backup_ts` cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
+Publish a versioned format-3 manifest last, after all range images and directory entries are verified and durable. Include the source incarnation, catalog state, pinned `backup_ts` / timestamp high-water mark, full contiguous set of exported physical ranges, and the size and SHA-256 digest of each immutable image. A cut with its published manifest remains identifiable after an interruption. A collection of uncoordinated local Store snapshots without a Catalog-pinned `backup_ts` cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
 
 Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Keep the destination isolated from ordinary SDK and Gateway traffic, including existing connections and cached Store origins, throughout verification. Compare the live incarnation, ordered shard map, and each shard’s count and digest against the backup cut (`hitch-verify-restore`), with a Catalog recheck before reporting success. Digest input uses ordered (Keyspace name, logical key, value) tuples and length-delimited byte fields. Run an isolated revision-guarded write, then restart from the restored directories without the cut mounted and read it through both client paths before opening ingress. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 

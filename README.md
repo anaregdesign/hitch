@@ -17,7 +17,7 @@ go get github.com/anaregdesign/hitch/sdk@v0.8.0
 
 Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.12.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.12.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
-This beta uses Store format 8. The [optimization policy](docs/specification.md#optimization-policy)
+This beta uses Store format 9. The [optimization policy](docs/specification.md#optimization-policy)
 keeps one protocol for cross-shard transactions. Independent three-host
 endurance and production capacity remain unqualified. See the
 [beta scope](docs/release-qualification.md#beta-scope).
@@ -36,8 +36,8 @@ and [stream recovery](docs/design/messaging.md)
 for the retention requirements and the [SDK](sdk/README.md#subscribe-to-a-topic)
 for the client lifecycle.
 
-Before upgrading, quiesce application writes
-and restore a verified logical backup to a new cluster. See the
+Use fresh volumes. Drain the old deployment and migrate application
+data before cutover. Earlier backup formats cannot be imported. See the
 [storage transition](docs/specification.md#durable-write-path).
 
 ### 2. Verify standalone Go modules from source

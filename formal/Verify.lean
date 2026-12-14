@@ -9,6 +9,7 @@ import Hitch.Snapshot
 import Hitch.Journal
 import Hitch.Messaging
 import Hitch.Streaming
+import Hitch.MessageProgress
 import Hitch.Documentation.Client
 import Hitch.Documentation.Deployment
 import Hitch.Documentation.Evidence
