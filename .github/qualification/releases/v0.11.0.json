@@ -1,0 +1,30 @@
+{
+  "images": {
+    "gateway": {
+      "index": "sha256:fcb7a29ee4151a6d522a05a1aaab8c282dcceace653f1be8cecfbb2dacd5c617",
+      "linux/amd64": "sha256:9f6045a9ba05b7282accbf222fe71a87cdd1d2c52742919250cc8d1b1201c7e8",
+      "linux/arm64": "sha256:5b4e32beea5ef8062c85a356acdb3f80ef8c83e5dba56ee141e2cce4a9367c6d"
+    },
+    "store": {
+      "index": "sha256:9ba712f0536aa16e5f208cbbec6fab608b0b64b9db8b96b93565f35691c27887",
+      "linux/amd64": "sha256:68cc624cc6da4bdc36244f46201553b69fcd378ae954d06d7311c21dcab161b2",
+      "linux/arm64": "sha256:3c82a66aa21f973b163a34a682aa19a8e1fb7ffda6004ceb2a54e954810e4ce8"
+    }
+  },
+  "modules": {
+    "pb": {
+      "go_mod_sum": "h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=",
+      "revision": "10a4a7a5c7a3a41ee6d94984d25d59e15471166d",
+      "sum": "h1:Z3xGGqWJD5h9p1xJgyjIOghbrm0zPeP/ess21DTADpM=",
+      "version": "v0.9.0"
+    },
+    "sdk": {
+      "go_mod_sum": "h1:W6DpWyFgdM/Z78d0kkCPP44egu03My65xD04mkrLafY=",
+      "revision": "d3c5834959b86c856c74cd133b3fff4e9889ed68",
+      "sum": "h1:wLnopkKJ30b7IhFY0QufMEkGLUerr60FshRdeIC0tuU=",
+      "version": "v0.8.0"
+    }
+  },
+  "revision": "7bd42947aaf012f1f69dc71a4be5b950272bca2e",
+  "tag": "v0.11.0"
+}
