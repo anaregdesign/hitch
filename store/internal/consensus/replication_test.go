@@ -2,7 +2,7 @@ package consensus
 
 import (
 	"context"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,6 +47,11 @@ func TestPipelineRejectsBarriersAndQueuePressure(t *testing.T) {
 			}
 		})
 	}
+	heartbeat := proto.CloneOf(peer)
+	heartbeat.Type, heartbeat.Entries = raftpb.MsgHeartbeat.Enum(), nil
+	if g.tryPipelineAppend(msg, []*raftpb.Message{peer, heartbeat}) || len(g.appendCh) != 0 {
+		t.Fatal("mixed append and heartbeat traffic used early append")
+	}
 	offer := func() bool { return g.tryPipelineAppend(msg, []*raftpb.Message{peer}) }
 	g.durableVote.Store(2)
 	if offer() {
@@ -69,18 +74,28 @@ func TestPipelineRejectsBarriersAndQueuePressure(t *testing.T) {
 }
 
 func TestPipelineSyncsWhileTransportBlockedButWaitsForQuorum(t *testing.T) {
+	const proposal = "hold peer submission"
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	n := &testNetwork{nodes: make(map[uint64]*testReplica), messages: make(chan *raftpb.Message, 4096)}
 	blocked, release := make(chan uint64, 1), make(chan struct{})
-	var armed atomic.Bool
+	var hold sync.Once
 	send := func(messages []*raftpb.Message) {
 		for _, m := range messages {
-			if m.GetType() == raftpb.MsgApp && len(m.GetEntries()) > 0 && armed.CompareAndSwap(true, false) {
-				blocked <- m.GetEntries()[len(m.GetEntries())-1].GetIndex()
-				select {
-				case <-release:
-				case <-ctx.Done():
+			if m.GetType() != raftpb.MsgApp {
+				continue
+			}
+			for _, entry := range m.GetEntries() {
+				_, command, err := decodeProposal(entry.GetData())
+				if err != nil || string(command) != proposal {
+					continue
 				}
+				hold.Do(func() {
+					blocked <- entry.GetIndex()
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				})
 			}
 		}
 		n.send(messages)
@@ -98,9 +113,10 @@ func TestPipelineSyncsWhileTransportBlockedButWaitsForQuorum(t *testing.T) {
 	}()
 	voters := []uint64{1, 2, 3}
 	for _, id := range voters {
+		// Campaign and confirm the term explicitly. A periodic heartbeat in
+		// the proposal's Ready would correctly disable early journal dispatch.
 		g, err := Open(Config{
-			ID: id, Dir: t.TempDir(), InitialVoters: voters, Tick: 20 * time.Millisecond,
-			ElectionTicks: 50, HeartbeatTicks: 2, Send: send,
+			ID: id, Dir: t.TempDir(), InitialVoters: voters, Tick: time.Hour, Send: send,
 			Apply: func(_ uint64, cmd []byte) ([]byte, error) { return cmd, nil },
 		})
 		if err != nil {
@@ -115,6 +131,9 @@ func TestPipelineSyncsWhileTransportBlockedButWaitsForQuorum(t *testing.T) {
 	}
 	waitForTest(t, ctx, "leader", func() bool { return n.leader(0) != 0 })
 	leader := n.nodes[n.leader(0)].group
+	if _, err := leader.QuorumLeaderTerm(ctx); err != nil {
+		t.Fatal(err)
+	}
 	waitForTest(t, ctx, "caught up group", func() bool {
 		index := leader.durableLastIndex.Load()
 		if index == 0 || leader.durableTerm.Load() != leader.term.Load() {
@@ -127,9 +146,8 @@ func TestPipelineSyncsWhileTransportBlockedButWaitsForQuorum(t *testing.T) {
 		}
 		return true
 	})
-	armed.Store(true)
 	result := make(chan error, 1)
-	go func() { _, err := leader.Propose(ctx, []byte("hold peer submission")); result <- err }()
+	go func() { _, err := leader.Propose(ctx, []byte(proposal)); result <- err }()
 	select {
 	case index := <-blocked:
 		waitForTest(t, ctx, "local sync while transport blocked", func() bool { return leader.durableLastIndex.Load() >= index })

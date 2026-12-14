@@ -431,8 +431,8 @@ func TestTier2RollingRestart(t *testing.T) {
 				}
 				_, downErr := f.upgradeClusterProtocol(ctx, initialProto.GetClusterIncarnation(), 1)
 				downgradeCode = connect.CodeOf(downErr).String()
-				if downErr == nil {
-					t.Fatal("UpgradeClusterProtocol(1) downgrade unexpectedly succeeded")
+				if connect.CodeOf(downErr) != connect.CodeFailedPrecondition {
+					t.Fatalf("expected FailedPrecondition for protocol downgrade, got %v", downErr)
 				}
 			}
 		}
