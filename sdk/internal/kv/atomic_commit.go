@@ -2,6 +2,7 @@ package kv
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -34,8 +35,44 @@ func (h *Coordinator) combinedRoute(ref *cluster.TxnRef, primary *cluster.ShardR
 	return second
 }
 
+// Only take a pair for an eligible, already routed attempt. A route
+// miss keeps the ordinary concurrent lookup and scalar begin. No participant
+// has been contacted if this allocation needs a fresh attempt.
+func (h *Coordinator) beginCachedPair(ctx context.Context, keyspace string, keys []transactionKey) (*cluster.TxnRef, *cluster.ShardRoute, *cluster.ShardRoute, error) {
+	r, ok := h.routes.(interface {
+		routeCacheInspector
+		AllocateTimestampPair(context.Context, []byte) (uint64, error)
+	})
+	if !ok {
+		return nil, nil, nil, nil
+	}
+	primary, hit := r.PeekCachedRoute(physicalPosition(keyspace, keys[0].logical))
+	if !hit || len(primary.GetTarget().GetClusterIncarnation()) == 0 {
+		return nil, nil, nil, nil
+	}
+	ref := &cluster.TxnRef{Keyspace: keyspace, PrimaryKey: keys[0].logical, ClusterIncarnation: primary.Target.ClusterIncarnation, CoordinatorId: h.coordinatorID}
+	secondary := h.combinedRoute(ref, primary, keys)
+	if secondary == nil {
+		return nil, nil, nil, nil
+	}
+	began := time.Now()
+	start, err := r.AllocateTimestampPair(ctx, ref.ClusterIncarnation)
+	h.recordPhase("begin", began, "", err)
+	if err != nil {
+		if effectFreeApplyError(err) {
+			return nil, nil, nil, err
+		}
+		return nil, nil, nil, nil
+	}
+	if start == 0 || start >= math.MaxUint64-1 {
+		return nil, nil, nil, status(CodeInternal, "invalid timestamp pair")
+	}
+	ref.StartTs = start
+	return ref, primary, secondary, nil
+}
+
 func (h *Coordinator) combinedAttempt(ctx, prepareCtx context.Context, input *pb.ApplyRequest, ref *cluster.TxnRef, keys []transactionKey,
-	manifest *cluster.PrimaryPrewrite, primary, secondary *cluster.ShardRoute, retry, electionWait bool) (*pb.ApplyResponse, bool, error) {
+	manifest *cluster.PrimaryPrewrite, primary, secondary *cluster.ShardRoute, retry, electionWait bool, ts uint64) (*pb.ApplyResponse, bool, error) {
 	participants := []prewriteBatch{{keys: keys[1:], route: secondary}}
 	rollback := func(failure error) (*pb.ApplyResponse, bool, error) {
 		if retryableTwoPhaseConflict(failure) {
@@ -48,10 +85,11 @@ func (h *Coordinator) combinedAttempt(ctx, prepareCtx context.Context, input *pb
 	// Speculation only. Both owners enforce the timestamp bounds again when
 	// applying the commands, including any read fence installed meanwhile.
 	digest := contract.PutDigest(keys[0].mutation)
-	var ts uint64
 	var tsErr error
 	var wg sync.WaitGroup
-	wg.Go(func() { ts, tsErr = h.allocateCommitTimestamp(prepareCtx, ref, 0) })
+	if ts == 0 {
+		wg.Go(func() { ts, tsErr = h.allocateCommitTimestamp(prepareCtx, ref, 0) })
+	}
 	prepared, err := h.prewriteParticipant(prepareCtx, ref, keys[1:], nil, retry, secondary, digest)
 	wg.Wait()
 	if err != nil {

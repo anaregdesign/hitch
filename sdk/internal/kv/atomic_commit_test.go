@@ -186,3 +186,45 @@ func TestCombinedDecisionSelection(t *testing.T) {
 		t.Fatal("overlapping routes selected")
 	}
 }
+
+type pairedRouter struct {
+	*combinedRouter
+	pairs int
+}
+
+func (r *pairedRouter) AllocateTimestampPair(context.Context, []byte) (uint64, error) {
+	r.pairs++
+	return 10, nil
+}
+
+func TestCombinedCachedPairRechecksMinimum(t *testing.T) {
+	for _, minimum := range []uint64{11, 12} {
+		h, r, in := combinedFixture(t)
+		paired := &pairedRouter{combinedRouter: r}
+		h.routes = paired
+		n := 0
+		r.allocate = func() uint64 { n++; return 20 }
+		want := uint64(11)
+		if minimum > 11 {
+			want = 20
+		}
+		r.transactions.prewrite = func(q *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if q.Transaction.StartTs != 10 {
+				t.Fatal("wrong grant")
+			}
+			if q.Primary == nil {
+				p := prepared(minimum)
+				p.GetPrepared().Receipt = contract.SecondaryReceipt(q.Transaction, q.PrimaryPutDigest, in.Mutations[0], minimum)
+				return p, nil
+			}
+			if q.Primary.Combined.CommitTs != want {
+				t.Fatal("stale commit", q.Primary)
+			}
+			return &cluster.PrewriteResponse{Result: &cluster.PrewriteResponse_Decision{Decision: committed(want)}}, nil
+		}
+		result, _, err := h.coordinateTwoPhaseAttempt(t.Context(), in, false, false)
+		if err != nil || result.GetApplied() == nil || paired.pairs != 1 || n != int(minimum-11) {
+			t.Fatal(minimum, result, err, paired.pairs, n)
+		}
+	}
+}

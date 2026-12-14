@@ -74,6 +74,15 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		}
 	}
 	electionWait := initialBudget >= time.Second
+	remainingKeys := transactionKeys(input, keys)
+	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
+	if !primaryFirst && len(input.OperationId) == 0 && len(keys) == 2 {
+		if ref, primary, secondary, err := h.beginCachedPair(prewriteCtx, input.Keyspace, remainingKeys); err != nil {
+			return nil, false, err
+		} else if ref != nil {
+			return h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primary, secondary, retry, electionWait, ref.StartTs+1)
+		}
+	}
 	var prefetchWG sync.WaitGroup
 	if inspector, ok := h.routes.(routeCacheInspector); ok && len(keys) > 1 {
 		prefetchWG.Go(func() {
@@ -97,11 +106,9 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 	if !primaryFirst && h.recentConflicts.isContended(input.Keyspace, keys, time.Now()) {
 		primaryFirst = true
 	}
-	remainingKeys := transactionKeys(input, keys)
-	manifest := &cluster.PrimaryPrewrite{ParticipantKeys: keys}
 	if !primaryFirst {
 		if secondary := h.combinedRoute(ref, primaryRoute, remainingKeys); secondary != nil {
-			return h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primaryRoute, secondary, retry, electionWait)
+			return h.combinedAttempt(ctx, prewriteCtx, input, ref, remainingKeys, manifest, primaryRoute, secondary, retry, electionWait, 0)
 		}
 	}
 	wave, err := h.prewriteWaveMode(prewriteCtx, ref, remainingKeys, manifest, primaryRoute, retry, primaryFirst)
