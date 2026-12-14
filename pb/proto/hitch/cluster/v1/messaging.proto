@@ -7,10 +7,12 @@ import "hitch/kv/v1/kv.proto";
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
-// Publish uses the existing Apply transaction. Subscribe and Ack are bounded
-// pull operations. Relay and VerifySource are restricted to Store peers.
+// Publish uses Apply. Relay and VerifySource are restricted to Store peers.
 service MessagingService {
-  rpc Subscribe(SubscribeRequest) returns (SubscribeResponse);
+  // The first frame establishes the durable position. Empty frames can also
+  // signal lease renewal. At most one nonempty range awaits a whole-range
+  // Ack. Reopen with the same Group after disconnect to resume or redeliver.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
   rpc Ack(AckRequest) returns (AckResponse);
   rpc Relay(RelayRequest) returns (RelayResponse);
   rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);

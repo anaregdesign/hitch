@@ -1245,9 +1245,9 @@ const file_hitch_cluster_v1_messaging_proto_rawDesc = "" +
 	"\x0fexpected_digest\x18\x05 \x01(\fR\x0eexpectedDigest\x12=\n" +
 	"\x05topic\x18\x06 \x01(\v2%.hitch.cluster.v1.TopicPartitionStateH\x00R\x05topic\x12(\n" +
 	"\x0fretire_event_id\x18\a \x01(\fH\x00R\rretireEventIdB\v\n" +
-	"\toperation2\xd5\x02\n" +
-	"\x10MessagingService\x12T\n" +
-	"\tSubscribe\x12\".hitch.cluster.v1.SubscribeRequest\x1a#.hitch.cluster.v1.SubscribeResponse\x12B\n" +
+	"\toperation2\xd7\x02\n" +
+	"\x10MessagingService\x12V\n" +
+	"\tSubscribe\x12\".hitch.cluster.v1.SubscribeRequest\x1a#.hitch.cluster.v1.SubscribeResponse0\x01\x12B\n" +
 	"\x03Ack\x12\x1c.hitch.cluster.v1.AckRequest\x1a\x1d.hitch.cluster.v1.AckResponse\x12H\n" +
 	"\x05Relay\x12\x1e.hitch.cluster.v1.RelayRequest\x1a\x1f.hitch.cluster.v1.RelayResponse\x12]\n" +
 	"\fVerifySource\x12%.hitch.cluster.v1.VerifySourceRequest\x1a&.hitch.cluster.v1.VerifySourceResponseB=Z;github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1b\x06proto3"
