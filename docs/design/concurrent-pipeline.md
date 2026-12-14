@@ -94,6 +94,9 @@ Keep the [release gates](durable-decisions.md) for the actual binaries.
 - `Hitch.ConcurrentPipeline.externalOrder` orders completed and later allocations.
 - `Hitch.ConcurrentPipeline.staleBlock` exhibits reversed cached intervals.
 - `Hitch.ConcurrentPipeline.noEarlyTrim` rules out trimming an unverified suffix.
+- `Hitch.ConcurrentPipeline.grantHandoff` discards unissued Catalog positions.
+- `Hitch.ConcurrentPipeline.catalogCut` separates pin and data offsets.
+- `Hitch.ConcurrentPipeline.fairSlice` bounds each eligible cursor's service.
 - `Hitch.ConcurrentPipeline.drains` gives the strict service condition.
 - `Hitch.ConcurrentPipeline.interleaving` preserves decision and prefix invariants.
 - `Hitch.ConcurrentPipeline.simultaneous` constructs a joint successful trace.

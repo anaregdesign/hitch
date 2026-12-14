@@ -65,18 +65,18 @@ end Replica
 
 /-- Model the maximum remaining voluntary delay, in microseconds. The
     scheduler and I/O completion times are independent of this bound. -/
-def collectDelay (oldest now frames bytes waiters : Nat) : Nat :=
-  if frames ≥ 8 ∨ bytes ≥ 262144 ∨ waiters > 0 then 0
-  else oldest + 3000 - now
+def collectDelay (oldest now frames bytes entries waiters : Nat) : Nat :=
+  if frames ≥ 16 ∨ entries ≥ 16384 ∨ bytes ≥ 262144 ∨ waiters > 0 then 0
+  else oldest + 6000 - now
 
-theorem oldestDeadline (first now later n b w : Nat) (ordered : now ≤ later) :
-    collectDelay first later n b w ≤ first + 3000 - now := by
+theorem oldestDeadline (first now later n b e w : Nat) (ordered : now ≤ later) :
+    collectDelay first later n b e w ≤ first + 6000 - now := by
   unfold collectDelay
   split <;> omega
 
-theorem demandDrains (first now n b w : Nat)
-    (demand : n ≥ 8 ∨ b ≥ 262144 ∨ w > 0 ∨ first + 3000 ≤ now) :
-    collectDelay first now n b w = 0 := by
+theorem demandDrains (first now n b e w : Nat)
+    (demand : n ≥ 16 ∨ e ≥ 16384 ∨ b ≥ 262144 ∨ w > 0 ∨ first + 6000 ≤ now) :
+    collectDelay first now n b e w = 0 := by
   unfold collectDelay
   split <;> omega
 

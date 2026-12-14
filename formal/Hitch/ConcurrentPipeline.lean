@@ -126,4 +126,24 @@ theorem simultaneous :
   have h9 := Trace.next h8 (.background _ _ (.gc _ 3 (by dsimp <;> decide) (by dsimp <;> decide)))
   exact ⟨_, h9, interleaving h9, rfl, rfl, rfl, by simp [a, lane, stamp], by simp [lane, stamp, ts], rfl⟩
 
+/-- Model the cursor budget on an otherwise eligible shard. -/
+def pageBudget (debt pressure foreground : Bool) : Nat :=
+  if debt then 1 else if pressure then 8 else if foreground then 32 else 128
+
+theorem fairSlice (debt pressure foreground : Bool) :
+    0 < pageBudget debt pressure foreground ∧ pageBudget debt pressure foreground ≤ 128 ∧
+    (debt → pageBudget debt pressure foreground = 1) := by
+  cases debt <;> cases pressure <;> cases foreground <;> decide
+
+/-- Grant handoff skips the unissued suffix, even if the time bound
+has not yet caught up with the old leader's high-water mark. -/
+theorem grantHandoff (a b high slot : Nat) (inGrant : a ≤ high)
+    (fresh : high < b) (fits : slot < 65536) :
+    stamp a slot < stamp b 0 := by unfold stamp; omega
+
+theorem catalogCut (b c slot : Nat) (burned : b < c) (fits : slot < 262144) :
+    stamp b slot < stamp c 1 ∧ stamp c 1 < stamp c (lane 1 0) := by
+  unfold stamp lane
+  omega
+
 end Hitch.ConcurrentPipeline

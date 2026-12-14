@@ -8,7 +8,7 @@
   "docs/adopting.md": "ec1bc4f8be8a79d0b8cdc4aeeddb4e1466555618",
   "docs/configuration.md": "15d132be7329486f10cb8416e5c30f0e5fa40a15",
   "docs/design/atomic-commit.md": "baae136dba9ac83e6a2f971a6249cb5e73266e5e",
-  "docs/design/concurrent-pipeline.md": "40bc46729386cd38448be263fd8b82789a5b41bd",
+  "docs/design/concurrent-pipeline.md": "af40c23ef50621ebcc1b4fd7a9b9649c18988635",
   "docs/design/durable-decisions.md": "0d6d7b1d35e8865c269c5529f2874fcf56f32626",
   "docs/design/journal.md": "7d58d23e6c8d4a6468eb74848893535bea501770",
   "docs/design/messaging.md": "3518fa712abc04d0e9190818b35021799ca46a89",
