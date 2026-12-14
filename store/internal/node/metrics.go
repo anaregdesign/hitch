@@ -411,7 +411,8 @@ func (o *Operations) renderMetrics() []byte {
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
 	var indexKeys, cacheBytes uint64
 	var outboxBytes, pendingCensus uint64
-	var pendingBytes, pendingFrames, maxPersistenceLag, oldestPending uint64
+	var pendingBytes, pendingFrames, maxPersistenceLag uint64
+	var oldestPending time.Duration
 	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
 	var minPhase, maxPhase uint64
 	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
@@ -437,7 +438,7 @@ func (o *Operations) renderMetrics() []byte {
 			pendingBytes += uint64(debt.Bytes)
 			pendingFrames += uint64(debt.Frames)
 			maxPersistenceLag = max(maxPersistenceLag, debt.Lag)
-			oldestPending = max(oldestPending, uint64(debt.Oldest.Milliseconds()))
+			oldestPending = max(oldestPending, debt.Oldest)
 			disk := replica.shardState.MaintenanceStats()
 			intents += disk.Intents
 			if o.node.cfg.Messaging != nil && replica.raft.IsLeader() {
@@ -523,7 +524,9 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_persistence_pending_bytes", "gauge", pendingBytes)
 	writeScalar(&output, "hitch_store_persistence_pending_frames", "gauge", pendingFrames)
 	writeScalar(&output, "hitch_store_persistence_max_lag_entries", "gauge", maxPersistenceLag)
-	writeScalar(&output, "hitch_store_persistence_oldest_milliseconds", "gauge", oldestPending)
+	const ageMetric = "hitch_store_persistence_oldest_seconds"
+	writeType(&output, ageMetric, "gauge")
+	fmt.Fprintf(&output, "%s %g\n", ageMetric, oldestPending.Seconds())
 	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.admission.diskRejected.Load())
 	writeScalar(&output, "hitch_store_write_backlog_rejected_total", "counter", o.admission.queueRejected.Load())
 	if o.node.cfg.Messaging != nil {

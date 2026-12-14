@@ -56,6 +56,8 @@ func TestMetricsRecordsConditionFailuresAndLatency(t *testing.T) {
 		`hitch_store_rpc_duration_seconds_count{operation="apply",outcome="condition_failed"} 1`,
 		`hitch_store_foreground_in_flight 0`,
 		`hitch_store_disk_available_bytes`,
+		`# TYPE hitch_store_persistence_oldest_seconds gauge`,
+		`hitch_store_persistence_oldest_seconds 0`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("missing metric %q", expected)

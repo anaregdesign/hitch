@@ -114,7 +114,7 @@ Failed sampling grants zero credit. This estimate cannot prevent disk
 exhaustion from follower replication, maintenance, write amplification or
 unrelated processes. Honor the same storage error fences in these cases.
 Expose `hitch_store_persistence_pending_bytes`, `_pending_frames`,
-`_max_lag_entries` and `_oldest_milliseconds` with the same prefix. Count
+`_max_lag_entries` and `_oldest_seconds` with the same prefix. Count
 `hitch_store_write_disk_rejected_total` and `hitch_store_write_backlog_rejected_total`
 separately. The lag counts entries from P through A, excluding P.
 
