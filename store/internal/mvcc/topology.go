@@ -20,7 +20,7 @@ var seedKey = []byte{0, 6}
 // Raw family order is also the CreateSorted order. Absorbing a former
 // child must replace every family in its frozen parent image.
 var splitSeedFamilies = [...]byte{
-	decidedFamily, indexFamily, intentFamily,
+	topicEventFamily, outboxEventFamily, decidedFamily, groupFamily, indexFamily, intentFamily,
 	topicFamily, outboxFamily, reservedFamily,
 	primaryFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily,
 	versionFamily, workFamily,
@@ -589,9 +589,15 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		if _, key, ok := SplitPhysicalPosition(record[1:]); ok && len(key) > 0 {
 			return record[1:], nil
 		}
-	case versionFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily:
+	case topicEventFamily, versionFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily:
 		address, suffix, err := splitOrderedRecordKey(record)
 		if err == nil && len(suffix) == 8 {
+			return address, nil
+		}
+	case groupFamily, outboxEventFamily:
+		address, suffix, err := splitOrderedRecordKey(record)
+		if err == nil && ((record[0] == groupFamily && len(suffix) == 9 && suffix[0] < maxGroups && binary.BigEndian.Uint64(suffix[1:]) != 0) ||
+			(record[0] == outboxEventFamily && len(suffix) == 16 && binary.BigEndian.Uint64(suffix) != 0)) {
 			return address, nil
 		}
 	case primaryFamily:

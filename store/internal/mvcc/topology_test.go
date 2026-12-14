@@ -232,12 +232,19 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 				batch.Put(key, key)
 				addresses[string(key)] = address
 			}
-			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily} {
+			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily, topicEventFamily} {
 				for _, ts := range []uint64{1, math.MaxUint64} {
 					key := keyedTimestamp(family, keyspace, logical, ts)
 					batch.Put(key, key)
 					addresses[string(key)] = address
 				}
+			}
+			for _, key := range [][]byte{
+				groupKey(keyspace, logical, maxGroups-1, 2),
+				binary.BigEndian.AppendUint64(keyedTimestamp(outboxEventFamily, keyspace, logical, 1), 0),
+			} {
+				batch.Put(key, key)
+				addresses[string(key)] = address
 			}
 			onePhaseKey := primaryKey(onePhaseTransaction(parent, keyspace, logical, 42))
 			batch.Put(onePhaseKey, onePhaseKey)
@@ -445,11 +452,11 @@ func TestSplitRejectsRetiredOpcodeWithoutApplying(t *testing.T) {
 	step := testSplitStep(parent, []byte("m"))
 	proof, err := parent.ProveSplit(t.Context(), step)
 	requireNoError(t, err)
-	if !bytes.HasPrefix(proof.Command, []byte{1, 13}) || setTarget != 11 {
+	if !bytes.HasPrefix(proof.Command, []byte{commandVersion, 13}) || setTarget != 11 {
 		t.Fatal("split or membership opcode changed")
 	}
 	// The retired wire format carried a valid topology step without its proof.
-	retired := append([]byte{1, 10}, proof.Command[2+splitProofBytes:]...)
+	retired := append([]byte{commandVersion, 10}, proof.Command[2+splitProofBytes:]...)
 	if _, err := parent.Apply(2, retired); !errors.Is(err, errCorrupt) {
 		t.Fatalf("retired split applied directly: %v", err)
 	}

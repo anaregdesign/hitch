@@ -37,7 +37,7 @@ online backup, credential rotation, and isolated restore sequences.
 | `HITCH_STORE_TARP_MEMORY_BUDGET_BYTES` | `268435456` (`256 MiB`) | Positive canonical byte integer configuring the node-shared `tarp.CachePool` memory budget across local `Catalog`, shard `MVCC` and `assignments` Tarp databases (`64` lock-striped shards sharing immutable value slices and flushed clean B+tree pages while keeping dirty B+tree pages strictly DB-local). Single-record storage admission (`MaxRecordBytes`) is decoupled from this cache budget. |
 | `HITCH_BENCHMARK_NETWORK_RTT` | `0s` (unset) | Optional benchmark-only Store-to-Store RPC and Raft transport round-trip latency floor (`0s..1s`, e.g. `2ms`). Unset or `0s` attaches the native mTLS transport with zero runtime overhead. |
 | `HITCH_BENCHMARK_WAL_SYNC_DELAY` | `0s` (unset) | Benchmark-only duration floor on successful instrumented Tarp `Apply` calls, including state DB writes (`0s..1s`, e.g. `1ms`). Unset or `0s` uses the normal Tarp path. Use the Tier 2 fault harness for a journal-specific sync stall. |
-| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed format-2 cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout, and requires external network isolation before verification. Omit `HITCH_STORE_SPLITS`. See [online backup and isolated restore](operations.md#online-backup-and-isolated-restore). |
+| `HITCH_STORE_RESTORE_BACKUP_DIR` | Unset | Read-only directory containing a completed format-3 cut. Use the same cut and the same new `HITCH_CLUSTER_INCARNATION` input on three fresh bootstrap Stores. The restored cluster derives its effective incarnation from both and the shared bootstrap layout, and requires external network isolation before verification. Omit `HITCH_STORE_SPLITS`. See [online backup and isolated restore](operations.md#online-backup-and-isolated-restore). |
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
 | `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
@@ -47,7 +47,7 @@ Give it a DNS or IP SAN matching its advertised origin and one Hitch URI SAN of
 the form `hitch://store/1`, with its own Store ID.
 
 Size each Store's data filesystem using the [versioned capacity preflight](operations.md#store-capacity-preflight).
-Multi-chunk format-8 shard checkpoints and split/merge streams transfer in
+Multi-chunk format-9 shard checkpoints and split/merge streams transfer in
 bounded verified chunks rather than imposing a monolithic payload cap, and are
 not a data-directory size or capacity setting.
 

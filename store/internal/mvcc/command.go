@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	commandVersion byte = 1
+	commandVersion byte = 2
 	fenceGet       byte = iota + 1
 	fenceBatch
 	fenceScan

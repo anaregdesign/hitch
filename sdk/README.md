@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.12.0` uses `sdk@v0.8.0` with the tagged
-[Protobuf module](../pb/README.md) `pb@v0.9.0`.
+cluster over Connect. Hitch `v0.13.0` uses `sdk@v0.9.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.10.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.8.0
+go get github.com/anaregdesign/hitch/sdk@v0.9.0
 ```
 
 The unused `Config.CachedPrimaryFinishRoute` field has been removed.
@@ -136,8 +136,28 @@ func consume(ctx context.Context, space *sdk.Keyspace, sub sdk.Subscription,
 }
 ```
 
+`Subscription.MaxInFlight` defaults to one outstanding delivery. Set it to
+2–16 to receive more ranges while earlier work is running. The event and byte
+credits passed to `Subscribe` cover the entire window. A single range can
+use all available credits. Read from one goroutine and acknowledge completed
+work promptly, even when the window has room. Waiting for a fixed number of
+frames before acknowledging can stall an idle or full subscription.
+
+Use `d.Events[0].Offset` for the start of a nonempty delivery. `d.NextOffset`
+is the durable Group cursor and may be earlier. After durably processing
+several whole ranges, submit their distinct tokens in one request with
+`space.AckCompleted(ctx, sub, tokens)`, where `tokens` is a `[][]byte` of
+length 1–16. The request succeeds or fails as a unit. If single-event ranges
+10 and 12 finish before 11, confirming both returns 11. Calling `Ack` for
+11 then returns 13. Completed ranges behind a gap still consume credits.
+
 Durably deduplicate effects by event ID. A delivery may repeat if a connection
-breaks before its ACK. Retry only the same token within the same assignment.
+breaks before its ACK. Retry the most recent ACK with the same tokens in the
+same order within the assignment. Reconnect with credits sufficient for the
+whole outstanding window. Each range has a fixed 30-second deadline and the
+earliest outstanding deadline governs expiry. Reconnecting within an assignment
+replays only incomplete ranges. Reassignment can redeliver every event from
+the durable cursor and invalidates old tokens.
 Use a pointer to zero to require complete history at creation. An expired
 replay cursor returns `sdk.ErrOffsetExpired` and the retained lower bound.
 For lossless recovery under the [stated assumptions](../docs/design/messaging.md),

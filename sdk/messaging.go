@@ -47,10 +47,16 @@ type Subscription struct {
 	Partition uint32
 	Group     string
 	Consumer  string
+	// MaxInFlight bounds outstanding ranges (1..16). Zero selects one.
+	// The event and byte credits are shared across all ranges.
+	MaxInFlight uint32
 }
 
+const maxDeliveryRanges = 16
+
 // Delivery contains the exact interval authenticated by AckToken. An empty
-// delivery needs no acknowledgment. NextOffset is the durable resume cursor.
+// delivery needs no acknowledgment. NextOffset is the durable resume cursor
+// and can precede Events[0].Offset when several ranges are in flight.
 type Delivery struct {
 	Events       []*cluster.TopicEvent
 	AckToken     []byte
@@ -124,7 +130,7 @@ type SubscriptionStream struct {
 // the leader. Only the initial open can request a start position. An empty
 // readiness frame or heartbeat needs no Ack.
 func (s *Keyspace) Subscribe(ctx context.Context, sub Subscription, start *uint64, count, credit uint32) (*SubscriptionStream, error) {
-	if s == nil || s.client == nil || s.client.streams == nil || !ValidKeyspace(sub.TopicID) || !ValidKeyspace(sub.Group) || !ValidKeyspace(sub.Consumer) || count == 0 || count > 128 || credit == 0 || credit > 4<<20 {
+	if s == nil || s.client == nil || s.client.streams == nil || !ValidKeyspace(sub.TopicID) || !ValidKeyspace(sub.Group) || !ValidKeyspace(sub.Consumer) || count == 0 || count > 128 || credit == 0 || credit > 4<<20 || sub.MaxInFlight > maxDeliveryRanges {
 		return nil, invalidRequest("invalid subscription or credit")
 	}
 	if err := ctx.Err(); err != nil {
@@ -156,7 +162,10 @@ func (s *SubscriptionStream) open() (*cluster.SubscribeResponse, error) {
 	err := s.space.messageRPC(s.ctx, s.sub, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget, t *cluster.TopicPartition) error {
 		ctx, cancel := context.WithCancel(s.ctx)
 		stop := context.AfterFunc(attempt, cancel)
-		wire, err := c.Subscribe(ctx, connect.NewRequest(&cluster.SubscribeRequest{Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer, StartOffset: s.start, MaxEvents: s.count, MaxBytes: s.credit}))
+		wire, err := c.Subscribe(ctx, connect.NewRequest(&cluster.SubscribeRequest{
+			Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer,
+			StartOffset: s.start, MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
+		}))
 		if err == nil && !wire.Receive() {
 			err = streamEnd(wire)
 		}
@@ -280,17 +289,35 @@ func (s *SubscriptionStream) Receive() (*Delivery, error) {
 }
 
 // Ack confirms a whole delivered range after its effects are durable.
-// Repeating the exact token within the assignment is idempotent.
+// It uses the same operation as AckCompleted with a single token.
 func (s *Keyspace) Ack(ctx context.Context, sub Subscription, token []byte) (uint64, error) {
-	if s == nil || s.client == nil || len(token) != 32 {
-		return 0, invalidRequest("a valid ACK token is required")
+	return s.AckCompleted(ctx, sub, [][]byte{token})
+}
+
+// AckCompleted atomically confirms 1..16 distinct, durably processed ranges.
+// The returned cursor advances only over a contiguous completed prefix.
+// Retrying the last successful request in the same order is idempotent
+// within the assignment.
+func (s *Keyspace) AckCompleted(ctx context.Context, sub Subscription, tokens [][]byte) (uint64, error) {
+	if s == nil || s.client == nil || len(tokens) == 0 || len(tokens) > maxDeliveryRanges {
+		return 0, invalidRequest("expected 1..16 ACK tokens")
+	}
+	seen := make(map[[32]byte]bool, len(tokens))
+	for _, token := range tokens {
+		if len(token) != 32 || seen[[32]byte(token)] {
+			return 0, invalidRequest("expected distinct 32-byte ACK tokens")
+		}
+		seen[[32]byte(token)] = true
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
 	defer cancel()
 	var next uint64
 	for attempt := 0; ; attempt++ {
 		err := s.messageRPC(ctx, sub, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget, t *cluster.TopicPartition) error {
-			res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer, AckToken: token}))
+			res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
+				Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
+				AckToken: tokens[0], AdditionalTokens: tokens[1:],
+			}))
 			if err == nil {
 				next = res.Msg.NextOffset
 			}

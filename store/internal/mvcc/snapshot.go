@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const snapshotMagic = "hitch-shard\x01"
+const snapshotMagic = "hitch-shard\x02"
 
 var (
 	restoreStageSeq        atomic.Uint64

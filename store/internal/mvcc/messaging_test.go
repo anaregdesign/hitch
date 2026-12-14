@@ -48,12 +48,12 @@ func TestMessagingWakeSeesAppliedOutboxBeforePersistence(t *testing.T) {
 	if wakes != 1 {
 		t.Fatalf("source wakeups %d", wakes)
 	}
-	keys, err := m.PendingKeys(t.Context(), m.Target(), nil)
+	keys, err := m.PendingHeads(t.Context(), m.Target(), nil)
 	requireNoError(t, err)
-	if len(keys) != 1 || !bytes.Equal(keys[0], PhysicalPosition("default", key)) {
+	if len(keys) != 1 || !bytes.Equal(keys[0].Address, PhysicalPosition("default", key)) {
 		t.Fatalf("applied source missing before persistence: %x", keys)
 	}
-	more, err := m.PendingKeys(t.Context(), m.Target(), keys[0])
+	more, err := m.PendingHeads(t.Context(), m.Target(), keys[0].Address)
 	requireNoError(t, err)
 	if len(more) > 0 {
 		t.Fatal("Outbox cursor repeated a key")
@@ -63,7 +63,7 @@ func TestMessagingWakeSeesAppliedOutboxBeforePersistence(t *testing.T) {
 	}
 	release()
 	requireNoError(t, m.FlushApplied(1))
-	keys, err = m.PendingKeys(t.Context(), m.Target(), nil)
+	keys, err = m.PendingHeads(t.Context(), m.Target(), nil)
 	requireNoError(t, err)
 	if len(keys) != 1 || wakes != 1 {
 		t.Fatalf("duplicate or skipped source after drain: %x, %d wakes", keys, wakes)
@@ -85,7 +85,7 @@ func TestMessagingNoticeOnlyForPublishedPartition(t *testing.T) {
 	var calls int
 	m.ObserveMessages(func(got *cluster.TopicPartitionState) {
 		calls++
-		if !proto.Equal(got, state) {
+		if len(got.History) != 1 || got.History[0] != nil || got.Next != state.Next || !proto.Equal(got.Topic, state.Topic) {
 			t.Fatal("wakeup did not describe the published partition")
 		}
 	})
@@ -157,14 +157,15 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	fence, err := BackupReadFenceCommand(reqCut)
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, fence)))
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
 	_, topicDigest, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
 	requireNoError(t, err)
 	_, err = topic.Append(partition, q.Events[1], true)
 	requireNoError(t, err)
+	partition.History = partition.History[1:] // Append delta contains only the new suffix.
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: topicDigest, CommitTs: 6, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
 	_, digest = queued(t, m, key)
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[1].EventId}})
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[1].EventId}})
 	requireNoError(t, m.Close())
 	m = openTestMachine(t, dir)
 	messagesForTest(t, m)
@@ -333,7 +334,7 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	_, err = topic.Append(partition, q.Events[0], false)
 	requireNoError(t, err)
 	applyMessageTest(t, left, &cluster.MessageCommand{Target: left.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 5, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 5, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
 	merge := &cluster.MergeAssignment{LeftTarget: left.Route(), RightSource: right.Route(), MergedRoute: left.Route()}
 	merge.RightSource.Target.RangeEpoch++
 	merge.MergedRoute.Target.RangeEpoch = max(merge.RightSource.Target.RangeEpoch, merge.LeftTarget.Target.RangeEpoch) + 1
@@ -421,10 +422,13 @@ func TestMessagingPublishAdmissionAndRollback(t *testing.T) {
 	if _, err := m.db.Get(addressKey(indexFamily, "default", key)); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatal("standalone Publish inserted a public key")
 	}
-	if _, err := publish(2); !errors.Is(err, ErrTooLarge) {
-		t.Fatalf("rewrite budget: %v", err)
+	if _, err := publish(2); err != nil {
+		t.Fatalf("charged backlog against enqueue work: %v", err)
 	}
-	if q, _ := queued(t, m, key); len(q.Events) != 1 {
+	if _, err := publish(3); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("queue budget: %v", err)
+	}
+	if q, _ := queued(t, m, key); len(q.Events) != 2 {
 		t.Fatal("admission dropped or partially accepted work")
 	}
 	applyTestPut(t, m, m.Applied()+1, "default", []byte("other"), []byte("unrelated"), 4)
@@ -459,7 +463,7 @@ func TestMessagingHandoffSurvivesAppendBehindHead(t *testing.T) {
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
 	// The destination reply was in flight when the next CDC mutation arrived.
 	applyTestPut(t, m, 3, "default", key, []byte("second"), 4)
-	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
+	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
 	reject := func() {
 		cmd, err := MessageCommand(retire)
 		requireNoError(t, err)

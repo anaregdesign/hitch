@@ -28,7 +28,9 @@ the setting unset. This profile trades a local time wait for a remote RPC.
 Use 64 µs buckets of 262144 consecutive timestamps. Catalog owns offsets
 0..131071 and each Store s owns 64 offsets beginning at 131072 + 64(s−1).
 One 1PC turn gets 1..64 consecutive positions in a fresh local bucket
-shared across the Store's data leaders. Choose a bucket strictly above the
+shared across the Store's data leaders. Each messaging proposal uses
+one position in its own bucket from that same allocator. Choose a bucket
+strictly above the
 current upper time bound, the bucket of every required fence and the
 last local assignment. Do no Catalog work. Before submitting any command
 or handing out a timestamp, wait for the lower time bound to reach that
@@ -41,7 +43,7 @@ Catalog confirms authority for each ordinary allocation. Give each call
 a fresh bucket, using at most 65536 offsets. The term may reserve up to
 512 buckets ahead with a quorum high-water update. Discard all unused
 buckets on a new term. A Catalog high-water mark covers its own grants
-and can lag 1PC. To open a snapshot or backup, exclude other Catalog
+and can lag local assignments. To open a snapshot or backup, exclude other Catalog
 grants, burn the reserved tail and durably reserve a new aligned bucket
 past current upper time. Wait before publishing the pin at the next
 offset. [Order a fence on each owner](snapshot.md#scope-and-ordering)

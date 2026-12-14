@@ -47,34 +47,77 @@ remains private. Recovery publishes the matching secondary obligations
 only after establishing the irreversible transaction decision. The ordinary single-shard
 transaction remains eligible for 1PC.
 
+## Storage and ordered apply
+
+[#135](https://github.com/anaregdesign/hitch/issues/135) separates the
+immutable event data from the state that changes on each ACK. Use one
+immutable row per event. A segment can reduce row overhead, but a mutable
+tail rewrites existing payloads and couples collection of neighboring
+events. Measure the extra keys and reads of individual rows.
+
+* Route private rows by their original address, including through split,
+  merge and checkpoint installation. A Topic anchor records the exclusive
+  tail, retention floor, receipt, policy and Group references. A Group
+  update writes the changed position and replaces its reference without
+  copying any other Group value. The log is addressed by partition and
+  offset. Offsets never wrap or restart.
+* Outbox metadata records the queue generation and the live interval.
+  Address immutable events by ordering key, generation and ordinal. Use
+  a fresh generation after draining a key. Append only new obligations,
+  retire only a verified head prefix, and charge active data and reserved
+  capacity to the shard. Preserve single-participant 1PC.
+* Replicate a Topic delta containing the new metadata, changed Group
+  rows, newly retained events and the exclusive trim boundary. Compare
+  the expected revision before applying. Keep prior metadata and
+  referenced rows for every supported read or backup cut. Reclaim
+  unreachable rows in bounded work below the read floor. Group lag
+  retains log rows, never a Raft journal position.
+* Evaluate each command against the pinned Tarp base and all earlier
+  applied frames. Publish complete frames with their applied index and
+  wake the matching streams only after success. The persistence worker
+  may combine frames. Replay after a crash starts at the durable index.
+  A stale snapshot must never resurrect a retired prefix or hide an ACK.
+  Preserve the existing pressure bounds and synchronous path for an
+  oversized frame. Flush before operations requiring a persisted cut.
+* Allocate one timestamp per accepted transfer, retirement or Group
+  transition. Use the Catalog by default. With verified clock uncertainty,
+  use the Store's existing local time lane and wait out uncertainty before
+  submission. Allocate after authority checks and above the shard fence.
+  Reject a proposal overtaken by a fence or a later commit. Never retain
+  unused timestamp grants across a backup or ownership change.
+
 ## Relay, fencing and recovery
 
-Relay reads the oldest pending event in each ordering lane. The lane is
-the tuple of Keyspace, immutable Topic identity and ordering key.
-Serialize predecessors, including unresolved intents. A global maximum
-commit timestamp cannot serve as a resume cursor. A secondary at an
-earlier timestamp can materialize after another key's later timestamp.
+The ordering lane is the Keyspace, immutable Topic identity and ordering
+key. A single source key can serve several Topics in strict queue order.
+A global timestamp cursor would lose a delayed secondary that resolves
+below it. Independent keys may interleave. Partition offsets order
+appends. Different partitions can expose one transaction at different
+times. Use one envelope when simultaneous receipt matters.
 
-1. The active source owner proposes its head to the destination. The
-   destination verifies the sender and the current source authority.
-   Fence delayed requests at the receiver. Bind validation to a generation
-   that cannot be reused after a handoff, ownership change or restore.
-2. The destination durably appends the event and a receipt binding its
-   identity, content and offset. A retry returns the same offset. Reject
-   conflicting content. Only that durable result authorizes removal of the
-   matching source head.
-3. If either side stops between those decisions, resume at the unapplied
-   head. Reclaim receipts only after durable source progress and fencing
-   stale deliveries. Replay history may expire independently of a receipt.
-   A released receipt can never authorize another copy.
+1. The source Leader offers up to 128 adjacent events for the same Topic
+   from a single key's current head. Admit at most eight simultaneous
+   transfers per Store and one per active key. Bound each offer by the
+   queue byte limit. Process available work without a collection delay.
+2. Verify authority and the ordered prefix at the current source owner.
+   Accept a nonempty prefix that fits. Append and record a single receipt
+   atomically. Bind the first Event ID, key, count, ordered content digest
+   and resulting exclusive tail. A full protected partition preserves its
+   old receipt and leaves the unaccepted suffix pending.
+3. If [a,b] committed but its reply was lost, a later offer [a,b,c]
+   must return the original interval and count for [a,b]. Comparing the
+   entire offer would stall recovery or duplicate the first two events.
+   Reject a shorter or conflicting retry. Retain the receipt even when
+   the last Group trims all events. Replace it only after verifying that
+   the previous head is absent at its authoritative source.
+4. Retire exactly the accepted count in one source decision after
+   checking the current term, first ID, prefix digest and absence of
+   an unresolved intent. An appended suffix survives retirement. A
+   failed verification or uncertain outcome leaves the obligation
+   recoverable. Scan again after leadership changes and restart.
 
-Keep the logical lane with its owner through split, merge, transfer and
-recovery. Freeze the routing of a Topic until pending sources drain and
-old authority is revoked. Reject removal with outstanding obligations.
-A reused display name cannot receive an older Topic's events. Partition
-offsets order appends. Different ordering keys can interleave, and
-separate partitions can expose one transaction at different times. Use
-one envelope when simultaneous receipt matters.
+Freeze routing until outstanding obligations drain and old authority is
+revoked. A reused name must never acquire events for a previous Topic.
 
 ### Wakeups and recovery
 
@@ -87,38 +130,23 @@ registration through the read. If the scan misses a racing change, a
 pending signal causes another check. Multiple signals can share one
 wakeup. Clearing a signal after the read could erase the only notification.
 
-Only a change that can affect a stream needs a quorum recheck. Before
-proposing a delivery, arm the waiter with its expected Group epoch,
-cursor, lease and pending status. A failed proposal ends that attempt.
-Never clear an earlier wake. Wake on initial uncertainty, missing Group,
-epoch, cursor or lease changes, elapsed lease, or a retention gap. Wake
-an idle stream on available history. An append beyond an outstanding
-range alone cannot change that range. An ACK must wake its own stream
-even at the tail so that idle lease renewal resumes. These hints confer
-no authority and keep no event payloads.
+Arm each waiter before proposing a delivery. Wake it on initial
+uncertainty, a missing Group, epoch, lease or cursor change, a retention
+gap, or new work it can issue within its credits. An unrelated Group ACK
+alone must not force a recheck. Waiters keep hints and no event payloads.
+Never clear a latched signal. A failed proposal closes the attempt.
 
-Each partition admits one Relay at a time. It obtains a quorum read
-and records the tail and last receipt before verifying the previous
-retirement and the incoming source. This verification holds no writer
-gate, so a slow peer cannot exclude ACKs or new assignments. Source
-inspection takes neither gate. After acquiring the writer gate, check
-the same replica, target and term, reopen the latest applied state,
-and reject a changed tail or receipt (ID, digest or key). The tail
-cannot wrap. Every distinct append increments it. Assignment, ACK and
-retention changes preserve the receipt even when history empties.
-Reevaluate capacity and retention against the fresh state and preserve
-all intervening Group progress. The proposal checks the original term
-and the full digest of the fresh record. A new attempt always starts
-with new authority checks. The writer gate still serializes the local
-read, transition and proposal. It never spans a stream write or a wait
-for consumer input.
+Each partition admits one Relay at a time. Obtain quorum authority and
+read the tail and receipt before source verification. Hold no writer gate
+or snapshot while awaiting another Store. Recheck replica, target, term,
+tail and receipt under the writer gate, then base the proposal on the
+latest revision. Preserve intervening ACKs and trims. Release the gate
+before stream sends. A term or revision conflict requires a fresh attempt.
 
-Relay reads pages of up to 32 keys per shard. It continues immediately
-when making progress, schedules a retry after 100 ms for blocked or failed
-work and rechecks idle state after 5 seconds. A remote partition can regain
-space without changing the local Outbox. The retry path must work even if
-no other write arrives. These are scheduling delays. RPC execution,
-contention and loss of quorum can extend delivery time.
+Scan pages of up to 32 pending keys per leader shard. Let other lanes
+make progress while a peer is slow. Retry blocked work even without new
+writes. Recheck after 100 ms on a failed idle pass and after 5 seconds on
+a quiet Store. Signals can interrupt either wait.
 
 A backup cut includes pending sources, destination history, receipts,
 transfer progress, assignments and acknowledged Group positions. A cut
@@ -148,21 +176,33 @@ and the outstanding ACK deadline. Quorum reads, contention and network
 latency can still delay delivery. Short batches can require more
 replicated assignments and ACKs during a burst.
 
-The Store persists a single outstanding range and sends it once on that
-stream. The ACK token binds the authenticated owner, incarnation, Keyspace,
-Topic, Group, partition, assignment epoch and delivered interval. ACK the
-whole range after processing it durably. New appends cannot extend that
-range. Until ACK, the same assignment can replay its exact delivery on
-reconnect. A new range gets a 30-second deadline. Neither a wakeup nor
-reconnecting to the same outstanding range renews that deadline. After
-expiry a new assignment starts at the durable Group position and fences
-old tokens even when the Consumer name is unchanged. New credits or a
-changed tail can make the new range shorter or longer, with the same start.
+Use one protocol for windows of 1 to 16 outstanding ranges. A zero
+`MaxInFlight` selects one. The event and byte credits bound the entire
+window. Persist each issued range's exclusive end, unpredictable 32-byte
+token, fixed deadline, encoded size and completion mark. The committed
+cursor starts the first range. Each next range starts at the previous
+end. The first event in a frame identifies its start. `NextOffset`
+reports the durable cursor and can precede that start. A heartbeat
+consumes no credit. The oldest outstanding deadline governs expiry.
+New work and reconnects cannot extend an existing deadline.
 
-If a connection breaks before an ACK commits, expect redelivery. If the
-ACK commits and its reply is lost, the next stream can already be past
-that delivery. A repeated last ACK within the assignment returns the same
-position. Other Groups have independent cursors.
+ACK only durably processed whole ranges. `AckCompleted` submits a
+nonempty vector of distinct tokens in one RPC. Validate the whole
+request before mutation. `Ack` submits one token. Mark the matching
+ranges complete and advance over only the contiguous completed prefix.
+With events 10 and 12 complete and 11 outstanding, the cursor stops at
+11. Completed ranges behind a gap still consume all credits. Repeating
+the last successful vector in the same order and assignment is
+idempotent. Owner, principal, incarnation, Topic, Group, partition and
+assignment epoch fence the tokens.
+
+Within an assignment, replay only incomplete ranges in order on
+reconnect with the same boundaries, tokens and deadlines. Require
+sufficient credits for the whole outstanding window. A lost ACK reply
+can mean that the durable position already advanced. Expiry, takeover
+or restore fences stale tokens. Start the new window at the durable
+cursor and permit re-delivery of the entire uncommitted suffix, including
+previously marked ranges. Each new range has a 30-second deadline.
 
 Replay Topics apply the earlier of the time and byte retention limits.
 If the next required offset has expired, return `OffsetExpired`. Never
@@ -183,7 +223,7 @@ of the same cut can advance a Group. On first connection, omit the start
 offset or supply zero. A nonzero initial offset is invalid. Subsequently
 omit the start offset to resume the durable position.
 
-An ACK commits the Group's new exclusive position and removes exactly the
+A prefix advance commits the new exclusive position and removes exactly the
 history before the minimum position across **all** configured Groups in
 one quorum decision. Delivery alone frees no space. Offsets never restart
 after an empty queue. Even when every Group has acknowledged the last
@@ -344,7 +384,7 @@ for {
 Use one stream per zero-based partition and a unique Consumer name per
 worker. Routing takes the first four bytes of SHA-256 of the key as a
 big-endian integer modulo the partition count. Choose credits of 1–128
-events and 1 byte to 4 MiB of encoded events per delivery. The byte
+events and 1 byte to 4 MiB of encoded events per window. The byte
 credit must fit the next event. Both credits must fit an existing range
 on reconnect. Reduce the credits for future ranges if the consumer cannot
 finish and ACK a full delivery within its lease.
@@ -374,23 +414,14 @@ These limits bound work held by slow or disconnected consumers. A
 transport failure discards local state. An unresolved range remains
 available according to the Topic's retention policy.
 
-All Topics sharing a logical key share its source queue. This gives
-stronger ordering across Topics on that key and can introduce head-of-line
-blocking. Outbox admission budgets pending and reserved bytes together
-at 64 MiB per shard. A queue and the total private rewrite work of a
-participant each have a 1.5 MiB ceiling. Encoded headers, previous queue
-images and reservation sizing can limit an operation before the public
-request limit. Individual events must fit the configured retention
-including offset and time metadata. A full queue requires backoff.
-
-Relay walks bounded pages of pending keys. A partition retains a single
-outstanding handoff receipt until the source advances. A stalled source
-can therefore delay other keys on that partition. The implementation
-replicates a bounded partition image on each change. Its prior images
-use MVCC history space until the backup and read floors permit GC.
-Budget for this write amplification separately from retained event bytes.
-Retention governs replay visibility. It does not guarantee physical
-erasure at the deadline.
+The source queue spans Topics on the same key. An unavailable destination
+can delay that key and other keys on the same destination partition.
+Bound pending and reserved source bytes to 64 MiB per shard and each
+encoded queue to 1.5 MiB. Account for physical keys and reservations
+before acceptance. Keep the logical partition image within 1,984 KiB.
+Retain only bounded working sets during transfers, replay, backup and
+garbage collection. A retention deadline bounds replay visibility.
+Physical cleanup depends on backup pins, the read floor and compaction.
 
 ## Observability
 
@@ -419,6 +450,29 @@ Outbox, reservations and private history. Group, key and payload contents
 never appear as metric labels.
 
 ## Verification
+
+- `Hitch.Messaging.Progress.joint_trace` and `Hitch.Messaging.Progress.joint_recovery` preserve the joint safety invariant over legal committed transitions and restored prefixes.
+- `Hitch.Messaging.Progress.materialize_prefix`, `Hitch.Messaging.Progress.replay_after_flush` and `Hitch.Messaging.Progress.no_early_release` separate visibility from permission to release journal entries.
+- `Hitch.Messaging.Progress.changed_retry_shape` and `Hitch.Messaging.Progress.partial_retirement_strands_receipt` check retry and retirement boundaries.
+- `Hitch.Messaging.Progress.hole_at_eleven` and `Hitch.Messaging.Progress.replay_order_matters` check completion across a gap and ordered replay.
+
+- `Hitch.Messaging.Progress.isolated_update` preserves the log and all unrelated Group positions.
+- `Hitch.Messaging.Progress.protected_minimum` and `Hitch.Messaging.Progress.unopened_pins_zero` constrain reclamation across every configured Group.
+- `Hitch.Messaging.Progress.push_safe`, `Hitch.Messaging.Progress.sweep_safe` and `Hitch.Messaging.Progress.update_safe` preserve the shared partition and credit bounds.
+
+- `Hitch.Messaging.Progress.immutable_offsets` preserves every prior log entry during append.
+- `Hitch.Messaging.Progress.tail_does_not_change_proof` preserves authority for a prefix as the queue grows.
+- `Hitch.Messaging.Progress.atomic_retirement` retains exactly the unconfirmed suffix.
+- `Hitch.Messaging.Progress.reservation_bound` accounts for pending and reserved work through commit and rollback.
+- `Hitch.Messaging.Progress.no_overlap` excludes overlapping fresh handoffs from one ordering key.
+- `Hitch.Messaging.Progress.replay_after_trim` and `Hitch.Messaging.Progress.confirmed_exact` recover the original accepted interval after a lost reply.
+- `Hitch.Messaging.Progress.replay_cannot_append` keeps a pending receipt until retirement.
+- `Hitch.Messaging.Progress.independent_destinations` and `Hitch.Messaging.Progress.parallel_budget` permit concurrent disjoint work within limits.
+- `Hitch.Messaging.Progress.issue_bounded` and `Hitch.Messaging.Progress.old_deadline_pins_window` keep new ranges within credits and prior deadlines.
+- `Hitch.Messaging.Progress.prefix_only` and `Hitch.Messaging.Progress.ack_preserves_credit` keep gaps charged until the contiguous prefix completes.
+- `Hitch.Messaging.Progress.ack_atomic` and `Hitch.Messaging.Progress.lost_reply` constrain vector completion and exact retry.
+- `Hitch.Messaging.Progress.same_assignment_retry` fixes outstanding ranges within the assignment.
+- `Hitch.Messaging.Progress.stale_token` and `Hitch.Messaging.Progress.overdue_ack` reject stale assignments and expired windows.
 
 - `Hitch.Messaging.obligations_iff` characterizes the ordered explicit and registered CDC projection.
 - `Hitch.Messaging.recovery_prefix` proves monotone handoff, append and epoch frontiers with an immutable history prefix across any sequence of modeled steps.
@@ -468,7 +522,7 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.protected_no_loss` accounts for each unread offset at a protected cut by a durable consumer effect or the same retained entry.
 - `Hitch.Messaging.Stream.eventually_handled` derives eventual completion at any finite offset under fair progress.
 
-The Lean model projects one source lane and an individual Group's lease.
+The single-range Lean model projects one source lane and an individual Group's lease.
 The protected partition model adds one cursor per configured Group,
 including implicit zero positions. It assumes authoritative
 ownership, collision-free identity binding, durable ordered decisions,

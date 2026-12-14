@@ -38,7 +38,7 @@ The Stores' PVCs use the cluster's default StorageClass. Set
 `HITCH_KUBE_STORE_SIZE` to replace the default `1Gi` fixture request and
 `HITCH_KUBE_CLUSTER_DOMAIN` if DNS uses a suffix other than `cluster.local`.
 
-The PVC request is not a storage budget. Multi-chunk format-8 shard checkpoints
+The PVC request is not a storage budget. Multi-chunk format-9 shard checkpoints
 and split/merge streams transfer in bounded verified chunks, separate from disk
 capacity. Use the [versioned Store capacity preflight](../../docs/operations.md#store-capacity-preflight)
 to size each claim for live and retained records, journal/checkpoint files,

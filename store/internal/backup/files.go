@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	formatVersion    = 2
+	formatVersion    = 3
 	manifestName     = "manifest.json"
 	maxMetadataBytes = 128 << 20
 )

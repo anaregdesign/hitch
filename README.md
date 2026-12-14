@@ -7,17 +7,21 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.12.0` beta service and matching SDK
+### 1. Use the `v0.13.0` beta service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.8.0`, which selects `pb@v0.9.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.9.0`, which selects `pb@v0.10.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.8.0
+go get github.com/anaregdesign/hitch/sdk@v0.9.0
 ```
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.12.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.12.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.13.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.13.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
-This beta uses Store format 8. The [optimization policy](docs/specification.md#optimization-policy)
+This beta uses Store format 9 and logical backup format 3. It requires
+a fresh cluster. Read the [storage transition](docs/specification.md#shared-raft-journal-and-recovery)
+before moving data. [PubSub](docs/design/messaging.md) stores events
+separately from Group progress, transfers confirmed prefixes and accepts
+bounded concurrent delivery with contiguous completion. The [optimization policy](docs/specification.md#optimization-policy)
 keeps one protocol for cross-shard transactions. Independent three-host
 endurance and production capacity remain unqualified. See the
 [beta scope](docs/release-qualification.md#beta-scope).
@@ -36,8 +40,8 @@ and [stream recovery](docs/design/messaging.md)
 for the retention requirements and the [SDK](sdk/README.md#subscribe-to-a-topic)
 for the client lifecycle.
 
-Before upgrading, quiesce application writes
-and restore a verified logical backup to a new cluster. See the
+Use fresh volumes. Drain the old deployment and migrate application
+data before cutover. Earlier backup formats cannot be imported. See the
 [storage transition](docs/specification.md#durable-write-path).
 
 ### 2. Verify standalone Go modules from source
@@ -85,10 +89,10 @@ Public Connect caller (hitch://client/<id>) ──► Gateway ──► Store 1.
 
 | Directory | Module / Artifact | Description |
 | --- | --- | --- |
-| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.9.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
+| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.10.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Optional stateless mTLS `KVService` proxy with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.8.0`) | Direct Go client library (`NewClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.9.0`) | Direct Go client library (`NewClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |

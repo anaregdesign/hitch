@@ -66,7 +66,7 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 	var m messageSignals
 	m.init()
 	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
-	workers := &cluster.GroupPosition{Group: "workers", Epoch: 1, LeaseUntilMillis: 100, Token: []byte{1}, Sent: 1}
+	workers := &cluster.GroupPosition{Group: "workers", Epoch: 1, LeaseUntilMillis: 100, Ranges: []*cluster.DeliveryRange{{End: 1}}}
 	audit := &cluster.GroupPosition{Group: "audit", Epoch: 1, LeaseUntilMillis: 100, Next: 1}
 	state := &cluster.TopicPartitionState{Topic: topic, NowMillis: 1, Next: 1,
 		History: []*cluster.TopicEvent{{Offset: 0}}, Groups: []*cluster.GroupPosition{workers, audit}}
@@ -75,7 +75,7 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 		if !m.register(w) {
 			t.Fatal("subscription rejected")
 		}
-		m.arm(w, g)
+		m.arm(w, g, state.Next, len(g.Ranges) == 0)
 		return w
 	}
 	held, idle := subscribe(workers), subscribe(audit)
@@ -96,22 +96,22 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 	check("own assignment", false, false)
 	audit.LeaseUntilMillis++
 	check("sibling stream renewed its assignment", false, true)
-	m.arm(idle, audit)
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
 	check("own renewal", false, false)
 	state.Next++
 	state.History = append(state.History, &cluster.TopicEvent{Offset: 1})
 	check("append", false, true)
-	audit.Token, audit.Sent = []byte{2}, 2
-	m.arm(idle, audit)
+	audit.Ranges = []*cluster.DeliveryRange{{End: 2}}
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
 	check("both ranges outstanding", false, false)
-	audit.Next, audit.Token = 2, nil
+	audit.Next, audit.Ranges = 2, nil
 	check("tail ACK with no backlog", false, true)
-	m.arm(idle, audit)
-	workers.Next, workers.Token = 1, nil
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
+	workers.Next, workers.Ranges = 1, nil
 	state.History = state.History[1:]
 	check("ACK with backlog", true, false)
-	workers.Token, workers.Sent = []byte{3}, 2
-	m.arm(held, workers)
+	workers.Ranges = []*cluster.DeliveryRange{{End: 2}}
+	m.arm(held, workers, 2, false)
 	state.History = nil
 	check("timed or byte expiry of held range", true, false)
 	state.History = []*cluster.TopicEvent{{Offset: 1}}
@@ -144,7 +144,7 @@ func TestMessagingSignalsKeepRacingPublicationLatched(t *testing.T) {
 			m.applied(state)
 			close(done)
 		}()
-		m.arm(w, g)
+		m.arm(w, g, 0, true)
 		<-done
 		if len(w.wake) != 1 {
 			t.Fatal("lost a concurrent append while arming")

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 
-	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/messaging"
@@ -34,14 +33,16 @@ type outboxUsage struct {
 func (m *Machine) ConfigureMessaging(p *messaging.Policy) { m.policy = p }
 
 // A batch can coalesce several source updates. Partition transitions are
-// single-entry barriers. Rejected staging never reaches publishState.
+// isolated in their own asynchronous frames. Rejected staging never
+// reaches publishState.
 type messageNotice struct {
 	index     uint64
 	partition *cluster.TopicPartitionState
 }
 
 // ObserveMessages is installed before consensus starts. The callback
-// borrows the published state only for this call. It must not retain it,
+// borrows the published positions and History length (no event payloads)
+// only for this call. It must not retain or mutate the notice,
 // block or reenter the machine. Nil partition means Outbox work.
 func (m *Machine) ObserveMessages(notify func(*cluster.TopicPartitionState)) {
 	m.messageApplied = notify
@@ -51,12 +52,17 @@ func (m *Machine) measureOutbox(next *state) error {
 	if next.outbox.ready {
 		return nil
 	}
-	snap, err := m.persistedSnapshot()
+	// Every change to a queue or reservation first establishes this
+	// counter. A cold counter therefore has no pending changes to n/o.
+	// Reopen, restore and ownership changes fence persistence before
+	// resetting it. Do not wait for unrelated Topic or KV frames.
+	snap, err := m.db.Snapshot()
 	if err != nil {
 		return err
 	}
 	defer snap.Close()
 	var amount int
+	fingerprint := m.policy.Fingerprint()
 	for _, f := range []byte{outboxFamily, reservedFamily} {
 		for item, err := range snap.ScanRange(context.Background(), splitSeedBound(f, f, m.bounds.Start), splitSeedBound(f, f+1, m.bounds.End)) {
 			if err != nil {
@@ -66,9 +72,18 @@ func (m *Machine) measureOutbox(next *state) error {
 				if len(item.Value) != 16 {
 					return errCorrupt
 				}
-				amount += int(binary.BigEndian.Uint64(item.Value))
+				charge := binary.BigEndian.Uint64(item.Value)
+				if charge == 0 || charge > maxPendingOutbox {
+					return errCorrupt
+				}
+				amount += int(charge)
 			} else {
-				amount += len(item.Key) + len(item.Value)
+				h, err := parseHead(item.Value, false)
+				ks, key, ok := SplitPhysicalPosition(item.Key[1:])
+				if err != nil || !ok || !bytes.Equal(h.data, fingerprint) {
+					return errCorrupt
+				}
+				amount += h.charge(ks, key)
 			}
 		}
 	}
@@ -85,36 +100,6 @@ func messageError(err error) error {
 	default:
 		return err
 	}
-}
-
-// Store a before-image keyed by the replacing commit. This lets an online
-// backup recover an expired Topic prefix or a retired source at its own cut.
-func writePrivate(batch txnWrites, ks string, key []byte, family byte, old, value []byte, ts uint64) error {
-	if len(old) > 0 {
-		if len(old) < 9 || binary.BigEndian.Uint64(old) >= ts {
-			return errCorrupt
-		}
-		h := priorTopicFamily
-		if family == outboxFamily {
-			h = priorOutboxFamily
-		}
-		batch.Put(keyedTimestamp(h, ks, key, ts), old)
-	}
-	addr := addressKey(family, ks, key)
-	if len(value) == 0 {
-		batch.Delete(addr)
-	} else {
-		batch.Put(addr, append(binary.BigEndian.AppendUint64(nil, ts), value...))
-	}
-	return nil
-}
-
-func decodeQueue(raw []byte) (*cluster.MessageQueue, error) {
-	q := new(cluster.MessageQueue)
-	if len(raw) > 0 && (len(raw) < 9 || proto.Unmarshal(raw[8:], q) != nil || len(q.Events) == 0) {
-		return nil, errCorrupt
-	}
-	return q, nil
 }
 
 // Every point intent reserves the only writer for this logical key. Relay
@@ -147,25 +132,45 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	if err != nil {
 		return err
 	}
-	q, err := decodeQueue(raw)
+	h, err := parseHead(raw, false)
 	if err != nil {
 		return err
 	}
-	q.PolicyDigest = m.policy.Fingerprint()
-	q.Events = append(q.Events, events...)
-	size := proto.Size(q)
-	charge := size + 8 - len(raw)
+	previous := h.charge(txn.Keyspace, mu.Key)
 	if len(raw) == 0 {
-		charge += len(key)
+		h.generation = ts
+		h.data = m.policy.Fingerprint()
+		h.topicID = events[0].Publication.TopicId
+		h.sourceMillis = events[0].SourceUnixMillis
+	} else if !bytes.Equal(h.data, m.policy.Fingerprint()) {
+		return errCorrupt
 	}
-	if size > messaging.MaxQueueBytes || (prepared == nil && next.outbox.bytes+charge > maxPendingOutbox) {
+	if math.MaxUint64-h.next < uint64(len(events)) {
+		return ErrTooLarge
+	}
+	start := h.next
+	h.revision = ts
+	h.next += uint64(len(events))
+	for _, e := range events {
+		h.eventBytes += uint32(fieldBytes(proto.Size(e)))
+		if h.queueBytes() > messaging.MaxQueueBytes {
+			return ErrTooLarge
+		}
+	}
+	charge := h.charge(txn.Keyspace, mu.Key) - previous
+	if prepared == nil && next.outbox.bytes+charge > maxPendingOutbox {
 		return ErrTooLarge
 	}
 	if prepared != nil && charge > prepared.charge {
 		return errCorrupt
 	}
 	if work != nil {
-		*work += size + len(raw) + 2*len(key) + 64
+		// Reserve work for new rows plus the metadata replacement. Never
+		// charge the backlog a second time just because a key is hot.
+		*work += charge + 48*len(events) + 48
+		if len(raw) > 0 {
+			*work += len(key) + 2*len(raw) + len(orderedKey(priorOutboxFamily, txn.Keyspace, mu.Key)) + 8 + historyHeader + 48
+		}
 		if *work > messaging.MaxQueueBytes {
 			return ErrTooLarge
 		}
@@ -176,11 +181,15 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 		batch.Put(addressKey(reservedFamily, txn.Keyspace, mu.Key), binary.BigEndian.AppendUint64(reservation, admitted))
 		return nil
 	}
-	data, err := deterministic.Marshal(q)
-	if err != nil {
-		return err
+	prefix := h.eventPrefix(txn.Keyspace, mu.Key)
+	for i, e := range events {
+		data, err := deterministic.Marshal(e)
+		if err != nil {
+			return err
+		}
+		batch.Put(binary.BigEndian.AppendUint64(prefix, start+uint64(i)), data)
 	}
-	if err := writePrivate(batch, txn.Keyspace, mu.Key, outboxFamily, raw, data, commit); err != nil {
+	if err := (messageHistory{head: raw}).replace(batch, txn.Keyspace, mu.Key, outboxFamily, h); err != nil {
 		return err
 	}
 	next.messages = messageNotice{index: next.applied}
@@ -228,6 +237,15 @@ func MessageCommand(c *cluster.MessageCommand) ([]byte, error) {
 }
 
 func (m *Machine) applyMessage(batch *tarp.WriteBatch, next *state, payload []byte) error {
+	snap, err := m.persistedSnapshot()
+	if err != nil {
+		return err
+	}
+	defer snap.Close()
+	return m.applyMessageWithView(batch, next, snapshotReader{snap}, payload)
+}
+
+func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccReader, payload []byte) error {
 	c := new(cluster.MessageCommand)
 	if err := unmarshalCommand(payload, c); err != nil {
 		return err
@@ -241,98 +259,127 @@ func (m *Machine) applyMessage(batch *tarp.WriteBatch, next *state, payload []by
 	if c.CommitTs <= max(next.lastCommit, next.readFence, next.phaseFloor) {
 		return ErrTxnConflict
 	}
-	f := outboxFamily
 	if c.GetTopic() != nil {
-		f = topicFamily
-	} else if len(c.GetRetireEventId()) != 32 {
-		return ErrInvalid
-	}
-	key := addressKey(f, c.Keyspace, c.Key)
-	ctx := context.Background()
-	view, err := m.persistedSnapshot()
-	if err != nil {
-		return err
-	}
-	defer view.Close()
-	raw, err := lookup(ctx, view, key)
-	if err != nil {
-		return err
-	}
-	if f == topicFamily && !bytes.Equal(messaging.Digest(raw), c.ExpectedDigest) {
-		return ErrTxnConflict
-	}
-	var data []byte
-	if f == topicFamily {
-		topic := c.GetTopic()
-		if topic.Topic.GetKeyspace() != c.Keyspace || !bytes.Equal(c.Key, contract.TopicAnchor(topic.Topic)) {
-			return ErrInvalid
-		}
-		data, err = deterministic.Marshal(topic)
-		if len(data) > messaging.MaxStateBytes {
-			return ErrTooLarge
-		}
-		next.messages = messageNotice{index: next.applied, partition: topic}
-	} else {
-		lock, e := loadIntent(ctx, view, c.Keyspace, c.Key)
-		if e != nil {
-			return e
-		}
-		if lock != nil {
-			return ErrTxnConflict
-		}
-		q, e := decodeQueue(raw)
-		if e != nil {
-			return e
-		}
-		if len(q.Events) == 0 || !bytes.Equal(q.Events[0].EventId, c.GetRetireEventId()) {
-			return ErrTxnConflict
-		}
-		// Only the exact confirmed head is retired. Concurrent appends
-		// to the tail must neither invalidate its receipt nor be lost.
-		digest, e := messaging.Fingerprint(q.Events[0])
-		if e != nil || !bytes.Equal(digest, c.ExpectedDigest) {
-			return ErrTxnConflict
-		}
-		q.Events = q.Events[1:]
-		if len(q.Events) == 0 {
-			q.PolicyDigest = nil
-		}
-		data, err = deterministic.Marshal(q)
-		if err := m.measureOutbox(next); err != nil {
+		if err := m.updateTopic(batch, next, view, c); err != nil {
 			return err
 		}
-		next.outbox.bytes -= len(key) + len(raw)
-		if len(data) > 0 {
-			next.outbox.bytes += len(key) + 8 + len(data)
-		}
-		if next.outbox.bytes < 0 {
-			return errCorrupt
-		}
-	}
-	if err != nil {
+	} else if err := m.retirePrefix(batch, next, view, c); err != nil {
 		return err
 	}
 	next.mutations++
 	next.lastCommit = c.CommitTs
-	return writePrivate(batch, c.Keyspace, c.Key, f, raw, data, c.CommitTs)
+	return nil
 }
 
-// MessageSnapshot runs after a quorum read barrier. Topic transitions
-// CAS the entire record, including the private commit timestamp. Outbox
-// retirement instead compares the immutable head via QueueSnapshot.
-func (m *Machine) MessageSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte, topic bool) ([]byte, []byte, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cluster.MessageCommand) error {
+	if len(c.GetRetireEventId()) != 32 || c.RetireCount == 0 || c.RetireCount > messaging.MaxTransferEvents || c.Oldest != 0 {
+		return ErrInvalid
+	}
+	ctx := context.Background()
+	lock, err := loadIntent(ctx, v, c.Keyspace, c.Key)
+	if err != nil {
+		return err
+	}
+	if lock != nil {
+		return ErrTxnConflict
+	}
+	raw, err := lookup(ctx, v, addressKey(outboxFamily, c.Keyspace, c.Key))
+	if err != nil {
+		return err
+	}
+	h, err := parseHead(raw, false)
+	if err != nil {
+		return err
+	}
+	if uint64(c.RetireCount) > h.next-h.first {
+		return ErrTxnConflict
+	}
+	if !bytes.Equal(h.data, m.policy.Fingerprint()) {
+		return errCorrupt
+	}
+	// Verify exactly the accepted prefix. A concurrent append may have
+	// extended the tail. Read one more row for the next scheduling hint.
+	end := h.first + uint64(c.RetireCount)
+	readEnd := end
+	if end < h.next {
+		readEnd++
+	}
+	q, err := h.queue(ctx, v, c.Keyspace, c.Key, readEnd)
+	if err != nil {
+		return err
+	}
+	retired := q.Events[:c.RetireCount]
+	digest, err := messaging.PrefixDigest(retired)
+	if err != nil || !bytes.Equal(digest, c.ExpectedDigest) || !bytes.Equal(retired[0].EventId, c.GetRetireEventId()) {
+		return ErrTxnConflict
+	}
+	if err := m.measureOutbox(next); err != nil {
+		return err
+	}
+	next.outbox.bytes -= h.charge(c.Keyspace, c.Key)
+	if next.outbox.bytes < 0 {
+		return errCorrupt
+	}
+	r := messageHistory{head: raw, events: c.RetireCount}
+	for _, e := range retired {
+		r.payload += uint32(fieldBytes(proto.Size(e)))
+	}
+	if r.payload > h.eventBytes {
+		return errCorrupt
+	}
+	h.revision, h.first, h.eventBytes = c.CommitTs, end, h.eventBytes-r.payload
+	if end < h.next {
+		e := q.Events[c.RetireCount]
+		h.topicID, h.sourceMillis = e.Publication.TopicId, e.SourceUnixMillis
+	}
+	next.outbox.bytes += h.charge(c.Keyspace, c.Key)
+	return r.replace(batch, c.Keyspace, c.Key, outboxFamily, h)
+}
+
+// Pin a single applied view across metadata and referenced rows. Release
+// writer admission before assembling a potentially large logical record.
+func (m *Machine) messageView(target *cluster.ShardTarget, ks string, key []byte) (*batchOverlayView, error) {
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
 	if m.db == nil {
-		return nil, nil, tarp.ErrClosed
+		return nil, tarp.ErrClosed
 	}
 	if err := m.checkActiveTarget(target); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := m.owns(ks, key); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	v, err := m.appliedView()
+	return m.appliedView()
+}
+
+// MessageReceipt reads only the compact anchor before remote verification.
+// The caller rechecks the receipt against a fresh full view before proposing.
+func (m *Machine) MessageReceipt(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.TopicPartitionState, error) {
+	v, err := m.messageView(target, ks, key)
+	if err != nil {
+		return nil, err
+	}
+	defer v.base.Close()
+	raw, err := lookup(ctx, v, addressKey(topicFamily, ks, key))
+	if err != nil {
+		return nil, err
+	}
+	h, err := parseHead(raw, true)
+	if err != nil {
+		return nil, err
+	}
+	topic, err := h.topic(ks, key)
+	if err != nil || h.revision != 0 && !bytes.Equal(topic.PolicyDigest, m.policy.Fingerprint()) {
+		return nil, errCorrupt
+	}
+	return topic, nil
+}
+
+// Each Topic update replaces the compact head, including its revision.
+// The digest protects every row reachable from that exact head.
+func (m *Machine) MessageSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte, topic bool) ([]byte, []byte, error) {
+	v, err := m.messageView(target, ks, key)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -345,36 +392,50 @@ func (m *Machine) MessageSnapshot(ctx context.Context, target *cluster.ShardTarg
 	if err != nil {
 		return nil, nil, err
 	}
-	var d []byte
-	if topic {
-		d = messaging.Digest(raw)
-	}
-	if len(raw) == 0 {
-		return nil, d, nil
-	}
-	if len(raw) < 9 {
-		return nil, nil, errCorrupt
-	}
-	return raw[8:], d, nil
-}
-
-func (m *Machine) QueueSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.MessageQueue, []byte, error) {
-	raw, _, err := m.MessageSnapshot(ctx, target, ks, key, false)
+	h, err := parseHead(raw, topic)
 	if err != nil {
 		return nil, nil, err
 	}
-	q := new(cluster.MessageQueue)
-	if len(raw) == 0 {
-		return q, nil, nil
+	var digest []byte
+	if topic {
+		digest = messaging.Digest(raw)
 	}
-	if proto.Unmarshal(raw, q) != nil || len(q.Events) == 0 || !bytes.Equal(q.PolicyDigest, m.policy.Fingerprint()) {
+	data, err := h.logical(ctx, v, ks, key)
+	return data, digest, err
+}
+
+func (m *Machine) QueueSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.MessageQueue, []byte, error) {
+	v, err := m.messageView(target, ks, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer v.base.Close()
+	raw, err := lookup(ctx, v, addressKey(outboxFamily, ks, key))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(raw) == 0 {
+		return new(cluster.MessageQueue), nil, nil
+	}
+	h, err := parseHead(raw, false)
+	if err != nil || !bytes.Equal(h.data, m.policy.Fingerprint()) {
 		return nil, nil, errCorrupt
+	}
+	q, err := h.queue(ctx, v, ks, key, h.next)
+	if err != nil {
+		return nil, nil, err
 	}
 	digest, err := messaging.Fingerprint(q.Events[0])
 	return q, digest, err
 }
 
-func (m *Machine) PendingKeys(ctx context.Context, target *cluster.ShardTarget, after []byte) ([][]byte, error) {
+type PendingHead struct {
+	Address          []byte
+	TopicID          string
+	SourceUnixMillis uint64
+}
+
+func (m *Machine) PendingHeads(ctx context.Context, target *cluster.ShardTarget, after []byte) ([]PendingHead, error) {
 	m.mu.Lock()
 	if m.db == nil {
 		m.mu.Unlock()
@@ -408,12 +469,21 @@ func (m *Machine) PendingKeys(ctx context.Context, target *cluster.ShardTarget, 
 		lo = append([]byte{outboxFamily}, after...)
 		lo = append(lo, 0)
 	}
-	var keys [][]byte
+	var keys []PendingHead
+	fingerprint := m.policy.Fingerprint()
 	for key, e := range snap.recoveryKeys(ctx, lo, hi) {
 		if e != nil {
 			return nil, e
 		}
-		keys = append(keys, bytes.Clone(key[1:]))
+		raw, err := lookup(ctx, snap, key)
+		if err != nil {
+			return nil, err
+		}
+		h, err := parseHead(raw, false)
+		if err != nil || h.revision == 0 || !bytes.Equal(h.data, fingerprint) {
+			return nil, errCorrupt
+		}
+		keys = append(keys, PendingHead{Address: bytes.Clone(key[1:]), TopicID: h.topicID, SourceUnixMillis: h.sourceMillis})
 		if len(keys) == 32 {
 			break
 		}
