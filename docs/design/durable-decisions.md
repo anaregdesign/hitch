@@ -77,6 +77,18 @@ outcomes stop service until reopening and revalidating P. Do not publish
 the RAM index as durable evidence. Keep recovery generation and stale worker
 writes mutually exclusive.
 
+Start the materialization deadline at the enqueue time of the oldest
+pending frame. Wait at most three milliseconds for more work. Stop waiting
+at eight frames, 256 KiB charged, any drain barrier or any producer blocked
+by capacity. The deadline bounds deliberate coalescing only. Count scheduler
+and storage stalls separately. Tarp adds no delay for an isolated writer.
+
+When a replica is already initialized, require an existing regular CURRENT,
+a real generation directory and an initialized Tarp database. A lost selector
+cannot be inferred from the applied index. In particular a split seed can
+legitimately have index zero. Reject a missing selector before pruning any
+staged generations, and fence uncertain generation publication until reopen.
+
 Separate local restart, snapshot transfer and backup. Use immutable
 content-checked checkpoint chunks with atomic root selection and reference
 tracking. Every retained root must reach all required chunks and suffixes.
@@ -235,6 +247,8 @@ delayed proposals, split, merge, restore and duplicate deliveries.
 
 ## Verification
 
+- `Hitch.Decisions.oldestDeadline` bounds collection even if arrivals continue.
+- `Hitch.Decisions.demandDrains` removes deliberate delay on pressure or a fence.
 - `Hitch.Decisions.observationRetention` accounts for both clocks in the post-decision window.
 - `Hitch.Decisions.staleClockClosed` rules out reopening a retired operation with a stale log entry.
 - `Hitch.Decisions.certifiedFloorAfterMerge` transfers the closed prefix through a merge.
