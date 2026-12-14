@@ -26,8 +26,8 @@ func TestPublicKVWireShape(t *testing.T) {
 		Mutations: []*kv.Mutation{{Key: []byte("other"), Operation: &kv.Mutation_PutValue{PutValue: []byte{}}}},
 	}
 	fields := apply.ProtoReflect().Descriptor().Fields()
-	if fields.Len() != 3 || fields.ByName("checks") == nil || fields.ByName("mutations") == nil {
-		t.Fatal("public Apply must accept exactly keyspace, checks and mutations")
+	if fields.Len() != 5 || fields.ByName("publications") == nil || fields.ByName("operation_id") == nil || fields.ByName("checks") == nil || fields.ByName("mutations") == nil {
+		t.Fatal("public Apply must accept keyspace, checks, mutations, publications and operation ID")
 	}
 	for _, request := range []proto.Message{
 		&kv.GetRequest{Keyspace: keyspace, Key: []byte("k")},

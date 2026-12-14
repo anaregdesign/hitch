@@ -123,6 +123,8 @@ message BackupRecord {
   bytes value = 3;
   bytes revision = 4;
   uint64 commit_ts = 5;
+  // Zero for user data. Other values identify private messaging records.
+  uint32 private_family = 6;
 }
 
 message BackupRecordBatch {

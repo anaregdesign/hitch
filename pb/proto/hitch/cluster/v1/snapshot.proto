@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/store.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// SnapshotService accepts authenticated coordinators. Open and Close target
+// the Catalog leader. Reads target a shard leader at the same immutable cut.
+service SnapshotService {
+  rpc OpenSnapshot(OpenSnapshotRequest) returns (OpenSnapshotResponse);
+  rpc CloseSnapshot(CloseSnapshotRequest) returns (CloseSnapshotResponse);
+  rpc ReadSnapshot(ReadSnapshotRequest) returns (ReadSnapshotResponse);
+}
+
+// A reference to replicated state, never sufficient authority on its own.
+// The owner is the coordinator identity authenticated when opening the pin.
+message SnapshotLease {
+  bytes cluster_incarnation = 1;
+  bytes snapshot_id = 2;
+  string keyspace = 3;
+  uint64 read_ts = 4;
+  uint64 expires_unix_ms = 5;
+}
+
+message OpenSnapshotRequest {
+  bytes cluster_incarnation = 1;
+  // Fresh 16-byte nonce per logical open, retained across transport retries.
+  bytes snapshot_id = 2;
+  string keyspace = 3;
+  // Fixed duration between 1 and 60,000 milliseconds. No renewal.
+  uint64 ttl_ms = 4;
+}
+
+message OpenSnapshotResponse {
+  SnapshotLease lease = 1;
+  uint64 remaining_ms = 2;
+}
+
+message CloseSnapshotRequest {
+  SnapshotLease lease = 1;
+}
+
+message CloseSnapshotResponse {}
+
+// ReadView tokens are incompatible with explicit snapshots.
+message ReadSnapshotRequest {
+  SnapshotLease lease = 1;
+  oneof operation {
+    GetRequest get = 2;
+    BatchGetRequest batch_get = 3;
+    ScanRequest scan = 4;
+  }
+}
+
+message ReadSnapshotResponse {
+  oneof result {
+    GetResponse get = 1;
+    BatchGetResponse batch_get = 2;
+    ScanResponse scan = 3;
+  }
+}
+
+// FailedPrecondition detail when a cut has expired or was closed.
+message SnapshotExpired {}

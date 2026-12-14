@@ -1,0 +1,137 @@
+syntax = "proto3";
+
+package hitch.cluster.v1;
+
+import "hitch/cluster/v1/routing.proto";
+import "hitch/kv/v1/kv.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
+
+// Publish uses the existing Apply transaction. Subscribe and Ack are bounded
+// pull operations. Relay and VerifySource are restricted to Store peers.
+service MessagingService {
+  rpc Subscribe(SubscribeRequest) returns (SubscribeResponse);
+  rpc Ack(AckRequest) returns (AckResponse);
+  rpc Relay(RelayRequest) returns (RelayResponse);
+  rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);
+}
+
+message TopicPartition {
+  string keyspace = 1;
+  string topic_id = 2;
+  uint32 partition = 3;
+}
+
+message TopicEvent {
+  bytes event_id = 1;
+  bytes transaction_id = 2;
+  hitch.kv.v1.Publication publication = 3;
+  uint64 commit_ts = 4;
+  // If present, this event represents a registered user change.
+  hitch.kv.v1.Mutation change = 5;
+  uint64 offset = 6;
+  int64 accepted_unix_millis = 7;
+}
+
+message SubscribeRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+  string consumer = 4;
+  // Unset starts a new Group at the oldest retained offset.
+  optional uint64 start_offset = 5;
+  uint32 max_events = 6;
+  uint32 max_bytes = 7;
+}
+
+message SubscribeResponse {
+  repeated TopicEvent events = 1;
+  bytes ack_token = 2;
+  uint64 next_offset = 3;
+  uint64 oldest_offset = 4;
+  bool offset_expired = 5;
+}
+
+message AckRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+  string consumer = 4;
+  bytes ack_token = 5;
+}
+
+message AckResponse {
+  uint64 next_offset = 1;
+}
+
+message RelayRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  TopicEvent event = 3;
+  ShardTarget source = 4;
+  uint64 source_term = 5;
+}
+
+message RelayResponse {
+  uint64 offset = 1;
+}
+
+message VerifySourceRequest {
+  ShardTarget target = 1;
+  string keyspace = 2;
+  bytes key = 3;
+  bytes event_id = 4;
+}
+
+message VerifySourceResponse {
+  uint64 term = 1;
+  bytes head_digest = 2;
+  bool pending = 3;
+}
+
+// Durable private state. Each record belongs to exactly one data shard.
+message MessageQueue {
+  repeated TopicEvent events = 1;
+  bytes policy_digest = 2;
+}
+
+message GroupPosition {
+  string group = 1;
+  uint64 next = 2;
+  string principal = 3;
+  string owner = 4;
+  uint64 epoch = 5;
+  bytes incarnation = 6;
+  bytes token = 7;
+  uint64 sent = 8;
+  bytes last_ack = 9;
+  int64 lease_until_millis = 10;
+}
+
+message TopicPartitionState {
+  TopicPartition topic = 1;
+  uint64 next = 2;
+  repeated TopicEvent history = 3;
+  repeated GroupPosition groups = 4;
+  // Last append awaiting proof of source retirement. Its receipt survives
+  // history expiry. Only one handoff at a time runs on this partition.
+  bytes pending_event_id = 5;
+  bytes pending_digest = 6;
+  bytes pending_key = 7;
+  int64 now_millis = 8;
+  bytes policy_digest = 9;
+}
+
+// A CAS over the exact preimage verified by the leader. The timestamp is
+// allocated after owner confirmation, so a cut is ordered with the change.
+message MessageCommand {
+  ShardTarget target = 1;
+  string keyspace = 2;
+  bytes key = 3;
+  uint64 commit_ts = 4;
+  bytes expected_digest = 5;
+  oneof operation {
+    TopicPartitionState topic = 6;
+    bytes retire_event_id = 7;
+  }
+}
