@@ -107,6 +107,7 @@ type Node struct {
 	relayFailures                 atomic.Uint64
 	relayHandoffs                 atomic.Uint64
 	relayOldest                   atomic.Uint64
+	messages                      messageSignals
 	timestamps                    timestampWindow
 	terminalResolutions           terminalResolutionSet
 	privateAppliedTrial           *appliedTrialConfig
@@ -244,6 +245,9 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 		storeContacts:  make(map[uint64]time.Time),
 	}
 	node.observedProtocolVersion.Store(catalog.DefaultProtocolVersion)
+	if cfg.Messaging != nil {
+		node.messages.init()
+	}
 	node.tarpMetrics.SetSyncDelay(cfg.BenchmarkWALSyncDelay)
 	node.tarpMetrics.SetCachePool(cachePool)
 	if cfg.RecommendSplits {
@@ -820,6 +824,11 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		}
 	}()
 	data.ConfigureMessaging(n.cfg.Messaging)
+	var leadershipChanged func()
+	if n.cfg.Messaging != nil {
+		data.ObserveMessages(n.messages.applied)
+		leadershipChanged = func() { n.messages.leadershipChanged(id) }
+	}
 	if len(record.Seed) != 0 && !record.Ready {
 		if record.SeededInPlace {
 			ok, err := data.HasSeedDigest([32]byte(record.Seed))
@@ -858,7 +867,8 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 		return nil, err
 	}
 	local.raft, err = consensus.Open(consensus.Config{
-		ID: record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
+		LeadershipChanged: leadershipChanged,
+		ID:                record.ReplicaID, InitialVoters: voters, Dir: filepath.Join(n.cfg.DataDir, "raft-"+name),
 		RequireExisting: record.Ready, Send: func(messages []*raftpb.Message) { n.enqueue(id, messages) },
 		Apply: n.privateAppliedTrial.apply(id, data.Apply),
 		ApplyBatch: n.privateAppliedTrial.applyBatch(id, func(entries []consensus.CommittedEntry) ([][]byte, error) {
@@ -1218,7 +1228,11 @@ func (n *Node) Handler() http.Handler {
 			http.Error(w, "operator role required", http.StatusForbidden)
 			return
 		}
-		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerIdentityKey{}, caller)))
+		ctx := context.WithValue(r.Context(), callerIdentityKey{}, caller)
+		if r.URL.Path == clusterv1connect.MessagingServiceSubscribeProcedure {
+			ctx = context.WithValue(ctx, streamWriterKey{}, http.NewResponseController(w))
+		}
+		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 

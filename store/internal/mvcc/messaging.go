@@ -33,6 +33,19 @@ type outboxUsage struct {
 
 func (m *Machine) ConfigureMessaging(p *messaging.Policy) { m.policy = p }
 
+// A batch can coalesce several source updates. Partition transitions are
+// single-entry barriers. Rejected staging never reaches publishState.
+type messageNotice struct {
+	index uint64
+	topic *cluster.TopicPartition
+}
+
+// ObserveMessages is installed before consensus starts. The callback
+// must not block or reenter the machine. Nil topic means Outbox work.
+func (m *Machine) ObserveMessages(notify func(*cluster.TopicPartition)) {
+	m.messageApplied = notify
+}
+
 func (m *Machine) measureOutbox(next *state) error {
 	if next.outbox.ready {
 		return nil
@@ -169,6 +182,7 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	if err := writePrivate(batch, txn.Keyspace, mu.Key, outboxFamily, raw, data, commit); err != nil {
 		return err
 	}
+	next.messages = messageNotice{index: next.applied}
 	next.mutations++ // Private before-images also schedule history reclamation.
 	next.lastCommit = max(next.lastCommit, commit)
 	return nil
@@ -256,6 +270,7 @@ func (m *Machine) applyMessage(batch *tarp.WriteBatch, next *state, payload []by
 		if len(data) > messaging.MaxStateBytes {
 			return ErrTooLarge
 		}
+		next.messages = messageNotice{index: next.applied, topic: topic.Topic}
 	} else {
 		lock, e := loadIntent(ctx, view, c.Keyspace, c.Key)
 		if e != nil {
@@ -378,21 +393,22 @@ func (m *Machine) PendingKeys(ctx context.Context, target *cluster.ShardTarget, 
 		m.state.outbox = next.outbox
 		m.readMu.Unlock()
 	}
-	// This scan only supplies wakeups. Verify against applied state before use.
-	snap, err := m.db.Snapshot()
+	// A wakeup may precede Tarp persistence. Merge pending work keys with
+	// the pinned base, then revalidate each head through its quorum owner.
+	snap, err := m.appliedView()
 	bounds := m.bounds
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	defer snap.Close()
+	defer snap.base.Close()
 	lo, hi := splitSeedBound(outboxFamily, outboxFamily, bounds.Start), splitSeedBound(outboxFamily, outboxFamily+1, bounds.End)
 	if len(after) > 0 && Contains(bounds, after) {
 		lo = append([]byte{outboxFamily}, after...)
 		lo = append(lo, 0)
 	}
 	var keys [][]byte
-	for key, e := range snap.KeysRange(ctx, lo, hi) {
+	for key, e := range snap.recoveryKeys(ctx, lo, hi) {
 		if e != nil {
 			return nil, e
 		}

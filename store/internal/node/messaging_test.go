@@ -3,9 +3,11 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -15,6 +17,49 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
+
+func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
+	var m messageSignals
+	m.init()
+	policy := &messaging.Topic{Partitions: 2}
+	gate := m.gate(policy, 0)
+	if cap(gate) != 1 || m.gate(policy, 0) != gate || m.gate(policy, 1) == gate ||
+		m.gate(&messaging.Topic{Partitions: 2}, 0) == gate {
+		t.Fatal("the gate must serialize only the same partition of the same topic")
+	}
+	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
+	newWaiter := func(shard uint64, part *cluster.TopicPartition) (*subscriptionWaiter, context.Context) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		t.Cleanup(func() { cancel(nil) })
+		w := &subscriptionWaiter{shard: shard, topic: part, wake: make(chan struct{}, 1), lost: cancel}
+		if !m.register(w) {
+			t.Fatal("premature stream rejection")
+		}
+		return w, ctx
+	}
+	a, ctxA := newWaiter(2, topic)
+	b, ctxB := newWaiter(2, topic)
+	c, ctxC := newWaiter(3, &cluster.TopicPartition{Keyspace: "default", TopicId: "events", Partition: 1})
+	for range 3 {
+		m.applied(nil)
+		m.applied(topic)
+	}
+	if len(m.relay) != 1 || len(a.wake) != 1 || len(b.wake) != 1 || len(c.wake) != 0 {
+		t.Fatal("wakeups were lost, duplicated or sent to the wrong partition")
+	}
+	m.leadershipChanged(2)
+	if !errors.Is(context.Cause(ctxA), errSubscriptionLeader) || !errors.Is(context.Cause(ctxB), errSubscriptionLeader) || ctxC.Err() != nil {
+		t.Fatal("leadership change failed to fence exactly the affected streams")
+	}
+	for range maxSubscriptionStreams - 3 {
+		newWaiter(3, topic)
+	}
+	if m.register(&subscriptionWaiter{}) {
+		t.Fatal("subscription limit exceeded")
+	}
+	m.remove(a)
+	newWaiter(3, topic)
+}
 
 // Run against the same disposable mTLS fixtures used for topology qualification.
 func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
@@ -83,8 +128,23 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 		return clusterv1connect.NewMessagingServiceClient(f.client(leader, f.writer), leader.origin)
 	}
 	sub := &cluster.SubscribeRequest{Target: dst.Target, Topic: topic, Group: "workers", Consumer: "worker", MaxEvents: 1, MaxBytes: 4096}
+	read := func(nonempty bool) (*cluster.SubscribeResponse, error) {
+		ctx, cancel := context.WithTimeout(f.ctx, 4*time.Second)
+		defer cancel()
+		stream, err := client().Subscribe(ctx, connect.NewRequest(sub))
+		if err != nil {
+			return nil, err
+		}
+		defer stream.Close()
+		for stream.Receive() {
+			if !nonempty || len(stream.Msg().Events) != 0 {
+				return stream.Msg(), nil
+			}
+		}
+		return nil, stream.Err()
+	}
 	sub.Group = "unauthorized"
-	if _, err := client().Subscribe(f.ctx, connect.NewRequest(sub)); connect.CodeOf(err) != connect.CodePermissionDenied {
+	if _, err := read(false); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("Group ACL: %v", err)
 	}
 	sub.Group = "workers"
@@ -95,11 +155,11 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 		t.Helper()
 		var got *cluster.SubscribeResponse
 		f.wait("Topic delivery", func() bool {
-			d, err := client().Subscribe(f.ctx, connect.NewRequest(sub))
-			if err != nil || len(d.Msg.Events) == 0 {
+			d, err := read(true)
+			if err != nil || len(d.GetEvents()) == 0 {
 				return false
 			}
-			got = d.Msg
+			got = d
 			return true
 		})
 		return got
@@ -172,7 +232,7 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	}
 	f = restored
 	sub.Target = f.leader(2).node.localReplica(2).shardState.Target()
-	if _, err := client().Subscribe(f.ctx, connect.NewRequest(sub)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if _, err := read(false); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("consumer accepted on isolated restore: %v", err)
 	}
 	for _, p := range f.stores[1:] {
@@ -191,8 +251,8 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 		t.Fatalf("pre-restore ACK accepted: %v", err)
 	}
 	sub.Group = "workers"
-	d, err := client().Subscribe(f.ctx, connect.NewRequest(sub))
-	if err != nil || d.Msg.NextOffset != 2 || len(d.Msg.Events) != 0 {
+	d, err := read(false)
+	if err != nil || d.GetNextOffset() != 2 || len(d.Events) != 0 {
 		t.Fatalf("ACK prefix after restore: %v %v", d, err)
 	}
 
@@ -212,8 +272,113 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 		}
 		ack(next, 2)
 	}
-	empty, err := client().Subscribe(f.ctx, connect.NewRequest(sub))
-	if err != nil || empty.Msg.OldestOffset != 2 || empty.Msg.EndOffset != 2 || len(empty.Msg.Events) != 0 {
+	empty, err := read(false)
+	if err != nil || empty.GetOldestOffset() != 2 || empty.EndOffset != 2 || len(empty.Events) != 0 {
 		t.Fatalf("protected prefix not reclaimed: %v %v", empty, err)
 	}
+}
+
+func TestMessagingStreamDisconnectAndLeaderTransfer(t *testing.T) {
+	ensureTestPKI(t)
+	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
+	policy, err := messaging.Parse(`[{"keyspace":"default","id":"events","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"]},"retention_bytes":8192,"retain_until_ack":true}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.stores[1:] {
+		p.cfg.Messaging = policy
+		f.start(p.ID)
+	}
+	catalog := f.leader(catalogGroupID)
+	src, dst := catalog.node.catalog.Route(3), catalog.node.catalog.Route(2)
+	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
+	sub := &cluster.SubscribeRequest{Target: dst.Target, Topic: topic, Group: "workers", Consumer: "worker", MaxEvents: 1, MaxBytes: 4096}
+	leader := f.leader(2)
+	client := func() clusterv1connect.MessagingServiceClient {
+		return clusterv1connect.NewMessagingServiceClient(f.client(leader, f.writer), leader.origin)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 20*time.Second)
+	defer cancel()
+	open := func() *connect.ServerStreamForClient[cluster.SubscribeResponse] {
+		t.Helper()
+		stream, err := client().Subscribe(ctx, connect.NewRequest(sub))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+	receive := func(stream *connect.ServerStreamForClient[cluster.SubscribeResponse]) *cluster.SubscribeResponse {
+		t.Helper()
+		if !stream.Receive() {
+			t.Fatalf("subscription terminated: %v", stream.Err())
+		}
+		return stream.Msg()
+	}
+	ack := func(d *cluster.SubscribeResponse) {
+		t.Helper()
+		r, err := client().Ack(ctx, connect.NewRequest(&cluster.AckRequest{Target: dst.Target,
+			Topic: topic, Group: sub.Group, Consumer: sub.Consumer, AckToken: d.AckToken}))
+		if err != nil || r.Msg.NextOffset != d.NextOffset+1 {
+			t.Fatalf("ACK failed: %v %v", r, err)
+		}
+	}
+	stream := open()
+	if ready := receive(stream); len(ready.Events) != 0 || len(ready.AckToken) != 0 || ready.EndOffset != 0 {
+		t.Fatalf("expected empty readiness frame: %v", ready)
+	}
+	key := []byte{0x90}
+	r := f.onePhase(src.Target, key, []byte("value"))
+	for _, item := range []string{"first", "second"} {
+		r.Request.Publications = append(r.Request.Publications, &kv.Publication{TopicId: topic.TopicId, Key: key, Payload: []byte(item)})
+	}
+	f.apply(3, r)
+	first := receive(stream)
+	if len(first.Events) != 1 || first.NextOffset != 0 || string(first.Events[0].Publication.Payload) != "first" {
+		t.Fatalf("unexpected first delivery: %v", first)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.wait("disconnected stream released", func() bool { return leader.node.messages.active() == 0 })
+	stream = open()
+	replay := receive(stream)
+	if len(replay.Events) != 1 || !bytes.Equal(replay.AckToken, first.AckToken) || !bytes.Equal(replay.Events[0].EventId, first.Events[0].EventId) {
+		t.Fatal("disconnect changed the unacknowledged range")
+	}
+	// Move the destination with an unacknowledged delivery. A newer append
+	// must not duplicate that range on the old stream before fencing it.
+	next := leader.ID%3 + 1
+	if err := leader.node.localReplica(2).raft.TransferLeader(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if stream.Receive() || connect.CodeOf(stream.Err()) != connect.CodeUnavailable {
+		t.Fatalf("old leader did not fence its stream: %v %v", stream.Msg(), stream.Err())
+	}
+	f.wait("Topic ownership transfer", func() bool {
+		return leader.node.messages.active() == 0 && f.stores[next].node.localReplica(2).raft.IsLeader()
+	})
+	leader = f.stores[next]
+	stream = open()
+	replay = receive(stream)
+	if len(replay.Events) != 1 || !bytes.Equal(replay.AckToken, first.AckToken) || !bytes.Equal(replay.Events[0].EventId, first.Events[0].EventId) {
+		t.Fatal("leader transfer lost the unacknowledged range")
+	}
+	ack(first)
+	second := receive(stream)
+	if len(second.Events) != 1 || second.NextOffset != 1 || string(second.Events[0].Publication.Payload) != "second" {
+		t.Fatalf("unexpected delivery after ACK: %v", second)
+	}
+	ack(second)
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Repeat a durable ACK after reconnect, as after a lost unary response.
+	stream = open()
+	if ready := receive(stream); ready.NextOffset != 2 || len(ready.Events) != 0 {
+		t.Fatalf("reconnect lost ACK position: %v", ready)
+	}
+	ack(second)
+	cancel()
+	f.wait("canceled stream released", func() bool { return leader.node.messages.active() == 0 })
 }

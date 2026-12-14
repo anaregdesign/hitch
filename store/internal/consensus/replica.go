@@ -131,6 +131,9 @@ type Config struct {
 	JournalWriteTiming func(kind JournalWriteKind, synced bool)
 	// CheckpointTiming observes each attempted phase of a local checkpoint.
 	CheckpointTiming func(phase CheckpointPhase, elapsed time.Duration, ok bool)
+	// LeadershipChanged wakes local waiters when this replica gains or
+	// loses leadership. It cannot authorize work and must not block.
+	LeadershipChanged func()
 }
 
 // Replica runs one member of a Raft group. Exactly one goroutine owns its
@@ -1371,7 +1374,9 @@ func (g *Replica) run() {
 			g.proposalWindow.cancel()
 		}
 		g.stateLeader.Store(false)
-		g.leader.Store(0)
+		if g.leader.Swap(0) == g.cfg.ID && g.cfg.LeadershipChanged != nil {
+			g.cfg.LeadershipChanged()
+		}
 		if err := g.journal.close(); err != nil {
 			g.fail(err)
 		}
@@ -2455,6 +2460,9 @@ func (g *Replica) processReadyWithRestore(prepared PreparedRestore) error {
 				g.proposalWindow = nil
 			}
 			if ready.Lead != old {
+				if g.cfg.LeadershipChanged != nil && (old == g.cfg.ID || ready.Lead == g.cfg.ID) {
+					g.cfg.LeadershipChanged()
+				}
 				if ready.Lead != 0 {
 					g.elections.Add(1)
 				} else {
