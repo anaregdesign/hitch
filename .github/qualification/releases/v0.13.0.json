@@ -1,0 +1,30 @@
+{
+  "images": {
+    "gateway": {
+      "index": "sha256:65b8c2c744d92b0cb734aed2b17ae36253b9bf78c926f3bfbbf1399fb6c8ce98",
+      "linux/amd64": "sha256:dc6835c252917d407faa482a13640a5aec65567227219caf31470330f93609ee",
+      "linux/arm64": "sha256:565d4783c186a3d28dc2f3d9413d0577cf0c5f3129dcb7ba65cc55ab4bfeb85f"
+    },
+    "store": {
+      "index": "sha256:b748bcf9b4826dffcefd8ea07d49dc38edd43a6706f43370cceaff96f66e6a51",
+      "linux/amd64": "sha256:e6bded7db7e348c69dee803d0003ae6e2dc74fcf9b97e3ee74e95fe87e6898d5",
+      "linux/arm64": "sha256:bc1c5dc80f3269ac6d53b8c9a3ebb90f15c7780c240e2dcbfa2f78f6421135a9"
+    }
+  },
+  "modules": {
+    "pb": {
+      "go_mod_sum": "h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=",
+      "revision": "6c3a0a26f0f184d284f9b8f3ca7c7d17d41a61ef",
+      "sum": "h1:bxf6TAWnCEZ4+Q776k3HKRjW6IPo0jMCQ6lzqRgU2kA=",
+      "version": "v0.10.0"
+    },
+    "sdk": {
+      "go_mod_sum": "h1:gHZfKp/Uo5ruggtxp1H1gK5skLrsSR85X0JVNPhIPU4=",
+      "revision": "42a021aafc389bcc53d64242d0fc58d7fa27c7d9",
+      "sum": "h1:g/bih6Q5WVRoNqYYZoOOvQMalNBO8ZWtlEhNB1wimZI=",
+      "version": "v0.9.0"
+    }
+  },
+  "revision": "f5d47e7d1973679b7402c7cbc4e1d9a1936b5062",
+  "tag": "v0.13.0"
+}
