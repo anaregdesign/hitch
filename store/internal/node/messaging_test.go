@@ -20,7 +20,10 @@ import (
 func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	ensureTestPKI(t)
 	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
-	policy, err := messaging.Parse(`[{"keyspace":"default","id":"billing","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"],"audit":["test-coordinator"]},"retention_bytes":262144,"retention_millis":360000,"cdc":{}}]`)
+	policy, err := messaging.Parse(`[
+		{"keyspace":"default","id":"billing","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"],"audit":["test-coordinator"]},"retention_bytes":262144,"retention_millis":360000,"cdc":{"start":"kA=="}},
+		{"keyspace":"default","id":"protected","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"],"audit":["test-coordinator"]},"retention_bytes":256,"retain_until_ack":true}
+	]`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,6 +51,27 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	}
 	catalog := f.leader(catalogGroupID)
 	src, dst := catalog.node.catalog.Route(3), catalog.node.catalog.Route(2)
+	// Two obligations on a key below the billing CDC range. Only one
+	// fits the protected partition, so the second must stay at the source.
+	blocked := []byte{0x81}
+	publish := f.onePhase(src.Target, blocked, []byte("protected"))
+	for _, label := range []byte{'a', 'b'} {
+		publish.Request.Publications = append(publish.Request.Publications, &kv.Publication{
+			TopicId: "protected", Key: blocked, Payload: bytes.Repeat([]byte{label}, 96),
+		})
+	}
+	f.apply(3, publish)
+	var pending []byte
+	f.wait("protected Relay backpressure", func() bool {
+		n := f.leader(3).node
+		q, _, err := n.localReplica(3).shardState.QueueSnapshot(f.ctx, src.Target, "default", blocked)
+		if err != nil || len(q.Events) != 1 || n.relayFailures.Load() == 0 {
+			return false
+		}
+		pending = bytes.Clone(q.Events[0].EventId)
+		return true
+	})
+	// A saturated destination must not prevent progress on the next key.
 	key := []byte{0x90}
 	r := f.onePhase(src.Target, key, []byte("value"))
 	r.Request.Publications = []*kv.Publication{{TopicId: "billing", Key: key, Payload: []byte("created")}}
@@ -91,7 +115,7 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	ack := func(d *cluster.SubscribeResponse, expected uint64) {
 		t.Helper()
 		f.wait("Topic ACK", func() bool {
-			answer, err := client().Ack(f.ctx, connect.NewRequest(&cluster.AckRequest{Target: dst.Target, Topic: topic, Group: sub.Group, Consumer: sub.Consumer, AckToken: d.AckToken}))
+			answer, err := client().Ack(f.ctx, connect.NewRequest(&cluster.AckRequest{Target: sub.Target, Topic: sub.Topic, Group: sub.Group, Consumer: sub.Consumer, AckToken: d.AckToken}))
 			return err == nil && answer.Msg.NextOffset == expected
 		})
 	}
@@ -107,6 +131,14 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	if !bytes.Equal(audit.Events[0].EventId, first.Events[0].EventId) {
 		t.Fatal("independent Group skipped publication")
 	}
+	protected := &cluster.TopicPartition{Keyspace: "default", TopicId: "protected"}
+	sub.Topic, sub.Group = protected, "workers"
+	held := pull()
+	if held.Events[0].Offset != 0 || held.EndOffset != 1 {
+		t.Fatalf("saturated partition advanced: %v", held)
+	}
+	ack(held, 1)
+	sub.Topic, sub.Group = topic, "audit"
 	// The audit delivery has been dispatched but has not been acknowledged.
 	destination := filepath.Join(t.TempDir(), "complete")
 	cut, err := backup.CaptureOnline(f.ctx, backup.OnlineConfig{
@@ -162,5 +194,26 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	d, err := client().Subscribe(f.ctx, connect.NewRequest(sub))
 	if err != nil || d.Msg.NextOffset != 2 || len(d.Msg.Events) != 0 {
 		t.Fatalf("ACK prefix after restore: %v %v", d, err)
+	}
+
+	// The never-polled protected Group pins offset zero across the cut.
+	// Its ACK must release space for the exact recovered source obligation.
+	sub.Topic, sub.Group = protected, "audit"
+	unread := pull()
+	if unread.OldestOffset != 0 || unread.EndOffset != 1 || !bytes.Equal(unread.Events[0].EventId, held.Events[0].EventId) {
+		t.Fatalf("unread position changed during restore: %v", unread)
+	}
+	ack(unread, 1)
+	for _, group := range []string{"audit", "workers"} {
+		sub.Group = group
+		next := pull()
+		if next.OldestOffset != 1 || next.NextOffset != 1 || next.EndOffset != 2 || !bytes.Equal(next.Events[0].EventId, pending) {
+			t.Fatalf("unexpected protected delivery to %s: %v", group, next)
+		}
+		ack(next, 2)
+	}
+	empty, err := client().Subscribe(f.ctx, connect.NewRequest(sub))
+	if err != nil || empty.Msg.OldestOffset != 2 || empty.Msg.EndOffset != 2 || len(empty.Msg.Events) != 0 {
+		t.Fatalf("protected prefix not reclaimed: %v %v", empty, err)
 	}
 }

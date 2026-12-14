@@ -94,13 +94,43 @@ the contiguous completed prefix. A duplicate ACK is harmless. Reassignment
 invalidates an older token even for the same principal. Other Groups have
 independent cursors.
 
-Apply the earlier of the Topic's time and byte retention limits.
+Replay Topics apply the earlier of the time and byte retention limits.
 If the next required offset has expired, return `OffsetExpired`. Never
-skip silently. External delivery is at least once within retention given
-a stable quorum, fair retries and enough recovery throughput. The consumer
+skip silently. Protected Topics instead retain every unacknowledged event.
+External delivery is at least once while retained given a stable quorum,
+fair retries, adequate credits and enough recovery throughput. The consumer
 must record the event identity with its business effect or use an
 idempotent downstream operation. Losing an ACK after a successful charge
 can cause the consumer to receive that event again.
+
+### Protected delivery
+
+Choose `retain_until_ack` ([#126](https://github.com/anaregdesign/hitch/issues/126))
+when every configured Group needs the complete stream. Each partition starts
+with an exclusive end offset of zero. A Group that has never polled counts
+as having acknowledged zero events. Neither time, reassignment, nor restore
+of the same cut can advance a Group. On its first poll, omit the start
+offset or supply zero. A nonzero initial offset is invalid. Subsequently
+omit the start offset to resume the durable position.
+
+An ACK commits the Group's new exclusive position and removes exactly the
+history before the minimum position across **all** configured Groups in
+one quorum decision. Delivery alone frees no space. Offsets never restart
+after an empty queue. Even when every Group has acknowledged the last
+event, retain its handoff receipt independently. An uncertain Relay can
+then recover the original offset without appending or delivering it again.
+A consumer with a stale token must reacquire its assignment after restore.
+
+If the next event would exceed the partition byte limit, reject the
+append without changing the history, receipt or end offset. The source
+keeps the committed obligation and retries. A successful Apply need not
+wait for partition space. A stalled Group can eventually exhaust the
+bounded Outbox and cause new writes carrying obligations to fail. Resume
+**all** delayed consumers to free capacity. There is no timeout or
+administrative skip. A slow Group can block an entire partition, other
+Topics on the same source key and other writers sharing the shard budget.
+Relay continues scanning other keys after a rejected append. This provides
+no throughput guarantee for an individual key under sustained contention.
 
 ## Store policy
 
@@ -131,9 +161,37 @@ exposes committed values in its range to every authorized Group. Omit
 `cdc` for explicit publications only, use `{}` for the entire Keyspace
 or supply base64 endpoints. Omit publishers for a CDC-only Topic. The
 policy supports up to 64 Topics, 1–256 partitions and 1–128 Groups per
-Topic. Choose 1–1,572,864 retained event bytes per partition and 1 ms
-to 365 days of history. Keep Store clocks synchronized. The partition
-leader applies time expiry on access and byte expiry on append.
+Topic. Choose 1–1,572,864 retained event bytes per partition. Keep Store
+clocks synchronized for assignment leases. The default replay policy
+requires `retention_millis` from 1 ms to 365 days. Its partition leader
+applies time expiry on access and byte expiry on append.
+
+For a protected Topic set `retain_until_ack` to `true` and omit
+`retention_millis` or set it to zero. For example, to retain up to
+1.5 MiB of encoded events in each of four partitions for one Group, set
+`HITCH_STORE_MESSAGING` to this array on every Store before bootstrap.
+
+```json
+[
+  {
+    "keyspace": "shop",
+    "id": "orders",
+    "partitions": 4,
+    "publishers": ["merchant"],
+    "groups": {"billing": ["bank"]},
+    "retention_bytes": 1572864,
+    "retain_until_ack": true
+  }
+]
+```
+
+Size each partition for the peak encoded arrival rate times the longest
+expected ACK interruption, including reassignment. With 200 bytes per
+event and 1,000 events/s on one partition, 1.5 MiB fills in under eight
+seconds, sooner than the 30-second assignment expires. Protected delivery
+then accumulates pending work at the source. Adding partitions does not
+spread one hot ordering key. Test outage and recovery with production key
+skew, event sizes, Group count and sustainable consumer throughput.
 
 Store identity binds the parsed policy fingerprint. Keep array order
 stable. Every Store checks that fingerprint on peer RPCs, including
@@ -213,9 +271,10 @@ Use a unique Consumer name per worker. An expired assignment rotates
 the token even if that worker returns. The last ACK can be retried
 within the current assignment.
 
-A nil initial offset starts at the oldest retained event. A pointer to
-zero requires complete history. Subsequent calls resume the durable
-Group position. If `errors.Is(err, sdk.ErrOffsetExpired)`, compare
+A nil initial offset starts at the oldest retained event, always zero for
+a new Group on a protected Topic. A pointer to zero requires complete
+history. Subsequent calls resume the durable Group position. On replay
+Topics, if `errors.Is(err, sdk.ErrOffsetExpired)`, compare
 `d.NextOffset` and `d.OldestOffset` and reconcile missing effects from
 an external archive. There is no automatic reset or built-in archive.
 
@@ -277,10 +336,23 @@ never appear as metric labels.
 - `Hitch.Messaging.reserved_handoff` preserves the byte budget under reservation conversion and concurrent retirement.
 - `Hitch.Messaging.late_secondary_skipped` demonstrates the timestamp cursor counterexample.
 - `Hitch.Messaging.redelivery` resumes an unacknowledged delivery after reassignment with adequate credits.
+- `Hitch.Messaging.Protected.pressure_loses_unread` exposes two ways to skip a never-polled Group.
+- `Hitch.Messaging.Protected.starting_at_tail_skips` shows why an initial seek can discard unread history.
+- `Hitch.Messaging.Protected.reclaim_iff` characterizes the prefix shared by every configured Group.
+- `Hitch.Messaging.Protected.reclaim_safe` removes exactly this prefix without moving the end offset or exceeding capacity.
+- `Hitch.Messaging.Protected.blocked_keeps_source` rejects an oversized append without authorizing source retirement.
+- `Hitch.Messaging.Protected.no_quorum_keeps_source` denies retirement when the handoff lacks quorum confirmation.
+- `Hitch.Messaging.Protected.replay_after_reclaim` recovers an identical head from the independent receipt.
+- `Hitch.Messaging.Protected.protected_trace` keeps every cursor within retained bounds and preserves the byte cap through arbitrary modeled transitions.
+- `Hitch.Messaging.Protected.unread_suffix` preserves the sequence of encoded sizes at unread positions through append, ACK and recovery.
 
-The Lean model projects one lane and one Group. It assumes authoritative
+The Lean model projects one source lane and an individual Group's lease.
+The protected partition model adds one cursor per configured Group,
+including implicit zero positions. It assumes authoritative
 ownership, collision-free identity binding, durable ordered decisions,
-correct payload sizing and atomic transitions. Test those boundaries in
+correct payload sizing and atomic transitions. Recovery preserves the
+certified cut. The quorum flag models confirmation by the replication
+layer. Test those boundaries in
 the implementation with fault injection. Kill a Relay after append and
 a consumer after processing. Exercise concurrent reassignment, delayed
 old owners, route changes, expiry, backup and restore. Compare no

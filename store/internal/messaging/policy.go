@@ -42,11 +42,22 @@ type Topic struct {
 	Groups          map[string][]string `json:"groups"`
 	RetentionBytes  int                 `json:"retention_bytes"`
 	RetentionMillis int64               `json:"retention_millis"`
+	RetainUntilAck  bool                `json:"retain_until_ack,omitempty"`
 	ChangeRange     *kv.KeyRange        `json:"cdc,omitempty"`
 }
 type Policy struct {
 	topics []Topic
 	digest []byte
+}
+
+func (t *Topic) validRetention() bool {
+	if t.RetentionBytes < 1 || t.RetentionBytes > MaxQueueBytes {
+		return false
+	}
+	if t.RetainUntilAck {
+		return t.RetentionMillis == 0
+	}
+	return t.RetentionMillis >= 1 && t.RetentionMillis <= 31536000000
 }
 
 func valid(s string) bool {
@@ -79,7 +90,7 @@ func Parse(raw string) (*Policy, error) {
 	}
 	for i, t := range p.topics {
 		if !valid(t.ID) || !valid(t.Keyspace) || t.Partitions == 0 || t.Partitions > 256 ||
-			t.RetentionBytes < 1 || t.RetentionBytes > MaxQueueBytes || t.RetentionMillis < 1 || t.RetentionMillis > 31536000000 ||
+			!t.validRetention() ||
 			len(t.Groups) == 0 || len(t.Groups) > 128 || len(t.Publishers) == 0 && t.ChangeRange == nil ||
 			len(t.ChangeRange.GetStart()) > 16384 || len(t.ChangeRange.GetEnd()) > 16384 ||
 			len(t.ChangeRange.GetEnd()) > 0 && bytes.Compare(t.ChangeRange.Start, t.ChangeRange.End) >= 0 {

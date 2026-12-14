@@ -246,4 +246,196 @@ theorem redelivery (g : Group) (low high count bytesFit : Nat)
     · apply restored_or_reassigned
       exact Or.inr (Nat.lt_succ_self _)
 
+/-! #126. Protected retention counts every configured Group, including a
+zero for each missing position. Offsets here are physical partition offsets.
+The byte vector gives the encoded size at each retained offset. The receipt
+identifies the authenticated head independently of the retained vector. -/
+namespace Protected
+
+def floor (endPos : Nat) : List Nat → Nat
+  | [] => endPos
+  | p :: ps => min p (floor endPos ps)
+
+/-- Two unsafe alternatives on a one-event partition. Expiring the head
+under pressure or counting only the polled Group both skip offset zero. -/
+theorem pressure_loses_unread :
+    let pins := [1, 0]
+    1 > floor 1 pins ∧ floor 1 [1] > floor 1 pins := by decide
+
+/-- A new Group may not start at the tail of a nonempty partition. -/
+theorem starting_at_tail_skips :
+    floor 2 [2, 2] = 2 ∧ floor 2 [2, 0] = 0 := by decide
+
+theorem reclaim_iff (endPos n : Nat) (pins : List Nat) :
+    n ≤ floor endPos pins ↔ n ≤ endPos ∧ ∀ p ∈ pins, n ≤ p := by
+  induction pins with
+  | nil => simp [floor]
+  | cons p ps ih => simp [floor, Nat.le_min, ih, and_left_comm]
+
+structure Queue where
+  low : Nat
+  bytes : List Nat
+  pins : List Nat
+  receipt : Option Nat
+  deriving DecidableEq
+
+def tail (q : Queue) := q.low + q.bytes.length
+def bounded (cap : Nat) (q : Queue) :=
+  q.bytes.sum ≤ cap ∧ ∀ p ∈ q.pins, q.low ≤ p ∧ p ≤ tail q
+
+/-- The Boolean authorizes source retirement. The head and predecessor
+checks of dispatch are prerequisites. An identical receipt is replayable
+even after every Group has processed the last event. -/
+def handoff (cap : Nat) (q : Queue) (quorum : Bool) (head size : Nat) : Queue × Bool :=
+  if !quorum then (q, false)
+  else if q.receipt = some head then (q, true)
+  else if q.bytes.sum + size ≤ cap then
+    ({q with bytes := q.bytes ++ [size], receipt := some head}, true)
+  else (q, false)
+
+theorem blocked_keeps_source {cap head size : Nat} {q : Queue}
+    (fresh : q.receipt ≠ some head) (full : cap < q.bytes.sum + size) :
+    handoff cap q true head size = (q, false) := by
+  simp [handoff, fresh, Nat.not_le.mpr full]
+
+theorem no_quorum_keeps_source (cap head size : Nat) (q : Queue) :
+    handoff cap q false head size = (q, false) := by simp [handoff]
+
+def reclaim (q : Queue) (pins : List Nat) : Queue :=
+  let low := floor (tail q) pins
+  {q with low, bytes := q.bytes.drop (low - q.low), pins}
+
+theorem replay_after_reclaim {q : Queue} {head : Nat}
+    (confirmed : q.receipt = some head) (cap size : Nat) (pins : List Nat) :
+    handoff cap (reclaim q pins) true head size = (reclaim q pins, true) := by
+  simp [handoff, reclaim, confirmed]
+
+theorem reclaim_safe {q : Queue} {cap : Nat} (inv : bounded cap q)
+    (pins : List Nat) (valid : ∀ p ∈ pins, q.low ≤ p ∧ p ≤ tail q) :
+    bounded cap (reclaim q pins) ∧ tail (reclaim q pins) = tail q ∧
+    q.low ≤ (reclaim q pins).low ∧
+    ∀ n, n ≤ (reclaim q pins).low ↔ n ≤ tail q ∧ ∀ p ∈ pins, n ≤ p := by
+  have lo : q.low ≤ floor (tail q) pins :=
+    (reclaim_iff ..).mpr ⟨by simp [tail], fun p h => (valid p h).1⟩
+  obtain ⟨hi, all⟩ := (reclaim_iff (tail q) (floor (tail q) pins) pins).mp (Nat.le_refl _)
+  have eq : tail (reclaim q pins) = tail q := by
+    simp only [reclaim, tail, List.length_drop] at *
+    omega
+  refine ⟨⟨?_, ?_⟩, eq, lo, fun n => reclaim_iff _ n pins⟩
+  · have split := congrArg List.sum (List.take_append_drop (floor (tail q) pins - q.low) q.bytes)
+    rw [List.sum_append] at split
+    have enough := inv.1
+    simp only [reclaim]
+    omega
+  · rw [eq]
+    exact fun p h => ⟨all p h, (valid p h).2⟩
+
+/-- An ACK replaces one position by the end of its authorized range.
+Reassignment, passage of time and restore of the same cut leave all
+positions and the retained bytes intact. -/
+inductive Move (cap : Nat) (q : Queue) : Queue → Prop where
+  | relay (quorum : Bool) (head size : Nat) :
+      Move cap q (handoff cap q quorum head size).1
+  | complete (left right : List Nat) (g token : Group)
+      (pos : q.pins = left ++ [g.next] ++ right)
+      (advance : g.next < (ack g token).next) (issued : g.sent ≤ tail q) :
+      Move cap q (reclaim q (left ++ [(ack g token).next] ++ right))
+  | recover : Move cap q q
+
+theorem move_safe {cap : Nat} {q r : Queue} (inv : bounded cap q) (op : Move cap q r) :
+    bounded cap r ∧ q.low ≤ r.low ∧ tail q ≤ tail r := by
+  cases op with
+  | recover => exact ⟨inv, Nat.le_refl _, Nat.le_refl _⟩
+  | relay quorum head size =>
+    unfold handoff
+    split
+    · exact ⟨inv, Nat.le_refl _, Nat.le_refl _⟩
+    split
+    · exact ⟨inv, Nat.le_refl _, Nat.le_refl _⟩
+    split
+    · rename_i fits
+      refine ⟨⟨by simpa [List.sum_append] using fits, ?_⟩, Nat.le_refl _, by simp [tail]⟩
+      intro p hp
+      obtain ⟨a, b⟩ := inv.2 p hp
+      refine ⟨a, ?_⟩
+      simp [tail] at b ⊢
+      omega
+    · exact ⟨inv, Nat.le_refl _, Nat.le_refl _⟩
+  | complete left right g token pos advance issued =>
+    have valid : ∀ p ∈ left ++ [(ack g token).next] ++ right, q.low ≤ p ∧ p ≤ tail q := by
+      have bounds := inv.2
+      rw [pos] at bounds
+      simp only [List.mem_append, List.mem_singleton] at bounds ⊢
+      intro p hp
+      rcases hp with (h | h) | h
+      · exact bounds p (Or.inl (Or.inl h))
+      · have old := (bounds g.next (Or.inl (Or.inr rfl))).1
+        have endPos := (no_ack_gap g token advance).2.2.2
+        omega
+      · exact bounds p (Or.inr h)
+    obtain ⟨a,b,c,_⟩ := reclaim_safe inv _ valid
+    exact ⟨a, c, Nat.le_of_eq b.symm⟩
+
+inductive Run (cap : Nat) (q : Queue) : Queue → Prop where
+  | refl : Run cap q q
+  | next {r s} : Run cap q r → Move cap r s → Run cap q s
+
+theorem protected_trace {cap : Nat} {q r : Queue} (inv : bounded cap q)
+    (run : Run cap q r) :
+    bounded cap r ∧ q.low ≤ r.low ∧ tail q ≤ tail r := by
+  induction run with
+  | refl => exact ⟨inv, Nat.le_refl _, Nat.le_refl _⟩
+  | next _ op ih =>
+    obtain ⟨a, b, c⟩ := move_safe ih.1 op
+    exact ⟨a, Nat.le_trans ih.2.1 b, Nat.le_trans ih.2.2 c⟩
+
+/-- Every position still needed by a Group in the final state retains its
+original entry. Appending and dropping a common prefix never create a hole. -/
+theorem unread_suffix {cap : Nat} {q r : Queue} (inv : bounded cap q)
+    (run : Run cap q r) (p : Nat) (pin : p ∈ r.pins) :
+    ∃ extra, r.bytes.drop (p - r.low) = (q.bytes ++ extra).drop (p - q.low) := by
+  have chain : ∃ more, r.bytes = (q.bytes ++ more).drop (r.low - q.low) ∧
+      r.low - q.low ≤ (q.bytes ++ more).length := by
+    clear pin
+    induction run with
+    | refl => exact ⟨[], by simp⟩
+    | @next s t prior op ih =>
+      obtain ⟨before, eq, enough⟩ := ih
+      obtain ⟨safeS, loS, _⟩ := protected_trace inv prior
+      obtain ⟨_, loT, _⟩ := move_safe safeS op
+      cases op with
+      | recover => exact ⟨before, eq, enough⟩
+      | complete left right g token pos advance issued =>
+        refine ⟨before, ?_, ?_⟩
+        · simp only [reclaim] at loT ⊢
+          rw [eq, List.drop_drop]
+          congr 1
+          omega
+        · have len := congrArg List.length eq
+          simp only [List.length_drop] at len
+          have hi := ((reclaim_iff (tail s) _ (left ++ [(ack g token).next] ++ right)).mp (Nat.le_refl _)).1
+          simp only [reclaim, tail] at hi ⊢
+          omega
+      | relay quorum head size =>
+        unfold handoff
+        split
+        · exact ⟨before, eq, enough⟩
+        split
+        · exact ⟨before, eq, enough⟩
+        split
+        · refine ⟨before ++ [size], ?_, ?_⟩
+          · change s.bytes ++ [size] = (q.bytes ++ _).drop (s.low - q.low)
+            rw [eq, ← List.append_assoc, List.drop_append_of_le_length enough]
+          · simp only [List.length_append] at enough ⊢
+            omega
+        · exact ⟨before, eq, enough⟩
+  obtain ⟨extra, eq, _⟩ := chain
+  obtain ⟨safeR, loR, _⟩ := protected_trace inv run
+  have lo := (safeR.2 p pin).1
+  refine ⟨extra, ?_⟩
+  rw [eq, List.drop_drop]
+  congr 1
+  omega
+
+end Protected
 end Hitch.Messaging
