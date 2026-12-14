@@ -1,0 +1,163 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"time"
+
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
+)
+
+// Each job pins at most one MaxQueueBytes offer. Reserve both the ordering
+// key and the destination until retirement, so a blocked partition cannot
+// use the other seven workers waiting for the very same receipt.
+const relaySlots = 8
+
+type relayJob struct {
+	key string
+	dst partitionKey
+	err error
+}
+
+type relayPool struct {
+	keys map[string]bool
+	busy map[partitionKey]bool
+	done chan relayJob
+}
+
+func (p *relayPool) finish(job relayJob) {
+	delete(p.keys, job.key)
+	delete(p.busy, job.dst)
+}
+
+func (p *relayPool) start(n *Node, r *raftReplica, target *cluster.ShardTarget, head mvcc.PendingHead) bool {
+	ks, key, ok := mvcc.SplitPhysicalPosition(head.Address)
+	t := n.cfg.Messaging.Topic(ks, head.TopicID)
+	if !ok || t == nil {
+		n.relayFailures.Add(1)
+		return false
+	}
+	topic := t.Route(key)
+	job := relayJob{key: string(head.Address), dst: partitionKey{t, topic.Partition}}
+	if p.keys[job.key] || p.busy[job.dst] {
+		return false
+	}
+	p.keys[job.key], p.busy[job.dst] = true, true
+	go func() {
+		ctx, cancel := context.WithTimeout(n.ctx, transactionRPCBudget)
+		defer cancel()
+		job.err = n.relayHead(ctx, r, target, head.Address, topic)
+		p.done <- job
+	}()
+	return true
+}
+
+func earlierAdmission(a, b uint64) uint64 {
+	if a == 0 || b != 0 && b < a {
+		return b
+	}
+	return a
+}
+
+// Visit each pending key at most once per pass, starting just after the
+// previous dispatch. Busy destinations do not block the search for other
+// work. Remember only one cursor per shard, never a queue of payloads.
+func (p *relayPool) scan(n *Node, r *raftReplica, target *cluster.ShardTarget, cursor []byte) (next []byte, oldest uint64, err error) {
+	next = cursor
+	after, wrapped := cursor, false
+	for n.ctx.Err() == nil {
+		heads, err := r.shardState.PendingHeads(n.ctx, target, after)
+		if err != nil {
+			return nil, oldest, err
+		}
+		if len(heads) == 0 {
+			if len(cursor) == 0 || wrapped {
+				break
+			}
+			after, wrapped = nil, true
+			continue
+		}
+		for _, head := range heads {
+			if wrapped && bytes.Compare(head.Address, cursor) > 0 {
+				return next, oldest, nil
+			}
+			after = head.Address
+			oldest = earlierAdmission(oldest, head.SourceUnixMillis)
+			if p.start(n, r, target, head) {
+				next = after
+				if len(p.keys) == relaySlots {
+					return next, oldest, nil
+				}
+			}
+		}
+	}
+	return next, oldest, n.ctx.Err()
+}
+
+func (n *Node) runRelay() {
+	p := relayPool{keys: make(map[string]bool), busy: make(map[partitionKey]bool), done: make(chan relayJob, relaySlots)}
+	defer func() {
+		for len(p.keys) > 0 {
+			p.finish(<-p.done)
+		}
+	}()
+	type progress struct {
+		cursor []byte
+		oldest uint64
+	}
+	cursors := make(map[uint64]progress)
+	first := 0
+	failed := false
+	for n.ctx.Err() == nil {
+		n.messages.scans.Add(1)
+		replicas := n.localReplicas()
+		next := make(map[uint64]progress)
+		var oldest uint64
+		for i := range replicas {
+			r := replicas[(first+i)%len(replicas)]
+			if r.shardState == nil || !r.raft.IsLeader() {
+				continue
+			}
+			target := r.shardState.Target()
+			state := cursors[target.ShardId]
+			if len(p.keys) < relaySlots {
+				cursor, age, err := p.scan(n, r, target, state.cursor)
+				if err != nil {
+					n.relayFailures.Add(1)
+					failed = true
+				}
+				state = progress{cursor, age}
+			}
+			next[target.ShardId] = state
+			oldest = earlierAdmission(oldest, state.oldest)
+		}
+		first++
+		n.relayOldest.Store(oldest)
+		cursors = next
+
+		// Consume a completion as soon as it arrives, without waiting for
+		// the slowest peer. A source wake can interrupt either retry timer.
+		for {
+			delay := 5 * time.Second
+			if failed {
+				delay = 100 * time.Millisecond
+			}
+			select {
+			case <-n.ctx.Done():
+				return
+			case job := <-p.done:
+				p.finish(job)
+				if job.err != nil {
+					n.relayFailures.Add(1)
+					failed = true
+					continue
+				}
+			case <-n.messages.relay:
+			case <-time.After(delay):
+				failed = false
+			}
+			break
+		}
+	}
+}

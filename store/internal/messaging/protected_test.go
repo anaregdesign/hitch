@@ -68,7 +68,7 @@ func TestReplayByteLimitStillExpiresUnreadHistory(t *testing.T) {
 		}
 	}
 	sub := &cluster.SubscribeRequest{Topic: part, Group: "billing", Consumer: "reader", StartOffset: proto.Uint64(0), MaxBytes: 256, MaxEvents: 1}
-	d, err := topic.Subscribe(s, sub, "bank")
+	d, err := topic.Subscribe(s, sub, "bank", 0)
 	if err != nil || !d.OffsetExpired || d.OldestOffset != 1 || d.EndOffset != 2 {
 		t.Fatalf("replay byte expiry changed: %v %v", d, err)
 	}
@@ -95,13 +95,13 @@ func TestProtectedSaturationAndReceiptReplay(t *testing.T) {
 	}
 	sub := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: partition,
 		Group: "billing", Consumer: "replica", StartOffset: proto.Uint64(1), MaxEvents: 1, MaxBytes: 256}
-	if _, err := topic.Subscribe(s, sub, "bank"); err != ErrInvalid || !proto.Equal(s, unchanged) {
+	if _, err := topic.Subscribe(s, sub, "bank", 0); err != ErrInvalid || !proto.Equal(s, unchanged) {
 		t.Fatalf("initial seek allowed: %v", err)
 	}
 	sub.StartOffset = proto.Uint64(0)
 	pull := func(principal string) *cluster.AckRequest {
 		t.Helper()
-		d, err := topic.Subscribe(s, sub, principal)
+		d, err := topic.Subscribe(s, sub, principal, 0)
 		if err != nil || d.OffsetExpired || len(d.Events) != 1 || !bytes.Equal(d.Events[0].EventId, first.EventId) {
 			t.Fatalf("unread delivery lost: %v, %v", d, err)
 		}
@@ -159,18 +159,28 @@ func TestProtectedPartitionImageLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range 4 {
-		if _, err := topic.Append(s, testEvent(uint64(i), MaxPayload-256), true); (i < 3 && err != nil) || (i == 3 && err != ErrFull) {
-			t.Fatalf("append %d: %v", i, err)
+	for i := range maxDeliveryRanges {
+		count, payload := 1, 32
+		if i == maxDeliveryRanges-1 {
+			count, payload = 3, MaxPayload-1024
+		}
+		start := s.Next
+		for range count {
+			if _, err := topic.Append(s, testEvent(s.Next, payload), true); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		for group := range groups {
+			sub := &cluster.SubscribeRequest{Topic: part, Group: group, Consumer: strings.Repeat("b", 64),
+				Target: &cluster.ShardTarget{ClusterIncarnation: make([]byte, 16)}, MaxEvents: 128, MaxBytes: 4 << 20, MaxInFlight: maxDeliveryRanges}
+			d, err := topic.Subscribe(s, sub, principal, start)
+			if err != nil || len(d.Events) != count || d.OutstandingBytes > MaxQueueBytes || len(FindGroup(s, group).Ranges) != i+1 {
+				t.Fatalf("delivery to %s: %v", group, err)
+			}
 		}
 	}
-	for group := range groups {
-		sub := &cluster.SubscribeRequest{Topic: part, Group: group, Consumer: strings.Repeat("b", 64),
-			Target: &cluster.ShardTarget{ClusterIncarnation: make([]byte, 16)}, MaxEvents: 128, MaxBytes: 4 << 20}
-		d, err := topic.Subscribe(s, sub, principal)
-		if err != nil || len(d.Events) != 3 || d.OutstandingBytes > MaxQueueBytes {
-			t.Fatalf("delivery to %s: %v", group, err)
-		}
+	if _, err := topic.Append(s, testEvent(s.Next, 8192), true); err != ErrFull {
+		t.Fatalf("expected saturated partition: %v", err)
 	}
 	if size := proto.Size(s); size > MaxStateBytes || size < MaxQueueBytes {
 		t.Fatalf("partition image size %d", size)
@@ -214,7 +224,7 @@ func BenchmarkMessagingRetention(b *testing.B) {
 					b.Fatal(err)
 				}
 				save()
-				d, err := topic.Subscribe(s, sub, "reader")
+				d, err := topic.Subscribe(s, sub, "reader", 0)
 				if err != nil || len(d.Events) != 1 || d.Events[0].Offset != s.Next-1 {
 					b.Fatalf("delivery: %v", err)
 				}

@@ -175,7 +175,7 @@ func isBatchableKind(raw []byte) bool {
 		return true
 	}
 	switch raw[1] {
-	case onePhase, prewrite, finish, resolve, recoveryComplete, batchResolve, batchRecoveryComplete, advanceReadFloor:
+	case onePhase, prewrite, finish, resolve, recoveryComplete, batchResolve, batchRecoveryComplete, advanceReadFloor, messageUpdate:
 		return true
 	default:
 		return false
@@ -259,10 +259,17 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		if len(raw) != 0 && (len(raw) < 2 || len(raw) > MaxCommandBytes || raw[0] != commandVersion) {
 			return nil, fmt.Errorf("unsupported state machine command")
 		}
-		if !isBatchableKind(raw) {
+		// A frame carries one wakeup hint. Give each partition change
+		// its own publication boundary, without waiting for persistence.
+		// The worker can still group adjacent frames in one Tarp write.
+		isMessage := len(raw) != 0 && raw[1] == messageUpdate
+		barrier := !isBatchableKind(raw)
+		if isMessage || barrier {
 			if err := flushPending(); err != nil {
 				return nil, err
 			}
+		}
+		if barrier {
 			closeBase()
 			out, err := m.applyLocked(index, raw)
 			if err != nil {
@@ -322,6 +329,11 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		workState = next
 		outcomes[i] = bytes.Clone(outcome)
 		dirty = true
+		if isMessage {
+			if err := flushPending(); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	if err := flushPending(); err != nil {
@@ -369,6 +381,8 @@ func (m *Machine) evaluateBatched(batch txnWrites, next *state, view mvccReader,
 		return nil, m.applyTerminalBatchWithView(batch, next, view, kind, payload)
 	case advanceReadFloor:
 		return nil, m.applyReadFloor(next, payload)
+	case messageUpdate:
+		return nil, m.applyMessageWithView(batch, next, view, payload)
 	default:
 		return nil, errCorrupt
 	}

@@ -26,7 +26,7 @@ var (
 )
 
 const (
-	stateFormat   = 5
+	stateFormat   = 6
 	maxRecordSize = 8 << 20
 )
 

@@ -74,7 +74,7 @@ func privateAt(ctx context.Context, snap *tarp.Snapshot, f byte, ks string, key 
 		return nil, err
 	}
 	if len(raw) > 0 {
-		if len(raw) < 9 {
+		if len(raw) < headHeader {
 			return nil, errCorrupt
 		}
 		if binary.BigEndian.Uint64(raw) <= cut {
@@ -94,61 +94,65 @@ func privateAt(ctx context.Context, snap *tarp.Snapshot, f byte, ks string, key 
 		if err != nil {
 			return nil, err
 		}
-		if len(item.Value) < 9 {
-			return nil, errCorrupt
+		prior, err := parseHistory(item.Value)
+		if err != nil {
+			return nil, err
 		}
-		if binary.BigEndian.Uint64(item.Value) <= cut {
-			return bytes.Clone(item.Value), nil
+		if binary.BigEndian.Uint64(prior.head) <= cut {
+			return bytes.Clone(prior.head), nil
 		}
 		break
 	}
 	return nil, ctx.Err()
 }
 
-func (p *BackupExportPin) projectReservation(ctx context.Context, ks string, key, raw []byte) ([]byte, error) {
+func (p *BackupExportPin) projectReservation(ctx context.Context, rec *cluster.BackupRecord) error {
+	ks, key := rec.Keyspace, rec.LogicalKey
 	reservation, err := lookup(ctx, p.snapshot, addressKey(reservedFamily, ks, key))
 	if err != nil || reservation == nil {
-		return raw, err
+		return err
 	}
 	hold, err := loadIntent(ctx, p.snapshot, ks, key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if len(reservation) != 16 || hold == nil || hold.mutation == nil || p.policy == nil {
-		return nil, errCorrupt
+		return errCorrupt
 	}
 	if hold.minimum > p.backupTs {
-		return raw, nil
+		return nil
 	}
 	primary, err := readPrimary(ctx, hold.txn)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if primary.GetRolledBack() != nil {
-		return raw, nil
+		return nil
 	}
 	ts := primary.GetCommitted().GetCommitTs()
 	if ts == 0 {
-		return nil, &PendingIntentError{Transaction: proto.CloneOf(hold.txn), Key: bytes.Clone(key)}
+		return &PendingIntentError{Transaction: proto.CloneOf(hold.txn), Key: bytes.Clone(key)}
 	}
 	if ts > p.backupTs {
-		return raw, nil
+		return nil
 	}
 	prior, err := visibleVersion(ctx, p.snapshot, ks, key, hold.txn.StartTs)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	events, err := p.policy.Project(hold.txn, hold.mutation, nil, prior.timestamp != 0 && !prior.deleted, ts, binary.BigEndian.Uint64(reservation[8:]))
 	if err != nil || len(events) == 0 || ts < hold.minimum {
-		return nil, errCorrupt
+		return errCorrupt
 	}
-	q, err := decodeQueue(raw)
-	if err != nil {
-		return nil, err
+	q := new(cluster.MessageQueue)
+	if len(rec.Value) > 0 && (proto.Unmarshal(rec.Value, q) != nil || len(q.Events) == 0) {
+		return errCorrupt
 	}
 	q.PolicyDigest = p.policy.Fingerprint()
 	q.Events = append(q.Events, events...)
-	return deterministic.MarshalAppend(binary.BigEndian.AppendUint64(nil, ts), q)
+	rec.CommitTs = ts
+	rec.Value, err = deterministic.Marshal(q)
+	return err
 }
 
 func (p *BackupExportPin) visitMessages(ctx context.Context, visit func(*cluster.BackupRecord) error) error {
@@ -165,19 +169,23 @@ func (p *BackupExportPin) visitMessages(ctx context.Context, visit func(*cluster
 			if err != nil {
 				return err
 			}
+			h, err := parseHead(raw, f == topicFamily)
+			if err != nil {
+				return err
+			}
+			value, err := h.logical(ctx, p.snapshot, ks, key)
+			if err != nil {
+				return err
+			}
+			rec := &cluster.BackupRecord{Keyspace: ks, LogicalKey: key, Value: value, CommitTs: h.revision, PrivateFamily: uint32(f)}
 			if f == outboxFamily && p.hasIntents {
-				raw, err = p.projectReservation(ctx, ks, key, raw)
-				if err != nil {
+				if err := p.projectReservation(ctx, rec); err != nil {
 					return err
 				}
 			}
-			if len(raw) == 0 {
+			if len(rec.Value) == 0 {
 				continue
 			}
-			if len(raw) < 9 {
-				return errCorrupt
-			}
-			rec := &cluster.BackupRecord{Keyspace: ks, LogicalKey: key, Value: bytes.Clone(raw[8:]), CommitTs: binary.BigEndian.Uint64(raw), PrivateFamily: uint32(f)}
 			if err := visit(rec); err != nil {
 				return err
 			}
@@ -212,8 +220,17 @@ func validatePrivateBackup(f byte, address, value []byte) error {
 	}
 	if f == topicFamily {
 		s := new(cluster.TopicPartitionState)
-		if proto.Unmarshal(value, s) != nil || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key) || uint64(len(s.History)) > s.Next {
+		if proto.Unmarshal(value, s) != nil || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key) || uint64(len(s.History)) > s.Next ||
+			len(s.Groups) > maxGroups || s.PendingCount > messaging.MaxTransferEvents || uint64(s.PendingCount) > s.Next ||
+			(s.Next != 0 && (s.PendingCount == 0 || len(s.PendingEventId) != 32 || len(s.PendingDigest) != 32 || !validLogicalKey(s.PendingKey))) {
 			return errCorrupt
+		}
+		seen := make(map[string]bool, len(s.Groups))
+		for _, g := range s.Groups {
+			if g.GetGroup() == "" || seen[g.Group] || g.Next > s.Next {
+				return errCorrupt
+			}
+			seen[g.Group] = true
 		}
 		for i, event := range s.History {
 			if len(event.EventId) != 32 || event.Offset != s.Next-uint64(len(s.History)-i) {
@@ -227,9 +244,73 @@ func validatePrivateBackup(f byte, address, value []byte) error {
 		return errCorrupt
 	}
 	for _, event := range q.Events {
-		if !bytes.Equal(event.Publication.GetKey(), key) || len(event.EventId) != 32 || event.CommitTs == 0 {
+		if !bytes.Equal(event.Publication.GetKey(), key) || len(event.EventId) != 32 || event.CommitTs == 0 || len(event.Publication.TopicId) == 0 || len(event.Publication.TopicId) > 64 {
 			return errCorrupt
 		}
 	}
 	return nil
+}
+
+// Restore a logical cut into a fresh generation, rebuilding only live
+// references. No prior generation or GC cursor crosses the restore.
+func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint64, rec proto.Message) error {
+	ks, logical, ok := SplitPhysicalPosition(key[1:])
+	if !ok {
+		return errCorrupt
+	}
+	h := messageHead{revision: ts}
+	var events []*cluster.TopicEvent
+	switch data := rec.(type) {
+	case *cluster.MessageQueue:
+		events = data.Events
+		h.generation = ts
+		h.next = uint64(len(events))
+		h.topicID = events[0].Publication.TopicId
+		h.sourceMillis = events[0].SourceUnixMillis
+		h.data = data.PolicyDigest
+	case *cluster.TopicPartitionState:
+		events = data.History
+		h.next = data.Next
+		h.first = h.next - uint64(len(events))
+		for slot, g := range data.Groups {
+			row, err := deterministic.Marshal(g)
+			if err != nil {
+				return err
+			}
+			if err := b.put(groupKey(ks, logical, byte(slot), ts), row); err != nil {
+				return err
+			}
+			h.groups = append(h.groups, ts)
+		}
+		data.History, data.Groups = nil, nil
+		var err error
+		h.data, err = deterministic.Marshal(data)
+		if err != nil {
+			return err
+		}
+	default:
+		return errCorrupt
+	}
+	prefix := h.eventPrefix(ks, logical)
+	for i, e := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var pos []byte
+		if h.generation == 0 {
+			pos = binary.BigEndian.AppendUint32(nil, h.position)
+		}
+		row, err := deterministic.MarshalAppend(pos, e)
+		if err != nil {
+			return err
+		}
+		h.eventBytes += uint32(fieldBytes(len(row) - len(pos)))
+		if h.generation == 0 {
+			h.position = h.eventBytes
+		}
+		if err := b.put(binary.BigEndian.AppendUint64(prefix, h.first+uint64(i)), row); err != nil {
+			return err
+		}
+	}
+	return b.put(key, h.encode())
 }

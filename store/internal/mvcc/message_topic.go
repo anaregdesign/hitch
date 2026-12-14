@@ -1,0 +1,166 @@
+package mvcc
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"slices"
+
+	"github.com/anaregdesign/hitch/pb/contract"
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
+	"google.golang.org/protobuf/proto"
+)
+
+// A wakeup borrows just the retained length. The backing array never
+// contains event data and never grows with the number of partitions.
+var emptyHistory [messaging.MaxStateBytes / minEventBytes]*cluster.TopicEvent
+
+// Trim the logical prefix in constant reads. The byte position preceding
+// each immutable event is a rolling uint32. Subtraction is unambiguous
+// even across wrap because the live interval is much smaller than 2^32.
+func (h *messageHead) trim(ctx context.Context, v keyGetter, ks string, key []byte, oldest uint64, r *messageHistory) error {
+	if oldest == h.first {
+		return nil
+	}
+	var remaining uint32
+	if oldest < h.next {
+		row, err := lookup(ctx, v, keyedTimestamp(topicEventFamily, ks, key, oldest))
+		if err != nil {
+			return err
+		}
+		if len(row) < 4 {
+			return errCorrupt
+		}
+		remaining = h.position - binary.BigEndian.Uint32(row)
+		if remaining == 0 || remaining >= h.eventBytes {
+			return errCorrupt
+		}
+	}
+	r.events = uint32(min(oldest, h.next) - h.first)
+	r.payload = h.eventBytes - remaining + 4*r.events
+	h.eventBytes, h.first = remaining, oldest
+	return nil
+}
+
+func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *cluster.MessageCommand) error {
+	s := c.GetTopic()
+	ks, key := c.Keyspace, c.Key
+	t := m.policy.Topic(ks, s.Topic.GetTopicId())
+	if c.RetireCount != 0 || t == nil || s.Topic.GetPartition() >= t.Partitions || s.Topic.GetKeyspace() != ks ||
+		!bytes.Equal(key, contract.TopicAnchor(s.Topic)) || !bytes.Equal(s.PolicyDigest, m.policy.Fingerprint()) {
+		return ErrInvalid
+	}
+	ctx := context.Background()
+	raw, err := lookup(ctx, v, addressKey(topicFamily, ks, key))
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(messaging.Digest(raw), c.ExpectedDigest) {
+		return ErrTxnConflict
+	}
+	h, err := parseHead(raw, true)
+	if err != nil {
+		return err
+	}
+	prior, err := h.topic(ks, key)
+	if err != nil {
+		return err
+	}
+	if c.Oldest < h.first || c.Oldest > s.Next || s.Next < h.next || s.Next-h.next > messaging.MaxTransferEvents ||
+		s.Next-max(c.Oldest, h.next) != uint64(len(s.History)) || s.NowMillis < prior.NowMillis {
+		return ErrInvalid
+	}
+	if s.Next == h.next {
+		if !bytes.Equal(s.PendingEventId, prior.PendingEventId) || !bytes.Equal(s.PendingDigest, prior.PendingDigest) ||
+			!bytes.Equal(s.PendingKey, prior.PendingKey) || s.PendingCount != prior.PendingCount {
+			return ErrInvalid
+		}
+	} else if uint64(s.PendingCount) != s.Next-h.next || len(s.PendingEventId) != 32 || len(s.PendingDigest) != 32 ||
+		!validLogicalKey(s.PendingKey) || !proto.Equal(t.Route(s.PendingKey), s.Topic) {
+		return ErrInvalid
+	}
+	groups, err := h.positions(ctx, v, ks, key)
+	if err != nil {
+		return err
+	}
+	r := messageHistory{head: raw}
+	if err := h.trim(ctx, v, ks, key, c.Oldest, &r); err != nil {
+		return err
+	}
+	h.revision = c.CommitTs
+	for i, e := range s.History {
+		off := max(h.next, c.Oldest) + uint64(i)
+		if len(e.GetEventId()) != 32 || e.Offset != off || e.CommitTs == 0 || e.AcceptedUnixMillis != s.NowMillis ||
+			e.Publication.GetTopicId() != t.ID || !bytes.Equal(e.Publication.GetKey(), s.PendingKey) ||
+			off == h.next && !bytes.Equal(e.EventId, s.PendingEventId) {
+			return ErrInvalid
+		}
+		row, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint32(nil, h.position), e)
+		if err != nil {
+			return err
+		}
+		size := uint32(fieldBytes(len(row) - 4))
+		h.position += size
+		h.eventBytes += size
+		batch.Put(keyedTimestamp(topicEventFamily, ks, key, off), row)
+	}
+	h.next = s.Next
+	for _, g := range s.Groups {
+		if _, ok := t.Groups[g.GetGroup()]; !ok || g.Next > s.Next {
+			return ErrInvalid
+		}
+		slot := slices.IndexFunc(groups, func(old *cluster.GroupPosition) bool { return old.Group == g.Group })
+		if slot < 0 {
+			slot = len(groups)
+			if slot >= maxGroups {
+				return ErrTooLarge
+			}
+			groups = append(groups, g)
+			h.groups = append(h.groups, c.CommitTs)
+		} else {
+			if h.groups[slot] == c.CommitTs || g.Next < groups[slot].Next {
+				return ErrInvalid
+			}
+			r.slots = append(r.slots, byte(slot))
+			r.payload += uint32(proto.Size(groups[slot]))
+			groups[slot] = g
+			h.groups[slot] = c.CommitTs
+		}
+		row, err := deterministic.Marshal(g)
+		if err != nil {
+			return err
+		}
+		batch.Put(groupKey(ks, key, byte(slot), c.CommitTs), row)
+	}
+	if t.RetainUntilAck {
+		floor := s.Next
+		if len(groups) < len(t.Groups) {
+			floor = 0
+		}
+		for _, g := range groups {
+			floor = min(floor, g.Next)
+		}
+		if floor != h.first {
+			return ErrInvalid
+		}
+	}
+	// The command belongs to this evaluation. Discard the event suffix
+	// before encoding the head or exposing a notification.
+	s.History, s.Groups = nil, nil
+	h.data, err = deterministic.Marshal(s)
+	if err != nil {
+		return err
+	}
+	s.Groups = groups
+	if int(h.eventBytes)+proto.Size(s) > messaging.MaxStateBytes || h.next-h.first > uint64(h.eventBytes)/minEventBytes {
+		return ErrTooLarge
+	}
+	if err := r.replace(batch, ks, key, topicFamily, h); err != nil {
+		return err
+	}
+	n := h.next - h.first
+	s.History = emptyHistory[:n:n]
+	next.messages = messageNotice{index: next.applied, partition: s}
+	return nil
+}

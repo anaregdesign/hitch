@@ -2,13 +2,13 @@
 
 [Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.12.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.13.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The beta uses `sdk/v0.8.0` and `pb/v0.9.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The beta uses `sdk/v0.9.0` and `pb/v0.10.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |

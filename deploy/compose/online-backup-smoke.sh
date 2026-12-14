@@ -87,7 +87,7 @@ done
 linux_client=$client
 if [[ -z "$client" ]]; then
     sdk_version=$HITCH_RELEASE_SDK_VERSION
-    pb_version=${HITCH_RELEASE_PB_VERSION:-v0.8.0}
+    pb_version=${HITCH_RELEASE_PB_VERSION:-v0.10.0}
     mkdir "$dir/module"
     cp "$root/deploy/smoke.go" "$dir/module/smoke.go"
     export GOMODCACHE="$dir/modules" GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org

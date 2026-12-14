@@ -81,7 +81,7 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 		upper = before
 	}
 	var prefix, last, candidates []byte
-	var scanned, deletes, valueBytes int
+	var scanned, deletes, valueBytes, privateKeys int
 	var anchor uint64
 	var more bool
 	for key, err := range view.KeysRange(ctx, lower, upper, tarp.WithReverse()) {
@@ -109,9 +109,22 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 			if err != nil {
 				return HistoryPage{}, err
 			}
-			valueBytes += len(value)
-			candidates = appendField(candidates, key)
-			deletes++
+			retired, err := parseHistory(value)
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			stop, cost := retired.page(key, maxHistoryDeletes-deletes, maxHistoryKeyBytes-privateKeys)
+			if cost > 0 && (retired.count() == 0 || stop > retired.cursor) {
+				valueBytes += len(value) + int(retired.payload)
+				candidates = binary.BigEndian.AppendUint32(appendField(candidates, key), stop)
+				privateKeys += cost
+				deletes += 1 + int(stop-retired.cursor)
+			}
+			if cost == 0 || stop < retired.count() {
+				last = append(last, 0) // Revisit the same before-image.
+				more = true
+				break
+			}
 			continue
 		}
 		if current := key[:len(key)-8]; !bytes.Equal(current, prefix) {
@@ -212,7 +225,7 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 	defer view.Close()
 	ctx := context.Background()
 	var reclaimed, anchor uint64
-	var valueBytes int
+	var valueBytes, privateDeletes, privateKeys int
 	var previous, prefix []byte
 	for count := 0; len(raw) != 0; count++ {
 		if valueBytes >= maxHistoryValues {
@@ -234,15 +247,37 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 			return nil, ErrInvalid
 		}
 		if key[0] != versionFamily {
+			if len(raw) < 4 {
+				return nil, ErrInvalid
+			}
+			stop := binary.BigEndian.Uint32(raw)
+			raw = raw[4:]
 			value, err := lookup(ctx, view, key)
 			if err != nil {
 				return nil, err
 			}
-			valueBytes += len(value)
-			if len(value) > 0 {
-				reclaimed += uint64(8 + len(key) + len(value))
-				batch.Delete(key)
+			if value == nil {
+				continue
 			}
+			retired, err := parseHistory(value)
+			if err != nil {
+				return nil, err
+			}
+			if stop <= retired.cursor && retired.count() != 0 {
+				continue
+			}
+			limit, cost := retired.page(key, maxHistoryDeletes-privateDeletes, maxHistoryKeyBytes-privateKeys)
+			if cost == 0 || stop > limit {
+				return nil, ErrInvalid
+			}
+			privateDeletes += 1 + int(stop-retired.cursor)
+			privateKeys += (1 + int(stop-retired.cursor)) * (len(key) + 8)
+			valueBytes += len(value) + int(retired.payload)
+			n, err := retired.prune(ctx, view, batch, key, address, stop)
+			if err != nil {
+				return nil, err
+			}
+			reclaimed += n
 			continue
 		}
 		if current := key[:len(key)-8]; !bytes.Equal(current, prefix) {

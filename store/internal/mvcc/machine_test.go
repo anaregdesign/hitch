@@ -42,6 +42,30 @@ func TestStateWithoutReadFloorRejectedOnReopenAndRestore(t *testing.T) {
 	}
 }
 
+func TestPreviousMessagingFormatsRejectedBeforeApply(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	oldState := m.state.encode()
+	oldState[0] = 5
+	if _, err := decodeState(oldState); !errors.Is(err, errCorrupt) {
+		t.Fatal("accepted obsolete MVCC state")
+	}
+	command, err := ReadFloorCommand(m.Target(), 1)
+	requireNoError(t, err)
+	command[0] = 1
+	if _, err := m.Apply(1, command); err == nil || m.Applied() != 0 {
+		t.Fatal("applied an obsolete command")
+	}
+	if _, err := m.ApplyBatch([]BatchEntry{{Index: 1, Data: command}}); err == nil || m.Applied() != 0 {
+		t.Fatal("batched an obsolete command")
+	}
+	image, err := m.Snapshot(0)
+	requireNoError(t, err)
+	copy(image, "hitch-shard\x01")
+	if _, err := SnapshotRoute(image); !errors.Is(err, errCorrupt) {
+		t.Fatal("accepted an obsolete checkpoint")
+	}
+}
+
 func TestOnePhaseFenceAndExactReplayAfterReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "machine")
 	machine := openTestMachine(t, dir)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -131,7 +132,7 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	if err != nil || len(q.Events) != 1 {
 		t.Fatalf("missing second source head: %v, %v", q, err)
 	}
-	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Event: q.Events[0]})
+	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Events: q.Events})
 	in.Header().Set("Test-Relay", "manual")
 	done := make(chan struct{})
 	var out *connect.Response[cluster.RelayResponse]
@@ -157,4 +158,56 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	armed.Store(false)
 	retired(src, source, second)
 	ack(receive(1, second))
+}
+
+// A whole page of keys aimed at a stalled partition must not occupy every
+// transfer slot. Both destinations are on shard 2, both sources on shard 3.
+func TestRelaySkipsStalledPartitionAcrossPages(t *testing.T) {
+	ensureTestPKI(t)
+	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
+	policy, err := messaging.Parse(`[
+		{"keyspace":"default","id":"slow","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"]},"retention_bytes":65536,"retain_until_ack":true},
+		{"keyspace":"default","id":"fast","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"]},"retention_bytes":65536,"retain_until_ack":true}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.stores[1:] {
+		p.cfg.Messaging = policy
+		f.start(p.ID)
+	}
+	dst, src := f.leader(2), f.leader(3)
+	gate := dst.node.messages.gate(policy.Topic("default", "slow"), 0).relay
+	gate <- struct{}{}
+	defer func() { <-gate }()
+	target := src.node.localReplica(3).shardState.Target()
+	slow := []byte{0x80}
+	req := f.onePhase(target, slow, slow)
+	for i := range 34 {
+		key := []byte{0x80 + byte(i)}
+		if i > 0 {
+			req.Request.Mutations = append(req.Request.Mutations, &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: key}})
+		}
+		req.Request.Publications = append(req.Request.Publications, &kv.Publication{TopicId: "slow", Key: key, Payload: key})
+	}
+	fast := []byte{0xfe}
+	req.Request.Mutations = append(req.Request.Mutations, &kv.Mutation{Key: fast, Operation: &kv.Mutation_PutValue{PutValue: fast}})
+	for i := range 7 {
+		req.Request.Publications = append(req.Request.Publications, &kv.Publication{TopicId: "fast", Key: fast, Payload: []byte{byte(i)}})
+	}
+	f.apply(3, req)
+	source := src.node.localReplica(3).shardState
+	f.wait("independent transfer and grouped retirement while another destination is blocked", func() bool {
+		q, _, err := source.QueueSnapshot(f.ctx, target, "default", fast)
+		return err == nil && len(q.Events) == 0 && src.node.relayHandoffs.Load() == 7
+	})
+	q, _, err := source.QueueSnapshot(f.ctx, target, "default", slow)
+	if err != nil || len(q.Events) != 1 {
+		t.Fatalf("blocked source was retired: %v %v", q, err)
+	}
+	part := policy.Topic("default", "fast").Route(fast)
+	dest := dst.node.localReplica(2).shardState
+	s, err := dest.MessageReceipt(f.ctx, dest.Target(), "default", contract.TopicAnchor(part))
+	if err != nil || s.Next != 7 || s.PendingCount != 7 {
+		t.Fatalf("expected one handoff covering exactly seven events: %v, %v", s, err)
+	}
 }

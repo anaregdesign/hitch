@@ -13,6 +13,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/messaging"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxSubscriptionStreams = 256
@@ -54,9 +55,9 @@ type subscriptionWaiter struct {
 
 	// Only hints for deciding when to recheck under quorum. Protected by
 	// messageSignals.mu. Zero epoch means the first read is still pending.
-	epoch, next uint64
-	lease       int64
-	pending     bool
+	epoch, next, issued uint64
+	lease               int64
+	watchAppend         bool
 }
 
 func (m *messageSignals) init() {
@@ -97,9 +98,10 @@ func signal(ch chan struct{}) {
 // Arm before proposing the assignment so that publishing it does not wake
 // this stream. Failed proposals close the stream. Never clear an earlier
 // signal: a publication may have raced the read or a previous Send.
-func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition) {
+func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition, issued uint64, watchAppend bool) {
 	m.mu.Lock()
-	w.epoch, w.next, w.lease, w.pending = g.Epoch, g.Next, g.LeaseUntilMillis, len(g.Token) != 0
+	w.epoch, w.next, w.lease = g.Epoch, g.Next, g.LeaseUntilMillis
+	w.issued, w.watchAppend = issued, watchAppend
 	m.mu.Unlock()
 }
 
@@ -108,10 +110,13 @@ func (w *subscriptionWaiter) needsCheck(s *cluster.TopicPartitionState, g *clust
 		g.LeaseUntilMillis != w.lease || s.NowMillis >= w.lease {
 		return true
 	}
-	// Retention can invalidate even an outstanding range. Otherwise only
-	// an idle stream can use newly appended events.
+	// A second connection for the same assignment can issue another
+	// range. Appends alone cannot unblock a full window or a byte gap.
+	if n := len(g.Ranges); n > 0 && g.Ranges[n-1].End > w.issued {
+		return true
+	}
 	oldest := s.Next - uint64(len(s.History))
-	return oldest > w.next || (!w.pending && s.Next > w.next)
+	return oldest > w.next || (w.watchAppend && s.Next > w.issued)
 }
 
 func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
@@ -156,8 +161,8 @@ func (m *messageSignals) leadershipChanged(shard uint64) {
 type streamWriterKey struct{}
 
 // A stream pins neither a snapshot nor a read barrier while waiting. Only
-// the committed assignment identifies a batch. Network progress never
-// authorizes a new range or postpones the persisted ACK deadline.
+// the committed assignment identifies the outstanding ranges. Network
+// progress never advances the ACK prefix or postpones its deadline.
 func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.SubscribeRequest], stream *connect.ServerStream[cluster.SubscribeResponse]) (err error) {
 	id, err := permit(ctx, identity.CoordinatorRole)
 	if err != nil {
@@ -192,8 +197,9 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 	for {
 		check, done := context.WithTimeout(ctx, transactionRPCBudget)
 		var out *cluster.SubscribeResponse
-		var confirmedEpoch uint64
+		var confirmedEpoch, frameEnd uint64
 		var confirmedLease int64
+		var outstanding, more bool
 		err = n.partition(check, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
 			n.messages.checks.Add(1)
 			if epoch != 0 {
@@ -204,13 +210,26 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 				}
 			}
 			var e error
-			out, e = t.Subscribe(s, in, id.ID)
-			if e == nil && !out.OffsetExpired {
-				g := messaging.FindGroup(s, in.Group)
-				confirmedEpoch, confirmedLease = g.Epoch, g.LeaseUntilMillis
-				n.messages.arm(w, g)
+			out, e = t.Subscribe(s, in, id.ID, sent)
+			if e != nil || out.OffsetExpired {
+				return e
 			}
-			return e
+			g := messaging.FindGroup(s, in.Group)
+			confirmedEpoch, confirmedLease = g.Epoch, g.LeaseUntilMillis
+			outstanding = len(g.Ranges) > 0
+			issued, count, credit, e := messaging.DeliveryCredits(g, in)
+			if e != nil {
+				return e
+			}
+			// Drain an existing window on reconnect. If the next event is
+			// too large for the remaining credit, only an ACK can free it.
+			room := count > 0 && credit > 0
+			if n := len(out.Events); n > 0 {
+				frameEnd = out.Events[n-1].Offset + 1
+				more = frameEnd < issued || (room && issued < s.Next && proto.Size(s.History[issued-out.OldestOffset]) <= int(credit))
+			}
+			n.messages.arm(w, g, issued, room && issued == s.Next)
+			return nil
 		})
 		done()
 		if err != nil {
@@ -222,9 +241,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		if !out.OffsetExpired && time.Now().UnixMilli() >= confirmedLease {
 			return rpcError(connect.CodeDeadlineExceeded, "subscription lease expired")
 		}
-		hasEvents := len(out.Events) > 0
-		end := out.NextOffset + uint64(len(out.Events))
-		if epoch == 0 || out.OffsetExpired || hasEvents && end > sent || !hasEvents && confirmedLease > lease {
+		if epoch == 0 || out.OffsetExpired || len(out.Events) > 0 || !outstanding && confirmedLease > lease {
 			until := time.Now().Add(5 * time.Second)
 			if !out.OffsetExpired && time.UnixMilli(confirmedLease).Before(until) {
 				until = time.UnixMilli(confirmedLease)
@@ -241,11 +258,16 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 			if out.OffsetExpired {
 				return nil
 			}
-			sent = end
+			if len(out.Events) > 0 {
+				sent = frameEnd
+			}
 		}
 		in.StartOffset = nil
 		epoch, lease = confirmedEpoch, confirmedLease
-		if err := w.wait(ctx, lease, hasEvents); err != nil {
+		if more {
+			continue
+		}
+		if err := w.wait(ctx, lease, outstanding); err != nil {
 			return err
 		}
 	}

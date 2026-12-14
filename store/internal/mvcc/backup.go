@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	backupMagic            = "hitch-logical-shard\x03"
+	backupMagic            = "hitch-logical-shard\x04"
 	BackupShardMagic       = backupMagic
 	defaultBackupChunkSize = 256 << 10
 )
@@ -576,6 +576,7 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 			if policy == nil || len(value) < 9 || proto.Unmarshal(value[8:], rec) != nil || !bytes.Equal(rec.GetPolicyDigest(), policy.Fingerprint()) {
 				return errors.New("restore requires the original messaging policy")
 			}
+			return batch.restoreMessages(ctx, key, binary.BigEndian.Uint64(value), rec)
 		}
 		// Preserve the exact terminal record and original transaction
 		// incarnation. Fresh timestamps fence its key from future RPCs.

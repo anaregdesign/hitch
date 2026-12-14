@@ -31,7 +31,7 @@ func TestStreamIdleRenewalAndFixedOutstandingDeadline(t *testing.T) {
 		Group: "billing", Consumer: "first", MaxEvents: 1, MaxBytes: 256}
 	poll := func() *cluster.SubscribeResponse {
 		t.Helper()
-		d, err := topic.Subscribe(s, sub, "bank")
+		d, err := topic.Subscribe(s, sub, "bank", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -142,27 +142,27 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 		t.Fatal("successor")
 	}
 	in := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: partition, Group: "billing", Consumer: "bank-1", MaxEvents: 1, MaxBytes: 1}
-	if _, err := topic.Subscribe(proto.CloneOf(state), in, "bank"); err != ErrFull {
+	if _, err := topic.Subscribe(proto.CloneOf(state), in, "bank", 0); err != ErrFull {
 		t.Fatal("byte credit exceeded")
 	}
 	in.MaxBytes = 1024
-	first, err := topic.Subscribe(state, in, "bank")
+	first, err := topic.Subscribe(state, in, "bank", 0)
 	if err != nil || len(first.Events) != 1 || first.EndOffset != 2 || first.OutstandingBytes != uint32(proto.Size(first.Events[0])) {
 		t.Fatal(err)
 	}
 	token := first.AckToken
 	reopen(3)
-	duplicate, err := topic.Subscribe(state, in, "bank")
+	duplicate, err := topic.Subscribe(state, in, "bank", 0)
 	if err != nil || !proto.Equal(duplicate, first) {
 		t.Fatal("redelivery changed")
 	}
 	ack := &cluster.AckRequest{Target: proto.CloneOf(in.Target), Topic: partition, Group: "billing", Consumer: "bank-1", AckToken: token}
 	in.Consumer = "bank-2"
-	if _, err := topic.Subscribe(state, in, "backup"); err != ErrFenced {
+	if _, err := topic.Subscribe(state, in, "backup", 0); err != ErrFenced {
 		t.Fatal("unexpired owner replaced")
 	}
 	reopen(30003)
-	again, err := topic.Subscribe(state, in, "backup")
+	again, err := topic.Subscribe(state, in, "backup", 0)
 	if err != nil || again.Events[0].Offset != 0 || bytes.Equal(again.AckToken, token) {
 		t.Fatal("assignment did not rotate")
 	}
@@ -181,11 +181,212 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 		t.Fatal("pre-restore ACK")
 	}
 	reopen(60003)
-	expired, err := topic.Subscribe(state, in, "backup")
+	expired, err := topic.Subscribe(state, in, "backup", 0)
 	if err != nil || !expired.OffsetExpired || expired.OldestOffset != 2 || expired.NextOffset != 1 {
 		t.Fatalf("cursor skipped: %v %v", expired, err)
 	}
 	if offset, err := topic.Append(state, altered, false); err != nil || offset != 1 || len(state.History) != 0 {
 		t.Fatal("receipt expired with consumer history")
+	}
+}
+
+func TestDeliveryWindowCompletionGapsAndRecovery(t *testing.T) {
+	topic := testPolicy(t).Topic("shop", "orders")
+	topic.RetainUntilAck = true
+	delete(topic.Groups, "audit")
+	part := topic.Route([]byte("key"))
+	state, err := topic.OpenPartition(part, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := &cluster.SubscribeRequest{
+		Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: part,
+		Group: "billing", Consumer: "worker", MaxEvents: 8, MaxBytes: 4096, MaxInFlight: 3,
+	}
+	deliver := func(sent uint64) *cluster.SubscribeResponse {
+		t.Helper()
+		d, err := topic.Subscribe(state, sub, "bank", sent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	reopen := func() {
+		t.Helper()
+		raw, err := Encode(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err = topic.OpenPartition(part, raw, state.NowMillis+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	ack := func(next uint64, tokens ...[]byte) {
+		t.Helper()
+		before := proto.CloneOf(state)
+		r, err := topic.Ack(state, &cluster.AckRequest{Target: sub.Target, Topic: part, Group: sub.Group,
+			Consumer: sub.Consumer, AckToken: tokens[0], AdditionalTokens: tokens[1:]}, "bank")
+		if err != nil || r.NextOffset != next || state.Next-uint64(len(state.History)) != next {
+			t.Fatalf("expected cursor and protected floor %d: %v %v", next, r, err)
+		}
+		if before.Next != state.Next || !bytes.Equal(before.PendingDigest, state.PendingDigest) {
+			t.Fatal("ACK changed durable handoff")
+		}
+	}
+	reject := func(want error, tokens ...[]byte) {
+		t.Helper()
+		before := proto.CloneOf(state)
+		_, err := topic.Ack(state, &cluster.AckRequest{Target: sub.Target, Topic: part, Group: sub.Group,
+			Consumer: sub.Consumer, AckToken: tokens[0], AdditionalTokens: tokens[1:]}, "bank")
+		if err != want || !proto.Equal(before, state) {
+			t.Fatalf("invalid ACK changed state or returned %v, want %v", err, want)
+		}
+	}
+	var tokens [][]byte
+	var total uint32
+	for i := range 3 {
+		state.NowMillis += 100
+		if _, err := topic.Append(state, testEvent(uint64(i), 12), true); err != nil {
+			t.Fatal(err)
+		}
+		d := deliver(uint64(i))
+		if len(d.Events) != 1 || d.Events[0].Offset != uint64(i) || d.NextOffset != 0 || len(d.AckToken) != 32 {
+			t.Fatalf("delivery %d: %v", i, d)
+		}
+		tokens = append(tokens, d.AckToken)
+		total += d.OutstandingBytes
+	}
+	if _, err := topic.Append(state, testEvent(3, 12), true); err != nil {
+		t.Fatal(err)
+	}
+	g := FindGroup(state, sub.Group)
+	if g.LeaseUntilMillis != 101+AssignmentMillis || g.Ranges[2].DeadlineMillis != 301+AssignmentMillis {
+		t.Fatal("a later range changed the first deadline")
+	}
+	reject(ErrFenced, tokens[0], Digest([]byte("unknown")))
+	reject(ErrInvalid, tokens[0], tokens[0])
+	reject(ErrInvalid, tokens[0], nil)
+	ack(0, tokens[2])
+	if d := deliver(3); len(d.Events) != 0 || len(d.AckToken) != 0 {
+		t.Fatal("completion behind a gap released a range credit")
+	}
+	reopen()
+	for _, field := range []string{"ranges", "events", "bytes"} {
+		narrow := proto.CloneOf(sub)
+		switch field {
+		case "ranges":
+			narrow.MaxInFlight = 2
+		case "events":
+			narrow.MaxEvents = 2
+		case "bytes":
+			narrow.MaxBytes = total - 1
+		}
+		before := proto.CloneOf(state)
+		if _, err := topic.Subscribe(state, narrow, "bank", 0); err != ErrFull || !proto.Equal(state, before) {
+			t.Fatalf("replayed only part of a window over %s limit: %v", field, err)
+		}
+	}
+	for i := range 2 {
+		if d := deliver(uint64(i)); len(d.Events) != 1 || d.Events[0].Offset != uint64(i) || !bytes.Equal(d.AckToken, tokens[i]) {
+			t.Fatalf("replay %d: %v", i, d)
+		}
+	}
+	if d := deliver(2); len(d.Events) != 0 {
+		t.Fatal("completed suffix replayed")
+	}
+	ack(1, tokens[2], tokens[0])
+	reopen()
+	ack(1, tokens[2], tokens[0])
+	reject(ErrFenced, tokens[0], tokens[2])
+	if FindGroup(state, sub.Group).LeaseUntilMillis != 201+AssignmentMillis {
+		t.Fatal("the next unresolved deadline did not take over")
+	}
+	d := deliver(3)
+	if len(d.Events) != 1 || d.Events[0].Offset != 3 || d.NextOffset != 1 {
+		t.Fatalf("next range at a gap: %v", d)
+	}
+	reopen()
+	if got := deliver(0); !bytes.Equal(got.AckToken, tokens[1]) {
+		t.Fatal("missing uncompleted range 1")
+	}
+	if got := deliver(2); !bytes.Equal(got.AckToken, d.AckToken) {
+		t.Fatal("did not skip completed range 2")
+	}
+	ack(1, d.AckToken)
+	ack(4, tokens[1])
+	reopen()
+	ack(4, tokens[1])
+	if len(state.History) != 0 || len(FindGroup(state, sub.Group).Ranges) != 0 {
+		t.Fatal("contiguous completion did not drain window")
+	}
+}
+
+func TestDeliveryWindowCreditsAndFencing(t *testing.T) {
+	topic := testPolicy(t).Topic("shop", "orders")
+	part := topic.Route([]byte("key"))
+	sub := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: part,
+		Group: "billing", Consumer: "worker", MaxEvents: 128, MaxBytes: 4 << 20, MaxInFlight: 16}
+	state, err := topic.OpenPartition(part, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := proto.CloneOf(sub)
+	bad.MaxInFlight++
+	if _, err := topic.Subscribe(state, bad, "bank", 0); err != ErrInvalid || len(state.Groups) != 0 {
+		t.Fatal("accepted oversized window")
+	}
+	var all [][]byte
+	for i := range 17 {
+		if _, err := topic.Append(state, testEvent(uint64(i), 48), true); err != nil {
+			t.Fatal(err)
+		}
+		d, err := topic.Subscribe(state, sub, "bank", uint64(i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 16 {
+			if len(d.Events) != 1 {
+				t.Fatalf("missing range %d", i)
+			}
+			all = append(all, d.AckToken)
+		} else if len(d.Events) > 0 {
+			t.Fatal("issued a seventeenth descriptor")
+		}
+	}
+	g := FindGroup(state, sub.Group)
+	ack := &cluster.AckRequest{Target: sub.Target, Topic: part, Group: sub.Group, Consumer: sub.Consumer, AckToken: all[1], AdditionalTokens: all[2:]}
+	if r, err := topic.Ack(state, ack, "bank"); err != nil || r.NextOffset != 0 {
+		t.Fatalf("gapped prefix: %v %v", r, err)
+	}
+	state.NowMillis = g.LeaseUntilMillis
+	if _, err := topic.Ack(state, ack, "bank"); err != ErrFenced {
+		t.Fatal("duplicate ACK succeeded after deadline")
+	}
+	sub.MaxEvents = 2
+	d, err := topic.Subscribe(state, sub, "bank", 0)
+	if err != nil || len(d.Events) != 2 || d.Events[0].Offset != 0 || bytes.Equal(d.AckToken, all[0]) {
+		t.Fatalf("expiry skipped completed gaps: %v %v", d, err)
+	}
+	if _, err := topic.Ack(state, ack, "bank"); err != ErrFenced {
+		t.Fatal("old ACK vector survived reassignment")
+	}
+	if d, err := topic.Subscribe(state, sub, "bank", 2); err != nil || len(d.Events) != 0 {
+		t.Fatal("event credits are not shared")
+	}
+	sub.MaxEvents = 128
+	sub.MaxBytes = d.OutstandingBytes + 1
+	if d, err := topic.Subscribe(state, sub, "bank", 2); err != nil || len(d.Events) != 0 {
+		t.Fatal("byte credit did not block the next event")
+	}
+	old := d.AckToken
+	sub.Target.ClusterIncarnation = []byte("restore")
+	d, err = topic.Subscribe(state, sub, "bank", 0)
+	if err != nil || d.NextOffset != 0 || len(d.Events) != 2 || bytes.Equal(d.AckToken, old) {
+		t.Fatalf("restore replay: %v %v", d, err)
+	}
+	ack.AckToken, ack.AdditionalTokens = old, nil
+	if _, err := topic.Ack(state, ack, "bank"); err != ErrFenced {
+		t.Fatal("pre-restore ACK accepted")
 	}
 }
