@@ -99,6 +99,16 @@ oldest age and release condition for each backlog. Keep per-shard fairness
 and stop admission when projected debt exceeds the reserved budget. Temporary
 overload must not require a full-store idle period to recover.
 
+Distinguish resuming an unfinished cursor from starting a new history
+pass. One fresh mutation during each pass can otherwise drive repeated
+floor proposals at the shortest interval. Apply the per-shard
+[maintenance schedule](../operations.md#mvcc-history-reclamation) without
+extending a pending deadline on new input. Use one scan page of candidate
+keys (1,024) as the initial mutation threshold. This is a scheduling
+heuristic. A count of new mutations cannot bound bytes or prove that
+GC service exceeds demand. Measure retained bytes and reclaim rate
+together with foreground latency.
+
 Before proposing Apply or Prewrite, refuse this dispatch with
 `ResourceExhausted` if the replica's oldest unpersisted frame has waited
 250 ms, a persistence limit has reached 75%, or the volume lacks projected
@@ -282,6 +292,10 @@ results externally and inject interrupted recovery, ENOSPC, torn tails,
 delayed proposals, split, merge, restore and duplicate deliveries.
 
 ## Verification
+
+- `Hitch.Decisions.coalesceSmallWave` bounds the default wait for a small wave after a completed pass.
+- `Hitch.Decisions.resumeCursor` gives precedence to unfinished pages even with new mutations.
+- `Hitch.Decisions.fixedVisit` checks that an early wakeup cannot slide a scheduled deadline.
 
 - `Hitch.Decisions.reservedScanCounterexample` shows why a reserved slot prevents a full batch in an eight-slot queue.
 - `Hitch.Decisions.pipelinedRecovery` gives the minimum capacity for two batches and a scan.

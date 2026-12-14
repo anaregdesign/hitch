@@ -527,12 +527,17 @@ and on the `fenced` path. Recovery route metrics count validated successes
 using local placement hints, failed hint attempts and authoritative catalog
 fallbacks. Each successful hint avoids a catalog route lookup.
 
-Each Store normally waits 30 seconds between maintenance rounds. Every
-local data leader gets a turn in a round. An unfinished sweep, a required
-second pass or mutations arriving during a pass shorten the next wait to
-25 ms. A blocked shard can retry after one second. Another shard's backlog
-can bring the next round forward. These waits exclude the time spent on
-the round itself.
+Each Store normally waits 30 seconds between maintenance rounds. Each
+local data leader has its own next eligible time. Resume unfinished pages
+after 25 ms. Once the cursor finishes, use 25 ms for a required second
+pass at the same floor or at least 1,024 new mutations since the pass
+began. For 1 through 1,023 new mutations, coalesce the next pass for
+one second even if a review was requested. The fresh pass covers the
+older review. A blocked shard or a pending certificate can retry after
+one second. Cap every delay at the configured interval. A wakeup for
+another shard cannot advance or postpone a scheduled visit. Recheck the
+target and generation and discard scheduling state on observed leadership
+loss. These waits exclude work in progress and scheduler stalls.
 
 Inspection, shutdown, insufficient disk reserve, a missing leader, snapshot
 transfer, replica failure and replication or apply lag above eight entries

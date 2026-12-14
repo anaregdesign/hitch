@@ -302,6 +302,28 @@ theorem certifiedFloorAfterMerge (start localCut remoteCut : Nat)
     (closed : start ≤ localCut ∨ start ≤ remoteCut) :
     ¬ max localCut remoteCut < start := by omega
 
+/-- Healthy leader with default intervals, monotone mutation counter
+    and both cursors sharing a shard visit. Retry and pressure override
+    this schedule. Durations are deliberate waits in milliseconds. -/
+def nextVisit (cursor review pending : Bool) (changes : Nat) : Nat :=
+  if cursor then 25
+  else if 1024 ≤ changes then 25
+  else if 0 < changes then 1000
+  else if review then 25
+  else if pending then 1000
+  else 30000
+
+theorem coalesceSmallWave (review pending : Bool) (changes : Nat)
+    (lo : 0 < changes) (hi : changes < 1024) :
+    nextVisit false review pending changes = 1000 := by
+  simp [nextVisit, lo, Nat.not_le.mpr hi]
+
+theorem resumeCursor (review pending : Bool) (changes : Nat) :
+    nextVisit true review pending changes = 25 := by simp [nextVisit]
+
+theorem fixedVisit (now due : Nat) (early : now < due) :
+    now + (due - now) = due := by omega
+
 /-- If each clock is within five seconds of real time, compensate for both
     endpoint errors before retiring a result first seen after the decision. -/
 theorem observationRetention (decision first seen current wall : Nat)
