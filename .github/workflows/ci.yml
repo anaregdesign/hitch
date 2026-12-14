@@ -95,3 +95,10 @@ jobs:
         run: lake build
       - name: Verify documentation coverage
         run: lake env lean VerifyDocumentation.lean
+      - name: Set up Store Go toolchain
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: store/go.mod
+          cache: false
+      - name: Verify composition with the pinned Tarp module
+        run: sh verify-composition.sh

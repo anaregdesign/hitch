@@ -116,6 +116,32 @@ positions including retries. Compare that with successful writes, the
 peer timestamp counter and Catalog RPCs. Background GC and 2PC can
 continue using Catalog when the 1PC counter increases.
 
+## Conditions for simultaneous gains
+
+The [cross-module proof](../../formal/VerifyComposition.lean) imports
+the checked selector model from the exact Tarp module in the Store.
+For arbitrary interrupted groups that reopen successfully, replaying
+the remaining committed suffix recovers the same state for either
+allowed selection. This requires decoding a complete state and its
+progress together. The proof also verifies a nonempty cost region.
+
+* For 1PC the local clock wait is shorter than a Catalog round trip.
+* For a strict dispatch gain, message preparation takes positive time
+  and local journal sync takes longer than the subsequent peer round trip.
+* On the uncontended paired path, any extra cost of the combined primary
+  over ordinary finish fits inside the removed timestamp round. This
+  comparison holds start and secondary costs fixed.
+* Eligible service exceeds new work in the same interval and a backlog
+  exists. This implies falling debt, without quantifying the service of
+  an actual disk or guaranteeing foreground latency.
+* The saved bytes exceed the additional manifest and reference traffic.
+* The storage contract is satisfied and the active group needs no
+  activation, rotation or catalog publication.
+
+A concrete set of numbers satisfies all six inequalities. The witness
+does not predict the costs of a particular deployment. Shared disk
+stalls, changed batching and timestamp refill can reverse a measured gain.
+
 ## Verification
 
 - `Hitch.ConcurrentPipeline.noPairOverlap` checks mixed scalar and paired grants.

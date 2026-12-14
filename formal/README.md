@@ -13,12 +13,20 @@ From a Git checkout, use the [pinned Lean toolchain](lean-toolchain) and run:
 ```sh
 cd formal
 lake build && lake env lean VerifyDocumentation.lean
+sh verify-composition.sh
 ```
 
-The build checks every model and audits its axioms. The second command reads
+The build checks every Hitch model and audits its axioms. The final
+command uses the Store's checksummed Go dependency to import the published
+Tarp Lean model. It verifies whole-group recovery and suffix replay,
+a shared execution witness and a conditional cost comparison in
+[VerifyComposition.lean](VerifyComposition.lean). Use the Store Go toolchain
+and a populated module cache or Go proxy access.
+
+The second command reads
 the current working copies of tracked documentation on every invocation,
 including after an incremental build. It checks that each page has a reviewed
-Git blob ID and references existing theorems from the audited models. Both
+Git blob ID and references existing theorems from the audited models. All three
 commands run in the required **Lean specification** GitHub Actions job.
 
 ### Update a document
