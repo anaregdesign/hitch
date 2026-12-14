@@ -144,7 +144,7 @@ func TestTier2Retention(t *testing.T) {
 				}
 				// Exercise both explicit ReleaseOnlineBackup and short-TTL lease expiry without coordinator contact.
 				shortPin = f.beginOnlineBackup(ctx, parent.Target.ClusterIncarnation, 1500)
-				f.releaseOnlineBackup(ctx, parent.Target.ClusterIncarnation, pin.BackupId)
+				f.releaseOnlineBackup(ctx, pin)
 				f.waitOnlineBackupsCleared(ctx, parent.Target.ClusterIncarnation)
 				minFloorTarget = max(minFloorTarget, shortPin.BackupTs)
 				evidence["online_backup_hold"] = map[string]any{
@@ -382,7 +382,7 @@ func (f *tierFixture) beginOnlineBackup(ctx context.Context, incarnation []byte,
 	return pin
 }
 
-func (f *tierFixture) releaseOnlineBackup(ctx context.Context, incarnation, backupID []byte) {
+func (f *tierFixture) releaseOnlineBackup(ctx context.Context, pin *cluster.OnlineBackupPin) {
 	f.t.Helper()
 	client := f.operatorHTTP()
 	defer client.CloseIdleConnections()
@@ -394,8 +394,9 @@ func (f *tierFixture) releaseOnlineBackup(ctx context.Context, incarnation, back
 			admin := clusterv1connect.NewBackupAdminServiceClient(client, f.storeOrigin(id))
 			hop, done := context.WithTimeout(wait, time.Second)
 			_, err := admin.ReleaseOnlineBackup(hop, connect.NewRequest(&cluster.ReleaseOnlineBackupRequest{
-				ClusterIncarnation: incarnation,
-				BackupId:           backupID,
+				ClusterIncarnation: pin.ClusterIncarnation,
+				BackupId:           pin.BackupId,
+				ExpectedBackupTs:   pin.BackupTs,
 			}))
 			done()
 			if err == nil {

@@ -112,6 +112,19 @@ func (s kvService) ScanRaw(ctx context.Context, req *connect.Request[kv.ScanRequ
 }
 
 func (s kvService) Apply(ctx context.Context, req *connect.Request[kv.ApplyRequest]) (*connect.Response[kv.ApplyResponse], error) {
+	// A Store coordinator authenticates its own operation IDs. Never let
+	// unrelated Gateway clients claim its identity or choose internal timestamps.
+	if len(req.Msg.GetPublications()) > 0 {
+		return nil, connect.NewError(connect.CodePermissionDenied, errors.New("explicit publications require the direct SDK"))
+	}
+	for _, mutation := range req.Msg.GetMutations() {
+		if mutation.GetPublishOnly() != nil {
+			return nil, connect.NewError(connect.CodePermissionDenied, errors.New("explicit publications require the direct SDK"))
+		}
+	}
+	if len(req.Msg.GetOperationId()) > 0 {
+		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("prepared operations require the direct SDK"))
+	}
 	return forward(ctx, s.credentials.Client(), req.Msg.GetKeyspace(), req.Msg, (*sdk.Keyspace).Apply)
 }
 

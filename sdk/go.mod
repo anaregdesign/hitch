@@ -4,6 +4,6 @@ go 1.26.11
 
 require (
 	connectrpc.com/connect v1.21.1
-	github.com/anaregdesign/hitch/pb v0.7.1-0.20261214043300-1ad9a5b51c24
+	github.com/anaregdesign/hitch/pb v0.7.1-0.20261214045016-d0cb6141b9f5
 	google.golang.org/protobuf v1.36.12
 )
