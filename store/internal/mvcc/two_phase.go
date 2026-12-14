@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -59,7 +60,7 @@ func validatePrewrite(request *cluster.PrewriteRequest) error {
 	mutations := make(map[string]bool)
 	for _, mutation := range set.Mutations {
 		key := string(mutation.GetKey())
-		if mutations[key] || !validMutation(mutation) {
+		if mutations[key] || !validMutation(mutation) || mutation.GetPublishOnly() != nil {
 			return ErrInvalid
 		}
 		mutations[key] = true
@@ -95,7 +96,7 @@ func validatePrewrite(request *cluster.PrewriteRequest) error {
 }
 
 func (m *Machine) applyPrewrite(batch *tarp.WriteBatch, next *state, request *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -145,14 +146,23 @@ func (m *Machine) CheckPrewriteLocal(ctx context.Context, request *cluster.Prewr
 		}
 	}
 	phaseFloor := m.state.phaseFloor
-	snapshot, err := m.db.Snapshot()
+	reader, err := m.appliedView()
 	m.mu.Unlock()
 	if err != nil {
 		return PrewritePrecheck{}, err
 	}
-	defer snapshot.Close()
+	defer reader.base.Close()
 
-	reader := snapshotReader{snapshot}
+	if len(reader.pending) > 0 {
+		if request.Primary != nil {
+			reader.projectRecord(primaryKey(txn))
+		}
+		for _, key := range keys {
+			reader.projectPoint(txn.Keyspace, []byte(key), true)
+			reader.projectRecord(decidedKey(txn, []byte(key)))
+		}
+		reader.pending = nil
+	}
 	var existing *primaryRecord
 	if request.Primary != nil {
 		manifest := proto.CloneOf(request.Primary)
@@ -252,7 +262,8 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			return nil, err
 		}
 	}
-	baseIntents := next.intents
+	baseIntents, baseOutbox := next.intents, next.outbox
+	var messageWork int
 	ctx := context.Background()
 	var existing *primaryRecord
 	var manifest *cluster.PrimaryPrewrite
@@ -269,12 +280,24 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			return nil, ErrTxnConflict
 		}
 	}
+	if request.Primary != nil && existing == nil {
+		if err := checkAdmission(next.replayTime, txn); err != nil {
+			return nil, err
+		}
+	}
 	minimum := max(next.readFence, txn.StartTs)
+	if m.policy != nil {
+		// A prior standalone Publish or source retirement can advance a
+		// private queue without changing the latest public version.
+		minimum = max(minimum, next.lastCommit)
+	}
 	if minimum == math.MaxUint64 {
 		return nil, ErrTxnConflict
 	}
 	minimum++
 	var responseMinimum uint64
+	var guarded bool
+	observed := *next
 	for _, key := range keys {
 		op := ops[key]
 		hash, err := hashFields(txn, op.check, op.mutation)
@@ -300,20 +323,29 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			responseMinimum = max(responseMinimum, decidedMinimum)
 			continue
 		}
-		if txn.StartTs <= next.phaseFloor || existing != nil && existing.status.GetCommitted() != nil {
+		if next.rangeGuard || txn.StartTs <= next.phaseFloor || existing != nil && existing.status.GetCommitted() != nil {
 			return nil, ErrTxnConflict
 		}
 		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
 		if err != nil {
 			return nil, err
 		}
-		if op.check != nil && !matchesCheck(op.check.Check, current, txn.ClusterIncarnation) {
+		if op.check != nil && len(op.check.Check.ReadView) > 0 {
+			if baseIntents != 0 {
+				return nil, ErrTxnConflict
+			}
+			guarded = true
+		}
+		if op.check != nil && !guardMatches(op.check.Check, current, observed, request.Target, txn.Keyspace) {
 			// A prepared response is all-or-nothing within a participant.
 			batch.Reset()
-			next.intents = baseIntents
+			next.intents, next.outbox = baseIntents, baseOutbox
 			return &cluster.PrewriteResponse{
 				Result: &cluster.PrewriteResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: op.check.RequestIndex}},
 			}, nil
+		}
+		if err := m.enqueue(batch, next, snapshot, txn, op.mutation, nil, current, 0, nil, &messageWork); err != nil {
+			return nil, err
 		}
 		err = storeIntent(batch, []byte(key), intentRecord{txn: txn, hash: hash, minimum: minimum, mutation: op.mutation})
 		if err != nil {
@@ -321,6 +353,9 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 		}
 		next.intents++
 		responseMinimum = max(responseMinimum, minimum)
+	}
+	if guarded {
+		next.rangeGuard = true
 	}
 	if manifest != nil && existing == nil {
 		record := primaryRecord{mode: twoPhaseMode, txn: txn, minimum: responseMinimum, manifest: manifest, status: pendingStatus()}
@@ -344,6 +379,9 @@ func validateFinish(request *cluster.FinishPrimaryRequest) error {
 			return nil
 		}
 	case *cluster.FinishPrimaryRequest_Rollback:
+		if check := decision.Rollback.GetConditionFailed(); check != nil && (check.CheckIndex >= MaxOperations || txn.GetStartTs() == 0 || decision.Rollback.GetMode() != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR) {
+			return ErrInvalid
+		}
 		mode := decision.Rollback.GetMode()
 		if mode == cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR {
 			return validateAnyTxn(request.GetTarget(), txn)
@@ -356,7 +394,7 @@ func validateFinish(request *cluster.FinishPrimaryRequest) error {
 }
 
 func (m *Machine) applyFinish(batch *tarp.WriteBatch, next *state, req *cluster.FinishPrimaryRequest, expired bool) (*cluster.FinishPrimaryResponse, error) {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -384,6 +422,14 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 	}
 	mode := req.GetRollback().GetMode()
 	if record == nil {
+		// Only the global seal rules out a still-live secondary. A delayed
+		// rollback must never replace a collected commit.
+		if txn.StartTs != 0 && txn.StartTs <= next.retiredThrough {
+			return nil, ErrOperationExpired
+		}
+		if txn.StartTs == 0 && len(txn.OperationId) > 0 && next.replayTime != 0 && errors.Is(checkAdmission(next.replayTime, txn), ErrOperationExpired) {
+			return nil, ErrOperationExpired
+		}
 		if mode != cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR &&
 			!(mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && expired && txn.GetStartTs() != 0) {
 			return &cluster.FinishPrimaryResponse{Status: unknownStatus()}, nil
@@ -393,6 +439,7 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 			minimum = max(next.readFence, next.lastCommit, next.phaseFloor)
 		}
 		record = &primaryRecord{txn: txn, minimum: minimum, status: abortedStatus()}
+		record.status.GetRolledBack().ConditionFailed = req.GetRollback().GetConditionFailed()
 		return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
 	}
 	if mode == cluster.RollbackMode_ROLLBACK_MODE_IF_EXPIRED && !expired {
@@ -406,8 +453,9 @@ func (m *Machine) applyFinishWithView(batch txnWrites, next *state, snapshot mvc
 		record.status = committedStatus(commit)
 	} else {
 		record.status = abortedStatus()
+		record.status.GetRolledBack().ConditionFailed = req.GetRollback().GetConditionFailed()
 	}
-	if err := resolveKey(batch, next, snapshot, txn, txn.PrimaryKey, commit); err != nil {
+	if err := m.resolveKey(batch, next, snapshot, txn, txn.PrimaryKey, commit); err != nil {
 		return nil, err
 	}
 	return &cluster.FinishPrimaryResponse{Status: record.status}, storePrimary(batch, *record)
@@ -484,7 +532,7 @@ func (m *Machine) checkResolutionKeys(request *cluster.ResolveLocksRequest) erro
 }
 
 func (m *Machine) applyResolve(batch *tarp.WriteBatch, next *state, payload []byte) error {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return err
 	}
@@ -529,7 +577,7 @@ func (m *Machine) applyResolveWithView(batch txnWrites, next *state, snapshot mv
 		return err
 	}
 	for _, key := range entry.Keys {
-		if err := resolveKey(batch, next, snapshot, entry.Transaction, key, timestamp); err != nil {
+		if err := m.resolveKey(batch, next, snapshot, entry.Transaction, key, timestamp); err != nil {
 			return err
 		}
 	}
@@ -542,7 +590,7 @@ type txnWrites interface {
 	Reset()
 }
 
-func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
+func (m *Machine) resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.TxnRef, key []byte, timestamp uint64) error {
 	ctx := context.Background()
 	decided := decidedKey(txn, key)
 	raw, err := lookup(ctx, snapshot, decided)
@@ -564,6 +612,13 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 		return err
 	}
 	exact := hold != nil && proto.Equal(hold.txn, txn)
+	var reservation messageReservation
+	if exact && hold.mutation != nil {
+		reservation, err = m.releaseReservation(batch, next, snapshot, txn, key)
+		if err != nil {
+			return err
+		}
+	}
 	if !exact && timestamp == 0 && txn.StartTs <= next.phaseFloor {
 		// The caller authenticated the exact primary rollback. With admission
 		// sealed, this no-op need not write another anti-prewrite marker.
@@ -578,6 +633,9 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 			if err != nil {
 				return err
 			}
+			if err := m.enqueue(batch, next, snapshot, txn, hold.mutation, nil, current, timestamp, &reservation, nil); err != nil {
+				return err
+			}
 			applyVersion(batch, next, txn.Keyspace, hold.mutation, current, timestamp)
 		}
 	}
@@ -586,6 +644,9 @@ func resolveKey(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.
 			return errCorrupt
 		}
 		next.intents--
+		if next.intents == 0 {
+			next.rangeGuard = false
+		}
 		batch.Delete(addressKey(intentFamily, txn.Keyspace, key))
 	}
 	var minimum uint64

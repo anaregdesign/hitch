@@ -16,6 +16,7 @@ import (
 
 	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/identity"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
@@ -31,6 +32,7 @@ const (
 )
 
 type Config struct {
+	Messaging             *messaging.Policy
 	StoreID               uint64
 	ListenAddr            string
 	DataDir               string
@@ -79,6 +81,12 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		TarpMemoryBudgetBytes:  DefaultTarpMemoryBudgetBytes,
 	}
 	var err error
+	if raw, ok := lookup("HITCH_STORE_MESSAGING"); ok {
+		cfg.Messaging, err = messaging.Parse(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("HITCH_STORE_MESSAGING: %w", err)
+		}
+	}
 	if budgetText, explicit := lookup("HITCH_STORE_TARP_MEMORY_BUDGET_BYTES"); explicit {
 		budget, err := strconv.ParseInt(budgetText, 10, 64)
 		if err != nil || budget <= 0 || strconv.FormatInt(budget, 10) != budgetText {
@@ -133,7 +141,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	default:
 		return Config{}, errors.New("HITCH_STORE_BATCH_TERMINAL_RESOLUTION must be true or false")
 	}
-	switch checkBeforePropose, _ := valueOrDefault(lookup, "HITCH_STORE_CHECK_BEFORE_PROPOSE", "true"); checkBeforePropose {
+	switch checkBeforePropose, _ := valueOrDefault(lookup, "HITCH_STORE_CHECK_BEFORE_PROPOSE", "false"); checkBeforePropose {
 	case "true":
 		cfg.CheckBeforePropose = true
 	case "false":

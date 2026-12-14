@@ -941,14 +941,18 @@ func TestRejectUnsupportedJournalBeforeUpdatingRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	unsupported := []byte{journalVersion + 1, 0xff}
-	if err := errors.Join(j.db.Put(journalKey, unsupported), j.db.Close()); err != nil {
+	frame := make([]byte, frameHeader)
+	if err := addJournalOps(&frame, []journalOp{{key: journalKey, value: unsupported}}, maxFrameBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(j.db.commit(frame), j.db.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if j, _, _, err := openJournal(cfg); err == nil {
 		_ = j.db.Close()
 		t.Fatal("unsupported format was opened")
 	}
-	db, err := tarp.Open(filepath.Join(cfg.Dir, "log"), tarp.Options{MaxRecordBytes: 8 << 20})
+	db, err := openWAL(t.Context(), filepath.Join(cfg.Dir, "log"), true)
 	if err != nil {
 		t.Fatal(err)
 	}

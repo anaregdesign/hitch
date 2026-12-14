@@ -75,11 +75,18 @@ func (t *Tarp) CachePoolMetrics() tarp.CachePoolMetrics {
 }
 
 func (d TarpDatabase) Apply(db *tarp.DB, batch *tarp.WriteBatch) error {
+	return d.WithSyncDelay(func() error { return db.Apply(batch) })
+}
+
+// WithSyncDelay applies the qualification fixture's minimum duration to a
+// successful durable publication. A sequential Raft journal is separate
+// from the shared Tarp cache and Tarp commit counters.
+func (d TarpDatabase) WithSyncDelay(publish func() error) error {
 	if d.metrics == nil || d.metrics.syncDelay <= 0 {
-		return db.Apply(batch)
+		return publish()
 	}
 	started := time.Now()
-	err := db.Apply(batch)
+	err := publish()
 	if err == nil {
 		if remaining := d.metrics.syncDelay - time.Since(started); remaining > 0 {
 			time.Sleep(remaining)

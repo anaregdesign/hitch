@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
-	"github.com/anaregdesign/tarp"
 )
 
 const (
@@ -36,6 +35,7 @@ const (
 type journalOp struct {
 	key, value []byte
 	remove     bool
+	through    uint64
 }
 
 type journalWrite struct {
@@ -52,7 +52,7 @@ type journalGroupClaim struct {
 
 type storeJournalStripe struct {
 	owner        *StoreJournal
-	db           *tarp.DB
+	db           *walLog
 	metrics      telemetry.TarpDatabase
 	queue        chan journalWrite
 	urgentWake   chan struct{}
@@ -216,7 +216,7 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 		return nil, nil
 	}
 	path := filepath.Join(root, storeJournalName)
-	opts := metrics.Options(journalOptions())
+
 	stripeCount := stripes
 	if shared {
 		existingCount, err := detectExistingStripes(path)
@@ -249,7 +249,7 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 	}
 	closeOpened := func(openErr error) (*StoreJournal, error) {
 		for _, s := range w.stripes {
-			openErr = errors.Join(openErr, metrics.Close(s.db))
+			openErr = errors.Join(openErr, s.db.Close())
 		}
 		return nil, openErr
 	}
@@ -258,16 +258,11 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 		if stripeCount > 1 {
 			stripePath = filepath.Join(path, fmt.Sprintf("stripe-%d", i))
 		}
-		var db *tarp.DB
-		if shared {
-			db, err = tarp.OpenExisting(context.Background(), stripePath, opts)
-		} else {
-			db, err = tarp.Open(stripePath, opts)
-		}
+		db, err := openWAL(context.Background(), stripePath, shared)
 		if err != nil {
 			return closeOpened(fmt.Errorf("open shared Raft journal: %w", err))
 		}
-		metrics.Track(db)
+
 		stripe := &storeJournalStripe{
 			owner:      w,
 			db:         db,
@@ -297,8 +292,6 @@ func OpenStoreJournalStriped(dir string, enabled bool, stripes int, metrics tele
 	}
 	return w, nil
 }
-
-func journalOptions() tarp.Options { return tarp.Options{MaxRecordBytes: 8 << 20} }
 
 func storeJournalPrefix(dir string) []byte { return []byte(filepath.Base(dir) + "\x00") }
 
@@ -410,28 +403,10 @@ func (w *StoreJournal) Close() error {
 		w.mu.Unlock()
 		for _, s := range w.stripes {
 			<-s.done
-			w.closeErr = errors.Join(w.closeErr, w.metrics.Close(s.db))
+			w.closeErr = errors.Join(w.closeErr, s.db.Close())
 		}
 	})
 	return w.closeErr
-}
-
-func addJournalOps(plan *tarp.WriteBatchSizer, batch *tarp.WriteBatch, ops []journalOp) error {
-	next := *plan
-	for _, op := range ops {
-		if err := next.Add(uint64(len(op.key)), uint64(len(op.value))); err != nil {
-			return err
-		}
-	}
-	*plan = next
-	for _, op := range ops {
-		if op.remove {
-			batch.Delete(op.key)
-		} else {
-			batch.Put(op.key, op.value)
-		}
-	}
-	return nil
 }
 
 func (s *storeJournalStripe) coalesceParams() (window, streamGap time.Duration) {
@@ -508,9 +483,8 @@ func (s *storeJournalStripe) run() {
 			first.done <- failed
 			continue
 		}
-		plan := s.db.WriteBatchSizer()
-		var batch tarp.WriteBatch
-		if err := addJournalOps(&plan, &batch, first.ops); err != nil {
+		frame := make([]byte, frameHeader)
+		if err := addJournalOps(&frame, first.ops, s.db.frameBytes); err != nil {
 			first.done <- err
 			continue
 		}
@@ -534,7 +508,7 @@ func (s *storeJournalStripe) run() {
 		// A request that does not fit must head the next batch. Once carried,
 		// never read another request from the queue in this iteration.
 		admit := func(next journalWrite) bool {
-			if err := addJournalOps(&plan, &batch, next.ops); err != nil {
+			if err := addJournalOps(&frame, next.ops, s.db.frameBytes); err != nil {
 				carry = next
 				return false
 			}
@@ -600,7 +574,7 @@ func (s *storeJournalStripe) run() {
 			}
 		}
 		syncStart := time.Now()
-		failed = s.metrics.Apply(s.db, &batch)
+		failed = s.metrics.WithSyncDelay(func() error { return s.db.commit(frame) })
 		syncedAt := time.Now()
 		syncElapsed := max(time.Duration(0), syncedAt.Sub(syncStart))
 		if failed == nil {
@@ -643,32 +617,14 @@ func (s *storeJournalStripe) run() {
 }
 
 type journalBatch struct {
-	dedicated *tarp.WriteBatch
-	prefix    []byte
-	ops       []journalOp
+	prefix []byte
+	ops    []journalOp
 }
 
-func (j *journal) newBatch() *journalBatch {
-	if j.shared != nil {
-		return &journalBatch{prefix: j.prefix}
-	}
-	return &journalBatch{dedicated: new(tarp.WriteBatch)}
-}
+func (j *journal) newBatch() *journalBatch { return &journalBatch{prefix: j.prefix} }
 
 func (b *journalBatch) Put(key, value []byte) {
-	if b.dedicated != nil {
-		b.dedicated.Put(key, value)
-		return
-	}
 	b.ops = append(b.ops, journalOp{key: prefixedKey(b.prefix, key), value: value})
-}
-
-func (b *journalBatch) Delete(key []byte) {
-	if b.dedicated != nil {
-		b.dedicated.Delete(key)
-		return
-	}
-	b.ops = append(b.ops, journalOp{key: prefixedKey(b.prefix, key), remove: true})
 }
 
 func prefixedKey(prefix, key []byte) []byte {

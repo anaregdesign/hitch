@@ -23,8 +23,9 @@ var (
 	mergeExportFamilies = [...]byte{
 		decidedFamily,
 		indexFamily,
+		topicFamily, outboxFamily,
 		primaryFamily,
-		resolvedFamily,
+		resolvedFamily, priorTopicFamily, priorOutboxFamily,
 		versionFamily,
 	}
 )
@@ -130,7 +131,7 @@ func familyBounds(family byte, bounds *cluster.PhysicalKeyRange) ([]byte, []byte
 }
 
 func (m *Machine) hasOpenIntentsOrWork(ctx context.Context, bounds *cluster.PhysicalKeyRange) (bool, error) {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return false, err
 	}
@@ -261,7 +262,7 @@ func (m *Machine) ExportMergeSource(
 	}
 	applied := m.state
 	route := &cluster.ShardRoute{Target: proto.CloneOf(m.target), Range: proto.CloneOf(m.bounds)}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return err
@@ -279,12 +280,14 @@ func (m *Machine) ExportMergeSource(
 	}
 
 	header := &cluster.MergeSourceHeader{
-		SourceRoute:  route,
-		AppliedIndex: applied.applied,
-		PhaseFloor:   applied.phaseFloor,
-		ReadFence:    applied.readFence,
-		HighWaterTs:  applied.lastCommit,
-		ReadFloor:    applied.readFloor,
+		SourceRoute:    route,
+		AppliedIndex:   applied.applied,
+		PhaseFloor:     applied.phaseFloor,
+		ReadFence:      applied.readFence,
+		HighWaterTs:    applied.lastCommit,
+		ReadFloor:      applied.readFloor,
+		ReplayTime:     applied.replayTime,
+		RetiredThrough: applied.retiredThrough,
 	}
 	sum := sha256.New()
 	if err := digestMergeHeader(sum, header); err != nil {
@@ -361,12 +364,14 @@ func digestMergeHeader(h hash.Hash, header *cluster.MergeSourceHeader) error {
 		return err
 	}
 	digestField(h, rawRoute)
-	var nums [40]byte
+	var nums [56]byte
 	binary.BigEndian.PutUint64(nums[0:8], header.GetAppliedIndex())
 	binary.BigEndian.PutUint64(nums[8:16], header.GetPhaseFloor())
 	binary.BigEndian.PutUint64(nums[16:24], header.GetReadFence())
 	binary.BigEndian.PutUint64(nums[24:32], header.GetHighWaterTs())
 	binary.BigEndian.PutUint64(nums[32:40], header.GetReadFloor())
+	binary.BigEndian.PutUint64(nums[40:48], header.GetReplayTime())
+	binary.BigEndian.PutUint64(nums[48:56], header.GetRetiredThrough())
 	_, _ = h.Write(nums[:])
 	return nil
 }
@@ -520,18 +525,33 @@ func validMergeFamily(family byte) bool {
 	return false
 }
 
+// The left parent can retain a frozen split seed even on the first
+// absorb. Replace it completely, including rows that were retired, rolled
+// back or pruned on the child. Keep each cleanup command bounded and
+// invalidate any prior incomplete stage before reserving another page.
+const mergeClearRows = 4096
+const mergeClearBytes = 512 << 10
+
 func (m *Machine) clearRightRange(batch *tarp.WriteBatch, bounds *cluster.PhysicalKeyRange) error {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return err
 	}
 	defer snapshot.Close()
-	for _, family := range mergeExportFamilies {
+	var rows, keyBytes int
+	// The current source cannot have open intents or recovery work,
+	// but the frozen seed can contain both plus their reservations.
+	for _, family := range splitSeedFamilies {
 		lower, upper := familyBounds(family, bounds)
 		for key, err := range snapshot.KeysRange(context.Background(), lower, upper) {
 			if err != nil {
 				return err
 			}
+			keyBytes += len(key) + 64
+			if rows == mergeClearRows || keyBytes > mergeClearBytes {
+				return durableFailure{ErrMergeClearing}
+			}
+			rows++
 			batch.Delete(key)
 		}
 	}
@@ -587,11 +607,9 @@ func (m *Machine) applyStageMergeChunk(batch *tarp.WriteBatch, raw []byte) error
 			!proto.Equal(header.GetSourceRoute().GetRange(), rightRange) {
 			return ErrMergeMismatch
 		}
-		if _, err := m.db.Get(mergeStageKey); err == nil {
-			if err := m.clearRightRange(batch, rightRange); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, tarp.ErrNotFound) {
+		batch.Delete(mergeStageKey)
+		batch.Delete(checkpointKey(step.GetMerge().GetRightSource().GetTarget().GetShardId()))
+		if err := m.clearRightRange(batch, rightRange); err != nil {
 			return err
 		}
 		if err := digestMergeHeader(sum, header); err != nil {
@@ -714,6 +732,11 @@ func (m *Machine) applyCommitMergeAbsorb(batch *tarp.WriteBatch, next *state, ra
 
 	merged := proto.CloneOf(step.GetMerge().GetMergedRoute())
 	next.phaseFloor = max(next.phaseFloor, header.GetPhaseFloor())
+	if header.GetRetiredThrough() > header.GetPhaseFloor() {
+		return nil, errCorrupt
+	}
+	next.retiredThrough = max(next.retiredThrough, header.GetRetiredThrough())
+	next.replayTime = max(next.replayTime, header.GetReplayTime())
 	next.readFence = max(next.readFence, header.GetReadFence())
 	next.lastCommit = max(next.lastCommit, header.GetHighWaterTs())
 	next.readFloor = max(next.readFloor, header.GetReadFloor())

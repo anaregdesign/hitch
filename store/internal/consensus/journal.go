@@ -20,7 +20,6 @@ import (
 
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
-	"github.com/anaregdesign/tarp"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -42,13 +41,14 @@ type diskState struct {
 	Snapshot    []byte
 	SnapshotSum []byte
 	SnapshotLen uint64
+	LocalCut    bool
 	EverMember  bool
 }
 
 // The append worker owns ordinary writes. The group loop drains the worker
 // before snapshot and membership writes.
 type journal struct {
-	db              *tarp.DB
+	db              *walLog
 	metrics         telemetry.TarpDatabase
 	shared          *StoreJournal
 	stripe          *storeJournalStripe
@@ -72,7 +72,24 @@ type journal struct {
 
 type logStorage struct {
 	*raft.MemoryStorage
-	conf *raftpb.ConfState
+	conf     *raftpb.ConfState
+	streamed bool
+	request  atomic.Bool
+	transfer atomic.Pointer[raftpb.Snapshot]
+}
+
+// Snapshot is called by Raft when a peer needs to catch up. Local metadata
+// can never be sent as a transfer image. A later retry sees the staged file.
+func (s *logStorage) Snapshot() (*raftpb.Snapshot, error) {
+	snap, err := s.MemoryStorage.Snapshot()
+	if err != nil || !s.streamed || snap.GetMetadata().GetIndex() == 0 || len(snap.GetData()) != 0 {
+		return snap, err
+	}
+	if image := s.transfer.Load(); image != nil && image.GetMetadata().GetIndex() == snap.GetMetadata().GetIndex() {
+		return proto.CloneOf(image), nil
+	}
+	s.request.Store(true)
+	return nil, raft.ErrSnapshotTemporarilyUnavailable
 }
 
 func (s *logStorage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error) {
@@ -83,7 +100,7 @@ func (s *logStorage) InitialState() (*raftpb.HardState, *raftpb.ConfState, error
 func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb.Snapshot, err error) {
 	snapshotDir := filepath.Join(cfg.Dir, "snapshots")
 	logDir := filepath.Join(cfg.Dir, "log")
-	options := cfg.JournalMetrics.Options(journalOptions())
+
 	if cfg.RequireExisting {
 		if info, err := os.Stat(snapshotDir); err != nil {
 			return nil, nil, nil, err
@@ -115,15 +132,10 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 		}
 		j.shared, j.stripe, j.db, j.prefix = cfg.StoreJournal, stripe, stripe.db, storeJournalPrefix(cfg.Dir)
 	} else {
-		if cfg.RequireExisting {
-			j.db, err = tarp.OpenExisting(context.Background(), logDir, options)
-		} else {
-			j.db, err = tarp.Open(logDir, options)
-		}
+		j.db, err = openWAL(context.Background(), logDir, cfg.RequireExisting)
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		j.metrics.Track(j.db)
 	}
 	defer func() {
 		if err != nil {
@@ -133,22 +145,15 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	if cfg.PinCheckpoint != nil {
 		j.version = streamedJournalVersion
 	}
-	storage = &logStorage{MemoryStorage: raft.NewMemoryStorage(), conf: &raftpb.ConfState{}}
+	storage = &logStorage{MemoryStorage: raft.NewMemoryStorage(), conf: &raftpb.ConfState{}, streamed: cfg.PinCheckpoint != nil}
 	data, err := j.get(journalKey)
 	switch {
-	case errors.Is(err, tarp.ErrNotFound):
+	case errors.Is(err, errMissingRow):
 		if cfg.RequireExisting {
 			return nil, nil, nil, errors.New("Raft journal metadata is missing from an initialized replica")
 		}
-		records := j.db.Scan(context.Background())
-		if j.shared != nil {
-			records = j.db.ScanPrefix(context.Background(), j.prefix)
-		}
-		for _, scanErr := range records {
-			if scanErr != nil {
-				return nil, nil, nil, scanErr
-			}
-			return nil, nil, nil, errors.New("Raft journal metadata is missing from a nonempty database")
+		if j.db.hasPrefix(j.prefix) {
+			return nil, nil, nil, errors.New("Raft journal metadata is missing from a nonempty group")
 		}
 		storage.conf.Voters = cfg.InitialVoters
 		conf, err := proto.Marshal(storage.conf)
@@ -186,6 +191,9 @@ func openJournal(cfg Config) (_ *journal, storage *logStorage, installed *raftpb
 	j.durableVote = hard.GetVote()
 	j.durableCommit = hard.GetCommit()
 	j.pendingCommit.Store(hard.GetCommit())
+	if j.state.LocalCut && (cfg.RecoverApplied == nil || cfg.PinCheckpoint == nil || len(j.state.Snapshot) == 0) {
+		return nil, nil, nil, errors.New("local Raft checkpoint requires verified application recovery")
+	}
 	installed, err = j.loadSnapshot()
 	if err != nil {
 		return nil, nil, nil, err
@@ -274,7 +282,7 @@ func (j *journal) close() error {
 		j.shared.release(j.group)
 		return nil
 	}
-	return j.metrics.Close(j.db)
+	return j.db.Close()
 }
 
 func (j *journal) get(key []byte) ([]byte, error) {
@@ -295,15 +303,21 @@ func (j *journal) loadSnapshot() (*raftpb.Snapshot, error) {
 	if len(j.state.Snapshot) == 0 {
 		return nil, nil
 	}
-	if len(j.state.SnapshotSum) != sha256.Size {
-		return nil, errors.New("invalid persisted Raft snapshot digest")
-	}
 	meta := &raftpb.SnapshotMetadata{}
 	if err := proto.Unmarshal(j.state.Snapshot, meta); err != nil {
 		return nil, fmt.Errorf("decode Raft snapshot metadata: %w", err)
 	}
 	if meta.GetIndex() == 0 || meta.GetTerm() == 0 || meta.GetConfState() == nil {
 		return nil, errors.New("invalid persisted Raft snapshot metadata")
+	}
+	if j.state.LocalCut {
+		if meta.GetIndex() > j.state.Applied || j.state.SnapshotLen != 0 || len(j.state.SnapshotSum) != 0 {
+			return nil, errors.New("invalid local Raft checkpoint")
+		}
+		return &raftpb.Snapshot{Metadata: meta}, nil
+	}
+	if len(j.state.SnapshotSum) != sha256.Size {
+		return nil, errors.New("invalid persisted Raft snapshot digest")
 	}
 	if j.version == streamedJournalVersion {
 		d := checkpoint.Descriptor{Size: j.state.SnapshotLen, Sum: [32]byte(j.state.SnapshotSum)}
@@ -767,7 +781,16 @@ func (j *journal) compactWithStage(snapshot *raftpb.Snapshot, preStaged bool) er
 	if err != nil {
 		return err
 	}
-	if err := j.setSnapshot(&next, snapshot, preStaged); err != nil {
+	if j.version == streamedJournalVersion && len(snapshot.GetData()) == 0 {
+		if snapshot.GetMetadata().GetIndex() > j.observedApplied.Load() {
+			return errors.New("local checkpoint is ahead of verified application state")
+		}
+		raw, err := proto.Marshal(snapshot.GetMetadata())
+		if err != nil {
+			return err
+		}
+		next.Snapshot, next.SnapshotSum, next.SnapshotLen, next.LocalCut = raw, nil, 0, true
+	} else if err := j.setSnapshot(&next, snapshot, preStaged); err != nil {
 		return err
 	}
 	snapIndex := snapshot.GetMetadata().GetIndex()
@@ -805,8 +828,8 @@ func (j *journal) snapshotIndex() (uint64, error) {
 }
 
 func deleteEntries(batch *journalBatch, first, last uint64) {
-	for index := first; index <= last; index++ {
-		batch.Delete(entryKey(index))
+	if first <= last {
+		batch.ops = append(batch.ops, journalOp{key: prefixedKey(batch.prefix, entryKey(first)), through: last})
 	}
 }
 
@@ -823,7 +846,10 @@ func (j *journal) writeBatchable(batch *journalBatch, next diskState, batchable 
 	if j.stripe != nil {
 		err = j.shared.commitStripe(j.stripe, j.slot, batch.ops, batchable)
 	} else {
-		err = j.metrics.Apply(j.db, batch.dedicated)
+		frame := make([]byte, frameHeader)
+		if err = addJournalOps(&frame, batch.ops, j.db.frameBytes); err == nil {
+			err = j.metrics.WithSyncDelay(func() error { return j.db.commit(frame) })
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("persist Raft journal: %w", err)
@@ -840,6 +866,7 @@ func (j *journal) setSnapshot(next *diskState, snapshot *raftpb.Snapshot, preSta
 		return err
 	}
 	next.Snapshot = metadata
+	next.LocalCut = false
 	if j.version == streamedJournalVersion {
 		d, err := checkpoint.Decode(snapshot.GetData())
 		if err != nil {

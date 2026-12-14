@@ -11,7 +11,7 @@ import (
 
 const maxReadIntentTxns = 8
 
-func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request proto.Message) error {
+func collectReadIntents(ctx context.Context, snapshot keyGetter, request proto.Message) error {
 	var overlaps []ReadIntent
 	var size int
 	add := func(key []byte, intent *intentRecord) error {
@@ -84,8 +84,13 @@ func collectReadIntents(ctx context.Context, snapshot *tarp.Snapshot, request pr
 			}
 		}
 	case *cluster.ScanRequest:
+		// Range reads require a fenced base.
+		base, ok := snapshot.(*tarp.Snapshot)
+		if !ok {
+			return ErrInvalid
+		}
 		lower, upper := scanKeyRange(intentFamily, request)
-		for entry, err := range snapshot.ScanRange(ctx, lower, upper) {
+		for entry, err := range base.ScanRange(ctx, lower, upper) {
 			if err != nil {
 				return err
 			}
@@ -122,7 +127,7 @@ func (m *Machine) CheckResolution(request *cluster.ResolveLocksRequest) error {
 	return m.checkResolution(request)
 }
 
-// AlreadyResolved checks durable markers against a previously authenticated
+// AlreadyResolved checks applied markers against a previously authenticated
 // outcome for this exact transaction. Markers alone do not bind its full identity.
 func (m *Machine) AlreadyResolved(ctx context.Context, request *cluster.ResolveLocksRequest, commit uint64) (bool, error) {
 	m.mu.Lock()
@@ -134,17 +139,34 @@ func (m *Machine) AlreadyResolved(ctx context.Context, request *cluster.ResolveL
 		m.mu.Unlock()
 		return false, err
 	}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.appliedView()
 	m.mu.Unlock()
 	if err != nil {
 		return false, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
+	snapshot.projectResolutions(request.Entries)
 	entry := request.Entries[0]
 	return alreadyResolved(ctx, snapshot, entry.Transaction, entry.Keys, commit)
 }
 
-func alreadyResolved(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef, keys [][]byte, commit uint64) (bool, error) {
+// An intent deletion must shadow the pinned base together with its
+// decision marker. Resolution never needs to inspect version history.
+func (v *batchOverlayView) projectResolutions(entries []*cluster.ResolveLocksEntry) {
+	if len(v.pending) == 0 {
+		return
+	}
+	for _, entry := range entries {
+		txn := entry.Transaction
+		for _, key := range entry.Keys {
+			v.projectRecord(decidedKey(txn, key))
+			v.projectRecord(addressKey(intentFamily, txn.Keyspace, key))
+		}
+	}
+	v.pending = nil
+}
+
+func alreadyResolved(ctx context.Context, snapshot keyGetter, txn *cluster.TxnRef, keys [][]byte, commit uint64) (bool, error) {
 	for _, key := range keys {
 		raw, err := lookup(ctx, snapshot, decidedKey(txn, key))
 		if err != nil || raw == nil {

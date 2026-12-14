@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/tarp"
@@ -54,6 +56,7 @@ func (s *entryStaging) Delete(key []byte) {
 }
 
 func (s *entryStaging) Reset() {
+	clear(s.ops)
 	s.ops = s.ops[:0]
 }
 
@@ -62,35 +65,62 @@ type overlayEntry struct {
 	deleted bool
 }
 
-type batchOverlayView struct {
-	base     *tarp.Snapshot
+// frameIndex belongs to one batch only. Once published it is immutable and
+// shared until the last view closes, without pinning other frames or a DB.
+type frameIndex struct {
 	records  map[string]overlayEntry
-	versions map[string][]version
+	versions map[string][]version // increasing commit timestamp per key
+}
+
+type batchOverlayView struct {
+	base    *tarp.Snapshot
+	pending []frameIndex
+	frameIndex
 }
 
 func newBatchOverlayView(base *tarp.Snapshot) *batchOverlayView {
 	return &batchOverlayView{
-		base:     base,
-		records:  make(map[string]overlayEntry),
-		versions: make(map[string][]version),
+		base: base,
+		frameIndex: frameIndex{
+			records:  make(map[string]overlayEntry),
+			versions: make(map[string][]version),
+		},
 	}
 }
 
 func (v *batchOverlayView) GetContext(ctx context.Context, key []byte) ([]byte, error) {
-	if item, ok := v.records[string(key)]; ok {
-		if item.deleted {
-			return nil, tarp.ErrNotFound
-		}
-		return bytes.Clone(item.value), nil
+	item, ok := v.records[string(key)]
+	for i := len(v.pending) - 1; !ok && i >= 0; i-- {
+		item, ok = v.pending[i].records[string(key)]
 	}
-	return v.base.GetContext(ctx, key)
+	if !ok {
+		return v.base.GetContext(ctx, key)
+	}
+	if item.deleted {
+		return nil, tarp.ErrNotFound
+	}
+	return bytes.Clone(item.value), nil
+}
+
+func (f frameIndex) latest(prefix string, timestamp uint64) version {
+	versions := f.versions[prefix]
+	n := len(versions)
+	if n > 0 && versions[n-1].timestamp > timestamp {
+		n = sort.Search(n, func(i int) bool { return versions[i].timestamp > timestamp })
+	}
+	if n == 0 {
+		return version{}
+	}
+	return versions[n-1]
 }
 
 func (v *batchOverlayView) latestVersion(ctx context.Context, keyspace string, key []byte, timestamp uint64) (version, error) {
-	prefix := orderedKey(versionFamily, keyspace, key)
-	var best version
-	for _, candidate := range v.versions[string(prefix)] {
-		if candidate.timestamp <= timestamp && candidate.timestamp >= best.timestamp {
+	prefix := string(orderedKey(versionFamily, keyspace, key))
+	best := v.latest(prefix, timestamp)
+	// A delayed resolution can insert an older version. Compare timestamps
+	// across frames and the pinned base, even when a newer frame has a hit.
+	for i := len(v.pending) - 1; i >= 0 && best.timestamp < timestamp; i-- {
+		if candidate := v.pending[i].latest(prefix, timestamp); candidate.timestamp > best.timestamp {
 			best = candidate
 		}
 	}
@@ -101,7 +131,7 @@ func (v *batchOverlayView) latestVersion(ctx context.Context, keyspace string, k
 	if err != nil {
 		return version{}, err
 	}
-	if best.timestamp > fromBase.timestamp {
+	if best.timestamp >= fromBase.timestamp {
 		return best, nil
 	}
 	return fromBase, nil
@@ -119,16 +149,16 @@ func (v *batchOverlayView) applyStaged(ops []stagedOp) {
 			ts := binary.BigEndian.Uint64(op.key[len(op.key)-8:])
 			ver := version{timestamp: ts, value: op.value[1:], deleted: op.value[0] == 1}
 			existing := v.versions[prefix]
-			replaced := false
-			for i := range existing {
-				if existing[i].timestamp == ts {
-					existing[i] = ver
-					replaced = true
-					break
-				}
-			}
-			if !replaced {
+			n := len(existing)
+			if n == 0 || existing[n-1].timestamp < ts {
 				v.versions[prefix] = append(existing, ver)
+				continue
+			}
+			i := sort.Search(n, func(i int) bool { return existing[i].timestamp >= ts })
+			if existing[i].timestamp == ts {
+				existing[i] = ver
+			} else {
+				v.versions[prefix] = slices.Insert(existing, i, ver)
 			}
 		}
 	}
@@ -147,7 +177,7 @@ func isBatchableKind(raw []byte) bool {
 }
 
 // ApplyBatch evaluates a contiguous slice of committed Raft commands in order,
-// coalescing normal write/resolution commands into one atomic Tarp WriteBatch.
+// publishing bounded groups to the replica persistence worker.
 // Barrier commands (read fences, splits, compaction) flush any accumulated
 // batch first and execute through the exact single-entry path.
 func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
@@ -160,11 +190,14 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		return nil, tarp.ErrClosed
 	}
 
+	if err := m.persist.status(); err != nil {
+		return nil, err
+	}
 	outcomes := make([][]byte, len(entries))
 	workState := m.state
 
 	var (
-		batch    tarp.WriteBatch
+		pending  []stagedOp
 		plan     tarp.WriteBatchSizer
 		overlay  *batchOverlayView
 		baseSnap *tarp.Snapshot
@@ -184,26 +217,13 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		if !dirty {
 			return nil
 		}
-		encodedState := workState.encode()
-		batch.Put(stateKey, encodedState)
-		if workState.intents != 0 {
-			m.readMu.Lock()
-			m.inFlightIntents = true
-			m.readMu.Unlock()
-		}
-		if err := m.dbMetrics.Apply(m.db, &batch); err != nil {
-			m.readMu.Lock()
-			m.readIntents = m.readIntents || m.inFlightIntents
-			m.inFlightIntents = false
-			m.readMu.Unlock()
-			return fmt.Errorf("publish applied index %d: %w", workState.applied, err)
-		}
-		m.readMu.Lock()
-		m.publishState(workState)
-		m.readMu.Unlock()
-		batch.Reset()
-		dirty = false
+		index := overlay.frameIndex
 		closeBase()
+		if err := m.publishFrame(workState, pending, index); err != nil {
+			return err
+		}
+		pending = nil
+		dirty = false
 		return nil
 	}
 
@@ -211,12 +231,12 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		if overlay != nil {
 			return nil
 		}
-		snap, err := m.db.Snapshot()
+		view, err := m.appliedView()
 		if err != nil {
 			return err
 		}
-		baseSnap = snap
-		overlay = newBatchOverlayView(snap)
+		baseSnap = view.base
+		overlay = view
 		plan = m.db.WriteBatchSizer()
 		return nil
 	}
@@ -270,65 +290,29 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 		next.lastOutcome = outcome
 		encodedState := next.encode()
 
-		testPlan := plan
-		var sizeErr error
-		if keepWrites {
-			for _, op := range staging.ops {
-				if op.delete {
-					sizeErr = testPlan.Add(uint64(len(op.key)), 0)
-				} else {
-					sizeErr = testPlan.Add(uint64(len(op.key)), uint64(len(op.value)))
-				}
-				if sizeErr != nil {
-					break
-				}
+		// Retain only payload sizes in plan. The last state is emitted once.
+		// Validate a fresh frame again after flushing. Oversized entries must
+		// stop apply before any volatile ACK escapes.
+		frame := stateFrame{ops: staging.ops, state: encodedState}
+		if !frame.fits(&plan) {
+			if !dirty {
+				return nil, fmt.Errorf("Raft index %d cannot fit in a Tarp batch", index)
 			}
-		}
-		if sizeErr == nil {
-			sizeErr = testPlan.Add(uint64(len(stateKey)), uint64(len(encodedState)))
-		}
-		if dirty && sizeErr != nil {
 			if err := flushPending(); err != nil {
 				return nil, err
 			}
 			if err := ensureOverlay(); err != nil {
 				return nil, err
 			}
-			testPlan = plan
-			if keepWrites {
-				for _, op := range staging.ops {
-					if op.delete {
-						_ = testPlan.Add(uint64(len(op.key)), 0)
-					} else {
-						_ = testPlan.Add(uint64(len(op.key)), uint64(len(op.value)))
-					}
-				}
-			}
-		} else {
-			// Rebuild plan without stateKey since stateKey is emitted once on flush.
-			testPlan = plan
-			if keepWrites {
-				for _, op := range staging.ops {
-					if op.delete {
-						_ = testPlan.Add(uint64(len(op.key)), 0)
-					} else {
-						_ = testPlan.Add(uint64(len(op.key)), uint64(len(op.value)))
-					}
-				}
+			if !frame.fits(&plan) {
+				return nil, fmt.Errorf("Raft index %d cannot fit in a Tarp batch", index)
 			}
 		}
 
 		if keepWrites && len(staging.ops) > 0 {
-			for _, op := range staging.ops {
-				if op.delete {
-					batch.Delete(op.key)
-				} else {
-					batch.Put(op.key, op.value)
-				}
-			}
+			pending = append(pending, staging.ops...)
 			overlay.applyStaged(staging.ops)
 		}
-		plan = testPlan
 		workState = next
 		outcomes[i] = bytes.Clone(outcome)
 		dirty = true
@@ -341,6 +325,10 @@ func (m *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 }
 
 func (m *Machine) evaluateBatched(batch txnWrites, next *state, view mvccReader, kind byte, payload []byte) (proto.Message, error) {
+	payload, admissionErr := admissionTime(next, kind, payload)
+	if admissionErr != nil {
+		return nil, admissionErr
+	}
 	switch kind {
 	case onePhase:
 		if len(payload) < 8 {

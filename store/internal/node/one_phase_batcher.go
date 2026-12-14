@@ -188,7 +188,7 @@ func (b *onePhaseBatcher) proposeSingleTurn(ctx context.Context, req *cluster.Ap
 	}()
 
 	minAfter := max(b.replica.shardState.FenceFloor(), req.GetMinAfterTs(), lastAssigned)
-	first, err := b.node.allocateRange(turnCtx, 1, minAfter)
+	first, err := b.node.allocateOnePhaseRange(turnCtx, 1, minAfter)
 	if err != nil {
 		if ctx.Err() == nil && b.isClosed() {
 			return nil, 0, proposalError(consensus.ErrClosed)
@@ -248,7 +248,7 @@ func (b *onePhaseBatcher) proposeBatchTurn(batch []*onePhaseWaiter, lastAssigned
 	turnCtx, cancel := b.turnContext(batch)
 	defer cancel()
 
-	first, err := b.node.allocateRange(turnCtx, uint32(len(batch)), minAfter)
+	first, err := b.node.allocateOnePhaseRange(turnCtx, uint32(len(batch)), minAfter)
 	if err != nil {
 		b.failBatch(batch, err)
 		return 0

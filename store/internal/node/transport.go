@@ -80,6 +80,7 @@ type delivery struct {
 
 // storePeer holds the connection and RPC clients for a remote Store.
 type storePeer struct {
+	messaging clusterv1connect.MessagingServiceClient
 	storeID   uint64
 	origin    string
 	client    *http.Client
@@ -132,11 +133,27 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string, networkRTT time.Duration) *storePeer {
+const policyHeader = "Hitch-Messaging-Policy"
+
+type policyTransport struct {
+	base   http.RoundTripper
+	digest string
+}
+
+func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	copy := req.Clone(req.Context())
+	copy.Header.Set(policyHeader, p.digest)
+	return p.base.RoundTrip(copy)
+}
+
+func newStorePeer(credentials *identity.Credentials, storeID uint64, origin string, networkRTT time.Duration, policy string) *storePeer {
 	transport := credentials.ClientTransport(identity.Store(storeID))
 	roundTripper := http.RoundTripper(transport)
 	if networkRTT > 0 {
 		roundTripper = &simulatedRTTTransport{base: transport, rtt: networkRTT}
+	}
+	if policy != "" {
+		roundTripper = policyTransport{base: roundTripper, digest: policy}
 	}
 	client := &http.Client{
 		Transport:     roundTripper,
@@ -154,6 +171,7 @@ func newStorePeer(credentials *identity.Credentials, storeID uint64, origin stri
 		placement: clusterv1connect.NewPlacementServiceClient(client, origin, opts...),
 		merge:     clusterv1connect.NewStoreMergeServiceClient(client, origin, opts...),
 		txn:       clusterv1connect.NewTransactionServiceClient(client, origin, opts...),
+		messaging: clusterv1connect.NewMessagingServiceClient(client, origin, opts...),
 		snapshots: make(chan delivery, 4),
 	}
 }

@@ -138,6 +138,14 @@ func metricOperation(procedure string) string {
 		return "scan"
 	case "Apply":
 		return "apply"
+	case "Subscribe":
+		return "subscribe"
+	case "Ack":
+		return "ack"
+	case "Relay":
+		return "relay"
+	case "VerifySource":
+		return "verify_source"
 	case "LookupShard":
 		return "lookup_shard"
 	case "AllocateTimestamp":
@@ -162,6 +170,12 @@ func metricOperation(procedure string) string {
 		return "get_cluster_protocol"
 	case "UpgradeClusterProtocol":
 		return "upgrade_cluster_protocol"
+	case "OpenSnapshot":
+		return "open_snapshot"
+	case "CloseSnapshot":
+		return "close_snapshot"
+	case "ReadSnapshot":
+		return "read_snapshot"
 	case "BeginOnlineBackup":
 		return "begin_online_backup"
 	case "RenewOnlineBackup":
@@ -396,6 +410,8 @@ func (o *Operations) renderMetrics() []byte {
 	var observedReplicas []observed
 	var active, unknown, leaders, lag, replicationLag, intents, live, selected, obsolete, segments uint64
 	var indexKeys, cacheBytes uint64
+	var outboxBytes, pendingCensus uint64
+	var pendingBytes, pendingFrames, maxPersistenceLag, oldestPending uint64
 	var minFloor, maxFloor, floorSamples, familySamples, maxFamilyLag uint64
 	var minPhase, maxPhase uint64
 	var families [len(mvcc.RecordFamilies)]mvcc.FamilyUsage
@@ -417,8 +433,19 @@ func (o *Operations) renderMetrics() []byte {
 		}
 		replicationLag = max(replicationLag, stats.MaxReplicaLag)
 		if replica.shardState != nil {
+			debt := replica.shardState.PersistenceDebt()
+			pendingBytes += uint64(debt.Bytes)
+			pendingFrames += uint64(debt.Frames)
+			maxPersistenceLag = max(maxPersistenceLag, debt.Lag)
+			oldestPending = max(oldestPending, uint64(debt.Oldest.Milliseconds()))
 			disk := replica.shardState.MaintenanceStats()
 			intents += disk.Intents
+			if o.node.cfg.Messaging != nil && replica.raft.IsLeader() {
+				outboxBytes += disk.OutboxBytes
+				if !disk.OutboxReady {
+					pendingCensus++
+				}
+			}
 			live += disk.Storage.LiveRecordBytes
 			selected += disk.Storage.SelectedDataBytes
 			obsolete += disk.Storage.ObsoletePutBytes
@@ -493,6 +520,19 @@ func (o *Operations) renderMetrics() []byte {
 	writeScalar(&output, "hitch_store_raft_max_apply_lag_entries", "gauge", lag)
 	writeScalar(&output, "hitch_store_raft_max_replication_lag_entries", "gauge", replicationLag)
 	writeScalar(&output, "hitch_store_unresolved_intents", "gauge", intents)
+	writeScalar(&output, "hitch_store_persistence_pending_bytes", "gauge", pendingBytes)
+	writeScalar(&output, "hitch_store_persistence_pending_frames", "gauge", pendingFrames)
+	writeScalar(&output, "hitch_store_persistence_max_lag_entries", "gauge", maxPersistenceLag)
+	writeScalar(&output, "hitch_store_persistence_oldest_milliseconds", "gauge", oldestPending)
+	writeScalar(&output, "hitch_store_write_disk_rejected_total", "counter", o.admission.diskRejected.Load())
+	writeScalar(&output, "hitch_store_write_backlog_rejected_total", "counter", o.admission.queueRejected.Load())
+	if o.node.cfg.Messaging != nil {
+		writeScalar(&output, "hitch_store_outbox_bytes", "gauge", outboxBytes)
+		writeScalar(&output, "hitch_store_outbox_unsampled_leaders", "gauge", pendingCensus)
+		writeScalar(&output, "hitch_store_outbox_oldest_observed_unix_millis", "gauge", o.node.relayOldest.Load())
+		writeScalar(&output, "hitch_store_relay_failed_attempts_total", "counter", o.node.relayFailures.Load())
+		writeScalar(&output, "hitch_store_relay_handoffs_total", "counter", o.node.relayHandoffs.Load())
+	}
 	poolMetrics := o.node.CachePoolMetrics()
 	if o.node.cachePool != nil {
 		cacheBytes = uint64(max(poolMetrics.ValueBytes, 0))

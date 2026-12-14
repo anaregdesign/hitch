@@ -147,27 +147,45 @@ func (m *Machine) checkPrimaryOwners(target *cluster.ShardTarget, txns []*cluste
 	return nil
 }
 
-func (m *Machine) primaryBatchSnapshot(target *cluster.ShardTarget, txns []*cluster.TxnRef) (*tarp.Snapshot, error) {
+// A decision and its outstanding work marker must come from one applied
+// prefix. Pin the base and immutable frame indexes under the ownership lock.
+// Project only the requested records after releasing it, before doing I/O.
+func (m *Machine) primaryBatchView(target *cluster.ShardTarget, txns []*cluster.TxnRef, withWork bool) (*batchOverlayView, error) {
 	if err := validatePrimaryBatch(target, txns); err != nil {
 		return nil, err
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.db == nil {
+		m.mu.Unlock()
 		return nil, tarp.ErrClosed
 	}
 	if err := m.checkPrimaryOwners(target, txns); err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
-	return m.db.Snapshot()
-}
-
-func (m *Machine) FindRecoveryWorkBatch(ctx context.Context, target *cluster.ShardTarget, txns []*cluster.TxnRef) ([]*RecoveryItem, error) {
-	snapshot, err := m.primaryBatchSnapshot(target, txns)
+	view, err := m.appliedView()
+	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
+	if len(view.pending) > 0 {
+		for _, txn := range txns {
+			view.projectRecord(primaryKey(txn))
+			if withWork {
+				view.projectRecord(workKey(txn))
+			}
+		}
+		view.pending = nil
+	}
+	return view, nil
+}
+
+func (m *Machine) FindRecoveryWorkBatch(ctx context.Context, target *cluster.ShardTarget, txns []*cluster.TxnRef) ([]*RecoveryItem, error) {
+	snapshot, err := m.primaryBatchView(target, txns, true)
+	if err != nil {
+		return nil, err
+	}
+	defer snapshot.base.Close()
 	result := make([]*RecoveryItem, len(txns))
 	for i, txn := range txns {
 		result[i], err = findRecoveryWork(ctx, snapshot, txn)
@@ -179,11 +197,11 @@ func (m *Machine) FindRecoveryWorkBatch(ctx context.Context, target *cluster.Sha
 }
 
 func (m *Machine) TerminalPrimaryBatch(ctx context.Context, target *cluster.ShardTarget, txns []*cluster.TxnRef) ([]*cluster.PrimaryStatus, error) {
-	snapshot, err := m.primaryBatchSnapshot(target, txns)
+	snapshot, err := m.primaryBatchView(target, txns, false)
 	if err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
 	result := make([]*cluster.PrimaryStatus, len(txns))
 	for i, txn := range txns {
 		result[i], err = terminalPrimary(ctx, snapshot, txn)
@@ -232,12 +250,13 @@ func (m *Machine) AlreadyResolvedBatch(ctx context.Context, target *cluster.Shar
 		m.mu.Unlock()
 		return nil, err
 	}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.appliedView()
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
+	snapshot.projectResolutions(entries)
 	result := make([]bool, len(entries))
 	for i, entry := range entries {
 		commitTs, ok := TerminalDecisionCommitTs(entry.Transaction, entry.PushedPrimaryStatus)
@@ -277,7 +296,7 @@ func (b *sizedTxnWrites) Delete(k []byte) {
 }
 
 func (m *Machine) applyTerminalBatch(batch *tarp.WriteBatch, next *state, kind byte, payload []byte) error {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return err
 	}
@@ -319,7 +338,7 @@ func (m *Machine) applyTerminalBatchWithView(batch txnWrites, next *state, snaps
 		for _, entry := range resolve.Entries {
 			commitTs, _ := TerminalDecisionCommitTs(entry.Transaction, entry.PushedPrimaryStatus)
 			for _, key := range entry.Keys {
-				if err := resolveKey(planned, next, snapshot, entry.Transaction, key, commitTs); err != nil {
+				if err := m.resolveKey(planned, next, snapshot, entry.Transaction, key, commitTs); err != nil {
 					return err
 				}
 			}

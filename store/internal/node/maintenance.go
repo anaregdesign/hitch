@@ -30,8 +30,12 @@ const (
 	maxIdleCPUUtilization            = 0.70
 	maxIdleDiskBytesPerSecond        = 8 << 20
 	historyWorkPeriod                = 2 * time.Second
-	maxForegroundHistoryPages        = 4
-	maxForegroundTerminalPages       = 4
+	maintenanceBacklogInterval       = 25 * time.Millisecond
+	maintenanceRetryInterval         = time.Second
+	maintenanceSliceDuration         = 200 * time.Millisecond
+	maintenanceIdlePages             = 128
+	maintenanceForegroundPages       = 32
+	maintenancePressurePages         = 8
 	defaultForegroundMaintenancePace = 5 * time.Millisecond
 	defaultForegroundCompactBytes    = 16 << 20
 	snapshotPaceBytes                = 512 << 10
@@ -41,7 +45,8 @@ const (
 type maintenanceTimestamp struct{}
 
 type MaintenanceOptions struct {
-	// Interval defaults to 30 seconds. A negative value disables history maintenance and sorting.
+	// Interval is the idle period between rounds, default 30 seconds.
+	// A negative value disables history maintenance and sorting.
 	Interval time.Duration
 	// MinFreeBytes reserves free space before counting checkpoint requirements.
 	MinFreeBytes uint64
@@ -57,6 +62,7 @@ type MaintenanceOptions struct {
 
 // Operations owns the Store's operational metrics and background sorter.
 type Operations struct {
+	admission         writeAdmission
 	node              *Node
 	options           MaintenanceOptions
 	started           time.Time
@@ -65,6 +71,7 @@ type Operations struct {
 	activity          atomic.Int64
 	sorting           atomic.Bool
 	foregroundPaces   atomic.Uint64
+	resourceBusy      atomic.Bool
 
 	cancelMu sync.Mutex
 	cancel   context.CancelFunc
@@ -186,19 +193,26 @@ type historySweep struct {
 	target     *cluster.ShardTarget
 	mutations  uint64
 	heldFloor  uint64
+	sealed     uint64
+	review     bool
+	deferred   bool
 	before     []byte
 	started    bool
 	complete   bool
 	terminal   terminalSweep
 }
 
+// Each round visits every local data replica once. A busy shard gets one
+// bounded slice of each kind, leaving the same opportunity for later shards.
+// Pruning progress and physical ordering have independent schedules.
 func (o *Operations) runMaintenance() {
-	timer := time.NewTicker(o.options.Interval)
+	timer := time.NewTimer(o.options.Interval)
 	defer timer.Stop()
 	previous := takeResourceSample()
 	completed := make(map[*mvcc.Machine]completedSort)
 	history := make(map[*mvcc.Machine]historySweep)
-	index := 0
+	var nextSort time.Time
+	var sortIndex int
 	for {
 		select {
 		case <-o.node.ctx.Done():
@@ -208,15 +222,10 @@ func (o *Operations) runMaintenance() {
 		current := takeResourceSample()
 		pressure := resourcePressure(previous, current)
 		previous = current
+		o.resourceBusy.Store(pressure != "")
 		replicas := o.node.localReplicas()
-		if pressure == "" {
-			pressure = o.hardOperationalPressure(replicas)
-		}
-		if pressure != "" {
-			o.recordDeferral(pressure)
-			continue
-		}
-		// At most one shard is visited per tick and one compaction is active per Store.
+		// Discard all cursors when a machine leaves this Store. The sweep
+		// also checks generation and target when the same handle is reused.
 		live := make(map[*mvcc.Machine]bool)
 		var candidates []*raftReplica
 		for _, replica := range replicas {
@@ -235,39 +244,104 @@ func (o *Operations) runMaintenance() {
 				delete(history, machine)
 			}
 		}
-		if len(candidates) == 0 {
-			continue
-		}
-		replica := candidates[index%len(candidates)]
-		index++
-		machine := replica.shardState
-		stats := machine.MaintenanceStats()
-		if stats.Generation == "" {
-			continue
-		}
-		if replica.raft.IsLeader() && (stats.Mutations != 0 || o.node.cfg.ReclaimTransactions) {
+		delay := o.options.Interval
+		for _, replica := range candidates {
+			if o.node.ctx.Err() != nil {
+				return
+			}
+			if !replica.raft.IsLeader() {
+				continue
+			}
+			machine := replica.shardState
+			stats := machine.MaintenanceStats()
+			if stats.Generation == "" || stats.Mutations == 0 && !o.node.cfg.ReclaimTransactions {
+				continue
+			}
 			sweep, err := o.pruneShard(replica, stats, history[machine])
 			history[machine] = sweep
+			delay = min(delay, sweep.delay(o.options.Interval, machine.MaintenanceStats(), err))
 			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
 				!errors.Is(err, consensus.ErrNotLeader) && !errors.Is(err, mvcc.ErrStaleTarget) {
 				log.Printf("Store %d MVCC history maintenance: %v", o.node.cfg.StoreID, err)
 			}
-			stats = machine.MaintenanceStats()
 		}
-		checkpoint := completedSort{generation: stats.Generation, commits: stats.Storage.WriteCommits}
-		if completed[machine] == checkpoint {
-			o.recordDeferral("up_to_date")
-			continue
+		if len(candidates) > 0 && !time.Now().Before(nextSort) {
+			// Never multiply full-file compaction attempts by the faster
+			// backlog cadence. Include followers in the sorting rotation.
+			replica := candidates[sortIndex%len(candidates)]
+			sortIndex++
+			nextSort = time.Now().Add(o.options.Interval)
+			o.maintainOrder(replica.shardState, completed, pressure)
 		}
-		if reason := o.spacePressure(stats.Storage.LiveRecordBytes); reason != "" {
-			o.recordDeferral(reason)
-			continue
+		timer.Reset(delay)
+	}
+}
+
+func (o *Operations) maintainOrder(machine *mvcc.Machine, completed map[*mvcc.Machine]completedSort, pressure string) {
+	stats := machine.MaintenanceStats()
+	checkpoint := completedSort{generation: stats.Generation, commits: stats.Storage.WriteCommits}
+	if stats.Generation == "" || completed[machine] == checkpoint {
+		o.recordDeferral("up_to_date")
+		return
+	}
+	if reason := o.spacePressure(stats.Storage.LiveRecordBytes); reason != "" {
+		o.recordDeferral(reason)
+		return
+	}
+	backlog := foregroundCompactionDue(stats.Storage, o.options.ForegroundCompactBytes)
+	if pressure != "" && !backlog {
+		o.recordDeferral(pressure)
+		return
+	}
+	if o.sortShardMode(machine, backlog) {
+		completed[machine] = checkpoint
+	}
+}
+
+func (s historySweep) delay(idle time.Duration, stats mvcc.MaintenanceStats, err error) time.Duration {
+	switch {
+	case s.deferred || err != nil && !errors.Is(err, context.DeadlineExceeded):
+		return min(idle, maintenanceRetryInterval)
+	case s.started && !s.complete || s.review || s.mutations != stats.Mutations ||
+		s.terminal.certified != 0 && !s.terminal.complete || s.terminal.newer:
+		return min(idle, maintenanceBacklogInterval)
+	case s.terminal.waiting || err != nil:
+		return min(idle, maintenanceRetryInterval)
+	default:
+		return idle
+	}
+}
+
+type maintenanceSlice struct {
+	started time.Time
+	pages   int
+}
+
+// Each lane has its own page and elapsed-time budget. Check the deadline
+// before starting another page, never abandon an acknowledged cursor.
+func (s *maintenanceSlice) admit(ctx context.Context, o *Operations) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.pages == 0 {
+		s.started = time.Now()
+	} else {
+		limit := maintenanceIdlePages
+		var pace time.Duration
+		if o.resourceBusy.Load() {
+			limit, pace = maintenancePressurePages, max(defaultForegroundMaintenancePace, o.options.ForegroundPace)
+		} else if o.foregroundActive() {
+			limit, pace = maintenanceForegroundPages, o.options.ForegroundPace
 		}
-		backlogCompact := foregroundCompactionDue(stats.Storage, o.options.ForegroundCompactBytes)
-		if o.sortShardMode(machine, backlogCompact) {
-			completed[machine] = checkpoint
+		if s.pages >= limit || time.Since(s.started)+pace >= maintenanceSliceDuration {
+			return false, nil
+		}
+		if err := o.pace(ctx, pace); err != nil {
+			return false, err
 		}
 	}
+	s.pages++
+	return true, nil
 }
 
 // Obsolete Puts and tombstones are disjoint subsets of non-live DATA.
@@ -290,11 +364,19 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	if sweep.generation != stats.Generation || !proto.Equal(sweep.target, target) {
 		sweep = historySweep{generation: stats.Generation, target: target}
 	}
+	sweep.deferred = false
 	pressure := func() string {
-		if reason := o.hardOperationalPressure(o.node.localReplicas()); reason != "" {
-			return reason
+		// A lagging unrelated group must not indefinitely block this
+		// leader. Its own Raft health, Store suspension and disk reserve
+		// remain hard gates even during a short backlog round.
+		reason := o.hardOperationalPressure([]*raftReplica{replica})
+		if reason == "" {
+			reason = o.spacePressure(0)
 		}
-		return o.spacePressure(0)
+		if reason != "" {
+			sweep.deferred = true
+		}
+		return reason
 	}
 	if reason := pressure(); reason != "" {
 		o.recordDeferral(reason)
@@ -311,20 +393,27 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 	if stats.Mutations == 0 {
 		return sweep, terminalErr
 	}
+	sealed := machine.PhaseFloor()
 	if sweep.complete && sweep.mutations == stats.Mutations {
-		if sweep.heldFloor == 0 {
-			return sweep, terminalErr
+		if sweep.heldFloor != 0 {
+			curHold, err := o.node.refreshBackupHold(ctx)
+			if err != nil {
+				return sweep, err
+			}
+			if curHold != sweep.heldFloor {
+				sweep.started = false
+				sweep.heldFloor = 0
+			}
 		}
-		curHold, err := o.node.refreshBackupHold(ctx)
-		if err != nil {
-			return sweep, err
+		if sweep.started {
+			if !sweep.review && min(sealed, stats.ReadFloor) <= sweep.sealed {
+				return sweep, terminalErr
+			}
+			// Reverse history order visits a tombstone before removing
+			// its predecessors. Revisit at the same read floor after the
+			// deletion commits, or when a later phase seal makes it safe.
+			sweep.complete, sweep.review, sweep.sealed = false, false, sealed
 		}
-		if curHold == sweep.heldFloor {
-			return sweep, terminalErr
-		}
-		sweep.started = false
-		sweep.complete = false
-		sweep.heldFloor = 0
 	}
 	if !sweep.started || sweep.complete {
 		allocatedTs, err := o.node.allocate(context.WithValue(ctx, maintenanceTimestamp{}, true))
@@ -358,26 +447,21 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 			return sweep, terminalErr
 		}
 		sweep.started, sweep.complete, sweep.mutations, sweep.heldFloor, sweep.before = true, false, stats.Mutations, heldFloor, nil
+		sweep.sealed, sweep.review = sealed, false
 	}
-	pages := 0
+	var slice maintenanceSlice
 	for {
 		if reason := pressure(); reason != "" {
 			o.recordDeferral(reason)
 			return sweep, nil
 		}
-		if pages > 0 && o.foregroundActive() {
-			if pages >= maxForegroundHistoryPages {
-				return sweep, terminalErr
-			}
-			if err := o.paceForeground(ctx, o.options.ForegroundPace); err != nil {
-				return sweep, err
-			}
+		if ok, err := slice.admit(ctx, o); !ok {
+			return sweep, errors.Join(terminalErr, err)
 		}
 		page, err := machine.PlanHistory(ctx, sweep.before)
 		if err != nil {
 			return sweep, err
 		}
-		pages++
 		if len(page.Command) != 0 {
 			result, err := replica.raft.Propose(ctx, page.Command)
 			if err != nil {
@@ -390,6 +474,9 @@ func (o *Operations) pruneShard(replica *raftReplica, stats mvcc.MaintenanceStat
 			o.mu.Lock()
 			o.historyReclaimed += reclaimed
 			o.mu.Unlock()
+			if reclaimed != 0 && sweep.sealed != 0 {
+				sweep.review = true
+			}
 		}
 		sweep.before = page.Before
 		if page.Before == nil {
@@ -429,6 +516,13 @@ func (o *Operations) operationalPressure(replicas []*raftReplica) string {
 
 func (o *Operations) paceForeground(ctx context.Context, delay time.Duration) error {
 	if o == nil || delay <= 0 || !o.foregroundActive() {
+		return ctx.Err()
+	}
+	return o.pace(ctx, delay)
+}
+
+func (o *Operations) pace(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
 		return ctx.Err()
 	}
 	o.foregroundPaces.Add(1)

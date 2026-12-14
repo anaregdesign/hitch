@@ -14,7 +14,11 @@ import (
 
 func TestCheckBeforeProposeZeroRaftAndSafety(t *testing.T) {
 	ensureTestPKI(t)
-	f := openQualificationCluster(t, "off", true, "default:6d")
+	f := newQualificationCluster(t, "off", true, "default:6d")
+	for _, peer := range f.stores[1:4] {
+		peer.cfg.CheckBeforePropose = true
+		f.start(peer.ID)
+	}
 	catLeader := f.leader(catalogGroupID)
 	shard2Leader := f.leader(2)
 	shard3Leader := f.leader(3)

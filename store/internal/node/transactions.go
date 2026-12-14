@@ -18,6 +18,7 @@ type txnRouteOperation int
 const (
 	txnPrimaryStatus txnRouteOperation = iota
 	txnResolveLocks
+	txnMessaging
 	txnRouteOperations
 )
 
@@ -32,6 +33,7 @@ const (
 
 var txnRouteHintBudgets = [txnRouteOperations]time.Duration{
 	txnPrimaryStatus: 100 * time.Millisecond,
+	txnMessaging:     500 * time.Millisecond,
 	txnResolveLocks:  200 * time.Millisecond, // Resolution also checks primary status.
 }
 

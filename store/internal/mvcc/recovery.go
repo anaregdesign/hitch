@@ -54,7 +54,7 @@ func (m *Machine) SecondaryIntentWork(ctx context.Context, after []byte, limit i
 	}
 	lower := intentBound(m.bounds.GetStart(), intentFamily)
 	upper := intentBound(m.bounds.GetEnd(), intentFamily+1)
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
@@ -162,7 +162,7 @@ func (m *Machine) RecoveryWork(ctx context.Context, after []byte, limit int) ([]
 	}
 	lower := workBound(m.bounds.GetStart(), workFamily)
 	upper := workBound(m.bounds.GetEnd(), workFamily+1)
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
@@ -212,36 +212,18 @@ func makeRecoveryItem(record *primaryRecord) RecoveryItem {
 	return item
 }
 
-func (m *Machine) recoverySnapshot(target *cluster.ShardTarget, txn *cluster.TxnRef) (*tarp.Snapshot, error) {
-	if err := validateTxn(target, txn); err != nil {
-		return nil, err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.db == nil {
-		return nil, tarp.ErrClosed
-	}
-	if err := m.checkActiveTarget(target); err != nil {
-		return nil, err
-	}
-	if err := m.owns(txn.Keyspace, txn.PrimaryKey); err != nil {
-		return nil, err
-	}
-	return m.db.Snapshot()
-}
-
 // FindRecoveryWork reads one currently owned, outstanding manifest from the
 // same snapshot as its primary decision. A completed manifest has no work key.
 func (m *Machine) FindRecoveryWork(ctx context.Context, target *cluster.ShardTarget, txn *cluster.TxnRef) (*RecoveryItem, error) {
-	snapshot, err := m.recoverySnapshot(target, txn)
+	snapshot, err := m.primaryBatchView(target, []*cluster.TxnRef{txn}, true)
 	if err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
 	return findRecoveryWork(ctx, snapshot, txn)
 }
 
-func findRecoveryWork(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*RecoveryItem, error) {
+func findRecoveryWork(ctx context.Context, snapshot keyGetter, txn *cluster.TxnRef) (*RecoveryItem, error) {
 	work, err := lookup(ctx, snapshot, workKey(txn))
 	if err != nil || work == nil {
 		return nil, err
@@ -261,15 +243,15 @@ func findRecoveryWork(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster
 // for the exact transaction. A pending or absent decision requires the normal
 // linearizable status path.
 func (m *Machine) TerminalPrimary(ctx context.Context, target *cluster.ShardTarget, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
-	snapshot, err := m.recoverySnapshot(target, txn)
+	snapshot, err := m.primaryBatchView(target, []*cluster.TxnRef{txn}, false)
 	if err != nil {
 		return nil, err
 	}
-	defer snapshot.Close()
+	defer snapshot.base.Close()
 	return terminalPrimary(ctx, snapshot, txn)
 }
 
-func terminalPrimary(ctx context.Context, snapshot *tarp.Snapshot, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
+func terminalPrimary(ctx context.Context, snapshot keyGetter, txn *cluster.TxnRef) (*cluster.PrimaryStatus, error) {
 	record, err := loadPrimary(ctx, snapshot, txn)
 	if err != nil || record == nil {
 		return nil, err
@@ -288,7 +270,7 @@ func RecoveryCompleteCommand(target *cluster.ShardTarget, txn *cluster.TxnRef) (
 }
 
 func (m *Machine) completeRecovery(batch *tarp.WriteBatch, next *state, raw []byte) error {
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return err
 	}

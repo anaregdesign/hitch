@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	BackupIDBytes                = 16
-	MaxBackupTTLMs        uint64 = 24 * 60 * 60 * 1000
-	MaxActiveBackupPins          = 64
-	backupKindBegin              = "begin"
-	backupKindRenew              = "renew"
-	backupKindRelease            = "release"
-	backupKindReclaim            = "reclaim"
+	BackupIDBytes              = 16
+	MaxBackupTTLMs      uint64 = 24 * 60 * 60 * 1000
+	MaxActiveBackupPins        = 64
+	backupKindBegin            = "begin"
+	backupKindRenew            = "renew"
+	backupKindRelease          = "release"
+	backupKindReclaim          = "reclaim"
 )
 
 var ErrBackupPinExpired = errors.New("online backup pin has expired or is not active")
@@ -33,16 +33,21 @@ type backupPin struct {
 }
 
 type backupState struct {
+	Readers      []readerPin       `json:"readers,omitempty"`
 	Pins         []*backupPin      `json:"pins,omitempty"`
 	AppliedHolds map[uint64]uint64 `json:"applied_holds,omitempty"`
 }
 
 type backupCommandInput struct {
-	Kind               string `json:"kind"`
-	NowUnixMs          uint64 `json:"now_unix_ms"`
-	ClusterIncarnation []byte `json:"cluster_incarnation"`
-	BackupID           []byte `json:"backup_id,omitempty"`
-	TTLMs              uint64 `json:"ttl_ms,omitempty"`
+	Owner              string                       `json:"owner,omitempty"`
+	ReaderRequest      *cluster.OpenSnapshotRequest `json:"reader_request,omitempty"`
+	ReaderLease        *cluster.SnapshotLease       `json:"reader_lease,omitempty"`
+	Kind               string                       `json:"kind"`
+	NowUnixMs          uint64                       `json:"now_unix_ms"`
+	ClusterIncarnation []byte                       `json:"cluster_incarnation"`
+	BackupID           []byte                       `json:"backup_id,omitempty"`
+	ExpectedBackupTs   uint64                       `json:"expected_backup_ts,omitempty"`
+	TTLMs              uint64                       `json:"ttl_ms,omitempty"`
 }
 
 func (b *backupState) clone() *backupState {
@@ -60,6 +65,7 @@ func (b *backupState) clone() *backupState {
 			next.Pins[i] = &cp
 		}
 	}
+	next.Readers = slices.Clone(b.Readers) // immutable pins
 	maps.Copy(next.AppliedHolds, b.AppliedHolds)
 	return next
 }
@@ -88,6 +94,11 @@ func unmarshalBackupState(data []byte) (*backupState, error) {
 		}
 		seen[id] = true
 	}
+	if len(rec.Readers) > 0 {
+		if err := rec.validateReaders(rec.Readers[0].Lease.GetClusterIncarnation(), math.MaxUint64); err != nil {
+			return nil, err
+		}
+	}
 	if rec.AppliedHolds == nil {
 		rec.AppliedHolds = make(map[uint64]uint64)
 	}
@@ -111,6 +122,9 @@ func (t *topology) validateBackup(highWater uint64) error {
 		}
 		seen[id] = true
 	}
+	if err := t.backup.validateReaders(t.incarnation, highWater); err != nil {
+		return err
+	}
 	for storeID := range t.backup.AppliedHolds {
 		if t.stores[storeID] == nil {
 			return errors.New("online backup hold references unknown Store")
@@ -123,6 +137,11 @@ func (t *topology) hasExpiredBackupPins(nowUnixMs uint64) bool {
 	if t == nil || t.backup == nil || nowUnixMs == 0 {
 		return false
 	}
+	for _, r := range t.backup.Readers {
+		if r.Lease.ExpiresUnixMs <= nowUnixMs {
+			return true
+		}
+	}
 	for _, pin := range t.backup.Pins {
 		if pin.ExpiresUnixMs <= nowUnixMs {
 			return true
@@ -132,10 +151,15 @@ func (t *topology) hasExpiredBackupPins(nowUnixMs uint64) bool {
 }
 
 func (t *topology) minActiveBackupTs(nowUnixMs uint64) uint64 {
-	if t == nil || t.backup == nil || len(t.backup.Pins) == 0 {
+	if t == nil || t.backup == nil {
 		return 0
 	}
 	var floor uint64
+	for _, r := range t.backup.Readers {
+		if r.Lease.ExpiresUnixMs > nowUnixMs && (floor == 0 || r.Lease.ReadTs < floor) {
+			floor = r.Lease.ReadTs
+		}
+	}
 	for _, pin := range t.backup.Pins {
 		if nowUnixMs > 0 && pin.ExpiresUnixMs <= nowUnixMs {
 			continue
@@ -212,6 +236,9 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 	state := next.backup.clone()
 	var reclaimed bool
 	state.Pins, reclaimed = reclaimExpiredSlice(state.Pins, input.NowUnixMs)
+	count := len(state.Readers)
+	state.Readers = slices.DeleteFunc(state.Readers, func(p readerPin) bool { return p.Lease.ExpiresUnixMs <= input.NowUnixMs })
+	reclaimed = reclaimed || len(state.Readers) != count
 	next.backup = state
 
 	var response proto.Message
@@ -219,6 +246,8 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 	nextHighWater := highWater
 
 	switch input.Kind {
+	case readerOpen, readerClose:
+		response, nextHighWater, logicErr = state.changeReader(input, highWater)
 	case backupKindBegin:
 		if len(input.BackupID) != BackupIDBytes || input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs ||
 			input.NowUnixMs == 0 || input.NowUnixMs > math.MaxUint64-input.TTLMs {
@@ -263,39 +292,34 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 			Pin: pinProto(t.incarnation, created, input.NowUnixMs),
 		}
 
-	case backupKindRenew:
-		if len(input.BackupID) != BackupIDBytes || input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs ||
-			input.NowUnixMs == 0 || input.NowUnixMs > math.MaxUint64-input.TTLMs {
+	case backupKindRenew, backupKindRelease:
+		renew := input.Kind == backupKindRenew
+		if len(input.BackupID) != BackupIDBytes || input.ExpectedBackupTs == 0 || input.NowUnixMs == 0 ||
+			renew && (input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs || input.NowUnixMs > math.MaxUint64-input.TTLMs) {
 			logicErr = ErrInvalid
 			break
 		}
-		var target *backupPin
-		for _, pin := range state.Pins {
-			if bytes.Equal(pin.BackupID, input.BackupID) {
-				target = pin
-				break
-			}
-		}
-		if target == nil {
+		// A delayed renewal or cleanup can arrive after the caller's ID
+		// was reused. Compare the cut inside the same replicated transition.
+		i := slices.IndexFunc(state.Pins, func(pin *backupPin) bool {
+			return bytes.Equal(pin.BackupID, input.BackupID)
+		})
+		if i < 0 && renew || i >= 0 && state.Pins[i].BackupTs != input.ExpectedBackupTs {
 			logicErr = ErrBackupPinExpired
 			break
 		}
-		target.TTLMs = input.TTLMs
-		target.ExpiresUnixMs = max(target.ExpiresUnixMs, input.NowUnixMs+input.TTLMs)
-		response = &cluster.RenewOnlineBackupResponse{
-			Pin: pinProto(t.incarnation, target, input.NowUnixMs),
-		}
-
-	case backupKindRelease:
-		if len(input.BackupID) != BackupIDBytes {
-			logicErr = ErrInvalid
+		if renew {
+			target := state.Pins[i]
+			target.TTLMs = input.TTLMs
+			target.ExpiresUnixMs = max(target.ExpiresUnixMs, input.NowUnixMs+input.TTLMs)
+			response = &cluster.RenewOnlineBackupResponse{
+				Pin: pinProto(t.incarnation, target, input.NowUnixMs),
+			}
 			break
 		}
-		before := len(state.Pins)
-		state.Pins = slices.DeleteFunc(state.Pins, func(pin *backupPin) bool {
-			return bytes.Equal(pin.BackupID, input.BackupID)
-		})
-		if !reclaimed && len(state.Pins) == before {
+		if i >= 0 {
+			state.Pins = slices.Delete(state.Pins, i, i+1)
+		} else if !reclaimed {
 			next = t
 		}
 		response = new(cluster.ReleaseOnlineBackupResponse)
@@ -361,6 +385,7 @@ func RenewOnlineBackupCommand(req *cluster.RenewOnlineBackupRequest, nowUnixMs u
 		NowUnixMs:          nowUnixMs,
 		ClusterIncarnation: req.ClusterIncarnation,
 		BackupID:           req.BackupId,
+		ExpectedBackupTs:   req.ExpectedBackupTs,
 		TTLMs:              req.TtlMs,
 	})
 }
@@ -378,6 +403,7 @@ func ReleaseOnlineBackupCommand(req *cluster.ReleaseOnlineBackupRequest, nowUnix
 		NowUnixMs:          nowUnixMs,
 		ClusterIncarnation: req.ClusterIncarnation,
 		BackupID:           req.BackupId,
+		ExpectedBackupTs:   req.ExpectedBackupTs,
 	})
 }
 

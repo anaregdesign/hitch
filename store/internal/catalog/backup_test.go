@@ -34,10 +34,11 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 		}
 		return DecodeBeginOnlineBackup(f.apply(cmd))
 	}
-	renew := func(backupID []byte, ttlMs, nowMs uint64) (*cluster.RenewOnlineBackupResponse, error) {
+	renew := func(backupID []byte, cut, ttlMs, nowMs uint64) (*cluster.RenewOnlineBackupResponse, error) {
 		cmd, err := RenewOnlineBackupCommand(&cluster.RenewOnlineBackupRequest{
 			ClusterIncarnation: testIncarnation,
 			BackupId:           backupID,
+			ExpectedBackupTs:   cut,
 			TtlMs:              ttlMs,
 		}, nowMs)
 		if err != nil {
@@ -45,10 +46,11 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 		}
 		return DecodeRenewOnlineBackup(f.apply(cmd))
 	}
-	release := func(backupID []byte, nowMs uint64) error {
+	release := func(backupID []byte, cut, nowMs uint64) error {
 		cmd, err := ReleaseOnlineBackupCommand(&cluster.ReleaseOnlineBackupRequest{
 			ClusterIncarnation: testIncarnation,
 			BackupId:           backupID,
+			ExpectedBackupTs:   cut,
 		}, nowMs)
 		if err != nil {
 			return err
@@ -121,7 +123,7 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 	}
 
 	// Renew id1 before expiry extends its lease.
-	renewed, err := renew(id1, 10_000, 5_000)
+	renewed, err := renew(id1, r1.Pin.BackupTs, 10_000, 5_000)
 	if err != nil || renewed.GetPin().GetExpiresUnixMs() != 15_000 {
 		t.Fatalf("renew id1 = (%+v, %v), want expires=15000", renewed, err)
 	}
@@ -154,7 +156,7 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 	if !f.machine.HasExpiredBackupPins(15_000) {
 		t.Fatalf("HasExpiredBackupPins(15_000) = false, want true")
 	}
-	if _, err := renew(id1, 10_000, 15_000); !errors.Is(err, ErrBackupPinExpired) {
+	if _, err := renew(id1, r1.Pin.BackupTs, 10_000, 15_000); !errors.Is(err, ErrBackupPinExpired) {
 		t.Fatalf("expired renew error = %v, want ErrBackupPinExpired", err)
 	}
 	if got := f.machine.MinActiveBackupTs(15_000); got != 8 {
@@ -162,14 +164,37 @@ func TestOnlineBackupPinsIdempotencyLeaseExpiryAndPersistence(t *testing.T) {
 	}
 
 	// Releasing id2 clears the last pin; repeating ReleaseOnlineBackup is idempotent.
-	if err := release(id2, 16_000); err != nil {
+	if err := release(id2, r2.Pin.BackupTs, 16_000); err != nil {
 		t.Fatalf("release id2: %v", err)
 	}
-	if err := release(id2, 16_001); err != nil {
+	if err := release(id2, r2.Pin.BackupTs, 16_001); err != nil {
 		t.Fatalf("idempotent second release id2: %v", err)
 	}
 	if got := f.machine.MinActiveBackupTs(16_001); got != 0 {
 		t.Fatalf("MinActiveBackupTs after releasing all pins = %d, want 0", got)
+	}
+
+	// Reuse an expired ID. Neither a missing cut nor delayed RPCs belonging
+	// to the earlier cut may change the new lease or its retention floor.
+	replacement, err := begin(testIncarnation, id1, 1_000, 17_000)
+	if err != nil || replacement.GetPin().GetBackupTs() <= r1.Pin.BackupTs {
+		t.Fatalf("reuse id1: %v, %v", replacement, err)
+	}
+	for _, tc := range []struct {
+		cut  uint64
+		want error
+	}{{0, ErrInvalid}, {r1.Pin.BackupTs, ErrBackupPinExpired}} {
+		if _, err := renew(id1, tc.cut, 60_000, 17_001); !errors.Is(err, tc.want) {
+			t.Fatalf("renew cut %d = %v, want %v", tc.cut, err, tc.want)
+		}
+		if err := release(id1, tc.cut, 17_002); !errors.Is(err, tc.want) {
+			t.Fatalf("release cut %d = %v, want %v", tc.cut, err, tc.want)
+		}
+	}
+	status, err = f.machine.OnlineBackupStatus(testIncarnation, id1, 17_003)
+	if err != nil || len(status.GetActivePins()) != 1 || status.ActivePins[0].ExpiresUnixMs != 18_000 ||
+		status.GetMinActiveBackupTs() != replacement.Pin.BackupTs {
+		t.Fatalf("stale RPCs changed replacement pin: %v, %v", status, err)
 	}
 }
 

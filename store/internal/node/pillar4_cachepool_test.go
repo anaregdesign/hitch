@@ -113,8 +113,8 @@ func TestPillar4CachePoolDecouplesMaxRecordBytesAndExportsMetrics(t *testing.T) 
 			t.Fatalf("Store %d cache usage %d + %d exceeded TotalBudgetBytes %d",
 				id, pm.ValueBytes, pm.PageBytes, pm.TotalBudgetBytes)
 		}
-		if pm.ActiveDBs < 5 {
-			t.Fatalf("Store %d ActiveDBs = %d, want >= 5", id, pm.ActiveDBs)
+		if pm.ActiveDBs < 4 {
+			t.Fatalf("Store %d ActiveDBs = %d, want >= 4", id, pm.ActiveDBs)
 		}
 
 		httpReq, err := http.NewRequestWithContext(f.ctx, http.MethodGet, st.origin+"/metrics", nil)
@@ -164,8 +164,8 @@ func TestPillar4CachePoolBoundsMemoryAndReclaimsActiveDBsAcross32PlusShards(t *t
 	}
 	f.balanceLeaders()
 
-	// Baseline: 3 infrastructure DBs (assignments + shared store journal + catalog) + 2 initial data shards = 5 ActiveDBs.
-	const infraDBs = 3
+	// Baseline: 2 infrastructure DBs (assignments and catalog) plus 2 data shards.
+	const infraDBs = 2
 	for id := uint64(1); id <= 3; id++ {
 		if got := f.stores[id].node.CachePoolMetrics().ActiveDBs; got != infraDBs+2 {
 			t.Fatalf("Store %d initial ActiveDBs = %d, want %d", id, got, infraDBs+2)

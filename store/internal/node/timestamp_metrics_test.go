@@ -73,6 +73,9 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		t.Fatalf("peer allocation returned %d, %v", value, err)
 	}
 	body := string(ops.renderMetrics())
+	if strings.Contains(body, `hitch_store_tarp_commit_duration_seconds_count{group="catalog",database="journal"`) {
+		t.Fatal("sequential journal counted as a Tarp database")
+	}
 	for _, expected := range []string{
 		`hitch_store_timestamp_requests_total{path="local",outcome="ok"} 1`,
 		`hitch_store_timestamp_requests_total{path="local",outcome="unavailable"} 1`,
@@ -93,7 +96,6 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	}
 	for _, want := range []string{
 		`hitch_store_raft_ready_persist_duration_seconds_count{group="catalog",kind="entries",outcome="ok"} `,
-		`hitch_store_tarp_commit_duration_seconds_count{group="catalog",database="journal",phase="current_publication",path="append",outcome="committed"} `,
 		`hitch_store_tarp_commit_duration_seconds_count{group="catalog",database="state",phase="data_sync",path="append",outcome="committed"} `,
 	} {
 		if !strings.Contains(body, want) {

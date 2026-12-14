@@ -51,6 +51,7 @@ func (n *Node) stageRestoreShard(ctx context.Context, cut *backup.Verified, inde
 	if err != nil {
 		return err
 	}
+	data.ConfigureMessaging(n.cfg.Messaging)
 	return errors.Join(cut.RestoreShard(ctx, index, data, route), data.Close())
 }
 

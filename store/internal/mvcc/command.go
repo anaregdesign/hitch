@@ -4,6 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
+
+	"github.com/anaregdesign/hitch/pb/contract"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"google.golang.org/protobuf/proto"
@@ -34,11 +37,13 @@ const (
 	stageMergeChunk
 	commitMergeAbsorb
 	fenceBackup
+	messageUpdate
 )
 
 const MaxCommandBytes = 7 << 20
 
 var (
+	ErrOperationExpired      = errors.New("operation expired; original outcome unavailable")
 	ErrInvalid               = errors.New("invalid request")
 	ErrTooLarge              = errors.New("request or response exceeds its limit")
 	ErrWrongShard            = errors.New("address is outside the shard range")
@@ -54,10 +59,11 @@ var (
 	ErrStaleOnePhaseCommitTs = errors.New("one-phase commit timestamp lost local fence race")
 	ErrMergeNotQuiesced      = errors.New("merge source has open intents or pending recovery work")
 	ErrMergeQuiesceExpired   = errors.New("merge quiesce window expired before fencing")
+	ErrMergeClearing         = errors.New("merge staging must continue clearing the frozen range")
 	ErrMergeMismatch         = errors.New("merge chunk or digest does not match staged state")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch, ErrOperationExpired, ErrMergeClearing}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.
@@ -164,7 +170,7 @@ func ApplyCommand(request *cluster.ApplyRequest, commitTs uint64) ([]byte, error
 	if err := validateApply(request); err != nil {
 		return nil, err
 	}
-	return command(onePhase, binary.BigEndian.AppendUint64(nil, commitTs), request)
+	return command(onePhase, binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMilli())), commitTs), request)
 }
 
 func DecodeApply(outcome []byte) (*cluster.ApplyResponse, error) {
@@ -175,7 +181,7 @@ func PrewriteCommand(request *cluster.PrewriteRequest) ([]byte, error) {
 	if err := validatePrewrite(request); err != nil {
 		return nil, err
 	}
-	return command(prewrite, nil, request)
+	return command(prewrite, binary.BigEndian.AppendUint64(nil, uint64(time.Now().UnixMilli())), request)
 }
 
 func DecodePrewrite(outcome []byte) (*cluster.PrewriteResponse, error) {
@@ -238,6 +244,43 @@ func decodeOutcome[T proto.Message](outcome []byte, result T) (T, error) {
 func unmarshalCommand(raw []byte, message proto.Message) error {
 	if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(raw, message); err != nil {
 		return fmt.Errorf("decode replicated command: %w", err)
+	}
+	return nil
+}
+
+// The leader records admission time once in the command. Replicas and
+// recovery must never consult their clocks while replaying the log.
+func admissionTime(next *state, kind byte, payload []byte) ([]byte, error) {
+	if kind != onePhase && kind != prewrite {
+		return payload, nil
+	}
+	if len(payload) < 8 {
+		return nil, errCorrupt
+	}
+	next.replayTime = max(next.replayTime, binary.BigEndian.Uint64(payload))
+	return payload[8:], nil
+}
+
+const admissionMillis = 60_000
+
+// Compensate for the maximum endpoint error at observation and retirement.
+const maxClockErrorMillis = 5_000
+const receiptMillis = 600_000 + 2*maxClockErrorMillis
+
+func checkAdmission(now uint64, txn *cluster.TxnRef) error {
+	id := txn.OperationId
+	if len(id) == 0 {
+		return nil
+	}
+	if len(id) != contract.OperationBytes || binary.BigEndian.Uint64(id[8:]) != txn.StartTs {
+		return ErrInvalid
+	}
+	issued := binary.BigEndian.Uint64(id)
+	if issued == 0 || (issued > now && issued-now > maxClockErrorMillis) {
+		return ErrInvalid
+	}
+	if now >= issued && now-issued >= admissionMillis {
+		return ErrOperationExpired
 	}
 	return nil
 }

@@ -35,7 +35,7 @@ func (r *recoveryState) writeMetrics(output *bytes.Buffer) {
 	fmt.Fprintf(output, "%s{path=\"fenced\"} %d\n", status, r.statusFenced.Load())
 
 	writeType(output, routes, "counter")
-	for operation, name := range [txnRouteOperations]string{"primary_status", "resolve_locks"} {
+	for operation, name := range [txnRouteOperations]string{"primary_status", "resolve_locks", "messaging"} {
 		for outcome, label := range [txnRouteOutcomes]string{"hint_success", "hint_failed", "catalog_fallback"} {
 			fmt.Fprintf(output, "%s{operation=%q,outcome=%q} %d\n", routes, name, label, r.routes[operation][outcome].Load())
 		}

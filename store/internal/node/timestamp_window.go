@@ -18,6 +18,7 @@ const (
 )
 
 type timestampWindow struct {
+	turns    timestampTurns
 	qmu      sync.Mutex
 	quorumWG sync.WaitGroup
 	qActive  *timestampQuorumFlight
@@ -51,6 +52,7 @@ type timestampRefill struct {
 }
 
 func (w *timestampWindow) stop() {
+	w.turns.stop()
 	w.qmu.Lock()
 	w.qNext = nil
 	w.qmu.Unlock()

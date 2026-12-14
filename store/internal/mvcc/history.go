@@ -13,7 +13,8 @@ import (
 
 const (
 	maxHistoryPageRows = 1024
-	maxHistoryDeletes  = 16 // At most 8 MiB of version values read during apply.
+	maxHistoryDeletes  = 128
+	maxHistoryValues   = 8 << 20 // At most one additional candidate to detect crossing.
 	maxHistoryKeyBytes = 256 << 10
 )
 
@@ -60,8 +61,8 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 		m.mu.Unlock()
 		return HistoryPage{}, tarp.ErrClosed
 	}
-	target, bounds, floor := m.target, m.bounds, m.state.readFloor
-	view, err := m.db.Snapshot()
+	target, bounds, floor, sealed := m.target, m.bounds, m.state.readFloor, m.state.phaseFloor
+	view, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return HistoryPage{}, err
@@ -70,20 +71,24 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 	if floor == 0 {
 		return HistoryPage{}, nil
 	}
-	lower := splitSeedBound(versionFamily, versionFamily, bounds.Start)
-	upper := splitSeedBound(versionFamily, versionFamily+1, bounds.End)
+	family := versionFamily
+	if len(before) > 0 && (before[0] == priorTopicFamily || before[0] == priorOutboxFamily) {
+		family = before[0]
+	}
+	lower := splitSeedBound(family, family, bounds.Start)
+	upper := splitSeedBound(family, family+1, bounds.End)
 	if bytes.Compare(lower, before) < 0 && bytes.Compare(before, upper) < 0 {
 		upper = before
 	}
 	var prefix, last, candidates []byte
-	var scanned, deletes int
+	var scanned, deletes, valueBytes int
 	var anchor uint64
 	var more bool
 	for key, err := range view.KeysRange(ctx, lower, upper, tarp.WithReverse()) {
 		if err != nil {
 			return HistoryPage{}, err
 		}
-		if scanned == maxHistoryPageRows || deletes == maxHistoryDeletes || len(candidates)+4+len(key) > maxHistoryKeyBytes {
+		if scanned == maxHistoryPageRows || deletes == maxHistoryDeletes || valueBytes >= maxHistoryValues || len(candidates)+4+len(key) > maxHistoryKeyBytes {
 			more = true
 			break
 		}
@@ -99,6 +104,16 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 		if stamp >= floor {
 			continue
 		}
+		if family != versionFamily {
+			value, err := lookup(ctx, view, key)
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			valueBytes += len(value)
+			candidates = appendField(candidates, key)
+			deletes++
+			continue
+		}
 		if current := key[:len(key)-8]; !bytes.Equal(current, prefix) {
 			prefix = append(prefix[:0], current...)
 			anchor, err = historyAnchor(ctx, view, prefix, floor)
@@ -106,7 +121,24 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 				return HistoryPage{}, err
 			}
 		}
-		if stamp < anchor {
+		retire := stamp < anchor
+		if stamp == anchor {
+			address, err := physicalRecordKey(key)
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			idx, err := lookup(ctx, view, append([]byte{indexFamily}, address...))
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			retire = deleteIndexStamp(idx, stamp) || (idx == nil && stamp <= sealed)
+		}
+		if retire {
+			value, err := lookup(ctx, view, key)
+			if err != nil {
+				return HistoryPage{}, err
+			}
+			valueBytes += len(value)
 			candidates = appendField(candidates, key)
 			deletes++
 		}
@@ -117,6 +149,13 @@ func (m *Machine) PlanHistory(ctx context.Context, before []byte) (_ HistoryPage
 	var page HistoryPage
 	if more {
 		page.Before = bytes.Clone(last)
+	} else if m.policy != nil {
+		switch family {
+		case versionFamily:
+			page.Before = []byte{priorOutboxFamily}
+		case priorOutboxFamily:
+			page.Before = []byte{priorTopicFamily}
+		}
 	}
 	if deletes != 0 {
 		header, err := deterministic.Marshal(target)
@@ -166,19 +205,23 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 	if err := m.checkActiveTarget(target); err != nil {
 		return nil, err
 	}
-	view, err := m.db.Snapshot()
+	view, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
 	defer view.Close()
 	ctx := context.Background()
 	var reclaimed, anchor uint64
+	var valueBytes int
 	var previous, prefix []byte
 	for count := 0; len(raw) != 0; count++ {
+		if valueBytes >= maxHistoryValues {
+			break
+		}
 		key, rest, ok := readField(raw)
 		raw = rest
 		if !ok || count >= maxHistoryDeletes || len(key) < minTimestampedKeyBytes || len(key) > maxTimestampedKeyBytes ||
-			key[0] != versionFamily || previous != nil && bytes.Compare(previous, key) <= 0 {
+			(key[0] != versionFamily && key[0] != priorTopicFamily && key[0] != priorOutboxFamily) || previous != nil && bytes.Compare(previous, key) <= 0 {
 			return nil, ErrInvalid
 		}
 		address, err := physicalRecordKey(key)
@@ -190,6 +233,18 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 		if stamp == 0 || stamp >= floor {
 			return nil, ErrInvalid
 		}
+		if key[0] != versionFamily {
+			value, err := lookup(ctx, view, key)
+			if err != nil {
+				return nil, err
+			}
+			valueBytes += len(value)
+			if len(value) > 0 {
+				reclaimed += uint64(8 + len(key) + len(value))
+				batch.Delete(key)
+			}
+			continue
+		}
 		if current := key[:len(key)-8]; !bytes.Equal(current, prefix) {
 			prefix = current
 			anchor, err = historyAnchor(ctx, view, prefix, floor)
@@ -198,12 +253,20 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 			}
 		}
 		if stamp >= anchor {
+			if stamp == anchor {
+				n, err := retireDelete(ctx, view, batch, key, address, stamp, next.phaseFloor)
+				if err != nil {
+					return nil, err
+				}
+				reclaimed += n
+			}
 			continue
 		}
 		value, err := lookup(ctx, view, key)
 		if err != nil {
 			return nil, err
 		}
+		valueBytes += len(value)
 		if value == nil {
 			continue // An identical committed prune can be retried.
 		}
@@ -214,4 +277,50 @@ func (m *Machine) applyHistoryPrune(batch *tarp.WriteBatch, next *state, payload
 		batch.Delete(key)
 	}
 	return wrapperspb.UInt64(reclaimed), nil
+}
+
+func deleteIndexStamp(idx []byte, stamp uint64) bool {
+	return len(idx) == 9 && idx[0] == 0 && binary.BigEndian.Uint64(idx[1:]) == stamp
+}
+
+// A history reader below the floor already owns its immutable snapshot.
+// Recheck the actual newest version and any intent in applied order. A
+// delayed GC proposal cannot hide a recreate or a new provisional value.
+func retireDelete(ctx context.Context, view *tarp.Snapshot, b *tarp.WriteBatch, key, address []byte, stamp, sealed uint64) (uint64, error) {
+	idxKey := append([]byte{indexFamily}, address...)
+	idx, err := lookup(ctx, view, idxKey)
+	if err != nil || (idx != nil && !deleteIndexStamp(idx, stamp)) {
+		return 0, err
+	}
+	value, err := lookup(ctx, view, key)
+	if err != nil || !bytes.Equal(value, []byte{1}) {
+		return 0, err
+	}
+	intent, err := lookup(ctx, view, append([]byte{intentFamily}, address...))
+	if err != nil || intent != nil {
+		return 0, err
+	}
+	prefix := key[:len(key)-8]
+	newest, err := historyAnchor(ctx, view, prefix, ^uint64(0))
+	if err != nil || newest != stamp {
+		return 0, err
+	}
+	var reclaimed uint64
+	if idx != nil {
+		b.Delete(idxKey)
+		reclaimed = uint64(8 + len(idxKey) + len(idx))
+	}
+	// Keep the tombstone as an anti-resurrection and transaction conflict
+	// fence until old prewrites are sealed and all predecessors are gone.
+	if stamp <= sealed {
+		for _, err := range view.KeysRange(ctx, prefix, key) {
+			return reclaimed, err
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		b.Delete(key)
+		reclaimed += uint64(8 + len(key) + len(value))
+	}
+	return reclaimed, nil
 }

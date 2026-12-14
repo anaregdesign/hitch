@@ -1,4 +1,4 @@
-// Package consensus drives one Raft replica with a Tarp-backed journal.
+// Package consensus drives one Raft replica with a sequential Raft journal.
 package consensus
 
 import (
@@ -41,6 +41,7 @@ const (
 	proposalAdmissionWait          = 250 * time.Millisecond
 	maxCoalesceEntries             = 48
 	maxFollowerCoalesceEntries     = 256
+	maxCoalescePayload             = 32 << 20
 	maxFollowerTrickleApplyEntries = 6
 	followerCommitCoalesceWindow   = 75 * time.Millisecond
 	followerApplyCoalesceWindow    = 140 * time.Millisecond
@@ -89,9 +90,10 @@ type CommittedEntry struct {
 
 // Config binds a Raft replica to its durable application state. Apply receives
 // every committed entry index, including nil commands for no-ops and membership
-// changes. Commands are immutable. Apply must durably commit effects and their
-// index together. ApplyBatch, when supplied, commits a contiguous slice of
-// normal entries atomically and returns one outcome slice per entry.
+// changes. Commands are immutable. Apply and ApplyBatch publish effects and
+// their index in order. ApplyBatch returns one outcome per committed entry.
+// Without FlushApplied the published state must already be durable. With it,
+// normal entries may run ahead of persistence, subject to ordered replay.
 // Restore must atomically publish state and its included index. Without
 // RecoverApplied, callbacks must accept replay at the same index.
 type Config struct {
@@ -113,9 +115,12 @@ type Config struct {
 	CaptureSlots    chan struct{}
 	CheckpointSize  func(uint64)
 	SnapshotLimit   uint64
-	RecoverApplied  func() (uint64, error)
-	JournalMetrics  telemetry.TarpDatabase
-	StoreJournal    *StoreJournal
+	RecoverApplied  func() (uint64, error) // P, loaded from the verified application image.
+	// FlushApplied waits for P to cover index. A failure stops the replica.
+	// Restore must always be durable, even with an asynchronous worker.
+	FlushApplied   func(index uint64) error
+	JournalMetrics telemetry.TarpDatabase
+	StoreJournal   *StoreJournal
 	// ProposalTiming receives decomposed phase durations for a successfully
 	// applied command submitted by this replica.
 	ProposalTiming func(ProposalTimings)
@@ -289,6 +294,9 @@ func Open(cfg Config) (_ *Replica, err error) {
 	}
 	if (cfg.Snapshot == nil) != (cfg.Restore == nil) {
 		return nil, errors.New("Raft snapshot and restore callbacks must be supplied together")
+	}
+	if cfg.FlushApplied != nil && cfg.RecoverApplied == nil {
+		return nil, errors.New("asynchronous apply requires a recoverable application position")
 	}
 	if (cfg.PinCheckpoint == nil) != (cfg.PrepareRestore == nil) || cfg.PinCheckpoint != nil && cfg.Snapshot != nil {
 		return nil, errors.New("streamed Raft checkpoints require pin and restore callbacks without byte callbacks")
@@ -1324,6 +1332,18 @@ func (g *Replica) drainLocalSteps() {
 	}
 }
 
+// Only durable application progress may enter a journal metadata fold.
+// Flush at barriers instead of treating an in-memory callback as a disk cut.
+func (g *Replica) flushState(index uint64) error {
+	if g.cfg.FlushApplied != nil && index > 0 {
+		if err := g.cfg.FlushApplied(index); err != nil {
+			return fmt.Errorf("flush application through Raft index %d: %w", index, err)
+		}
+		g.journal.noteApplied(index)
+	}
+	return nil
+}
+
 func (g *Replica) run() {
 	ticker := time.NewTicker(g.cfg.Tick)
 	defer ticker.Stop()
@@ -1333,7 +1353,9 @@ func (g *Replica) run() {
 		g.shutdownApply()
 		g.stopCheckpoint()
 		if g.Err() == nil {
-			if err := g.journal.flushApplied(); err != nil {
+			if err := g.flushState(g.Applied()); err != nil {
+				g.fail(err)
+			} else if err := g.journal.flushApplied(); err != nil {
 				g.fail(err)
 			}
 		}
@@ -1613,6 +1635,7 @@ func (g *Replica) appendLoop() {
 			msgs               []*raftpb.Message
 			applies            []*applyItem
 			appendEntriesCount int
+			appendPayloadBytes int
 			applyEntriesCount  int
 			urgent             bool
 		)
@@ -1622,6 +1645,9 @@ func (g *Replica) appendLoop() {
 			if t.msg != nil {
 				msgs = append(msgs, t.msg)
 				appendEntriesCount += len(t.msg.GetEntries())
+				for _, entry := range t.msg.GetEntries() {
+					appendPayloadBytes += len(entry.GetData())
+				}
 				if isUrgentAppendMsg(t.msg, curTerm, curVote) {
 					urgent = true
 				}
@@ -1632,6 +1658,18 @@ func (g *Replica) appendLoop() {
 			}
 		}
 		requiresSeparateBatch := func(t appendTask) bool {
+			// A run of large messages can exhaust a frame well before
+			// the entry-count bound. Never split one Ready's hard state
+			// or responses from its own entries.
+			if appendPayloadBytes > 0 {
+				size := appendPayloadBytes
+				for _, entry := range t.msg.GetEntries() {
+					size += len(entry.GetData())
+					if size > maxCoalescePayload {
+						return true
+					}
+				}
+			}
 			return t.barrier != nil || !raft.IsEmptySnap(t.msg.GetSnapshot()) ||
 				isUrgentAppendMsg(t.msg, curTerm, curVote)
 		}
@@ -1806,8 +1844,8 @@ func (g *Replica) applyLoop() {
 			item.resps = append(item.resps, next.resps...)
 			item.rawBytes += next.rawBytes
 		}
-		isSpecial := func(next applyItem) bool {
-			return next.barrier != nil || next.pinReq != nil
+		requiresSeparateBatch := func(next applyItem) bool {
+			return next.barrier != nil || next.pinReq != nil || item.rawBytes+next.rawBytes > maxCoalescePayload
 		}
 	drainImmediate:
 		for len(item.entries) < maxFollowerCoalesceEntries {
@@ -1816,7 +1854,7 @@ func (g *Replica) applyLoop() {
 				if !ok {
 					break drainImmediate
 				}
-				if isSpecial(next) {
+				if requiresSeparateBatch(next) {
 					peeked = &next
 					break drainImmediate
 				}
@@ -1825,9 +1863,9 @@ func (g *Replica) applyLoop() {
 				break drainImmediate
 			}
 		}
-		// Leader replies depend on apply. Batch only work already queued
-		// there, while followers can still amortize background apply.
-		if peeked == nil && g.Err() == nil && g.readsNeedApply.Load() == 0 &&
+		// An asynchronous application already batches disk writes. Waiting
+		// for more commands here would delay the visible follower prefix.
+		if g.cfg.FlushApplied == nil && peeked == nil && g.Err() == nil && g.readsNeedApply.Load() == 0 &&
 			raft.StateType(g.raftState.Load()) == raft.StateFollower && len(item.entries) > 0 {
 			sinceLast := time.Since(lastFollowerApply)
 			followerCap := func() int {
@@ -1857,7 +1895,7 @@ func (g *Replica) applyLoop() {
 						if !ok {
 							break coalesceFollower
 						}
-						if isSpecial(next) {
+						if requiresSeparateBatch(next) {
 							peeked = &next
 							break coalesceFollower
 						}
@@ -1910,7 +1948,9 @@ func (g *Replica) applyLoop() {
 			lastFollowerApply = time.Now()
 		}
 		lastIndex := item.entries[len(item.entries)-1].Index
-		g.journal.noteApplied(lastIndex)
+		if g.cfg.FlushApplied == nil {
+			g.journal.noteApplied(lastIndex)
+		}
 		g.appliedLogBytes.Add(item.rawBytes)
 		g.applied.Store(lastIndex)
 		for i, entry := range item.entries {
@@ -2322,6 +2362,8 @@ func (g *Replica) handleSnapshotAppend(appendMsg *raftpb.Message, prepared Prepa
 		return err
 	}
 	g.snapshotAt = snapshot.GetMetadata().GetIndex()
+	g.storage.transfer.Store(nil)
+	g.storage.request.Store(false)
 	g.logBytes.Store(0)
 	g.appliedLogBytes.Store(0)
 	g.journal.pruneSnapshots(false)
@@ -2648,6 +2690,9 @@ func (g *Replica) applyConfEntry(entry *raftpb.Entry, committedAt, durable time.
 			return fmt.Errorf("apply Raft index %d: %w", index, err)
 		}
 	}
+	if err := g.flushState(index); err != nil {
+		return err
+	}
 	if err := g.journal.saveApplied(index, conf); err != nil {
 		return err
 	}
@@ -2682,6 +2727,9 @@ func (g *Replica) checkpoint(force bool) (err error) {
 	var started time.Time
 	if observe != nil {
 		started = time.Now()
+	}
+	if err := g.flushState(index); err != nil {
+		return err
 	}
 	data, err := g.cfg.Snapshot(index)
 	if errors.Is(err, checkpoint.ErrSize) || err == nil && g.cfg.SnapshotLimit != 0 && uint64(len(data)) > g.cfg.SnapshotLimit {

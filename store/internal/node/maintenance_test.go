@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
@@ -109,22 +110,23 @@ func (c *historyClock) ReconcileStore(_ context.Context, _ *connect.Request[clus
 	}), nil
 }
 
-func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
+func historyMaintenanceFixture(t *testing.T) (context.Context, *Node, *raftReplica, *historyClock) {
+	t.Helper()
 	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
-	defer stop()
+	t.Cleanup(stop)
 	dir := t.TempDir()
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: []byte("history fixture")}
 	clock := &historyClock{incarnation: target.ClusterIncarnation}
 	clock.next.Store(5)
 	_, handler := clusterv1connect.NewPlacementServiceHandler(clock)
 	server := httptest.NewServer(handler)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	peer := &storePeer{storeID: 2, placement: clusterv1connect.NewPlacementServiceClient(server.Client(), server.URL)}
 	machine, err := mvcc.Open(filepath.Join(dir, "data"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer machine.Close()
+	t.Cleanup(func() { _ = machine.Close() })
 	group, err := consensus.Open(consensus.Config{
 		ID: 1, InitialVoters: []uint64{1}, Dir: filepath.Join(dir, "raft"),
 		Apply: machine.Apply, RecoverApplied: func() (uint64, error) { return machine.Applied(), nil },
@@ -132,7 +134,7 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer group.Close()
+	t.Cleanup(func() { _ = group.Close() })
 	campaignForMetricsTest(t, ctx, group)
 	replica := &raftReplica{raft: group, shardState: machine, replicaID: 1}
 	instance := &Node{
@@ -141,6 +143,13 @@ func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
 	}
 	ops := instance.StartMaintenance(MaintenanceOptions{Interval: -1})
 	instance.operations = ops
+	return ctx, instance, replica, clock
+}
+
+func TestHistoryMaintenanceAndDelayedReadRetryThroughRaft(t *testing.T) {
+	ctx, instance, replica, clock := historyMaintenanceFixture(t)
+	ops, machine, group := instance.operations, replica.shardState, replica.raft
+	target := machine.Target()
 	key := []byte("overwritten")
 	for _, start := range []uint64{1, 3} {
 		attempt := make([]byte, 16)
@@ -202,5 +211,121 @@ func TestForegroundCompactionThreshold(t *testing.T) {
 		if got := foregroundCompactionDue(s, limit); got != tc.want {
 			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestMaintenanceSlicePacesAndPreservesProgressUnderPressure(t *testing.T) {
+	for _, mode := range []struct {
+		name         string
+		active, busy bool
+		pages        int
+	}{
+		{"idle", false, false, maintenanceIdlePages},
+		{"foreground", true, false, maintenanceForegroundPages},
+		{"soft pressure", false, true, maintenancePressurePages},
+		{"both", true, true, maintenancePressurePages},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				o := &Operations{options: MaintenanceOptions{ForegroundPace: defaultForegroundMaintenancePace}}
+				if mode.active {
+					o.inflight.Store(1)
+				}
+				o.resourceBusy.Store(mode.busy)
+				var slice maintenanceSlice
+				for i := 0; i < mode.pages; i++ {
+					if ok, err := slice.admit(t.Context(), o); !ok || err != nil {
+						t.Fatalf("page %d deferred: %v", i, err)
+					}
+				}
+				if ok, err := slice.admit(t.Context(), o); ok || err != nil {
+					t.Fatalf("admission beyond slice: ok=%v err=%v", ok, err)
+				}
+				want := time.Duration(0)
+				if mode.active || mode.busy {
+					want = time.Duration(mode.pages-1) * defaultForegroundMaintenancePace
+				}
+				if got := time.Since(slice.started); got != want {
+					t.Fatalf("paced for %v, want %v", got, want)
+				}
+				var other maintenanceSlice
+				if ok, err := other.admit(t.Context(), o); !ok || err != nil {
+					t.Fatalf("another shard lost its slice: %v", err)
+				}
+				time.Sleep(maintenanceSliceDuration)
+				if ok, err := other.admit(t.Context(), o); ok || err != nil {
+					t.Fatalf("continued past time budget: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestMaintenanceRevisitsDeletedAnchorAfterPredecessorsAndSeal(t *testing.T) {
+	for _, mode := range []string{"already sealed", "seal after history pass"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, n, r, clock := historyMaintenanceFixture(t)
+			o, m := n.operations, r.shardState
+			target := m.Target()
+			key := []byte("remove")
+			propose := func(cmd []byte, err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := r.raft.Propose(ctx, cmd)
+				if err != nil || mvcc.CheckOutcome(raw) != nil {
+					t.Fatalf("command failed: %x %v", raw, err)
+				}
+			}
+			for i, mutation := range []*kv.Mutation{
+				{Key: key, Operation: &kv.Mutation_PutValue{PutValue: []byte("old")}},
+				{Key: key, Operation: &kv.Mutation_Delete{Delete: &kv.Delete{}}},
+			} {
+				attempt := make([]byte, 16)
+				attempt[15] = byte(i + 1)
+				propose(mvcc.ApplyCommand(&cluster.ApplyRequest{
+					Target:      target,
+					Transaction: &cluster.TxnRef{AttemptId: attempt, Keyspace: "default", PrimaryKey: key, ClusterIncarnation: target.ClusterIncarnation, CoordinatorId: "test"},
+					Request:     &kv.ApplyRequest{Keyspace: "default", Mutations: []*kv.Mutation{mutation}},
+				}, uint64(i+2)))
+			}
+			if mode == "already sealed" {
+				propose(mvcc.PhaseSealCommand(target, 3))
+			}
+			o.options.Suspended = func() bool { return true }
+			s, err := o.pruneShard(r, m.MaintenanceStats(), historySweep{})
+			if err != nil || !s.deferred || s.started || s.delay(defaultMaintenanceInterval, m.MaintenanceStats(), err) != maintenanceRetryInterval {
+				t.Fatalf("hard pressure failed to defer work: %+v, %v", s, err)
+			}
+			o.options.Suspended = nil
+			s, err = o.pruneShard(r, m.MaintenanceStats(), s)
+			if err != nil || !s.complete || o.historyReclaimed == 0 {
+				t.Fatalf("first pass: %+v %v", s, err)
+			}
+			if mode == "already sealed" {
+				if s.delay(defaultMaintenanceInterval, m.MaintenanceStats(), nil) != maintenanceBacklogInterval {
+					t.Fatal("did not schedule a short follow-up for the deleted anchor")
+				}
+			} else {
+				propose(mvcc.PhaseSealCommand(target, 3))
+			}
+			if page, err := m.PlanHistory(ctx, nil); err != nil || len(page.Command) == 0 {
+				t.Fatalf("predecessor pass left no eligible tombstone: %v", err)
+			}
+			floor, allocations, firstBytes := m.MaintenanceStats().ReadFloor, clock.next.Load(), o.historyReclaimed
+			s, err = o.pruneShard(r, m.MaintenanceStats(), s)
+			if err != nil || !s.complete || o.historyReclaimed <= firstBytes {
+				t.Fatalf("second pass: %+v %v", s, err)
+			}
+			if page, err := m.PlanHistory(ctx, nil); err != nil || len(page.Command) != 0 {
+				t.Fatalf("retained obsolete anchor after second pass: %+v %v", page, err)
+			}
+			s, err = o.pruneShard(r, m.MaintenanceStats(), s)
+			if err != nil || s.delay(defaultMaintenanceInterval, m.MaintenanceStats(), nil) != defaultMaintenanceInterval ||
+				m.MaintenanceStats().ReadFloor != floor || clock.next.Load() != allocations {
+				t.Fatalf("review did not quiesce at the original floor: %+v %v", s, err)
+			}
+		})
 	}
 }

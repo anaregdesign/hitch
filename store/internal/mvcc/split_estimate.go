@@ -55,11 +55,11 @@ func (m *Machine) pinSplitEstimate(ctx context.Context, target *cluster.ShardTar
 		// The Catalog has not allocated the child ID; use the largest encoding.
 		ShardId: math.MaxUint64, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: bytes.Clone(target.ClusterIncarnation),
 	}
-	left, err := m.db.Snapshot()
+	left, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, nil, err
 	}
-	right, err := m.db.Snapshot()
+	right, err := m.persistedSnapshot()
 	if err != nil {
 		left.Close()
 		return nil, nil, err
@@ -92,7 +92,7 @@ func (m *Machine) EstimateRangeBytes(ctx context.Context, target *cluster.ShardT
 		return 0, err
 	}
 	bounds := proto.CloneOf(m.bounds)
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	m.mu.Unlock()
 	if err != nil {
 		return 0, err

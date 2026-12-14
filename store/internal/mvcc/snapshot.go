@@ -59,7 +59,7 @@ func (m *Machine) pinCheckpoint(index uint64) (*CheckpointPin, error) {
 	if index != m.state.applied {
 		return nil, fmt.Errorf("cannot snapshot shard applied at %d as index %d", m.state.applied, index)
 	}
-	snapshot, err := m.db.Snapshot()
+	snapshot, err := m.persistedSnapshot()
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +277,9 @@ func (s *PreparedRestore) checkLocked() (bool, error) {
 	if m.db == nil {
 		return false, tarp.ErrClosed
 	}
+	if err := m.persist.status(); err != nil {
+		return false, err
+	}
 	if index != 0 && index <= m.state.applied {
 		return true, nil
 	}
@@ -313,6 +316,10 @@ func (s *PreparedRestore) Check() error {
 }
 
 func (s *PreparedRestore) Publish() error {
+	return s.publish(syncGenerationDir)
+}
+
+func (s *PreparedRestore) publish(syncDir func(string) error) error {
 	m := s.machine
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -322,17 +329,23 @@ func (s *PreparedRestore) Publish() error {
 	if s.db == nil {
 		return ErrStaleTarget
 	}
-	if s.next.phaseFloor < m.state.phaseFloor {
+	if s.next.phaseFloor < m.state.phaseFloor || s.next.replayTime < m.state.replayTime || s.next.retiredThrough < m.state.retiredThrough {
 		return fmt.Errorf("%w: snapshot regressed transaction admission", errCorrupt)
 	}
+	if err := m.persist.wait(); err != nil {
+		return err
+	}
 	// A failed directory sync after rename leaves an uncertain pointer.
+	// Block new pins until publication has succeeded or latched the failure.
+	m.readMu.Lock()
 	s.keep = true
-	if err := publishGeneration(m.dir, s.name); err != nil {
+	if err := publishGeneration(m.dir, s.name, syncDir); err != nil {
+		err = m.persist.failBarrier(err)
+		m.readMu.Unlock()
 		return err
 	}
 	old, oldName := m.db, m.generation
 	m.dbMetrics.Track(s.db)
-	m.readMu.Lock()
 	var detached []*tarp.Snapshot
 	for _, pin := range m.readPins {
 		if snapshot := pin.detachSnapshot(); snapshot != nil {
@@ -548,7 +561,7 @@ func pruneRestoreStages(dir, active string) error {
 	return nil
 }
 
-func publishGeneration(dir, name string) error {
+func publishGeneration(dir, name string, syncDir func(string) error) error {
 	file, err := os.CreateTemp(dir, ".current-")
 	if err != nil {
 		return err
@@ -563,6 +576,10 @@ func publishGeneration(dir, name string) error {
 	if err := os.Rename(file.Name(), filepath.Join(dir, "CURRENT")); err != nil {
 		return err
 	}
+	return syncDir(dir)
+}
+
+func syncGenerationDir(dir string) error {
 	directory, err := os.Open(dir)
 	if err != nil {
 		return err
