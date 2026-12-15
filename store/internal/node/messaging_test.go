@@ -23,7 +23,7 @@ func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	m.init()
 	policy := &messaging.Topic{Partitions: 2}
 	gate := m.gate(policy, 0)
-	if cap(gate.relay) != 1 || cap(gate.write) != 1 || gate.write == gate.relay ||
+	if cap(gate) != 1 ||
 		m.gate(policy, 0) != gate || m.gate(policy, 1) == gate ||
 		m.gate(&messaging.Topic{Partitions: 2}, 0) == gate {
 		t.Fatal("the gate must serialize only the same partition of the same topic")

@@ -36,30 +36,19 @@ func TestMessagingStreamWaitOnlyForLeaseOrWake(t *testing.T) {
 	})
 }
 
-func TestMessagingRelayReceiptSurvivesOnlyGroupProgress(t *testing.T) {
-	s := &cluster.TopicPartitionState{
-		Next: 1, PendingEventId: []byte("id"), PendingDigest: []byte("digest"), PendingKey: []byte("key"),
-		History: []*cluster.TopicEvent{{}}, Groups: []*cluster.GroupPosition{{Ranges: []*cluster.DeliveryRange{{End: 1}}}},
+func TestPartitionDeltaCarriesOnlyChangedProducer(t *testing.T) {
+	before := &cluster.TopicPartitionState{Next: 7, ReclaimedAt: 3, Producers: []*cluster.ProducerProgress{{Key: []byte("a"), Count: 7}}}
+	state := proto.CloneOf(before)
+	state.Groups = []*cluster.GroupPosition{{Group: "workers", Next: 7}}
+	_, delta := partitionDelta(before, state)
+	if len(delta.Producers) != 0 || len(delta.Groups) != 1 || delta.ReclaimedAt != 3 {
+		t.Fatalf("ACK rewrote progress or dropped fence: %v", delta)
 	}
-	prior := receiptOf(s)
-	fresh := proto.CloneOf(s)
-	fresh.Groups[0].Next = 1
-	fresh.Groups[0].Ranges = nil
-	fresh.History = nil
-	if !prior.matches(fresh) {
-		t.Fatal("an ACK and prefix trim invalidated the unchanged receipt")
-	}
-	for field, change := range map[string]func(*cluster.TopicPartitionState){
-		"tail":   func(v *cluster.TopicPartitionState) { v.Next++ },
-		"id":     func(v *cluster.TopicPartitionState) { v.PendingEventId[0]++ },
-		"key":    func(v *cluster.TopicPartitionState) { v.PendingKey[0]++ },
-		"digest": func(v *cluster.TopicPartitionState) { v.PendingDigest[0]++ },
-	} {
-		got := proto.CloneOf(fresh)
-		change(got)
-		if prior.matches(got) {
-			t.Fatalf("accepted changed %s after verification", field)
-		}
+	state.Next++
+	state.Producers = append(state.Producers, &cluster.ProducerProgress{Key: []byte("b"), Count: 1, Offset: 7})
+	_, delta = partitionDelta(before, state)
+	if len(delta.Producers) != 1 || string(delta.Producers[0].Key) != "b" || delta.ReclaimedAt != 3 {
+		t.Fatalf("append delta: %v", delta)
 	}
 }
 

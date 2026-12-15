@@ -21,7 +21,7 @@ var (
 	mergeStageKey  = []byte{0, 8}
 
 	mergeExportFamilies = [...]byte{
-		topicEventFamily, outboxEventFamily, decidedFamily, groupFamily,
+		topicEventFamily, outboxEventFamily, decidedFamily, groupFamily, producerFamily,
 		indexFamily,
 		topicFamily, outboxFamily,
 		primaryFamily,

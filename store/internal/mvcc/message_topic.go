@@ -47,7 +47,8 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	s := c.GetTopic()
 	ks, key := c.Keyspace, c.Key
 	t := m.policy.Topic(ks, s.Topic.GetTopicId())
-	if c.RetireCount != 0 || t == nil || s.Topic.GetPartition() >= t.Partitions || s.Topic.GetKeyspace() != ks ||
+	if c.RetireCount != 0 || c.Generation != 0 || c.First != 0 ||
+		t == nil || s.Topic.GetPartition() >= t.Partitions || s.Topic.GetKeyspace() != ks ||
 		!bytes.Equal(key, contract.TopicAnchor(s.Topic)) || !bytes.Equal(s.PolicyDigest, m.policy.Fingerprint()) {
 		return ErrInvalid
 	}
@@ -63,7 +64,8 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	if err != nil {
 		return err
 	}
-	prior, err := h.topic(ks, key)
+	appending := s.Next > h.next
+	prior, err := h.topic(ctx, v, ks, key, appending)
 	if err != nil {
 		return err
 	}
@@ -71,13 +73,17 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		s.Next-max(c.Oldest, h.next) != uint64(len(s.History)) || s.NowMillis < prior.NowMillis {
 		return ErrInvalid
 	}
-	if s.Next == h.next {
-		if !bytes.Equal(s.PendingEventId, prior.PendingEventId) || !bytes.Equal(s.PendingDigest, prior.PendingDigest) ||
-			!bytes.Equal(s.PendingKey, prior.PendingKey) || s.PendingCount != prior.PendingCount {
+	var producer *cluster.ProducerProgress
+	if appending {
+		if len(s.Producers) != 1 {
 			return ErrInvalid
 		}
-	} else if uint64(s.PendingCount) != s.Next-h.next || len(s.PendingEventId) != 32 || len(s.PendingDigest) != 32 ||
-		!validLogicalKey(s.PendingKey) || !proto.Equal(t.Route(s.PendingKey), s.Topic) {
+		producer = s.Producers[0]
+		if !validLogicalKey(producer.GetKey()) || !proto.Equal(t.Route(producer.Key), s.Topic) {
+			return ErrInvalid
+		}
+	}
+	if messaging.ApplyProgress(prior, s, c.ForgetProducers) != nil {
 		return ErrInvalid
 	}
 	groups, err := h.positions(ctx, v, ks, key)
@@ -97,11 +103,21 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		return err
 	}
 	h.revision = c.CommitTs
+	if appending {
+		if h.progressRevision != 0 {
+			r.slots = append(r.slots, progressSlot)
+			r.payload += h.progressBytes
+		}
+		row, err := h.encodeProgress(s)
+		if err != nil {
+			return err
+		}
+		batch.Put(keyedTimestamp(producerFamily, ks, key, h.revision), row)
+	}
 	for i, e := range s.History {
 		off := max(h.next, c.Oldest) + uint64(i)
-		if len(e.GetEventId()) != 32 || e.Offset != off || e.CommitTs == 0 || e.AcceptedUnixMillis != s.NowMillis ||
-			e.Publication.GetTopicId() != t.ID || !bytes.Equal(e.Publication.GetKey(), s.PendingKey) ||
-			off == h.next && !bytes.Equal(e.EventId, s.PendingEventId) {
+		if len(e.GetEventId()) != 32 || e.Offset != off || e.CommitTs < producer.Generation || e.AcceptedUnixMillis != s.NowMillis ||
+			e.Publication.GetTopicId() != t.ID || !bytes.Equal(e.Publication.GetKey(), producer.Key) {
 			return ErrInvalid
 		}
 		row, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint32(nil, h.position), e)
@@ -155,7 +171,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		return err
 	}
 	s.Groups = groups
-	if int(h.eventBytes)+proto.Size(s) > messaging.MaxStateBytes || h.next-h.first > uint64(h.eventBytes)/minEventBytes {
+	if int(h.eventBytes)+int(h.progressBytes)+proto.Size(s) > messaging.MaxStateBytes || h.next-h.first > uint64(h.eventBytes)/minEventBytes {
 		return ErrTooLarge
 	}
 	if err := r.replace(batch, ks, key, topicFamily, h); err != nil {

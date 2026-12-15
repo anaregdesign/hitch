@@ -47,7 +47,7 @@ func TestMixedRetentionAndReplayVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	events := []*cluster.TopicEvent{testEvent(0, 96), testEvent(1, 96), testEvent(2, 96)}
-	if _, n, err := topic.AppendBatch(s, events, false); err != nil || n != 2 {
+	if _, n, err := topic.AppendBatch(s, events, 1, 0); err != nil || n != 2 {
 		t.Fatalf("initial prefix %d: %v", n, err)
 	}
 	target := &cluster.ShardTarget{ClusterIncarnation: []byte("live")}
@@ -69,7 +69,7 @@ func TestMixedRetentionAndReplayVisibility(t *testing.T) {
 		t.Fatalf("unopened protected Group lost data: %v %v", expired, err)
 	}
 	before := proto.CloneOf(s)
-	if _, err := topic.Append(s, events[2], true); err != ErrFull || !proto.Equal(s, before) {
+	if _, err := topic.Append(s, events[2], 1, s.Next); err != ErrFull || !proto.Equal(s, before) {
 		t.Fatalf("append crossed a protected pin: %v", err)
 	}
 	replay, err := topic.Subscribe(s, sub, "auditor", 0)
@@ -94,7 +94,7 @@ func TestMixedRetentionAndReplayVisibility(t *testing.T) {
 	if _, err := topic.Ack(s, ack, "bank"); err != nil || len(s.History) != 1 || s.History[0].Offset != 1 {
 		t.Fatalf("reclaim on protected ACK: %v", err)
 	}
-	if _, err := topic.Append(s, events[2], true); err != nil {
+	if _, err := topic.Append(s, events[2], 1, s.Next); err != nil {
 		t.Fatal(err)
 	}
 	sub.Group = "extra"
@@ -125,7 +125,7 @@ func TestQuarantinePinAndFinalGroupRetirement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := topic.AppendBatch(state, []*cluster.TopicEvent{testEvent(0, 32), testEvent(1, 32)}, false); err != nil {
+	if _, _, err := topic.AppendBatch(state, []*cluster.TopicEvent{testEvent(0, 32), testEvent(1, 32)}, 1, 0); err != nil {
 		t.Fatal(err)
 	}
 	deleted := &cluster.GroupPosition{Group: "billing", Control: &cluster.GroupControl{Deleted: true}}
@@ -142,7 +142,7 @@ func TestQuarantinePinAndFinalGroupRetirement(t *testing.T) {
 		t.Fatal("no reader should still pin the queue")
 	}
 	for range 2 {
-		if off, err := topic.Append(state, testEvent(2, 32), true); err != nil || off != 2 || state.Next != 3 || len(state.History) != 0 {
+		if off, err := topic.Append(state, testEvent(2, 32), 1, 2); err != nil || off != 2 || state.Next != 3 || len(state.History) != 0 {
 			t.Fatalf("receipt-only transfer: %d %v", off, err)
 		}
 	}
@@ -175,7 +175,7 @@ func TestFilteredSubscriptionContiguousRanges(t *testing.T) {
 		if i == 3 {
 			e.Change.Operation = &kv.Mutation_Delete{Delete: &kv.Delete{}}
 		}
-		if _, err := topic.Append(s, e, true); err != nil {
+		if _, err := topic.Append(s, e, 1, s.Next); err != nil {
 			t.Fatal(err)
 		}
 	}

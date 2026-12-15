@@ -9,9 +9,9 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
-// Each job pins at most one MaxQueueBytes offer. Reserve both the ordering
-// key and the destination until retirement, so a blocked partition cannot
-// use the other seven workers waiting for the very same receipt.
+// Each job pins at most one MaxQueueBytes offer. Locally reserve one job
+// per key and destination for fairness, so an unavailable partition cannot
+// exhaust the worker pool. Other Stores may concurrently verify their keys.
 const relaySlots = 8
 
 type relayJob struct {

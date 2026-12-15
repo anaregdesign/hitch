@@ -404,7 +404,7 @@ func verifyRejectedBackup(t *testing.T, ctx context.Context, compose composeRunn
 			"--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "CHOWN", "--security-opt", "no-new-privileges")
 	}
 	varied := []struct{ detail, edit string }{
-		{"unsupported or incomplete cluster backup manifest", `grep -q '"Format": 4,' /invalid/cut/manifest.json && sed -i 's/"Format": 4,/"Format": 3,/' /invalid/cut/manifest.json`},
+		{"unsupported or incomplete cluster backup manifest", `grep -q '"Format": 5,' /invalid/cut/manifest.json && sed -i 's/"Format": 5,/"Format": 4,/' /invalid/cut/manifest.json`},
 		{"unexpected size or file type", `printf x >> /invalid/cut/shard-2.bin`},
 	}
 	for index, variant := range varied {

@@ -17,8 +17,10 @@ const (
 	topicEventFamily  byte = 'b'
 	outboxEventFamily byte = 'c'
 	groupFamily       byte = 'g'
+	producerFamily    byte = 'h'
 	maxGroups              = 128
 	queueHintBytes         = 8 + 64
+	progressRefBytes       = 8 + 4
 	// Every event includes at least its 32-byte ID and two field frames.
 	minEventBytes = 36
 	headHeader    = 4*8 + 2*4 + 1
@@ -32,6 +34,8 @@ type messageHead struct {
 	eventBytes                        uint32   // protobuf repeated field bytes for [first,next)
 	position                          uint32   // Topic byte position at next, modulo 2^32
 	groups                            []uint64 // current revision for each stable slot, in creation order
+	progressRevision                  uint64   // immutable producer table, replaced only on append
+	progressBytes                     uint32   // encoded table size for admission on Group updates
 	data                              []byte   // compact TopicPartitionState or Outbox policy fingerprint
 	topicID                           string   // fixed-size scheduling hint in an Outbox head
 	sourceMillis                      uint64
@@ -41,6 +45,8 @@ func (h messageHead) encode() []byte {
 	size := headHeader + 8*len(h.groups) + len(h.data)
 	if h.generation != 0 {
 		size += queueHintBytes
+	} else {
+		size += progressRefBytes
 	}
 	buf := make([]byte, 0, size)
 	buf = binary.BigEndian.AppendUint64(buf, h.revision)
@@ -58,6 +64,9 @@ func (h messageHead) encode() []byte {
 		var id [64]byte
 		copy(id[:], h.topicID)
 		buf = append(buf, id[:]...)
+	} else {
+		buf = binary.BigEndian.AppendUint64(buf, h.progressRevision)
+		buf = binary.BigEndian.AppendUint32(buf, h.progressBytes)
 	}
 	return append(buf, h.data...)
 }
@@ -93,7 +102,18 @@ func parseHead(raw []byte, topic bool) (messageHead, error) {
 		h.groups[i] = stamp
 		raw = raw[8:]
 	}
-	if !topic {
+	if topic {
+		if len(raw) <= progressRefBytes {
+			return h, errCorrupt
+		}
+		h.progressRevision = binary.BigEndian.Uint64(raw)
+		h.progressBytes = binary.BigEndian.Uint32(raw[8:])
+		if (h.progressRevision == 0) != (h.next == 0) || (h.progressBytes == 0) != (h.next == 0) ||
+			h.progressRevision > h.revision || h.progressBytes > messaging.MaxProducerBytes {
+			return h, errCorrupt
+		}
+		raw = raw[progressRefBytes:]
+	} else {
 		if len(raw) != queueHintBytes+32 {
 			return h, errCorrupt
 		}
@@ -112,8 +132,13 @@ func parseHead(raw []byte, topic bool) (messageHead, error) {
 }
 
 // Each repeated message field used below has a one-byte protobuf tag.
-func fieldBytes(n int) int            { return 1 + protowire.SizeBytes(n) }
-func (h messageHead) queueBytes() int { return fieldBytes(len(h.data)) + int(h.eventBytes) }
+func fieldBytes(n int) int { return 1 + protowire.SizeBytes(n) }
+
+// Reserve both sequence fields at their widest encoding. A prewrite has
+// no commit timestamp yet and a partial retirement advances First.
+func (h messageHead) queueBytes() int {
+	return fieldBytes(len(h.data)) + int(h.eventBytes) + 2*(1+binary.MaxVarintLen64)
+}
 
 func (h messageHead) eventPrefix(ks string, key []byte) []byte {
 	if h.generation != 0 {
@@ -140,11 +165,54 @@ func (h messageHead) charge(ks string, key []byte) int {
 		int(h.eventBytes) + int(h.next-h.first)*rowKeyBytes
 }
 
-func (h messageHead) topic(ks string, key []byte) (*cluster.TopicPartitionState, error) {
+// The last repeated field of TopicPartitionState is one immutable row.
+// Group updates keep its reference, including when a trim removes all events.
+func (h *messageHead) encodeProgress(s *cluster.TopicPartitionState) ([]byte, error) {
+	raw, err := deterministic.Marshal(&cluster.TopicPartitionState{Producers: s.Producers})
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || len(raw) > messaging.MaxProducerBytes {
+		return nil, ErrInvalid
+	}
+	h.progressRevision, h.progressBytes = h.revision, uint32(len(raw))
+	s.Producers = nil
+	return raw, nil
+}
+
+func (h messageHead) progress(ctx context.Context, v keyGetter, ks string, key []byte) ([]byte, error) {
+	if h.progressRevision == 0 {
+		return nil, nil
+	}
+	raw, err := lookup(ctx, v, keyedTimestamp(producerFamily, ks, key, h.progressRevision))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) != int(h.progressBytes) {
+		return nil, errCorrupt
+	}
+	return raw, nil
+}
+
+func (h messageHead) topic(ctx context.Context, v keyGetter, ks string, key []byte, withProgress bool) (*cluster.TopicPartitionState, error) {
 	s := new(cluster.TopicPartitionState)
 	if h.revision != 0 && (proto.Unmarshal(h.data, s) != nil || len(s.Groups) != 0 || len(s.History) != 0 ||
-		s.Next != h.next || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key)) {
+		len(s.Producers) != 0 || s.Next != h.next || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key)) {
 		return nil, errCorrupt
+	}
+	if withProgress && h.next != 0 {
+		raw, err := h.progress(ctx, v, ks, key)
+		if err != nil {
+			return nil, err
+		}
+		var table cluster.TopicPartitionState
+		if proto.Unmarshal(raw, &table) != nil {
+			return nil, errCorrupt
+		}
+		s.Producers = table.Producers
+		if messaging.ValidateProgress(s) != nil {
+			return nil, errCorrupt
+		}
 	}
 	return s, nil
 }
@@ -235,7 +303,7 @@ func (h messageHead) events(ctx context.Context, v keyGetter, ks string, key []b
 }
 
 func (h messageHead) queue(ctx context.Context, v keyGetter, ks string, key []byte, end uint64) (*cluster.MessageQueue, error) {
-	q := &cluster.MessageQueue{PolicyDigest: h.data, Events: make([]*cluster.TopicEvent, 0, end-h.first)}
+	q := &cluster.MessageQueue{PolicyDigest: h.data, Generation: h.generation, First: h.first, Events: make([]*cluster.TopicEvent, 0, end-h.first)}
 	err := h.events(ctx, v, ks, key, end, func(raw []byte) error {
 		e := new(cluster.TopicEvent)
 		if proto.Unmarshal(raw, e) != nil || !bytes.Equal(e.Publication.GetKey(), key) || len(e.EventId) != 32 || e.CommitTs == 0 {
@@ -262,7 +330,8 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 		return deterministic.Marshal(q)
 	}
 	// In TopicPartitionState fields 1 and 2 precede History and Groups.
-	// The compact header contains those two followed by fields 5 and up.
+	// The compact header contains those two followed by fields 5–7.
+	// The immutable producer table supplies the final repeated field.
 	prefix := 0
 	for prefix < len(h.data) {
 		num, _, n := protowire.ConsumeField(h.data[prefix:])
@@ -274,7 +343,14 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 		}
 		prefix += n
 	}
-	size := len(h.data) + int(h.eventBytes)
+	progress, err := h.progress(ctx, v, ks, key)
+	if err != nil {
+		return nil, err
+	}
+	size := len(h.data) + int(h.eventBytes) + len(progress)
+	if size > messaging.MaxStateBytes {
+		return nil, errCorrupt
+	}
 	groups := make([][]byte, len(h.groups))
 	for i, stamp := range h.groups {
 		raw, err := lookup(ctx, v, groupKey(ks, key, byte(i), stamp))
@@ -298,5 +374,6 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 	for _, raw := range groups {
 		data = protowire.AppendBytes(protowire.AppendTag(data, 4, protowire.BytesType), raw)
 	}
-	return append(data, h.data[prefix:]...), nil
+	data = append(data, h.data[prefix:]...)
+	return append(data, progress...), nil
 }

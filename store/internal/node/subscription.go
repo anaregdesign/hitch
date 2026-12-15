@@ -24,7 +24,7 @@ const maxSubscriptionStreams = 256
 type messageSignals struct {
 	mu            sync.Mutex
 	streams       map[*subscriptionWaiter]struct{}
-	gates         map[partitionKey]*partitionGates
+	gates         map[partitionKey]chan struct{}
 	relay         chan struct{}
 	scans, checks atomic.Uint64
 }
@@ -36,12 +36,12 @@ type partitionKey struct {
 
 // The immutable Store policy owns the Topic pointers. Only validated
 // partition numbers reach this map, so the policy bounds its size.
-func (m *messageSignals) gate(t *messaging.Topic, partition uint32) *partitionGates {
+func (m *messageSignals) gate(t *messaging.Topic, partition uint32) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := partitionKey{t, partition}
 	if m.gates[k] == nil {
-		m.gates[k] = &partitionGates{relay: make(chan struct{}, 1), write: make(chan struct{}, 1)}
+		m.gates[k] = make(chan struct{}, 1)
 	}
 	return m.gates[k]
 }
@@ -62,7 +62,7 @@ type subscriptionWaiter struct {
 
 func (m *messageSignals) init() {
 	m.streams = make(map[*subscriptionWaiter]struct{})
-	m.gates = make(map[partitionKey]*partitionGates)
+	m.gates = make(map[partitionKey]chan struct{})
 	m.relay = make(chan struct{}, 1)
 }
 
@@ -200,7 +200,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		var confirmedEpoch, frameEnd uint64
 		var confirmedLease int64
 		var outstanding, more bool
-		err = n.partition(check, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
+		err = n.partition(check, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
 			n.messages.checks.Add(1)
 			if epoch != 0 {
 				g := messaging.FindGroup(s, in.Group)

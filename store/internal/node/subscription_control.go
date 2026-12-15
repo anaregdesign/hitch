@@ -71,7 +71,7 @@ func (n *Node) Control(ctx context.Context, req *connect.Request[cluster.Control
 		return nil, messageFailure(err)
 	}
 	var out *cluster.ControlResponse
-	err = n.partition(ctx, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
+	err = n.partition(ctx, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
 		var e error
 		out, e = t.Control(s, in, id.ID)
 		return e
@@ -93,7 +93,7 @@ func (n *Node) Nack(ctx context.Context, req *connect.Request[cluster.NackReques
 		return nil, messageFailure(err)
 	}
 	var out *cluster.NackResponse
-	err = n.partition(ctx, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
+	err = n.partition(ctx, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
 		var e error
 		out, e = t.Nack(s, in, id.ID)
 		return e

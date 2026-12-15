@@ -8,7 +8,7 @@ import (
 	"github.com/anaregdesign/tarp"
 )
 
-// A replacement owns exactly the event prefix and Group versions that
+// A replacement owns exactly the event prefix, Group and producer versions that
 // became unreachable at this commit. Their rows live as long as the old
 // head can be selected by a backup. GC advances a durable cursor through
 // these rows only when the replacing timestamp is below the read floor.
@@ -19,7 +19,12 @@ type messageHistory struct {
 	head           []byte
 }
 
-const historyHeader = 13
+const (
+	historyHeader = 13
+	// The one producer table per Topic uses the first slot outside the
+	// Group range. Both kinds of references share a single paged GC cursor.
+	progressSlot = maxGroups
+)
 
 func (r messageHistory) count() uint32 { return r.events + uint32(len(r.slots)) }
 
@@ -42,7 +47,7 @@ func parseHistory(raw []byte) (messageHistory, error) {
 	r.events = binary.BigEndian.Uint32(raw[4:])
 	r.payload = binary.BigEndian.Uint32(raw[8:])
 	n := int(raw[12])
-	if n > maxGroups || len(raw) < historyHeader+n+headHeader || r.payload > maxRecordSize ||
+	if n > maxGroups+1 || len(raw) < historyHeader+n+headHeader || r.payload > maxRecordSize ||
 		r.events > messaging.MaxStateBytes/minEventBytes {
 		return r, errCorrupt
 	}
@@ -110,10 +115,14 @@ func (r messageHistory) prune(ctx context.Context, v *tarp.Snapshot, batch *tarp
 			row = binary.BigEndian.AppendUint64(prefix, h.first+uint64(r.cursor))
 		} else {
 			slot := r.slots[r.cursor-r.events]
-			if int(slot) >= len(h.groups) {
+			switch {
+			case slot == progressSlot && h.progressRevision != 0:
+				row = keyedTimestamp(producerFamily, ks, logical, h.progressRevision)
+			case int(slot) < len(h.groups):
+				row = groupKey(ks, logical, slot, h.groups[slot])
+			default:
 				return 0, errCorrupt
 			}
-			row = groupKey(ks, logical, slot, h.groups[slot])
 		}
 		value, err := lookup(ctx, v, row)
 		if err != nil {

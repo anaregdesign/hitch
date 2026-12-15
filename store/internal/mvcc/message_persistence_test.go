@@ -24,7 +24,7 @@ func TestMessageFramesPublishInOrderBeforePersistence(t *testing.T) {
 	_, _, err = topic.AppendBatch(current, []*cluster.TopicEvent{{
 		EventId: messaging.Digest([]byte("first")), TransactionId: messaging.Digest([]byte("tx")),
 		Publication: &kv.Publication{TopicId: topic.ID, Key: key}, CommitTs: 1,
-	}}, false)
+	}}, 1, 0)
 	requireNoError(t, err)
 	build := func(s *cluster.TopicPartitionState, digest []byte, ts uint64) []byte {
 		cmd, err := MessageCommand(&cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor,
@@ -60,12 +60,12 @@ func TestMessageFramesPublishInOrderBeforePersistence(t *testing.T) {
 	}
 	receipt, err := m.MessageReceipt(t.Context(), m.Target(), "default", anchor)
 	requireNoError(t, err)
-	if receipt.Next != 1 || len(receipt.History) != 0 || !bytes.Equal(receipt.PendingDigest, current.PendingDigest) {
+	if receipt.Next != 1 || len(receipt.History) != 0 || len(receipt.Producers) != 1 || !proto.Equal(receipt.Producers[0], current.Producers[0]) {
 		t.Fatal("stale or expanded receipt")
 	}
 	_, err = topic.Subscribe(state, &cluster.SubscribeRequest{Target: m.Target(), Topic: part, Group: "workers", Consumer: "a", MaxEvents: 1, MaxBytes: 512}, "subscriber", 0)
 	requireNoError(t, err)
-	state.History = nil
+	state.History, state.Producers = nil, nil
 	out, err = m.ApplyBatch([]BatchEntry{{3, build(state, digest, 4)}})
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(out[0]))
