@@ -213,6 +213,16 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.14.0 beta record](../.github/qualification/releases/v0.14.0.json)
+pins the Store and Gateway from [the service commit](https://github.com/anaregdesign/hitch/commit/f8396b8c503e97cbaa20245083fef7221cb8acd5),
+SDK v0.10.0 and PB v0.11.0. Tarp remains at v0.26.0. Store format 10
+and backup format 4 require a fresh cluster. Review the [subscription
+contract](design/subscriptions.md) before assigning workers or releasing
+a protected cursor. [#139](https://github.com/anaregdesign/hitch/issues/139)
+and [#140](https://github.com/anaregdesign/hitch/issues/140) track recovery,
+projection safety and comparison results. Independent-host endurance and
+production capacity remain unqualified.
+
 The [v0.13.0 beta record](../.github/qualification/releases/v0.13.0.json)
 pins both container images from [the service commit](https://github.com/anaregdesign/hitch/commit/f5d47e7d1973679b7402c7cbc4e1d9a1936b5062),
 SDK v0.9.0 and PB v0.10.0. Store format 9 and backup format 3 require
@@ -293,9 +303,9 @@ Check the published Stores' reported `build_version` through
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`
-named for the exact service tag (for example `v0.13.0.json`) with its tag
+named for the exact service tag (for example `v0.14.0.json`) with its tag
 revision, actual Store/Gateway index and platform digests, and actual SDK/PB
-versions, revisions and checksums (`sdk@v0.9.0` and `pb@v0.10.0` for `v0.13.0`).
+versions, revisions and checksums (`sdk@v0.10.0` and `pb@v0.11.0` for `v0.14.0`).
 Require fresh public cache verification of the SDK and PB archives and `go.mod`
 files, and exact revision and digest matches for both Linux platforms. The
 workflow binds the fixture to those verified pins. Do not add a placeholder
@@ -315,11 +325,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.13.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.14.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.13.0`. It runs only when dispatched or called; it cannot
+with `release: v0.14.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
