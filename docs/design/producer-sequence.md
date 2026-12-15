@@ -1,101 +1,120 @@
-# Producer progress for Relay
+# Relay with bounded producer lanes
 
-[Hitch #147](https://github.com/anaregdesign/hitch/issues/147) changes how
-a committed Outbox prefix moves to a Topic partition. A stalled retirement
-of key A must leave key B free to append on the same partition while space
-is available. Every accepted prefix has one immutable interval of offsets.
-Subscriber delivery remains at least once. Retention, deliberate skips,
-external effects and a client writing a new transaction are separate contracts.
+[Hitch #153](https://github.com/anaregdesign/hitch/issues/153) retains the
+logical FIFO guarantee of [#147](https://github.com/anaregdesign/hitch/issues/147).
+Pipeline independent transfers to the same partition, transfer ready keys
+together and use a fixed set of physical producers. No durable registration
+is required per distinct source key. A stalled retirement may pin a lane
+but cannot by itself reserve the partition. Subscriber delivery remains at
+least once. Retention, deliberate skips, external effects and a client
+writing a new transaction are separate contracts.
 
-## Identity and ordering
+## Two kinds of identity
 
-Use the Keyspace and exact source key as Producer ID. Keep one FIFO across
-all Topics for this producer. Explicit publications and CDC share the same
-rules. At a destination the Keyspace is implicit in the Topic anchor.
-A sequence is the lexicographic pair (generation, first). Generation is
-the commit timestamp that created a nonempty queue. First is the absolute
-ordinal of the current head in that generation. A suffix extends the live
-interval. A retirement advances first by the confirmed count. After drain
-the next creation must have a strictly higher generation and starts at zero.
-Reservations cannot pass unresolved intents. Fence new commit timestamps
-above previously committed state, including after transfer and restore.
-Reject counter overflow. Never derive identity from a Shard, Leader, term,
-transport request or event payload.
+Use (Keyspace, key, generation, first) to identify a FIFO prefix. Keep one
+FIFO per key across Topics, including CDC and explicit publications. The
+generation is the commit timestamp that created a nonempty queue. First is
+the absolute ordinal of its head. A suffix extends the live interval.
+Retirement advances first by exactly the confirmed count. After drain a
+strictly newer generation starts at zero. Preserve the timestamp floor on
+transfer and restore. Reject wraparound. Each event routes to one immutable
+partition by source key. Ordinals for other Topics may be absent at this
+destination. Freeze [routing](subscriptions.md#routing-and-migration)
+through drain. A Shard ID, term or RPC cannot identify a prefix.
 
-Route each event to exactly one immutable Topic partition using its source
-key. Its sequence can skip ordinals addressed to other Topics. Prove that
-the offered interval is the live head instead of inferring continuity from
-a destination counter. Freeze Topic routing through drain as required by
-[subscription migration](subscriptions.md#routing-and-migration).
+Use (Topic partition, slot, sequence) to identify a physical producer
+incarnation. There are sixteen slots per partition. Choose a free bit of
+the slot mask after verified collection. Set sequence to the **existing
+exclusive partition tail** under the writer gate. Zero is valid. A fresh
+append of m events occupies [sequence, sequence + m), with m positive.
+One contiguous subinterval belongs to each accepted key. Sequence strictly
+increases even when reusing a different slot. Empty offers, pure retries,
+failed CAS and ACKs cannot spend a sequence. There are no grants to
+recover, no global counter, no gap to fill, and no additional lock, quorum
+round, timestamp or RPC for sequence assignment. Independent partitions
+have separate tails. This is a structural claim. It places no time bound
+on the existing partition gate or consensus.
 
-## Transition rules
+## Dispatch and proof
 
-1. The current source Leader reads under quorum and offers a nonempty
-   same-Topic prefix of up to 128 events. Include its target, term and
-   sequence. Authenticate Store peers. Keep at most eight jobs per Store.
-   Use one local reservation per key and destination for dispatch fairness.
-   These reservations are scheduling hints and disappear on restart.
-2. At the destination, confirm quorum and read the partition reclamation
-   fence **before** verifying the source. Verify target, term, sequence,
-   count and digest of the entire offered prefix at the source. Release
-   all snapshot handles and writer gates before remote calls. Multiple
-   Stores may verify concurrently.
-3. Under the partition writer gate recheck owner, target, term and fence.
-   Read the latest revision, including any intervening ACKs, trims and
-   appends. Look up only this Producer ID for deduplication.
-   * Equal sequence requires at least the accepted count and an identical
-     digest of that many source events. Return the stored offset and count,
-     even with a longer offer, a later tail or an empty history. A shorter
-     or conflicting retry fails without changing the partition.
-   * An older generation or overlap with the last interval in the same
-     generation fails. For a new sequence require an absent or preceding
-     record and the authoritative verification from step 2.
-   * Fit the largest admissible nonempty prefix without dropping protected
-     rows. Atomically assign consecutive offsets, advance the exclusive
-     tail and store key, generation, first, count, digest and starting
-     offset. Replicate only the changed record and any verified removals
-     in the delta. Compare the entire destination revision at apply.
-4. Retire exactly that prefix under the original source target, term,
-   generation, first, first Event ID, count and ordered digest. Preserve
-   any appended suffix. A definitive timestamp conflict with an otherwise
-   valid retirement permits one immediate source-only retry with a new
-   timestamp and the same preconditions. A changed head, outstanding
-   intent, lost reply or change of authority requires recovery from durable
-   state. A retry never advances the head by a guessed count.
+1. A Store scans pages of 32 ready heads, rotating the Shard and key
+   cursors. Group available keys of a single source target, Keyspace and
+   destination partition without waiting to fill the batch. Exclude
+   unresolved intents and locally reserved keys. Admit eight jobs per
+   Store and at most four for one destination. Release reservations on
+   completion. A crash discards only these scheduling hints.
+2. Read one quorum-confirmed cut of the source. Offer up to 32 distinct
+   nonempty prefixes and 128 events in total within the 1536 KiB queue
+   budget. Keep each FIFO prefix intact up to its Topic boundary and
+   event limit. Defer a later key if it would overflow the aggregate
+   budget. A retry must be able to include its original accepted count.
+3. Authenticate Store peers. Confirm the destination Leader and sample
+   its durable tail N and receipt set **before** verifying the source.
+   Send one VerifySource to that owner for the entire offer, including
+   metadata queries for other retained keys. Match target, term, key
+   order, generation, first, exact length and digest of ordered events.
+   A positive count requires ownership. Only an explicit owned response
+   with generation and first zero proves absence. A key outside a split
+   source is unknown. A metadata query to another current owner is
+   needed only under collection pressure. Release snapshot handles and
+   writer gates before waiting for remote proof.
+4. Recheck replica, target and term under partition admission. Read the
+   latest revision, preserving intervening appends, trims and ACKs.
+   Reject if the maximum collected end now exceeds N. A prefix seen at
+   sample time may only be replayed or rejected. A prefix absent then
+   but present now also replays. Require matching generation and first,
+   at least the accepted count and the same digest for that count.
+   Return its immutable offset and count even if the offer grew or
+   retention removed the entire history. Reject overlaps, conflicts,
+   duplicate keys and shorter retries. Only a head missing from both
+   observations may be newly appended.
+5. Plan one new lane with the fitting fresh prefixes in request order.
+   A final prefix may fit only in part. Preserve protected history.
+   Return all valid replay receipts even at capacity. If nothing fresh
+   fits, preserve all lanes and leave unconfirmed queues pending. A
+   successful delta atomically persists the new tail, log changes,
+   receipts and exact removals under the previous revision CAS. Store
+   the table in an immutable row shared by Group updates and trims.
+6. Check every returned receipt against a distinct offered prefix before
+   retiring. In one source decision check target, term, ownership, no
+   conflicting intent, generation, first, count and ordered digest
+   including Event IDs for every confirmed key. Apply all head changes
+   together or none. Preserve suffixes. Retry a definitive timestamp
+   conflict once locally with identical preconditions. After a lost
+   reply, changed authority or other failure rebuild work from durable
+   heads. New owners may regroup prefixes independently.
 
-## Bounded progress and reclamation
+## Collection and delayed proof
 
-Keep records in increasing offset order. Bound each partition to 128
-records and 48 KiB, charging key length plus 96 bytes per record for
-worst-case protobuf framing and numeric values. The existing total partition
-image limit still applies. Store the progress table as one immutable row
-referenced by the partition revision. Group updates and trims reuse it.
-Retain versions while any supported read or backup can reach them.
+Keep lanes sorted by sequence, with at most 128 receipts and 48 KiB per
+partition. Charge 32 bytes per lane and key length plus 96 bytes per
+receipt. Validate the encoded bound too. Independent of past cardinality,
+at most 16 jobs can occupy durable slots without collection. A single
+job can span multiple keys. Backpressure is required when all slots are
+pinned. An accepted prefix always remains replayable without a free slot.
 
-Only a new producer needing room may evict. Check candidates in offset
-order. A quorum read at the current owner must show an empty source, a
-later generation or a head at or beyond the end of the candidate interval.
-Unavailability cannot prove retirement. Recheck the exact candidate under
-the destination revision. Never discard evidence just because time passed,
-a Group committed, a queue is slow or a process restarted. If capacity
-cannot be secured, reject the new append and preserve the source.
-Existing producers can still resolve a pending receipt without a free slot.
+A lane can hold older receipts even after a key advances. Collect it
+only with a fresh append, after checking **every** member has an owned
+quorum observation of an empty FIFO, a newer generation, or a first
+ordinal at or beyond the confirmed end. Recheck slot and sequence against
+the current table. Discard stale collection candidates. Never infer
+retirement from a timeout, Group ACK, trim, another key or missing owner.
 
-An eviction commits only with an append and sets `reclaimed_at` to the new
-exclusive tail. This strictly advances the fence. Otherwise preserve it.
-Consider an old verifier that saw no record, read a valid head and stopped.
-A second verifier can append, retire and allow collection before the first
-resumes. Absence now looks identical. The changed fence forces a new
-verification. With an unchanged fence, a concurrent append of the same
-prefix leaves an equal or newer record. Advancing a different producer
-without eviction leaves the proof usable.
+Set `reclaimed_at` to the maximum of its old value and the exclusive ends
+of collected lanes. Consider a verifier that saw no receipt at tail N.
+Any subsequent acceptance starts at or above N. It either leaves a
+receipt at the gate or its removal raises the watermark above N. A
+receipt present initially can disappear with end at most N, which is
+why the sampled match check is also necessary. Collection of unrelated
+older intervals need not invalidate concurrent proofs. Removal and
+reinstallation in one slot cannot reuse the same sequence.
 
 ## Ownership and recovery
 
 | Interruption | Required state and next action |
 | --- | --- |
-| Source Split or Merge | Move the queue head, immutable events and reservations with the logical key. Retain generation, first and the commit floor. The new owner reoffers the live head. Reject retirements for the old target. |
-| Destination Split or Merge | Route the anchor, progress versions, fence, log and Group rows together by the anchor address, including equality at the split key. Never merge progress by source Shard ID. Preserve offsets and use the maximum inherited timestamp floor. |
+| Source Split or Merge | Move the queue head, immutable events and reservations with the logical key. Retain generation, first and the commit floor. Each new owner may replay just its part of a batch or combine it with other live heads. One child cannot collect the other child’s pending evidence. Reject retirements for the old target. |
+| Destination Split or Merge | Route the anchor, all lane versions, collection watermark, log and Group rows together by the anchor address, including equality at the split key. Never merge progress by source Shard ID. Preserve offsets and use the maximum inherited timestamp floor. |
 | Leader change or restart | Fence old proposals by target and Raft term. Restore applied state and replay the committed suffix. Rescan Outboxes. A proof acquired before source movement can only cover the same immutable head or encounter a recorded append or changed fence. |
 | Lost append reply or trim before retry | Retain the source until receipt confirmation. Replay the original interval using progress even after every retained event has been removed. |
 | Lost retirement reply | Read the current FIFO. A committed retirement exposes the suffix or an empty queue. Otherwise the recorded interval is still recoverable. |
@@ -103,19 +122,22 @@ without eviction leaves the proof usable.
 
 ## Verification
 
-- `Hitch.Messaging.Producer.trace_sound` preserves the queue invariant and monotone fence across finite runs.
-- `Hitch.Messaging.Producer.exact_accounting` partitions admitted events into retired, accepted but still pending, and unseen at the destination.
-- `Hitch.Messaging.Producer.no_loss_or_double_append` proves exact order, pending coverage and uniqueness for distinct admitted identities.
-- `Hitch.Messaging.Producer.drained_exact` equates the actual append history with the admitted history on drain.
-- `Hitch.Messaging.Producer.concurrent_verification` justifies reusing an earlier head proof after rechecking the fence and producer slot.
-- `Hitch.Messaging.Producer.pending_prevents_reappend` excludes a second fresh append even across destinations.
-- `Hitch.Messaging.Producer.collected_sound` permits removal only after the queue has advanced past the confirmed prefix.
-- `Hitch.Messaging.Producer.sampled_before_quorum` binds the first fence sample to the later proof.
-- `Hitch.Messaging.Producer.checked_eviction` keeps a retirement proof valid only for the checked victim.
-- `Hitch.Messaging.Producer.bounded_progress` bounds admission and strictly advances the fence on eviction.
-- `Hitch.Messaging.Producer.at_capacity` preserves retry at a full table.
-- `Hitch.Messaging.Producer.absent_slot_aba` exhibits duplicate append if an absent slot is checked twice without a fence.
-- `Hitch.Messaging.Producer.stale_after_gc` rejects the original sample after reclamation.
+- `Hitch.Messaging.Lanes.accounting` partitions every FIFO into retired, appended but pending, and unappended rows, preserving order and uniqueness.
+- `Hitch.Messaging.Lanes.linked` establishes physical receipt coverage for every unreleased logical prefix.
+- `Hitch.Messaging.Lanes.delayed_quorum` permits a new append after intervening steps only under both absence checks and the watermark test.
+- `Hitch.Messaging.Lanes.sampled_match_blocks_fresh` excludes fresh treatment of a sampled receipt even after collection.
+- `Hitch.Messaging.Lanes.disjoint` separates subintervals in one multi-key append.
+- `Hitch.Messaging.Lanes.verified_batch` lifts the independent head checks to one append decision.
+- `Hitch.Messaging.Lanes.regrouped_retry` recovers each unretired member under arbitrary regrouping.
+- `Hitch.Messaging.Lanes.ack_one` advances only the matching queue. Distinct retirements can be composed within a source decision.
+- `Hitch.Messaging.Lanes.checked_collection` validates delayed retirement checks against exact lane identity.
+- `Hitch.Messaging.Lanes.member_blocks_gc` preserves a pinned lane even when all other members retire.
+- `Hitch.Messaging.Lanes.allocation_equivalence` derives the unique sequence from ordinary offset allocation.
+- `Hitch.Messaging.Lanes.independent_partitions` keeps allocation local to the destination.
+- `Hitch.Messaging.Lanes.sequences_never_reused` separates all successive intervals even on slot reuse.
+- `Hitch.Messaging.Lanes.split_partition` assigns the table and tail to one child.
+- `Hitch.Messaging.Lanes.merge_partition` transports the table through a range union.
+- `Hitch.Messaging.Lanes.fenced_recovery` excludes a stale target, term or incarnation after recovery.
 - `Hitch.Messaging.Producer.generation_reuse_loses` gives a counterexample to restarting a used sequence.
 - `Hitch.Messaging.Producer.mixed_cut_loses` rejects combining unrelated source and destination cuts.
 - `Hitch.Messaging.Producer.lost_reply` recovers the exact accepted prefix with a longer offer.
@@ -127,7 +149,7 @@ without eviction leaves the proof usable.
 - `Hitch.Messaging.Producer.consistent_restore` preserves accounting from a certified cut under a new incarnation.
 - `Hitch.Messaging.Producer.service_enabled` provides a service step for a nonempty queue under the admission assumptions.
 - `Hitch.Messaging.Producer.service_progress` shows that successful append or retirement advances the producer.
-- `Hitch.Messaging.Producer.fair_delivery` proves delivery of every finite admitted prefix given fair successful service.
+- `Hitch.Messaging.Producer.fair_delivery` proves conditional delivery given fair successful service of each key.
 - `Hitch.Messaging.Producer.verified_subprefix` permits accepting a shorter fitting prefix of a verified offer.
 - `Hitch.Messaging.Producer.receipt_until_release` preserves exact replay evidence until the source advances.
 - `Hitch.Messaging.Producer.offset_intervals_disjoint` excludes overlap between distinct committed intervals.

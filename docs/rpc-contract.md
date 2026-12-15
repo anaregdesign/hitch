@@ -88,11 +88,13 @@ For example, a client can scan index keys and use the returned view to fetch the
 
 Use the data-shard MessagingService in `hitch.cluster.v1`. Apply handles
 publication. Store peers alone call Relay and VerifySource. Relay
-binds the source target, term, generation, first ordinal and ordered
-events. VerifySource returns the current position and a prefix digest.
-Count zero requests position alone for [reclamation](design/producer-sequence.md).
-A zero generation denotes an empty queue. Replay returns the original
-offset and count even after other keys advance the partition.
+binds one source target and term to a list of distinct FIFO prefixes.
+VerifySource returns one position per requested key at one cut, in
+order. A positive count also requires an ordered prefix digest. Count
+zero requests metadata for [collection](design/producer-sequence.md).
+Only an owned zero position proves emptiness. Relay returns one
+receipt per confirmed key, preserving original offsets on replay
+regardless of regrouping. Omitted keys stay pending.
 Coordinators
 consume via server-streaming Subscribe and unary Ack or Nack. Inspect
 requires operator credentials or a live Group grant. Control requires

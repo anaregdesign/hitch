@@ -5,7 +5,7 @@
 The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.15.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 [Durable subscriptions](design/subscriptions.md) define the Group lifecycle
 and atomic local projections. [Producer progress](design/producer-sequence.md)
-defines the source FIFO sequence, quorum proof and collection fence.
+defines pipelined transfers, batched FIFO proofs and fixed producer lanes.
 
 Hitch is a distributed key-value store written in Go. It uses Tarp for local persistence and a TiKV-inspired Multi-Raft design to scale out and tolerate Store failures. Horizontal scalability and high availability are primary requirements.
 
