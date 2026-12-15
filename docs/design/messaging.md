@@ -96,7 +96,7 @@ below it. Independent keys may interleave. Partition offsets order
 appends. Different partitions can expose one transaction at different
 times. Use one envelope when simultaneous receipt matters.
 
-1. Pipeline up to four jobs per destination and eight per Store. Reserve
+1. Pipeline up to two jobs per destination and eight per Store. Reserve
    a key for only one local job. Combine available same-destination heads
    of one source Shard and Keyspace, without a collection delay. Bound
    each offer to 32 keys, 128 events and one queue byte budget.
