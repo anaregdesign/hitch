@@ -84,6 +84,14 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	if err != nil {
 		return err
 	}
+	if c.EffectAck != nil {
+		if s.Next != h.next {
+			return ErrInvalid
+		}
+		if err := m.applyAckEffects(batch, next, v, c, groups); err != nil {
+			return err
+		}
+	}
 	r := messageHistory{head: raw}
 	if err := h.trim(ctx, v, ks, key, c.Oldest, &r); err != nil {
 		return err
@@ -107,7 +115,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	}
 	h.next = s.Next
 	for _, g := range s.Groups {
-		if _, ok := t.Groups[g.GetGroup()]; !ok || g.Next > s.Next {
+		if g == nil || g.Next > s.Next || g.Control == nil && t.Groups[g.Group] == nil {
 			return ErrInvalid
 		}
 		slot := slices.IndexFunc(groups, func(old *cluster.GroupPosition) bool { return old.Group == g.Group })
@@ -119,7 +127,10 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 			groups = append(groups, g)
 			h.groups = append(h.groups, c.CommitTs)
 		} else {
-			if h.groups[slot] == c.CommitTs || g.Next < groups[slot].Next {
+			old := groups[slot]
+			cur, prev := g.GetControl().GetAudit().GetRevision(), old.GetControl().GetAudit().GetRevision()
+			if h.groups[slot] == c.CommitTs || cur < prev || cur-prev > 1 ||
+				cur == prev && (g.Next < old.Next || !proto.Equal(g.Control, old.Control)) {
 				return ErrInvalid
 			}
 			r.slots = append(r.slots, byte(slot))
@@ -133,17 +144,8 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		}
 		batch.Put(groupKey(ks, key, byte(slot), c.CommitTs), row)
 	}
-	if t.RetainUntilAck {
-		floor := s.Next
-		if len(groups) < len(t.Groups) {
-			floor = 0
-		}
-		for _, g := range groups {
-			floor = min(floor, g.Next)
-		}
-		if floor != h.first {
-			return ErrInvalid
-		}
+	if err := t.CheckPositions(&cluster.TopicPartitionState{Groups: groups, Next: s.Next}, h.first); err != nil {
+		return ErrInvalid
 	}
 	// The command belongs to this evaluation. Discard the event suffix
 	// before encoding the head or exposing a notification.
@@ -161,6 +163,6 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	}
 	n := h.next - h.first
 	s.History = emptyHistory[:n:n]
-	next.messages = messageNotice{index: next.applied, partition: s}
+	next.messages.index, next.messages.partition = next.applied, s
 	return nil
 }

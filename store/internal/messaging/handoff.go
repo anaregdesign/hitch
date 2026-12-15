@@ -60,11 +60,13 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 		return 0, 0, ErrFenced
 	}
 
+	// Charge the mandatory suffix first, then the largest fitting
+	// incoming prefix. Only older replay rows can yield to byte pressure.
+	low := s.Next - uint64(len(s.History))
+	first := max(t.ProtectedFloor(s), low) - low
 	free := t.RetentionBytes
-	if t.RetainUntilAck {
-		for _, e := range s.History {
-			free -= proto.Size(e)
-		}
+	for _, e := range s.History[first:] {
+		free -= proto.Size(e)
 	}
 	start := s.Next
 	added := make([]*cluster.TopicEvent, 0, len(events))
@@ -89,7 +91,6 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 		return 0, 0, err
 	}
 	if !t.RetainUntilAck {
-		first := len(s.History)
 		for first > 0 {
 			free -= proto.Size(s.History[first-1])
 			if free < 0 {
@@ -103,5 +104,10 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 	s.PendingDigest, s.PendingCount = hash, uint32(len(added))
 	s.History = append(s.History, added...)
 	s.Next += uint64(len(added))
+	if t.RetainUntilAck {
+		// After the last protected subscription has been removed only
+		// the receipt is needed, including on a lost append reply.
+		t.Trim(s)
+	}
 	return start, s.PendingCount, nil
 }

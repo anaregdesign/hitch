@@ -17,6 +17,8 @@ import (
 
 func messageFailure(err error) error {
 	switch {
+	case errors.Is(err, messaging.ErrExpired):
+		return rpcError(connect.CodeOutOfRange, "requested message history expired")
 	case errors.Is(err, messaging.ErrDenied):
 		return rpcError(connect.CodePermissionDenied, "messaging permission denied")
 	case errors.Is(err, messaging.ErrInvalid):
@@ -31,6 +33,13 @@ func messageFailure(err error) error {
 }
 
 func (n *Node) storeMessage(ctx context.Context, r *raftReplica, term uint64, c *cluster.MessageCommand) error {
+	if c.EffectAck != nil {
+		finish, err := n.admitWrite(r.shardState, proto.Size(c))
+		if err != nil {
+			return err
+		}
+		defer finish()
+	}
 	allocate := n.allocateRange
 	if n.cfg.ClockUncertaintyMicros != 0 {
 		allocate = n.localTimeRange
@@ -49,6 +58,9 @@ func (n *Node) storeMessage(ctx context.Context, r *raftReplica, term uint64, c 
 		return proposalError(err)
 	}
 	err = mvcc.CheckOutcome(outcome)
+	if errors.Is(err, mvcc.ErrAckCondition) || errors.Is(err, mvcc.ErrAckPlacement) {
+		return rpcError(connect.CodeFailedPrecondition, err.Error())
+	}
 	if errors.Is(err, mvcc.ErrTxnConflict) {
 		// Only the snapshot changed. This is not a stale consumer assignment.
 		return rpcError(connect.CodeUnavailable, "messaging revision changed")
@@ -81,6 +93,11 @@ func (r relayReceipt) matches(s *cluster.TopicPartitionState) bool {
 
 func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic *cluster.TopicPartition, t *messaging.Topic,
 	verify func(relayReceipt) error, update func(*cluster.TopicPartitionState) error) error {
+	return n.partitionCommand(ctx, target, topic, t, verify, func(s *cluster.TopicPartitionState, _ *cluster.MessageCommand) error { return update(s) })
+}
+
+func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget, topic *cluster.TopicPartition, t *messaging.Topic,
+	verify func(relayReceipt) error, update func(*cluster.TopicPartitionState, *cluster.MessageCommand) error) error {
 	// Preserve the exact cut throughout isolated restore and inspection.
 	if n.cfg.RestoreBackupDir != "" {
 		return rpcError(connect.CodeFailedPrecondition, "messaging paused during isolated restore")
@@ -161,15 +178,16 @@ func (n *Node) partition(ctx context.Context, target *cluster.ShardTarget, topic
 	// the quorum read. An append advances Next. Other transitions only
 	// modify Group positions or trim expired history.
 	before := proto.CloneOf(&cluster.TopicPartitionState{Next: state.Next, Groups: state.Groups})
-	if err := update(state); err != nil {
+	cmd := &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: digest}
+	if err := update(state, cmd); err != nil {
 		return messageFailure(err)
 	}
 	if !expired && proto.Equal(before, &cluster.TopicPartitionState{Next: state.Next, Groups: state.Groups}) {
 		return nil
 	}
 	oldest, delta := partitionDelta(before, state)
-	return n.storeMessage(ctx, r, term, &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace,
-		Key: anchor, ExpectedDigest: digest, Oldest: oldest, Operation: &cluster.MessageCommand_Topic{Topic: delta}})
+	cmd.Oldest, cmd.Operation = oldest, &cluster.MessageCommand_Topic{Topic: delta}
+	return n.storeMessage(ctx, r, term, cmd)
 }
 
 // Positions have stable insertion slots. The revision CAS binds the
@@ -196,14 +214,21 @@ func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.cfg.Messaging.Authorize(in.Topic, in.Group, id.ID)
+	t, err := n.messageTopic(in.Topic)
 	if err != nil {
 		return nil, messageFailure(err)
 	}
 	var out *cluster.AckResponse
-	err = n.partition(ctx, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState) error {
+	err = n.partitionCommand(ctx, in.Target, in.Topic, t, nil, func(s *cluster.TopicPartitionState, cmd *cluster.MessageCommand) error {
+		if _, e := t.Access(s, in.Group, id.ID, in.Consumer); e != nil {
+			return e
+		}
+		before := messaging.FindGroup(s, in.Group).GetNext()
 		var e error
 		out, e = t.Ack(s, in, id.ID)
+		if e == nil && in.Effects != nil && out.NextOffset > before {
+			cmd.EffectAck, cmd.EffectPrincipal = in, id.ID
+		}
 		return e
 	})
 	if err != nil {

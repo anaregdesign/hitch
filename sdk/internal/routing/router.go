@@ -53,6 +53,7 @@ type storeClients struct {
 	snapshot     clusterv1connect.SnapshotServiceClient
 	storeKV      clusterv1connect.StoreKVServiceClient
 	transactions clusterv1connect.TransactionServiceClient
+	messages     clusterv1connect.MessagingServiceClient
 	rawGet       *connect.Client[cluster.GetRequest, kv.RawBufferSlot]
 	rawBatchGet  *connect.Client[cluster.BatchGetRequest, kv.RawBufferSlot]
 	rawScan      *connect.Client[cluster.ScanRequest, kv.RawBufferSlot]
@@ -197,6 +198,7 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 		snapshot:     clusterv1connect.NewSnapshotServiceClient(&direct, key.origin, opts...),
 		storeKV:      clusterv1connect.NewStoreKVServiceClient(&direct, key.origin, opts...),
 		transactions: clusterv1connect.NewTransactionServiceClient(&direct, key.origin, opts...),
+		messages:     clusterv1connect.NewMessagingServiceClient(&direct, key.origin, opts...),
 		rawGet:       connect.NewClient[cluster.GetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceGetProcedure, rawOpts...),
 		rawBatchGet:  connect.NewClient[cluster.BatchGetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceBatchGetProcedure, rawOpts...),
 		rawScan:      connect.NewClient[cluster.ScanRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceScanProcedure, rawOpts...),

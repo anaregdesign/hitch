@@ -26,7 +26,7 @@ func TestBackupDigestRequiresCompleteOrderedRecords(t *testing.T) {
 		return appendField(raw, []byte("value"))
 	}
 	header := []byte(backupMagic)
-	if _, err := BackupDigest(t.Context(), bytes.NewBufferString("hitch-logical-shard\x03"), bounds, 1, nil); err == nil {
+	if _, err := BackupDigest(t.Context(), bytes.NewBufferString("hitch-logical-shard\x04"), bounds, 1, nil); err == nil {
 		t.Fatal("accepted a shard image with the former Group encoding")
 	}
 	image := append(append(bytes.Clone(header), record(first)...), record(second)...)

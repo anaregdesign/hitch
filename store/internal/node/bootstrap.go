@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	storeCompatibility    = 9
+	storeCompatibility    = 10
 	bootstrapLayoutName   = "BOOTSTRAP-LAYOUT.json"
 	bootstrapLayoutFormat = storeCompatibility
 	replicaFormatName     = "REPLICA-FORMAT"

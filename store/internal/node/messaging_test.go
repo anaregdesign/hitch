@@ -291,6 +291,34 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	}
 	ack(held, 1)
 	sub.Topic, sub.Group = topic, "audit"
+	// Capture a second Group with an independent grant, a held event
+	// and an audited position. Neither lease identities nor old operator
+	// commands may survive the incarnation change.
+	operator := func() clusterv1connect.MessagingServiceClient {
+		l := f.leader(2)
+		return clusterv1connect.NewMessagingServiceClient(f.client(l, f.operator), l.origin)
+	}
+	create := &cluster.ControlRequest{Target: sub.Target, Topic: topic, Group: "recovery", ExpectedIncarnation: sub.Target.ClusterIncarnation,
+		Action: cluster.ControlAction_CONTROL_ACTION_CREATE, Reason: "inspect failed jobs",
+		Policy: &cluster.SubscriptionPolicy{Protected: true, MaxNacks: 1, Principals: []string{"test-coordinator"}},
+		Start:  &cluster.ControlRequest_Earliest{Earliest: true}}
+	if _, err := client().Control(f.ctx, connect.NewRequest(create)); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("coordinator changed grant: %v", err)
+	}
+	result, err := operator().Control(f.ctx, connect.NewRequest(create))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub.Group, sub.Generation = "recovery", result.Msg.Generation
+	poison := pull()
+	negative := &cluster.NackRequest{Target: sub.Target, Topic: topic, Group: sub.Group, Consumer: sub.Consumer, AckToken: poison.AckToken, Reason: "bad encoding"}
+	for range 2 {
+		response, err := client().Nack(f.ctx, connect.NewRequest(negative))
+		if err != nil || !response.Msg.Quarantined || response.Msg.NextOffset != 1 || response.Msg.Attempts != 1 {
+			t.Fatalf("terminal NACK: %v %v", response, err)
+		}
+	}
+	sub.Group, sub.Generation = "audit", 0
 	// The audit delivery has been dispatched but has not been acknowledged.
 	destination := filepath.Join(t.TempDir(), "complete")
 	cut, err := backup.CaptureOnline(f.ctx, backup.OnlineConfig{
@@ -333,6 +361,15 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 	}
 	for _, p := range f.stores[1:] {
 		f.start(p.ID)
+	}
+	create.Target = sub.Target
+	if _, err := operator().Control(f.ctx, connect.NewRequest(create)); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("accepted previous incarnation: %v", err)
+	}
+	restoredGroup, err := operator().Inspect(f.ctx, connect.NewRequest(&cluster.InspectRequest{Target: sub.Target, Topic: topic, Group: create.Group}))
+	if err != nil || restoredGroup.Msg.Revision != 1 || restoredGroup.Msg.NextOffset != 1 || restoredGroup.Msg.Audit.GetReason() != create.Reason ||
+		!bytes.Equal(restoredGroup.Msg.DeadLetter.GetEventId(), poison.Events[0].EventId) || restoredGroup.Msg.DeadLetterInfo.GetReason() != negative.Reason {
+		t.Fatalf("lost restored quarantine: %v %v", restoredGroup, err)
 	}
 	recovered := pull()
 	if bytes.Equal(recovered.AckToken, audit.AckToken) || !bytes.Equal(recovered.Events[0].EventId, audit.Events[0].EventId) {
@@ -473,4 +510,110 @@ func TestMessagingStreamDisconnectAndLeaderTransfer(t *testing.T) {
 	ack(second)
 	cancel()
 	f.wait("canceled stream released", func() bool { return leader.node.messages.active() == 0 })
+}
+
+func TestMessagingManagedFailoverAndProjection(t *testing.T) {
+	ensureTestPKI(t)
+	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
+	policy, err := messaging.Parse(`[{"keyspace":"default","id":"events","partitions":1,"publishers":["test-coordinator"],"groups":{"audit":["test-coordinator"]},"retention_bytes":262144,"retention_millis":60000}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.stores[1:] {
+		p.cfg.Messaging = policy
+		f.start(p.ID)
+	}
+	catalog := f.leader(catalogGroupID)
+	source, target := catalog.node.catalog.Route(3).Target, catalog.node.catalog.Route(2).Target
+	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}
+	leader := f.leader(2)
+	op := func() clusterv1connect.MessagingServiceClient {
+		return clusterv1connect.NewMessagingServiceClient(f.client(leader, f.operator), leader.origin)
+	}
+	worker := func() clusterv1connect.MessagingServiceClient {
+		return clusterv1connect.NewMessagingServiceClient(f.client(leader, f.writer), leader.origin)
+	}
+	const group = "project"
+	create := &cluster.ControlRequest{Target: target, Topic: topic, Group: group, Action: cluster.ControlAction_CONTROL_ACTION_CREATE,
+		Policy: &cluster.SubscriptionPolicy{Principals: []string{"test-coordinator"}, Protected: true},
+		Start:  &cluster.ControlRequest_Latest{Latest: true}, ExpectedIncarnation: target.ClusterIncarnation, Reason: "provision projection"}
+	for range 2 {
+		result, err := op().Control(f.ctx, connect.NewRequest(create))
+		if err != nil || result.Msg.Revision != 1 {
+			t.Fatalf("provision: %v %v", result, err)
+		}
+	}
+	assign := func(revision uint64, name string) uint64 {
+		t.Helper()
+		res, err := op().Control(f.ctx, connect.NewRequest(&cluster.ControlRequest{Target: target, Topic: topic, Group: group, Action: cluster.ControlAction_CONTROL_ACTION_ASSIGN,
+			ExpectedRevision: revision, ExpectedIncarnation: target.ClusterIncarnation, Assignment: &cluster.Assignment{Principal: "test-coordinator", Consumer: name, Revision: revision}, Reason: "worker discovery"}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Msg.Generation
+	}
+	sub := &cluster.SubscribeRequest{Target: target, Topic: topic, Group: group, Consumer: "old", Generation: assign(1, "old"), MaxEvents: 1, MaxBytes: 4096}
+	key := []byte{0x90}
+	put := f.onePhase(source, key, []byte("source"))
+	put.Request.Publications = []*kv.Publication{{TopicId: topic.TopicId, Key: key, Payload: []byte("projection")}}
+	f.apply(3, put)
+	receive := func() []byte {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(f.ctx, 8*time.Second)
+		defer cancel()
+		stream, err := worker().Subscribe(ctx, connect.NewRequest(sub))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		for stream.Receive() {
+			if len(stream.Msg().Events) == 1 {
+				return stream.Msg().AckToken
+			}
+		}
+		t.Fatalf("delivery: %v", stream.Err())
+		return nil
+	}
+	ack := &cluster.AckRequest{Target: target, Topic: topic, Group: group, Consumer: sub.Consumer, AckToken: receive()}
+	next := leader.ID%3 + 1
+	if err := leader.node.localReplica(2).raft.TransferLeader(f.ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	f.wait("managed leadership transfer", func() bool { return f.stores[next].node.localReplica(2).raft.IsLeader() })
+	leader = f.stores[next]
+	if token := receive(); !bytes.Equal(token, ack.AckToken) {
+		t.Fatal("leadership changed the issued range")
+	}
+	sub.Consumer, sub.Generation = "new", assign(2, "new")
+	if _, err := worker().Ack(f.ctx, connect.NewRequest(ack)); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("delayed ACK: %v", err)
+	}
+	ack.Consumer, ack.AckToken = sub.Consumer, receive()
+	ack.Effects = f.onePhase(source, key, []byte("remote")).Request
+	if _, err := worker().Ack(f.ctx, connect.NewRequest(ack)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("remote effect: %v", err)
+	}
+	local := []byte("local")
+	ack.Effects = f.onePhase(target, local, []byte("projected")).Request
+	guard := &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_PRESENT}
+	ack.Effects.Checks = []*kv.Check{{Key: local, Condition: guard}}
+	if _, err := worker().Ack(f.ctx, connect.NewRequest(ack)); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("failed guard: %v", err)
+	}
+	guard.Existence = kv.Existence_EXISTENCE_ABSENT
+	for range 2 {
+		res, err := worker().Ack(f.ctx, connect.NewRequest(ack))
+		if err != nil || res.Msg.NextOffset != 1 {
+			t.Fatalf("effect retry: %v %v", res, err)
+		}
+	}
+	api := clusterv1connect.NewStoreKVServiceClient(f.client(leader, f.writer), leader.origin)
+	got, err := api.Get(f.ctx, connect.NewRequest(&cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: local}}))
+	if err != nil || string(got.Msg.GetResponse().GetRecord().GetValue()) != "projected" {
+		t.Fatalf("projection: %v %v", got, err)
+	}
+	status, err := worker().Inspect(f.ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: topic, Group: group}))
+	if err != nil || status.Msg.NextOffset != 1 || status.Msg.Assignment.GetConsumer() != "new" || status.Msg.PendingBytes != 0 {
+		t.Fatalf("projection status: %v %v", status, err)
+	}
 }

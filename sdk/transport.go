@@ -20,10 +20,10 @@ type storeCredentials struct {
 	roots       *x509.CertPool
 }
 
-func prepareCredentials(cfg Credentials) (*storeCredentials, error) {
+func prepareCredentials(cfg Credentials, role string) (*storeCredentials, error) {
 	cert := cfg.Certificate
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || cfg.RootCAs == nil {
-		return nil, errors.New("coordinator certificate, private key, and Store trust roots are required")
+		return nil, errors.New(role + " certificate, private key, and Store trust roots are required")
 	}
 	chain := make([][]byte, len(cert.Certificate))
 	for i, der := range cert.Certificate {
@@ -33,26 +33,26 @@ func prepareCredentials(cfg Credentials) (*storeCredentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	id, ok := hitchIdentity(leaf, "coordinator")
+	id, ok := hitchIdentity(leaf, role)
 	if !ok {
-		return nil, errors.New("coordinator certificate requires one valid Hitch coordinator URI SAN")
+		return nil, errors.New(role + " certificate requires one valid Hitch " + role + " URI SAN")
 	}
 	now := time.Now()
 	if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-		return nil, errors.New("coordinator certificate is outside its validity period")
+		return nil, errors.New(role + " certificate is outside its validity period")
 	}
 	if (len(leaf.ExtKeyUsage) != 0 || len(leaf.UnknownExtKeyUsage) != 0) &&
 		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) &&
 		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageAny) {
-		return nil, errors.New("coordinator certificate must support client authentication")
+		return nil, errors.New(role + " certificate must support client authentication")
 	}
 	signer, ok := cert.PrivateKey.(crypto.Signer)
 	if !ok {
-		return nil, errors.New("coordinator private key must implement crypto.Signer")
+		return nil, errors.New(role + " private key must implement crypto.Signer")
 	}
 	key, err := x509.MarshalPKIXPublicKey(signer.Public())
 	if err != nil || !bytes.Equal(key, leaf.RawSubjectPublicKeyInfo) {
-		return nil, errors.New("coordinator private key does not match the certificate")
+		return nil, errors.New(role + " private key does not match the certificate")
 	}
 	return &storeCredentials{
 		id: id, roots: cfg.RootCAs.Clone(),
@@ -99,11 +99,14 @@ type storeTransport struct{ *http.Transport }
 func (t storeTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	switch request.URL.Path {
 	case clusterv1connect.StoreKVServiceApplyProcedure,
+		clusterv1connect.MessagingServiceControlProcedure,
+		clusterv1connect.MessagingServiceAckProcedure,
+		clusterv1connect.MessagingServiceNackProcedure,
 		clusterv1connect.TransactionServicePrewriteProcedure,
 		clusterv1connect.TransactionServiceFinishPrimaryProcedure,
 		clusterv1connect.TransactionServiceResolveLocksProcedure,
 		clusterv1connect.PlacementServiceAllocateTimestampProcedure:
-		// The coordinator retries phases that may already have taken effect.
+		// The SDK controls retries of mutations that may already have taken effect.
 		request = request.Clone(request.Context())
 		request.GetBody = nil
 		request.Header.Del("Idempotency-Key")

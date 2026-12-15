@@ -348,6 +348,10 @@ func validateApply(request *cluster.ApplyRequest) error {
 			return ErrInvalid
 		}
 	}
+	return validateApplyBody(apply, transaction.PrimaryKey)
+}
+
+func validateApplyBody(apply *kv.ApplyRequest, primary []byte) error {
 	operationCount := len(apply.Checks) + len(apply.Mutations)
 	if operationCount == 0 {
 		return ErrInvalid
@@ -372,7 +376,7 @@ func validateApply(request *cluster.ApplyRequest) error {
 		}
 		mutations[key] = true
 	}
-	key := string(transaction.PrimaryKey)
+	key := string(primary)
 	if !checks[key] && !mutations[key] {
 		return ErrInvalid
 	}
