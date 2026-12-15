@@ -14,7 +14,7 @@
   "docs/design/durable-decisions.md": "1ebbd955e20560bac4eb16d5265d9654a25a3fc5",
   "docs/design/journal.md": "7d58d23e6c8d4a6468eb74848893535bea501770",
   "docs/design/messaging.md": "aa66ba3c1c6f478d3e37a985e5822d4eb8b8bc89",
-  "docs/design/producer-sequence.md": "5487fafb31d8451f72741221c9ad0a3a43a8be1a",
+  "docs/design/producer-sequence.md": "29320a00d119b5ee96dfd200fd48b3641347a5f8",
   "docs/design/replication.md": "c32bff7ee783be58f2b0b2f228031ecf749626b9",
   "docs/design/snapshot.md": "206b4e362346464e8a9218a3fd0fc921e4fdc1dd",
   "docs/design/storewal-stall-mitigation.md": "db5fca327bf803ba01cba5d4c52e046c7fca9f66",

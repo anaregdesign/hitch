@@ -66,7 +66,9 @@ func (p *relayPool) dispatch(n *Node, r *raftReplica, target *cluster.ShardTarge
 			groups[dst] = job
 			p.running++
 			p.busy[dst]++
-			next = head.Address
+			if next == nil {
+				next = head.Address
+			}
 		}
 		if len(job.keys) == messaging.MaxTransferKeys {
 			continue
@@ -100,6 +102,7 @@ func earlierAdmission(a, b uint64) uint64 {
 // work. Remember only one cursor per shard, never a queue of payloads.
 func (p *relayPool) scan(n *Node, r *raftReplica, target *cluster.ShardTarget, cursor []byte) (next []byte, oldest uint64, err error) {
 	next = cursor
+	advanced := false
 	after, wrapped := cursor, false
 	for n.ctx.Err() == nil {
 		heads, err := r.shardState.PendingHeads(n.ctx, target, after)
@@ -123,8 +126,10 @@ func (p *relayPool) scan(n *Node, r *raftReplica, target *cluster.ShardTarget, c
 			after = head.Address
 			oldest = earlierAdmission(oldest, head.SourceUnixMillis)
 		}
-		if dispatched := p.dispatch(n, r, target, heads); dispatched != nil {
-			next = dispatched
+		// A later page or wrap must never reset the first dispatch. Two
+		// full offers can otherwise starve the replay that frees capacity.
+		if dispatched := p.dispatch(n, r, target, heads); !advanced && dispatched != nil {
+			next, advanced = dispatched, true
 		}
 		if p.running == relaySlots || stop {
 			return next, oldest, nil

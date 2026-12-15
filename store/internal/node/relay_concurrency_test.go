@@ -15,6 +15,7 @@ import (
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/store/internal/messaging"
+	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
 func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
@@ -268,5 +269,57 @@ func TestRelayPipelinesReadyKeysOnOnePartition(t *testing.T) {
 	}
 	if q, _, err := f.src.node.localReplica(3).shardState.QueueSnapshot(f.ctx, f.source, f.topic.Keyspace, a); err != nil || len(q.Events) != 1 {
 		t.Fatalf("first retirement raced the held response: %v %v", q, err)
+	}
+}
+
+// Two maximal prefixes leave no space for a later replay in their
+// source read. Advancing to the last dispatch of a wrapped pass could
+// cycle between A and B forever, while only C+D+E can free the table.
+func TestRelayRotatesPastFullOffersAtCapacity(t *testing.T) {
+	var resume atomic.Bool
+	f := openProducerCluster(t, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == clusterv1connect.MessagingServiceRelayProcedure && r.Header.Get("Test-Relay") == "" && !resume.Load() {
+				http.Error(w, "pause background offers", http.StatusServiceUnavailable)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	a, b := []byte{0x81}, []byte{0x82}
+	pinned := [][]byte{bytes.Repeat([]byte{0x83}, 16384), bytes.Repeat([]byte{0x84}, 16384), bytes.Repeat([]byte{0x85}, 16384-32-3*96)}
+	for _, key := range pinned {
+		f.publish(key, "pinned")
+	}
+	if out, err := f.relay(f.offer(1, pinned...), "manual"); err != nil || len(out.Msg.Receipts) != 3 {
+		t.Fatalf("pin table: %v", err)
+	}
+	for _, key := range [][]byte{a, b} {
+		req := f.onePhase(f.source, key, key)
+		for range messaging.MaxTransferEvents {
+			req.Request.Publications = append(req.Request.Publications, &kv.Publication{TopicId: f.topic.TopicId, Key: key})
+		}
+		f.apply(3, req)
+	}
+	p := relayPool{keys: make(map[string]bool), busy: make(map[partitionKey]int), done: make(chan relayJob, relaySlots)}
+	cursor := mvcc.PhysicalPosition(f.topic.Keyspace, a)
+	for _, want := range [][]byte{b, pinned[0]} {
+		next, _, err := p.scan(f.src.node, f.src.node.localReplica(3), f.source, cursor)
+		for p.running > 0 {
+			p.finish(<-p.done)
+		}
+		if err != nil || !bytes.Equal(next, mvcc.PhysicalPosition(f.topic.Keyspace, want)) {
+			t.Fatalf("wrapped scan skipped %x: %x, %v", want[0], next, err)
+		}
+		cursor = next
+	}
+	resume.Store(true)
+	for _, key := range pinned {
+		f.waitRetired(key)
+	}
+	f.waitRetired(a)
+	f.waitRetired(b)
+	if s := f.snapshot(f.dst); s.Next != 3+2*messaging.MaxTransferEvents {
+		t.Fatalf("wrong end after recovery: %d", s.Next)
 	}
 }
