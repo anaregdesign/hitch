@@ -36,18 +36,18 @@ func TestMessagingStreamWaitOnlyForLeaseOrWake(t *testing.T) {
 	})
 }
 
-func TestPartitionDeltaCarriesOnlyChangedProducer(t *testing.T) {
-	before := &cluster.TopicPartitionState{Next: 7, ReclaimedAt: 3, Producers: []*cluster.ProducerProgress{{Key: []byte("a"), Count: 7}}}
+func TestPartitionDeltaCarriesOnlyNewLane(t *testing.T) {
+	before := &cluster.TopicPartitionState{Next: 7, ReclaimedAt: 3, Lanes: []*cluster.ProducerLane{{Prefixes: []*cluster.PrefixReceipt{{Key: []byte("a"), Count: 7}}}}}
 	state := proto.CloneOf(before)
 	state.Groups = []*cluster.GroupPosition{{Group: "workers", Next: 7}}
 	_, delta := partitionDelta(before, state)
-	if len(delta.Producers) != 0 || len(delta.Groups) != 1 || delta.ReclaimedAt != 3 {
+	if len(delta.Lanes) != 0 || len(delta.Groups) != 1 || delta.ReclaimedAt != 3 {
 		t.Fatalf("ACK rewrote progress or dropped fence: %v", delta)
 	}
 	state.Next++
-	state.Producers = append(state.Producers, &cluster.ProducerProgress{Key: []byte("b"), Count: 1, Offset: 7})
+	state.Lanes = append(state.Lanes, &cluster.ProducerLane{Slot: 1, Sequence: 7, Prefixes: []*cluster.PrefixReceipt{{Key: []byte("b"), Count: 1, Offset: 7}}})
 	_, delta = partitionDelta(before, state)
-	if len(delta.Producers) != 1 || string(delta.Producers[0].Key) != "b" || delta.ReclaimedAt != 3 {
+	if len(delta.Lanes) != 1 || string(delta.Lanes[0].Prefixes[0].Key) != "b" || delta.ReclaimedAt != 3 {
 		t.Fatalf("append delta: %v", delta)
 	}
 }

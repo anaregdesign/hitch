@@ -67,3 +67,22 @@ func TestTransferAcceptsOnlyFittingPrefix(t *testing.T) {
 		t.Fatalf("mixed source keys: %v", err)
 	}
 }
+
+func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, generation, first uint64) (uint64, error) {
+	offset, _, err := t.AppendBatch(s, []*cluster.TopicEvent{e}, generation, first)
+	return offset, err
+}
+
+// Single-key fixtures model an authoritative offer after prior retirement.
+func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.TopicEvent, generation, first uint64) (uint64, uint32, error) {
+	if len(events) == 0 {
+		return 0, 0, ErrInvalid
+	}
+	key := events[0].GetPublication().GetKey()
+	refs := Collectible(s, map[string]*cluster.SourceProof{string(key): {Owned: true, Generation: generation, First: first}})
+	out, err := t.Transfer(s, []*cluster.SourcePrefix{{Key: key, Generation: generation, First: first, Events: events}}, refs)
+	if err != nil {
+		return 0, 0, err
+	}
+	return out[0].Offset, out[0].Count, nil
+}

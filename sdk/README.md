@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.15.0` uses `sdk@v0.11.0` with the tagged
-[Protobuf module](../pb/README.md) `pb@v0.12.0`.
+cluster over Connect. Hitch `v0.16.0` uses `sdk@v0.12.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.13.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.11.0
+go get github.com/anaregdesign/hitch/sdk@v0.12.0
 ```
 
 The unused `Config.CachedPrimaryFinishRoute` field has been removed.

@@ -12,7 +12,7 @@ import (
 
 func testStoreCapabilities() *cluster.StoreCapabilities {
 	return &cluster.StoreCapabilities{
-		MinProtocolVersion: 1, MaxProtocolVersion: 2, MinStorageFormat: 11, MaxStorageFormat: 11, BuildVersion: "fixture-proto2",
+		MinProtocolVersion: 1, MaxProtocolVersion: 2, MinStorageFormat: 12, MaxStorageFormat: 12, BuildVersion: "fixture-proto2",
 	}
 }
 
@@ -50,8 +50,8 @@ func TestCatalogProtocolQuorumGateMonotonicityAndPersistence(t *testing.T) {
 			Capabilities: &cluster.StoreCapabilities{
 				MinProtocolVersion: minProto,
 				MaxProtocolVersion: maxProto,
-				MinStorageFormat:   11,
-				MaxStorageFormat:   11,
+				MinStorageFormat:   12,
+				MaxStorageFormat:   12,
 				BuildVersion:       build,
 			},
 		})

@@ -240,7 +240,7 @@ func TestMessagingSourceAndPartitionAcrossShards(t *testing.T) {
 		t.Fatalf("Group ACL: %v", err)
 	}
 	sub.Group = "workers"
-	if _, err := client().VerifySource(f.ctx, connect.NewRequest(&cluster.VerifySourceRequest{Target: src.Target, Keyspace: "default", Key: key})); connect.CodeOf(err) != connect.CodePermissionDenied {
+	if _, err := client().VerifySource(f.ctx, connect.NewRequest(&cluster.VerifySourceRequest{Target: src.Target, Keyspace: "default", Prefixes: []*cluster.PrefixRequest{{Key: key}}})); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("source accepts non-Store: %v", err)
 	}
 	pull := func() *cluster.SubscribeResponse {

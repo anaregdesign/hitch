@@ -6,51 +6,86 @@ import (
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
-// Each job pins at most one MaxQueueBytes offer. Locally reserve one job
-// per key and destination for fairness, so an unavailable partition cannot
-// exhaust the worker pool. Other Stores may concurrently verify their keys.
+// Leave half of the pool for other destinations when one is stalled.
 const relaySlots = 8
 
 type relayJob struct {
-	key string
-	dst partitionKey
-	err error
+	addresses []string
+	keys      [][]byte
+	dst       partitionKey
+	err       error
 }
 
 type relayPool struct {
-	keys map[string]bool
-	busy map[partitionKey]bool
-	done chan relayJob
+	keys    map[string]bool
+	busy    map[partitionKey]int
+	running int
+	done    chan relayJob
 }
 
 func (p *relayPool) finish(job relayJob) {
-	delete(p.keys, job.key)
-	delete(p.busy, job.dst)
+	for _, address := range job.addresses {
+		delete(p.keys, address)
+	}
+	p.busy[job.dst]--
+	if p.busy[job.dst] == 0 {
+		delete(p.busy, job.dst)
+	}
+	p.running--
 }
 
-func (p *relayPool) start(n *Node, r *raftReplica, target *cluster.ShardTarget, head mvcc.PendingHead) bool {
-	ks, key, ok := mvcc.SplitPhysicalPosition(head.Address)
-	t := n.cfg.Messaging.Topic(ks, head.TopicID)
-	if !ok || t == nil {
-		n.relayFailures.Add(1)
-		return false
+// Group only work already present in this scan page. A cursor following
+// the first key rotates priority even if the offer fits only one prefix.
+func (p *relayPool) dispatch(n *Node, r *raftReplica, target *cluster.ShardTarget, heads []mvcc.PendingHead) []byte {
+	var next []byte
+	var jobs []*relayJob
+	groups := make(map[partitionKey]*relayJob)
+	for _, head := range heads {
+		address := string(head.Address)
+		if p.keys[address] {
+			continue
+		}
+		ks, key, ok := mvcc.SplitPhysicalPosition(head.Address)
+		t := n.cfg.Messaging.Topic(ks, head.TopicID)
+		if !ok || t == nil {
+			n.relayFailures.Add(1)
+			continue
+		}
+		dst := partitionKey{t, t.Route(key).Partition}
+		job := groups[dst]
+		if job == nil {
+			if p.running == relaySlots || p.busy[dst] >= relaySlots/2 {
+				continue
+			}
+			job = &relayJob{dst: dst}
+			jobs = append(jobs, job)
+			groups[dst] = job
+			p.running++
+			p.busy[dst]++
+			next = head.Address
+		}
+		if len(job.keys) == messaging.MaxTransferKeys {
+			continue
+		}
+		p.keys[address] = true
+		job.keys = append(job.keys, key)
+		job.addresses = append(job.addresses, address)
 	}
-	topic := t.Route(key)
-	job := relayJob{key: string(head.Address), dst: partitionKey{t, topic.Partition}}
-	if p.keys[job.key] || p.busy[job.dst] {
-		return false
+	for _, j := range jobs {
+		job := *j
+		go func() {
+			ctx, cancel := context.WithTimeout(n.ctx, transactionRPCBudget)
+			defer cancel()
+			topic := job.dst.topic.Route(job.keys[0])
+			job.err = n.relayHead(ctx, r, target, job.keys, topic)
+			p.done <- job
+		}()
 	}
-	p.keys[job.key], p.busy[job.dst] = true, true
-	go func() {
-		ctx, cancel := context.WithTimeout(n.ctx, transactionRPCBudget)
-		defer cancel()
-		job.err = n.relayHead(ctx, r, target, head.Address, topic)
-		p.done <- job
-	}()
-	return true
+	return next
 }
 
 func earlierAdmission(a, b uint64) uint64 {
@@ -78,27 +113,30 @@ func (p *relayPool) scan(n *Node, r *raftReplica, target *cluster.ShardTarget, c
 			after, wrapped = nil, true
 			continue
 		}
-		for _, head := range heads {
+		stop := false
+		for i, head := range heads {
 			if wrapped && bytes.Compare(head.Address, cursor) > 0 {
-				return next, oldest, nil
+				heads = heads[:i]
+				stop = true
+				break
 			}
 			after = head.Address
 			oldest = earlierAdmission(oldest, head.SourceUnixMillis)
-			if p.start(n, r, target, head) {
-				next = after
-				if len(p.keys) == relaySlots {
-					return next, oldest, nil
-				}
-			}
+		}
+		if dispatched := p.dispatch(n, r, target, heads); dispatched != nil {
+			next = dispatched
+		}
+		if p.running == relaySlots || stop {
+			return next, oldest, nil
 		}
 	}
 	return next, oldest, n.ctx.Err()
 }
 
 func (n *Node) runRelay() {
-	p := relayPool{keys: make(map[string]bool), busy: make(map[partitionKey]bool), done: make(chan relayJob, relaySlots)}
+	p := relayPool{keys: make(map[string]bool), busy: make(map[partitionKey]int), done: make(chan relayJob, relaySlots)}
 	defer func() {
-		for len(p.keys) > 0 {
+		for p.running > 0 {
 			p.finish(<-p.done)
 		}
 	}()
@@ -121,7 +159,7 @@ func (n *Node) runRelay() {
 			}
 			target := r.shardState.Target()
 			state := cursors[target.ShardId]
-			if len(p.keys) < relaySlots {
+			if p.running < relaySlots {
 				cursor, age, err := p.scan(n, r, target, state.cursor)
 				if err != nil {
 					n.relayFailures.Add(1)

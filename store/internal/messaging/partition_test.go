@@ -230,7 +230,7 @@ func TestDeliveryWindowCompletionGapsAndRecovery(t *testing.T) {
 		if err != nil || r.NextOffset != next || state.Next-uint64(len(state.History)) != next {
 			t.Fatalf("expected cursor and protected floor %d: %v %v", next, r, err)
 		}
-		if before.Next != state.Next || !proto.Equal(before.Producers[0], state.Producers[0]) {
+		if before.Next != state.Next || !proto.Equal(before.Lanes[0], state.Lanes[0]) {
 			t.Fatal("ACK changed durable handoff")
 		}
 	}

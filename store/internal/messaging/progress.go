@@ -4,167 +4,202 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"math"
+	"math/bits"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	MaxProducers     = 128
+	MaxTransferKeys  = 32
+	MaxLanes         = 16
+	MaxReceipts      = 128
 	MaxProducerBytes = 48 << 10
+	laneBytes        = 32
 )
 
-// Charge the maximum wire overhead once. Advancing a live producer never
-// needs more space, even when all of its counters gain a varint byte.
 func charge(key []byte) int { return len(key) + 96 }
 
-func producer(s *cluster.TopicPartitionState, key []byte) *cluster.ProducerProgress {
-	for _, p := range s.Producers {
-		if bytes.Equal(p.Key, key) {
-			return p
-		}
-	}
-	return nil
+// Past is meaningful only for a quorum-confirmed, nonempty queue.
+func Past(p *cluster.PrefixReceipt, generation, first uint64) bool {
+	return generation > p.Generation || generation == p.Generation && first >= p.First && first-p.First >= uint64(p.Count)
 }
 
-// Past reports whether an authoritative, nonempty FIFO starts beyond p.
-// A zero generation is only meaningful in an explicit empty-queue proof.
-func Past(p *cluster.ProducerProgress, generation, first uint64) bool {
-	return generation > p.Generation ||
-		generation == p.Generation && first >= p.First && first-p.First >= uint64(p.Count)
+func laneEnd(l *cluster.ProducerLane) uint64 {
+	p := l.Prefixes[len(l.Prefixes)-1]
+	return p.Offset + uint64(p.Count)
 }
 
 func ValidateProgress(s *cluster.TopicPartitionState) error {
-	if len(s.Producers) > MaxProducers || s.ReclaimedAt > s.Next {
+	if len(s.Lanes) > MaxLanes {
 		return ErrInvalid
 	}
-	seen := make(map[string]bool, len(s.Producers))
-	var end uint64
-	var used int
-	for _, p := range s.Producers {
-		if p == nil || len(p.Key) == 0 || len(p.Key) > 16384 || seen[string(p.Key)] ||
-			p.Generation == 0 || p.Count == 0 || p.Count > MaxTransferEvents ||
-			p.First > math.MaxUint64-uint64(p.Count) || len(p.Digest) != sha256.Size ||
-			p.Offset < end || p.Offset > s.Next || uint64(p.Count) > s.Next-p.Offset {
+	var mask uint16
+	var end, watermark uint64
+	var used, count int
+	latest := make(map[string]*cluster.PrefixReceipt)
+	for _, l := range s.Lanes {
+		if l == nil || l.Slot >= MaxLanes || mask&(1<<l.Slot) != 0 || len(l.Prefixes) == 0 || len(l.Prefixes) > MaxTransferKeys || l.Sequence < end {
 			return ErrInvalid
 		}
-		used += charge(p.Key)
-		if used > MaxProducerBytes || proto.Size(p)+4 > charge(p.Key) {
+		mask |= 1 << l.Slot
+		// Each gap consists of whole collected intervals.
+		if l.Sequence > end {
+			watermark = l.Sequence
+			end = l.Sequence
+		}
+		used += laneBytes
+		count += len(l.Prefixes)
+		for _, p := range l.Prefixes {
+			if p == nil || len(p.Key) == 0 || len(p.Key) > 16384 || p.Generation == 0 ||
+				p.Count == 0 || p.Count > MaxTransferEvents || p.First > math.MaxUint64-uint64(p.Count) ||
+				len(p.Digest) != sha256.Size || p.Offset != end || end > math.MaxUint64-uint64(p.Count) {
+				return ErrInvalid
+			}
+			if old := latest[string(p.Key)]; old != nil && (old.Offset >= l.Sequence || !Past(old, p.Generation, p.First)) {
+				return ErrInvalid
+			}
+			latest[string(p.Key)] = p
+			used += charge(p.Key)
+			end += uint64(p.Count)
+		}
+		if end-l.Sequence > MaxTransferEvents || used > MaxProducerBytes || count > MaxReceipts {
 			return ErrInvalid
 		}
-		seen[string(p.Key)] = true
-		end = p.Offset + uint64(p.Count)
 	}
-	// The newest record can only be evicted by another append.
-	if end != s.Next {
+	if end != s.Next || watermark != s.ReclaimedAt || proto.Size(&cluster.TopicPartitionState{Lanes: s.Lanes}) > MaxProducerBytes {
 		return ErrInvalid
 	}
 	return nil
 }
 
-// PlanReclaim runs outside writer admission. Ask for proof only if a new
-// producer cannot fit. Missing or failed lookups leave the record intact.
-func PlanReclaim(s *cluster.TopicPartitionState, key []byte, retired func(*cluster.ProducerProgress) bool) ([]*cluster.ProducerProgress, error) {
-	if producer(s, key) != nil {
-		return nil, nil
-	}
-	used := charge(key)
-	for _, p := range s.Producers {
-		used += charge(p.Key)
-	}
-	var victims []*cluster.ProducerProgress
-	fits := func() bool { return len(s.Producers)-len(victims) < MaxProducers && used <= MaxProducerBytes }
-	for _, p := range s.Producers {
-		if fits() {
-			break
-		}
-		if retired(p) {
-			victims = append(victims, p)
-			used -= charge(p.Key)
-		}
-	}
-	if !fits() {
-		return nil, ErrFull
-	}
-	return victims, nil
-}
-
-// Reclaim applies verified removals to the private proposal image. The
-// caller can only publish it together with a fresh append. Recheck exact
-// victims because another append can advance them during verification.
-func Reclaim(s *cluster.TopicPartitionState, key []byte, victims []*cluster.ProducerProgress) ([][]byte, error) {
-	if len(victims) == 0 || producer(s, key) != nil {
-		return nil, nil
-	}
-	keys := make([][]byte, 0, len(victims))
-	kept := make([]*cluster.ProducerProgress, 0, len(s.Producers))
-	for _, p := range s.Producers {
-		if len(keys) < len(victims) && proto.Equal(p, victims[len(keys)]) {
-			keys = append(keys, p.Key)
-		} else {
-			kept = append(kept, p)
-		}
-	}
-	if len(keys) != len(victims) {
-		return nil, ErrFenced
-	}
-	s.Producers = kept
-	return keys, nil
-}
-
-// advance builds a new table without mutating the preimage. Evictions are
-// in offset order, refer to distinct existing keys and cannot include p.
-func advance(prior []*cluster.ProducerProgress, p *cluster.ProducerProgress, forget [][]byte) ([]*cluster.ProducerProgress, error) {
-	used := charge(p.Key)
-	out := make([]*cluster.ProducerProgress, 0, len(prior)+1)
-	collecting := len(forget) != 0
-	for _, old := range prior {
-		switch {
-		case bytes.Equal(old.Key, p.Key):
-			if collecting || !Past(old, p.Generation, p.First) {
-				return nil, ErrFenced
+func match(s *cluster.TopicPartitionState, b *cluster.SourcePrefix) *cluster.PrefixReceipt {
+	for _, l := range s.Lanes {
+		for _, p := range l.Prefixes {
+			if p.Generation == b.Generation && p.First == b.First && bytes.Equal(p.Key, b.Key) {
+				return p
 			}
-		case len(forget) != 0 && bytes.Equal(old.Key, forget[0]):
+		}
+	}
+	return nil
+}
+
+// A receipt present at sample time can disappear without advancing the
+// collection watermark beyond the sampled tail. Check both observations.
+func Recheck(sample, now *cluster.TopicPartitionState, batches []*cluster.SourcePrefix) bool {
+	if now.Next < sample.Next || now.ReclaimedAt > sample.Next {
+		return false
+	}
+	for _, b := range batches {
+		if old := match(sample, b); old != nil && !proto.Equal(old, match(now, b)) {
+			return false
+		}
+	}
+	return true
+}
+
+type laneTable struct {
+	lanes       []*cluster.ProducerLane
+	mask        uint16
+	used, count int
+	watermark   uint64
+}
+
+func (t laneTable) fits(key []byte) bool {
+	return t.mask != math.MaxUint16 && t.count < MaxReceipts && t.used+laneBytes+charge(key) <= MaxProducerBytes
+}
+
+func (t laneTable) allocate(next uint64) *cluster.ProducerLane {
+	return &cluster.ProducerLane{Slot: uint32(bits.TrailingZeros16(^t.mask)), Sequence: next}
+}
+
+// Removals form an ordered subsequence. Require exact identity at apply.
+func remaining(s *cluster.TopicPartitionState, forget []*cluster.LaneRef) (laneTable, error) {
+	t := laneTable{watermark: s.ReclaimedAt, lanes: make([]*cluster.ProducerLane, 0, len(s.Lanes)+1)}
+	for _, l := range s.Lanes {
+		if len(forget) > 0 && forget[0] != nil && l.Slot == forget[0].Slot && l.Sequence == forget[0].Sequence {
+			t.watermark = max(t.watermark, laneEnd(l))
 			forget = forget[1:]
-		default:
-			used += charge(old.Key)
-			out = append(out, old)
+			continue
+		}
+		t.lanes = append(t.lanes, l)
+		t.mask |= 1 << l.Slot
+		t.used += laneBytes
+		t.count += len(l.Prefixes)
+		for _, p := range l.Prefixes {
+			t.used += charge(p.Key)
 		}
 	}
 	if len(forget) != 0 {
-		return nil, ErrInvalid
+		return laneTable{}, ErrFenced
 	}
-	if len(out) >= MaxProducers || used > MaxProducerBytes {
-		return nil, ErrFull
-	}
-	return append(out, p), nil
+	return t, nil
 }
 
-// ApplyProgress expands a replicated delta under the exact revision CAS.
-// For a position-only update the caller may leave the prior row unloaded.
-func ApplyProgress(prior, delta *cluster.TopicPartitionState, forget [][]byte) error {
+// Collectible requires an authoritative position for every member. A
+// missing owner never proves that a queue is empty.
+func Collectible(s *cluster.TopicPartitionState, proofs map[string]*cluster.SourceProof) []*cluster.LaneRef {
+	var refs []*cluster.LaneRef
+lanes:
+	for _, l := range s.Lanes {
+		for _, p := range l.Prefixes {
+			proof := proofs[string(p.Key)]
+			if !proof.GetOwned() || !(proof.Generation == 0 && proof.First == 0 || Past(p, proof.Generation, proof.First)) {
+				continue lanes
+			}
+		}
+		refs = append(refs, &cluster.LaneRef{Slot: l.Slot, Sequence: l.Sequence})
+	}
+	return refs
+}
+
+// Avoid contacting another owner if the offer can already progress.
+func NeedsSpace(s *cluster.TopicPartitionState, batches []*cluster.SourcePrefix, forget []*cluster.LaneRef) bool {
+	t, err := remaining(s, forget)
+	if err != nil {
+		return true
+	}
+	for _, b := range batches {
+		if match(s, b) != nil {
+			return false
+		}
+	}
+	return !t.fits(batches[0].Key)
+}
+
+// ApplyProgress expands the single new interval under the revision CAS.
+// On ACK or trim the prior table may intentionally be unloaded.
+func ApplyProgress(prior, delta *cluster.TopicPartitionState, forget []*cluster.LaneRef) error {
 	if delta.Next == prior.Next {
-		if len(delta.Producers) != 0 || len(forget) != 0 || delta.ReclaimedAt != prior.ReclaimedAt {
+		if len(delta.Lanes) != 0 || len(forget) != 0 || delta.ReclaimedAt != prior.ReclaimedAt {
 			return ErrInvalid
 		}
-		delta.Producers = prior.Producers
+		delta.Lanes = prior.Lanes
 		return nil
 	}
-	if delta.Next < prior.Next || len(delta.Producers) != 1 {
+	if delta.Next < prior.Next || len(delta.Lanes) != 1 || delta.Lanes[0] == nil || delta.Lanes[0].Sequence != prior.Next {
 		return ErrInvalid
 	}
-	fence := prior.ReclaimedAt
-	if len(forget) != 0 {
-		fence = delta.Next
-	}
-	p := delta.Producers[0]
-	if p == nil || p.Offset != prior.Next || uint64(p.Count) != delta.Next-prior.Next || delta.ReclaimedAt != fence {
-		return ErrInvalid
-	}
-	next, err := advance(prior.Producers, p, forget)
+	t, err := remaining(prior, forget)
 	if err != nil {
 		return err
 	}
-	delta.Producers = next
+	if t.watermark != delta.ReclaimedAt {
+		return ErrInvalid
+	}
+	lane := delta.Lanes[0]
+	for _, p := range lane.Prefixes {
+		if p == nil {
+			return ErrInvalid
+		}
+		for _, l := range prior.Lanes {
+			for _, old := range l.Prefixes {
+				if bytes.Equal(old.Key, p.Key) && !Past(old, p.Generation, p.First) {
+					return ErrFenced
+				}
+			}
+		}
+	}
+	delta.Lanes = append(t.lanes, lane)
 	return ValidateProgress(delta)
 }

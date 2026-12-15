@@ -47,8 +47,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	s := c.GetTopic()
 	ks, key := c.Keyspace, c.Key
 	t := m.policy.Topic(ks, s.Topic.GetTopicId())
-	if c.RetireCount != 0 || c.Generation != 0 || c.First != 0 ||
-		t == nil || s.Topic.GetPartition() >= t.Partitions || s.Topic.GetKeyspace() != ks ||
+	if t == nil || s.Topic.GetPartition() >= t.Partitions || s.Topic.GetKeyspace() != ks ||
 		!bytes.Equal(key, contract.TopicAnchor(s.Topic)) || !bytes.Equal(s.PolicyDigest, m.policy.Fingerprint()) {
 		return ErrInvalid
 	}
@@ -73,17 +72,19 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		s.Next-max(c.Oldest, h.next) != uint64(len(s.History)) || s.NowMillis < prior.NowMillis {
 		return ErrInvalid
 	}
-	var producer *cluster.ProducerProgress
+	var prefixes []*cluster.PrefixReceipt
 	if appending {
-		if len(s.Producers) != 1 {
+		if len(s.Lanes) != 1 {
 			return ErrInvalid
 		}
-		producer = s.Producers[0]
-		if !validLogicalKey(producer.GetKey()) || !proto.Equal(t.Route(producer.Key), s.Topic) {
-			return ErrInvalid
+		prefixes = s.Lanes[0].GetPrefixes()
+		for _, p := range prefixes {
+			if !validLogicalKey(p.GetKey()) || !proto.Equal(t.Route(p.Key), s.Topic) {
+				return ErrInvalid
+			}
 		}
 	}
-	if messaging.ApplyProgress(prior, s, c.ForgetProducers) != nil {
+	if messaging.ApplyProgress(prior, s, c.ForgetLanes) != nil {
 		return ErrInvalid
 	}
 	groups, err := h.positions(ctx, v, ks, key)
@@ -116,8 +117,14 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	}
 	for i, e := range s.History {
 		off := max(h.next, c.Oldest) + uint64(i)
-		if len(e.GetEventId()) != 32 || e.Offset != off || e.CommitTs < producer.Generation || e.AcceptedUnixMillis != s.NowMillis ||
-			e.Publication.GetTopicId() != t.ID || !bytes.Equal(e.Publication.GetKey(), producer.Key) {
+		// Retention may already have removed entire prefixes as well
+		// as the beginning of the first surviving prefix.
+		for len(prefixes) > 0 && prefixes[0].Offset+uint64(prefixes[0].Count) <= off {
+			prefixes = prefixes[1:]
+		}
+		if len(prefixes) == 0 || off < prefixes[0].Offset || len(e.GetEventId()) != 32 || e.Offset != off ||
+			e.CommitTs < prefixes[0].Generation || e.AcceptedUnixMillis != s.NowMillis ||
+			e.Publication.GetTopicId() != t.ID || !bytes.Equal(e.Publication.GetKey(), prefixes[0].Key) {
 			return ErrInvalid
 		}
 		row, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint32(nil, h.position), e)

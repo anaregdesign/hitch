@@ -1,6 +1,6 @@
 # v1 Lifecycle, Shard Scale, Shared Tarp Memory, and Zero-Tradeoff 2PC Design
 
-> This historical design describes format 6. The [current storage contract](../specification.md#durable-write-path) requires format 11 and a fresh restore across that boundary.
+> This historical design describes format 6. The [current storage contract](../specification.md#durable-write-path) requires format 12 and a fresh restore across that boundary.
 >
 > **Status: Implemented in `Hitch v0.6.0` ([Issue #99](https://github.com/anaregdesign/hitch/issues/99)).**
 > All five pillars (`pb@v0.7.0`, `sdk@v0.5.0`, `tarp@v0.22.0` — online non-blocking
@@ -545,11 +545,11 @@ should proceed in small, independently testable increments:
 - `Hitch.Operations.Upgrade.unupgraded_voter_blocks_premature_activation` proves a single un-upgraded voter prevents advancing `active_protocol_version`.
 - `Hitch.Operations.Upgrade.upgraded_leader_gates_new_snapshot_until_activation` rules out snapshots requiring the next protocol before protocol activation.
 - `Hitch.Operations.Upgrade.mixed_quorum_decodes_commands_and_snapshots_identically` proves identical command and snapshot decoding across all voters in a mixed-version quorum.
-- `Hitch.Storage.chunkedManifestAdmitsMultiGiB` proves `format = 11` chunked checkpoint manifests admit multi-GiB payloads above `v0.5.0`'s `2 GiB` monolithic bound.
+- `Hitch.Storage.chunkedManifestAdmitsMultiGiB` proves `format = 12` chunked checkpoint manifests admit multi-GiB payloads above `v0.5.0`'s `2 GiB` monolithic bound.
 - `Hitch.Storage.chunkResumeMatchesUninterruptedTransfer` proves chunk-level `InstallSnapshot` resume after disconnect reconstructs the exact verified payload of an uninterrupted stream.
 - `Hitch.Storage.chunkedRejectsInvalidFrame` proves corrupted, mis-indexed, offset-gapped, or length-mismatched chunk frames are deterministically rejected.
 - `Hitch.Storage.incompleteChunkStreamNeverInstalls` proves incomplete chunk streams never install partial replica state.
-- `Hitch.Storage.chunkedInstallPreservesMonotoneAndRetiredSafety` proves completed `format = 11` snapshot installation cannot rewind applied state or reopen a retired replica.
+- `Hitch.Storage.chunkedInstallPreservesMonotoneAndRetiredSafety` proves completed `format = 12` snapshot installation cannot rewind applied state or reopen a retired replica.
 - `Hitch.Storage.localSplitChildSeekSelectsExactUpperHalf` proves co-located split-child family-prefix seek selects the exact upper half `[boundary, stop)` from the fenced parent's local snapshot.
 - `Hitch.Storage.singleRecordAdmissionDecoupledFromPoolBudget` proves single-record `MaxRecordBytes` admission succeeds independently of the node-shared `CachePool` memory budget.
 - `Hitch.Storage.dirtyPageNeverEntersSharedPool` proves unflushed dirty B+tree pages stay strictly DB-local and never enter or evict the shared `CachePool`.

@@ -128,11 +128,11 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	d := receive(0, first)
 	armed.Store(true)
 	publish(source, second)
-	q, _, term, err := src.node.source(ctx, source, topic.Keyspace, second, messaging.MaxTransferEvents)
-	if err != nil || len(q.Events) != 1 {
-		t.Fatalf("missing second source head: %v, %v", q, err)
+	qs, term, err := src.node.source(ctx, source, topic.Keyspace, []*cluster.PrefixRequest{{Key: second, Count: messaging.MaxTransferEvents}})
+	if err != nil || len(qs) != 1 || len(qs[0].Events) != 1 {
+		t.Fatalf("missing second source head: %v, %v", qs, err)
 	}
-	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Events: q.Events, Generation: q.Generation, First: q.First})
+	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Batches: []*cluster.SourcePrefix{{Key: second, Events: qs[0].Events, Generation: qs[0].Generation, First: qs[0].First}}})
 	in.Header().Set("Test-Relay", "manual")
 	done := make(chan struct{})
 	var out *connect.Response[cluster.RelayResponse]
@@ -150,7 +150,7 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	ack(d)
 	release()
 	<-done
-	if err != nil || out.Msg.Offset != 1 || proofs.Load() != 1 {
+	if err != nil || len(out.Msg.Receipts) != 1 || out.Msg.Receipts[0].Offset != 1 || proofs.Load() != 1 {
 		t.Fatalf("ACK invalidated the handoff: %v, %v, proofs=%d", out, err, proofs.Load())
 	}
 	// The sender did not observe the manual receipt. Retrying the exact
@@ -207,7 +207,66 @@ func TestRelaySkipsStalledPartitionAcrossPages(t *testing.T) {
 	part := policy.Topic("default", "fast").Route(fast)
 	dest := dst.node.localReplica(2).shardState
 	s, err := dest.MessageReceipt(f.ctx, dest.Target(), "default", contract.TopicAnchor(part))
-	if err != nil || s.Next != 7 || len(s.Producers) != 1 || s.Producers[0].Count != 7 {
+	if err != nil || s.Next != 7 || len(s.Lanes) != 1 || len(s.Lanes[0].Prefixes) != 1 || s.Lanes[0].Prefixes[0].Count != 7 {
 		t.Fatalf("expected one handoff covering exactly seven events: %v, %v", s, err)
+	}
+}
+
+// Hold the first committed response while two ready keys on the same
+// Shard and destination complete one grouped transfer.
+func TestRelayPipelinesReadyKeysOnOnePartition(t *testing.T) {
+	var held atomic.Pointer[[]byte]
+	ready := make(chan struct{})
+	release := make(chan struct{})
+	wrap := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != clusterv1connect.MessagingServiceRelayProcedure {
+				next.ServeHTTP(w, r)
+				return
+			}
+			reply := httptest.NewRecorder()
+			next.ServeHTTP(reply, r)
+			body := reply.Body.Bytes()
+			if reply.Code == http.StatusOK && held.CompareAndSwap(nil, &body) {
+				close(ready)
+			}
+			// A short route deadline can cause another identical reply.
+			if first := held.Load(); first != nil && bytes.Equal(body, *first) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			for k, v := range reply.Header() {
+				w.Header()[k] = v
+			}
+			w.WriteHeader(reply.Code)
+			_, _ = w.Write(reply.Body.Bytes())
+		})
+	}
+	f := openProducerCluster(t, wrap)
+	defer close(release)
+	a, b, c := []byte{0x90}, []byte{0x91}, []byte{0x92}
+	f.publish(a, "first")
+	select {
+	case <-ready:
+	case <-f.ctx.Done():
+		t.Fatal("missing first append")
+	}
+	req := f.onePhase(f.source, b, b)
+	req.Request.Mutations = append(req.Request.Mutations, &kv.Mutation{Key: c, Operation: &kv.Mutation_PutValue{PutValue: c}})
+	for _, key := range [][]byte{b, c} {
+		req.Request.Publications = append(req.Request.Publications, &kv.Publication{TopicId: f.topic.TopicId, Key: key})
+	}
+	f.apply(3, req)
+	f.waitRetired(b)
+	f.waitRetired(c)
+	state := f.snapshot(f.dst)
+	if state.Next != 3 || len(state.Lanes) != 2 || state.Lanes[1].Sequence != 1 || len(state.Lanes[1].Prefixes) != 2 {
+		t.Fatalf("expected one pending receipt and one two-key interval: %v", state)
+	}
+	if q, _, err := f.src.node.localReplica(3).shardState.QueueSnapshot(f.ctx, f.source, f.topic.Keyspace, a); err != nil || len(q.Events) != 1 {
+		t.Fatalf("first retirement raced the held response: %v %v", q, err)
 	}
 }
