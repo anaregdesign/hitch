@@ -90,6 +90,9 @@ message RelayRequest {
   repeated TopicEvent events = 3;
   ShardTarget source = 4;
   uint64 source_term = 5;
+  // Absolute position in the logical source key's FIFO across all Topics.
+  uint64 generation = 6;
+  uint64 first = 7;
 }
 
 message RelayResponse {
@@ -102,20 +105,24 @@ message VerifySourceRequest {
   ShardTarget target = 1;
   string keyspace = 2;
   bytes key = 3;
-  bytes event_id = 4;
-  uint32 count = 5;
+  // Zero requests a position only, to prove an old prefix retired.
+  uint32 count = 4;
 }
 
 message VerifySourceResponse {
   uint64 term = 1;
   bytes head_digest = 2;
-  bool pending = 3;
+  // Generation zero denotes an empty FIFO.
+  uint64 generation = 3;
+  uint64 first = 4;
 }
 
 // Durable private state. Each record belongs to exactly one data shard.
 message MessageQueue {
   repeated TopicEvent events = 1;
   bytes policy_digest = 2;
+  uint64 generation = 3;
+  uint64 first = 4;
 }
 
 message DeliveryRange {
@@ -141,19 +148,28 @@ message GroupPosition {
   DeadLetter dead_letter = 12;
 }
 
+// Last accepted prefix for one source key in a Topic partition. The
+// digest covers ordered source events before assignment of offsets.
+message ProducerProgress {
+  bytes key = 1;
+  uint64 generation = 2;
+  uint64 first = 3;
+  uint32 count = 4;
+  bytes digest = 5;
+  uint64 offset = 6;
+}
+
 message TopicPartitionState {
   TopicPartition topic = 1;
   uint64 next = 2;
   repeated TopicEvent history = 3;
   repeated GroupPosition groups = 4;
-  // Last append awaiting proof of source retirement. Its receipt survives
-  // history expiry. Only one handoff at a time runs on this partition.
-  bytes pending_event_id = 5;
-  bytes pending_digest = 6;
-  bytes pending_key = 7;
-  int64 now_millis = 8;
-  bytes policy_digest = 9;
-  uint32 pending_count = 10;
+  // Exclusive tail at the last eviction, or zero before any eviction.
+  uint64 reclaimed_at = 5;
+  int64 now_millis = 6;
+  bytes policy_digest = 7;
+  // Sorted by offset. A Raft delta carries just the appended prefix.
+  repeated ProducerProgress producers = 8;
 }
 
 // A CAS over the exact preimage verified by the leader. The timestamp is
@@ -175,6 +191,11 @@ message MessageCommand {
   uint32 retire_count = 9;
   AckRequest effect_ack = 10;
   string effect_principal = 11;
+  // Source retirement binds the exact head even across queue recreation.
+  uint64 generation = 12;
+  uint64 first = 13;
+  // Collected keys verified under the same destination revision as append.
+  repeated bytes forget_producers = 14;
 }
 
 // Operator controls are conditional on one partition, its incarnation and
