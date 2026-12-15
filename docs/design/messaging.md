@@ -57,7 +57,8 @@ events. Measure the extra keys and reads of individual rows.
 
 * Route private rows by their original address, including through split,
   merge and checkpoint installation. A Topic anchor records the exclusive
-  tail, retention floor, receipt, policy and Group references. A Group
+  tail, retention floor, progress reference, reclamation fence, policy
+  and Group references. A Group
   update writes the changed position and replaces its reference without
   copying any other Group value. The log is addressed by partition and
   offset. Offsets never wrap or restart.
@@ -99,22 +100,18 @@ times. Use one envelope when simultaneous receipt matters.
    from a single key's current head. Admit at most eight simultaneous
    transfers per Store and one per active key. Bound each offer by the
    queue byte limit. Process available work without a collection delay.
-2. Verify authority and the ordered prefix at the current source owner.
-   Accept a nonempty prefix that fits. Append and record a single receipt
-   atomically. Bind the first Event ID, key, count, ordered content digest
-   and resulting exclusive tail. A full protected partition preserves its
-   old receipt and leaves the unaccepted suffix pending.
-3. If [a,b] committed but its reply was lost, a later offer [a,b,c]
-   must return the original interval and count for [a,b]. Comparing the
-   entire offer would stall recovery or duplicate the first two events.
-   Reject a shorter or conflicting retry. Retain the receipt even when
-   the last Group trims all events. Replace it only after verifying that
-   the previous head is absent at its authoritative source.
-4. Retire exactly the accepted count in one source decision after
-   checking the current term, first ID, prefix digest and absence of
-   an unresolved intent. An appended suffix survives retirement. A
-   failed verification or uncertain outcome leaves the obligation
-   recoverable. Scan again after leadership changes and restart.
+2. Follow the [Producer sequence protocol](producer-sequence.md).
+   Verify the source head under quorum. Append a fitting prefix and
+   record its interval under the logical source key in one decision.
+   Another key can append while the first retirement is still pending.
+3. For a lost reply to [a,b], a later offer [a,b,c] returns the original
+   interval for [a,b] even after other appends and complete history trim.
+   Reject conflicting retries. Reclaim progress only after authoritative
+   proof of retirement and advance the partition reclamation fence.
+4. Retire exactly the confirmed prefix under the original sequence, term,
+   first ID, count and digest. A later suffix survives. Retry a definitive
+   timestamp collision once locally. Recover uncertain results by scanning
+   the durable state after a failure, restart or Leader change.
 
 Freeze routing until outstanding obligations drain and old authority is
 revoked. A reused name must never acquire events for a previous Topic.
@@ -136,12 +133,11 @@ gap, or new work it can issue within its credits. An unrelated Group ACK
 alone must not force a recheck. Waiters keep hints and no event payloads.
 Never clear a latched signal. A failed proposal closes the attempt.
 
-Each partition admits one Relay at a time. Obtain quorum authority and
-read the tail and receipt before source verification. Hold no writer gate
-or snapshot while awaiting another Store. Recheck replica, target, term,
-tail and receipt under the writer gate, then base the proposal on the
-latest revision. Preserve intervening ACKs and trims. Release the gate
-before stream sends. A term or revision conflict requires a fresh attempt.
+Verify source heads concurrently outside the partition writer gate.
+Under that gate recheck replica, target, term, reclamation fence and
+per-producer progress against fresh state. Preserve intervening ACKs,
+trims and appends. Compare the latest revision at apply and release
+the gate before stream sends.
 
 Scan pages of up to 32 pending keys per leader shard. Let other lanes
 make progress while a peer is slow. Retry blocked work even without new
@@ -456,6 +452,8 @@ never appear as metric labels.
 
 ## Verification
 
+- `Hitch.Messaging.Producer.concurrent_verification` covers same-partition appends during verification.
+
 - `Hitch.Messaging.Progress.joint_trace` and `Hitch.Messaging.Progress.joint_recovery` preserve the joint safety invariant over legal committed transitions and restored prefixes.
 - `Hitch.Messaging.Progress.materialize_prefix`, `Hitch.Messaging.Progress.replay_after_flush` and `Hitch.Messaging.Progress.no_early_release` separate visibility from permission to release journal entries.
 - `Hitch.Messaging.Progress.changed_retry_shape` and `Hitch.Messaging.Progress.partial_retirement_strands_receipt` check retry and retirement boundaries.
@@ -510,7 +508,7 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.bounded_recheck` bounds the scheduled delays for idle, progressing and blocked work.
 - `Hitch.Messaging.Stream.wake_rechecks_now` makes a latched change eligible for immediate recheck independent of the lease timer.
 - `Hitch.Messaging.Stream.quiet_publication` shows which changes cannot affect a waiting Group.
-- `Hitch.Messaging.Stream.no_intervening_append` excludes a distinct append during successful source verification.
+- `Hitch.Messaging.Stream.no_intervening_append` checks the stricter unchanged-tail case. Producer verification also permits independent appends with an unchanged reclamation fence.
 - `Hitch.Messaging.Stream.relay_preserves_ack` preserves the latest Group cursor and requires the fresh revision when completing a handoff.
 - `Hitch.Messaging.Stream.optimistic_resume_skips` loses an unacknowledged event by resuming after the locally delivered range.
 - `Hitch.Messaging.Stream.naive_reoffer_extends_token` exhibits a second append invalidating the original delivery.
