@@ -63,7 +63,7 @@ func TestReplayByteLimitStillExpiresUnreadHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 2 {
-		if _, err := topic.Append(s, testEvent(uint64(i), 96), true); err != nil {
+		if _, err := topic.Append(s, testEvent(uint64(i), 96), 1, s.Next); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,11 +86,11 @@ func TestProtectedSaturationAndReceiptReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := topic.Append(s, first, false); err != nil || n != 0 {
+	if n, err := topic.Append(s, first, 1, 0); err != nil || n != 0 {
 		t.Fatalf("first append: %d, %v", n, err)
 	}
 	unchanged := proto.CloneOf(s)
-	if _, err := topic.Append(s, second, true); err != ErrFull || !proto.Equal(s, unchanged) {
+	if _, err := topic.Append(s, second, 1, s.Next); err != ErrFull || !proto.Equal(s, unchanged) {
 		t.Fatalf("full append changed state: %v", err)
 	}
 	sub := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: partition,
@@ -137,10 +137,10 @@ func TestProtectedSaturationAndReceiptReplay(t *testing.T) {
 		}
 	}
 	reopen(1 << 41)
-	if n, err := topic.Append(s, first, false); err != nil || n != 0 || len(s.History) != 0 {
+	if n, err := topic.Append(s, first, 1, 0); err != nil || n != 0 || len(s.History) != 0 {
 		t.Fatalf("reclaimed receipt replay: %d, %v", n, err)
 	}
-	if n, err := topic.Append(s, second, true); err != nil || n != 1 || len(s.History) != 1 {
+	if n, err := topic.Append(s, second, 1, s.Next); err != nil || n != 1 || len(s.History) != 1 {
 		t.Fatalf("no progress after reclaim: %d, %v", n, err)
 	}
 }
@@ -166,7 +166,7 @@ func TestProtectedPartitionImageLimit(t *testing.T) {
 		}
 		start := s.Next
 		for range count {
-			if _, err := topic.Append(s, testEvent(s.Next, payload), true); err != nil {
+			if _, err := topic.Append(s, testEvent(s.Next, payload), 1, s.Next); err != nil {
 				t.Fatalf("append %d: %v", i, err)
 			}
 		}
@@ -179,7 +179,7 @@ func TestProtectedPartitionImageLimit(t *testing.T) {
 			}
 		}
 	}
-	if _, err := topic.Append(s, testEvent(s.Next, 8192), true); err != ErrFull {
+	if _, err := topic.Append(s, testEvent(s.Next, 8192), 1, s.Next); err != ErrFull {
 		t.Fatalf("expected saturated partition: %v", err)
 	}
 	if size := proto.Size(s); size > MaxStateBytes || size < MaxQueueBytes {
@@ -220,7 +220,7 @@ func BenchmarkMessagingRetention(b *testing.B) {
 			}
 			cycle := func() {
 				binary.BigEndian.PutUint64(event.EventId, s.Next)
-				if _, err := topic.Append(s, event, true); err != nil {
+				if _, err := topic.Append(s, event, 1, s.Next); err != nil {
 					b.Fatal(err)
 				}
 				save()

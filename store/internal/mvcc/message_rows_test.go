@@ -78,6 +78,9 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 		_, rev := snapshot()
 		delta := proto.CloneOf(state)
 		delta.History = delta.History[len(delta.History)-added:]
+		if added == 0 {
+			delta.Producers = nil
+		}
 		delta.Groups = nil
 		if group != "" {
 			delta.Groups = []*cluster.GroupPosition{messaging.FindGroup(state, group)}
@@ -97,7 +100,7 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 			events[i] = &cluster.TopicEvent{EventId: id, TransactionId: id, CommitTs: ts - 1,
 				Publication: &kv.Publication{TopicId: "events", Key: key, Payload: bytes.Repeat([]byte{42}, 2048)}}
 		}
-		_, _, err := topic.AppendBatch(state, events, true)
+		_, _, err := topic.AppendBatch(state, events, 1, state.Next)
 		requireNoError(t, err)
 		apply(ts, n, "")
 	}
@@ -128,7 +131,9 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 		requireNoError(t, err)
 		r, err := parseHistory(before)
 		requireNoError(t, err)
-		if len(before) > 1024 || len(r.slots) != 1 || r.slots[0] != byte(ts-7) {
+		h, err := parseHead(r.head, true)
+		requireNoError(t, err)
+		if len(before) > 1024 || len(r.slots) != 1 || r.slots[0] != byte(ts-7) || h.progressRevision != 6 {
 			t.Fatalf("ACK at %d copied unrelated state", ts)
 		}
 	}
@@ -139,7 +144,7 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 	if batches := collectMessages(t, m, 9); batches < 2 {
 		t.Fatal("unbounded retirement of 128 events plus Group rows")
 	}
-	for _, k := range [][]byte{keyedTimestamp(topicEventFamily, "default", anchor, 0), groupKey("default", anchor, 0, 3),
+	for _, k := range [][]byte{keyedTimestamp(topicEventFamily, "default", anchor, 0), keyedTimestamp(producerFamily, "default", anchor, 2), groupKey("default", anchor, 0, 3),
 		groupKey("default", anchor, 1, 4), keyedTimestamp(priorTopicFamily, "default", anchor, 8)} {
 		if _, err := m.db.Get(k); !errors.Is(err, tarp.ErrNotFound) {
 			t.Fatalf("obsolete row %x: %v", k, err)
@@ -201,9 +206,19 @@ func TestMessagingOutboxGenerationAndVerifiedPrefix(t *testing.T) {
 	}
 	publish(2, "one", 12)
 	q, head := queued(t, m, key)
+	for _, count := range []uint32{0, 1, 7, 13} {
+		prefix, d, err := m.QueuePrefix(t.Context(), m.Target(), "default", key, count)
+		requireNoError(t, err)
+		want := proto.CloneOf(q)
+		want.Events = want.Events[:min(len(want.Events), int(count))]
+		if !proto.Equal(prefix, want) || count == 0 && d != nil || count != 0 && !bytes.Equal(d, head) {
+			t.Fatalf("incorrect prefix for count %d", count)
+		}
+	}
 	cut := messageCut(t, m, 3)
 	publish(4, "two", 1)
 	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: head,
+		Generation: q.Generation, First: q.First,
 		CommitTs: 5, RetireCount: uint32(len(q.Events)), Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
 	// A proof of the first event cannot authorize the rest of its range.
 	bad, err := MessageCommand(retire)
@@ -219,18 +234,28 @@ func TestMessagingOutboxGenerationAndVerifiedPrefix(t *testing.T) {
 	remaining, head := queued(t, m, key)
 	heads, err := m.PendingHeads(t.Context(), m.Target(), nil)
 	requireNoError(t, err)
-	if len(remaining.Events) != 1 || len(heads) != 1 || heads[0].TopicID != "two" ||
+	if q.Generation != 2 || remaining.Generation != q.Generation || remaining.First != uint64(len(q.Events)) ||
+		len(remaining.Events) != 1 || len(heads) != 1 || heads[0].TopicID != "two" ||
 		heads[0].SourceUnixMillis != remaining.Events[0].SourceUnixMillis {
 		t.Fatal("partial retirement lost the other destination")
 	}
 	retire.CommitTs, retire.RetireCount, retire.ExpectedDigest = 6, 1, head
+	retire.First = remaining.First
 	retire.Operation = &cluster.MessageCommand_RetireEventId{RetireEventId: remaining.Events[0].EventId}
 	applyMessageTest(t, m, retire)
 	if m.state.outbox.bytes != 0 {
 		t.Fatal("fully drained source still consumes admission capacity")
 	}
+	drained, _, err := m.QueuePrefix(t.Context(), m.Target(), "default", key, 0)
+	requireNoError(t, err)
+	if drained.Generation != 0 || drained.First != 0 {
+		t.Fatal("drained queue still reports a live sequence")
+	}
 	publish(7, "one", 1)
 	live, _ := queued(t, m, key)
+	if live.Generation != 7 || live.First != 0 {
+		t.Fatal("drained queue reused an old sequence")
+	}
 	charge := m.state.outbox.bytes
 	requireNoError(t, m.Close())
 	m = openTestMachine(t, dir)
@@ -265,5 +290,63 @@ func TestMessagingOutboxGenerationAndVerifiedPrefix(t *testing.T) {
 	}
 	if _, err := m.db.Get(binary.BigEndian.AppendUint64(keyedTimestamp(outboxEventFamily, "default", key, 2), 0)); !errors.Is(err, tarp.ErrNotFound) {
 		t.Fatalf("old generation not reclaimed: %v", err)
+	}
+}
+
+func TestMessagingReclaimAndAppendShareRevision(t *testing.T) {
+	dir := t.TempDir()
+	m := openTestMachine(t, dir)
+	messagesForTest(t, m)
+	topic := m.policy.Topic("default", "events")
+	part := topic.Route([]byte("producer"))
+	anchor := contract.TopicAnchor(part)
+	// Two maximal keys fit in the table. The third requires a verified
+	// eviction even though its key count is far below the slot limit.
+	for i := range 3 {
+		raw, rev, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
+		requireNoError(t, err)
+		s, err := topic.OpenPartition(part, raw, 1)
+		requireNoError(t, err)
+		key := bytes.Repeat([]byte{byte(i)}, MaxKeyBytes)
+		victims, err := messaging.PlanReclaim(s, key, func(p *cluster.ProducerProgress) bool { return p.Offset == 0 })
+		requireNoError(t, err)
+		forget, err := messaging.Reclaim(s, key, victims)
+		requireNoError(t, err)
+		event := &cluster.TopicEvent{
+			EventId: messaging.Digest(key), TransactionId: messaging.Digest(key), CommitTs: 1,
+			Publication: &kv.Publication{TopicId: topic.ID, Key: key},
+		}
+		_, err = topic.Append(s, event, 1, 0)
+		requireNoError(t, err)
+		s.History = s.History[len(s.History)-1:]
+		s.Producers = s.Producers[len(s.Producers)-1:]
+		c := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, CommitTs: uint64(2 + i),
+			ExpectedDigest: rev, ForgetProducers: forget, Operation: &cluster.MessageCommand_Topic{Topic: s}}
+		if i == 2 {
+			if len(forget) != 1 {
+				t.Fatal("expected one retired producer")
+			}
+			// Forgetting a receipt without advancing the fence is invalid.
+			cmd, err := MessageCommand(c)
+			requireNoError(t, err)
+			out, err := m.Apply(m.Applied()+1, cmd)
+			requireNoError(t, err)
+			if !errors.Is(CheckOutcome(out), ErrInvalid) {
+				t.Fatal("producer eviction did not fence older verification")
+			}
+			s.ReclaimedAt = s.Next
+		}
+		// The same revision must remain usable after a rejected proposal.
+		applyMessageTest(t, m, c)
+	}
+	collectMessages(t, m, 5)
+	requireNoError(t, m.Close())
+	m = openTestMachine(t, dir)
+	messagesForTest(t, m)
+	s, err := m.MessageReceipt(t.Context(), m.Target(), "default", anchor)
+	requireNoError(t, err)
+	if s.Next != 3 || s.ReclaimedAt != 3 || len(s.Producers) != 2 ||
+		s.Producers[0].Offset != 1 || s.Producers[1].Offset != 2 || len(s.History) != 0 {
+		t.Fatal("producer table and reclamation fence diverged across GC or restart")
 	}
 }

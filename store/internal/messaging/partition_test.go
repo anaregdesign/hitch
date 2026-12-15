@@ -46,7 +46,7 @@ func TestStreamIdleRenewalAndFixedOutstandingDeadline(t *testing.T) {
 		t.Fatal("idle assignment did not renew")
 	}
 	s.NowMillis += 123
-	if _, err := topic.Append(s, e, true); err != nil {
+	if _, err := topic.Append(s, e, 1, s.Next); err != nil {
 		t.Fatal(err)
 	}
 	first := poll()
@@ -112,7 +112,7 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 		t.Fatal("cross-Group access")
 	}
 	e := &cluster.TopicEvent{EventId: Digest([]byte("1")), TransactionId: Digest([]byte("id")), Publication: &kv.Publication{Key: key, TopicId: "orders", Payload: []byte("body")}, CommitTs: 2}
-	if offset, err := topic.Append(state, e, false); err != nil || offset != 0 {
+	if offset, err := topic.Append(state, e, 1, 0); err != nil || offset != 0 {
 		t.Fatalf("append: %d %v", offset, err)
 	}
 	reopen := func(ms int64) {
@@ -126,19 +126,19 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 		}
 	}
 	reopen(2)
-	if offset, err := topic.Append(state, e, false); err != nil || offset != 0 || len(state.History) != 1 {
+	if offset, err := topic.Append(state, e, 1, 0); err != nil || offset != 0 || len(state.History) != 1 {
 		t.Fatal("lost receipt after crash")
 	}
 	altered := proto.CloneOf(e)
 	altered.Publication.Payload = []byte("conflict")
-	if _, err := topic.Append(state, altered, false); err != ErrInvalid {
+	if _, err := topic.Append(state, altered, 1, 0); err != ErrInvalid {
 		t.Fatal("ID reuse")
 	}
 	altered.EventId = Digest([]byte("2"))
-	if _, err := topic.Append(state, altered, false); err != ErrFenced {
+	if _, err := topic.Append(state, altered, 1, 0); err != ErrInvalid {
 		t.Fatal("receipt released without source progress")
 	}
-	if offset, err := topic.Append(state, altered, true); err != nil || offset != 1 {
+	if offset, err := topic.Append(state, altered, 1, state.Next); err != nil || offset != 1 {
 		t.Fatal("successor")
 	}
 	in := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("live")}, Topic: partition, Group: "billing", Consumer: "bank-1", MaxEvents: 1, MaxBytes: 1}
@@ -185,7 +185,7 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 	if err != nil || !expired.OffsetExpired || expired.OldestOffset != 2 || expired.NextOffset != 1 {
 		t.Fatalf("cursor skipped: %v %v", expired, err)
 	}
-	if offset, err := topic.Append(state, altered, false); err != nil || offset != 1 || len(state.History) != 0 {
+	if offset, err := topic.Append(state, altered, 1, 1); err != nil || offset != 1 || len(state.History) != 0 {
 		t.Fatal("receipt expired with consumer history")
 	}
 }
@@ -230,7 +230,7 @@ func TestDeliveryWindowCompletionGapsAndRecovery(t *testing.T) {
 		if err != nil || r.NextOffset != next || state.Next-uint64(len(state.History)) != next {
 			t.Fatalf("expected cursor and protected floor %d: %v %v", next, r, err)
 		}
-		if before.Next != state.Next || !bytes.Equal(before.PendingDigest, state.PendingDigest) {
+		if before.Next != state.Next || !proto.Equal(before.Producers[0], state.Producers[0]) {
 			t.Fatal("ACK changed durable handoff")
 		}
 	}
@@ -247,7 +247,7 @@ func TestDeliveryWindowCompletionGapsAndRecovery(t *testing.T) {
 	var total uint32
 	for i := range 3 {
 		state.NowMillis += 100
-		if _, err := topic.Append(state, testEvent(uint64(i), 12), true); err != nil {
+		if _, err := topic.Append(state, testEvent(uint64(i), 12), 1, state.Next); err != nil {
 			t.Fatal(err)
 		}
 		d := deliver(uint64(i))
@@ -257,7 +257,7 @@ func TestDeliveryWindowCompletionGapsAndRecovery(t *testing.T) {
 		tokens = append(tokens, d.AckToken)
 		total += d.OutstandingBytes
 	}
-	if _, err := topic.Append(state, testEvent(3, 12), true); err != nil {
+	if _, err := topic.Append(state, testEvent(3, 12), 1, state.Next); err != nil {
 		t.Fatal(err)
 	}
 	g := FindGroup(state, sub.Group)
@@ -338,7 +338,7 @@ func TestDeliveryWindowCreditsAndFencing(t *testing.T) {
 	}
 	var all [][]byte
 	for i := range 17 {
-		if _, err := topic.Append(state, testEvent(uint64(i), 48), true); err != nil {
+		if _, err := topic.Append(state, testEvent(uint64(i), 48), 1, state.Next); err != nil {
 			t.Fatal(err)
 		}
 		d, err := topic.Subscribe(state, sub, "bank", uint64(i))

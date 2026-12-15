@@ -20,7 +20,7 @@ state through [`Tarp`](https://github.com/anaregdesign/tarp).
 | Package | Container binary | Purpose |
 | --- | --- | --- |
 | `./cmd/store` | `/usr/local/bin/hitch-store` | Default image entrypoint. Runs the mTLS Connect/HTTP server, `Catalog` and `Shard` Raft groups, shared `StoreJournal`, MVCC state machines, recovery workers, joint leadership balancer, and background maintenance. |
-| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an online, non-blocking, snapshot-consistent format-4 cluster backup cut (`manifest.json` + per-range images) at a pinned `backup_ts` over operator mTLS without stopping foreground traffic or topology changes. |
+| `./cmd/cluster-backup` | `/usr/local/bin/hitch-cluster-backup` | Captures an online, non-blocking, snapshot-consistent format-5 cluster backup cut (`manifest.json` + per-range images) at a pinned `backup_ts` over operator mTLS without stopping foreground traffic or topology changes. |
 | `./cmd/verify-restore` | `/usr/local/bin/hitch-verify-restore` | Verifies a restored cluster on an isolated network before opening client ingress, checking the derived cluster incarnation, complete ordered physical shard map, and live quorum SHA-256 digests against the cut. |
 
 All three binaries take configuration exclusively through environment variables and reject command-line arguments. See [`docs/configuration.md`](../docs/configuration.md) for the complete reference.
@@ -34,7 +34,7 @@ All three binaries take configuration exclusively through environment variables 
 | `internal/mvcc` | `Tarp`-backed ordered MVCC engine: linearizable `ReadIndex` and fenced reads, `ReadView` generation tokens, Shard-Leader batch-ordered `1PC`, `Check-Before-Propose` + absent-delete elision, Percolator `2PC` intents/decisions, co-located split-child seek, `MergeShard` absorption, non-blocking online backup export, and foreground-paced history/terminal pruning. |
 | `internal/node` | Connect/HTTP server (`StoreKVService`, `StoreMergeService`, `StoreBackupService`, `TransactionService`, `PlacementService`, `TopologyAdminService`, `BackupAdminService`, `RaftTransportService`, `CredentialAdminService`), sorted key latches, Primary-pushed + pull-fallback batched 2PC lock resolution, min-cost max-flow joint `1 / 1 / 1` leadership balancer, maintenance scheduler, and operator endpoints. |
 | `internal/checkpoint` | Chunked streaming shard snapshot and split/merge staging, per-chunk SHA-256 verification, resume progress tracking, and filesystem free-space admission checks (`256 MiB` reserve). |
-| `internal/backup` | Online non-blocking format-4 backup coordinator (`CaptureOnline` with lease renewal and dynamic `[cursor, end)` range assembly across splits/merges), cut verification, and live restore inspection types. |
+| `internal/backup` | Online non-blocking format-5 backup coordinator (`CaptureOnline` with lease renewal and dynamic `[cursor, end)` range assembly across splits/merges), cut verification, and live restore inspection types. |
 | `internal/identity` | Hitch mTLS URI SAN parsing (`hitch://<role>/<id>`), authorization checks, and atomic live leaf/CA bundle rotation. |
 | `internal/config` | Strict environment-variable parsing and validation for `hitch-store`, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | `internal/telemetry` | Prometheus/`Tarp` metrics adapters for Raft, storage, node-shared `tarp.CachePool`, timestamps, recovery, and maintenance. |
@@ -55,9 +55,9 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.14.0` defaults
+## Key `HITCH_STORE_*` settings and `v0.15.0` defaults
 
-| Variable | `v0.14.0` default | Behavior |
+| Variable | `v0.15.0` default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |

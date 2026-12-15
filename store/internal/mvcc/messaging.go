@@ -264,13 +264,16 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 	if err := m.owns(c.Keyspace, c.Key); err != nil {
 		return err
 	}
-	if c.CommitTs <= max(next.lastCommit, next.readFence, next.phaseFloor) {
+	if c.CommitTs <= next.phaseFloor {
 		return ErrTxnConflict
 	}
 	if (c.EffectAck == nil) != (c.EffectPrincipal == "") || c.EffectAck != nil && c.GetTopic() == nil {
 		return ErrInvalid
 	}
 	if c.GetTopic() != nil {
+		if c.CommitTs <= max(next.lastCommit, next.readFence) {
+			return ErrTxnConflict
+		}
 		if err := m.updateTopic(batch, next, view, c); err != nil {
 			return err
 		}
@@ -283,7 +286,8 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 }
 
 func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cluster.MessageCommand) error {
-	if len(c.GetRetireEventId()) != 32 || c.RetireCount == 0 || c.RetireCount > messaging.MaxTransferEvents || c.Oldest != 0 {
+	if len(c.GetRetireEventId()) != 32 || c.RetireCount == 0 || c.RetireCount > messaging.MaxTransferEvents ||
+		c.Oldest != 0 || c.Generation == 0 || len(c.ForgetProducers) != 0 {
 		return ErrInvalid
 	}
 	ctx := context.Background()
@@ -302,7 +306,7 @@ func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cl
 	if err != nil {
 		return err
 	}
-	if uint64(c.RetireCount) > h.next-h.first {
+	if c.Generation != h.generation || c.First != h.first || uint64(c.RetireCount) > h.next-h.first {
 		return ErrTxnConflict
 	}
 	if !bytes.Equal(h.data, m.policy.Fingerprint()) {
@@ -323,6 +327,11 @@ func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cl
 	digest, err := messaging.PrefixDigest(retired)
 	if err != nil || !bytes.Equal(digest, c.ExpectedDigest) || !bytes.Equal(retired[0].EventId, c.GetRetireEventId()) {
 		return ErrTxnConflict
+	}
+	// Only a valid, unlocked prefix can retry with a fresh timestamp
+	// without another trip to the destination.
+	if c.CommitTs <= max(next.lastCommit, next.readFence) {
+		return ErrStaleMessageTimestamp
 	}
 	if err := m.measureOutbox(next); err != nil {
 		return err
@@ -364,7 +373,7 @@ func (m *Machine) messageView(target *cluster.ShardTarget, ks string, key []byte
 	return m.appliedView()
 }
 
-// MessageReceipt reads only the compact anchor before remote verification.
+// MessageReceipt reads the compact anchor and producer table before remote verification.
 // The caller rechecks the receipt against a fresh full view before proposing.
 func (m *Machine) MessageReceipt(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.TopicPartitionState, error) {
 	v, err := m.messageView(target, ks, key)
@@ -380,7 +389,7 @@ func (m *Machine) MessageReceipt(ctx context.Context, target *cluster.ShardTarge
 	if err != nil {
 		return nil, err
 	}
-	topic, err := h.topic(ks, key)
+	topic, err := h.topic(ctx, v, ks, key, true)
 	if err != nil || h.revision != 0 && !bytes.Equal(topic.PolicyDigest, m.policy.Fingerprint()) {
 		return nil, errCorrupt
 	}
@@ -416,6 +425,13 @@ func (m *Machine) MessageSnapshot(ctx context.Context, target *cluster.ShardTarg
 }
 
 func (m *Machine) QueueSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.MessageQueue, []byte, error) {
+	return m.QueuePrefix(ctx, target, ks, key, math.MaxUint32)
+}
+
+// QueuePrefix reads at most count source events and fingerprints the first
+// one. A zero count reads only the head, so proving retirement never needs
+// payloads. Only an absent queue returns a zero generation.
+func (m *Machine) QueuePrefix(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte, count uint32) (*cluster.MessageQueue, []byte, error) {
 	v, err := m.messageView(target, ks, key)
 	if err != nil {
 		return nil, nil, err
@@ -432,9 +448,13 @@ func (m *Machine) QueueSnapshot(ctx context.Context, target *cluster.ShardTarget
 	if err != nil || !bytes.Equal(h.data, m.policy.Fingerprint()) {
 		return nil, nil, errCorrupt
 	}
-	q, err := h.queue(ctx, v, ks, key, h.next)
+	end := h.first + min(h.next-h.first, uint64(count))
+	q, err := h.queue(ctx, v, ks, key, end)
 	if err != nil {
 		return nil, nil, err
+	}
+	if count == 0 {
+		return q, nil, nil
 	}
 	digest, err := messaging.Fingerprint(q.Events[0])
 	return q, digest, err

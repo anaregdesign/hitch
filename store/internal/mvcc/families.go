@@ -3,7 +3,7 @@ package mvcc
 var RecordFamilies = [...]string{
 	"version", "index", "intent", "primary", "decided", "resolved", "recovery_work", "metadata",
 	"topic", "outbox", "outbox_reservation", "messaging_history",
-	"topic_event", "outbox_event", "group_position",
+	"topic_event", "outbox_event", "group_position", "producer_progress",
 }
 
 type FamilyUsage struct {
@@ -47,6 +47,8 @@ func (s *FamilySample) add(key, value []byte) {
 		family = 13
 	case groupFamily:
 		family = 14
+	case producerFamily:
+		family = 15
 	default:
 		family = 7
 	}

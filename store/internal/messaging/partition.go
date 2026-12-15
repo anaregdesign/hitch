@@ -42,8 +42,8 @@ func (t *Topic) OpenForUpdate(topic *cluster.TopicPartition, raw []byte, now int
 	return s, size != len(s.History), nil
 }
 
-func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, retired bool) (uint64, error) {
-	offset, _, err := t.AppendBatch(s, []*cluster.TopicEvent{e}, retired)
+func (t *Topic) Append(s *cluster.TopicPartitionState, e *cluster.TopicEvent, generation, first uint64) (uint64, error) {
+	offset, _, err := t.AppendBatch(s, []*cluster.TopicEvent{e}, generation, first)
 	return offset, err
 }
 

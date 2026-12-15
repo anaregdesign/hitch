@@ -80,7 +80,7 @@ func TestMessagingNoticeOnlyForPublishedPartition(t *testing.T) {
 	_, err = topic.Append(state, &cluster.TopicEvent{
 		EventId: bytes.Repeat([]byte{1}, 32), TransactionId: bytes.Repeat([]byte{2}, 32), CommitTs: 1,
 		Publication: &kv.Publication{TopicId: "events", Key: key},
-	}, false)
+	}, 1, 0)
 	requireNoError(t, err)
 	var calls int
 	m.ObserveMessages(func(got *cluster.TopicPartitionState) {
@@ -150,22 +150,25 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	anchor := contract.TopicAnchor(topic.Route(key))
 	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], false)
+	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
 	requireNoError(t, err)
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	reqCut := &cluster.ExportBackupRangeRequest{Target: m.Target(), BackupId: bytes.Repeat([]byte{1}, 16), BackupTs: 4, PhysicalRange: &cluster.PhysicalKeyRange{}}
-	fence, err := BackupReadFenceCommand(reqCut)
-	requireNoError(t, err)
-	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, fence)))
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5,
+		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	q, digest = queued(t, m, key)
+	if q.Generation != 2 || q.First != 1 || len(q.Events) != 1 {
+		t.Fatal("partial retirement changed the source generation or lost the next ordinal")
+	}
 	_, topicDigest, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[1], true)
+	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
 	requireNoError(t, err)
 	partition.History = partition.History[1:] // Append delta contains only the new suffix.
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: topicDigest, CommitTs: 6, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	_, digest = queued(t, m, key)
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[1].EventId}})
+	// The cut sees the second append, but not its source retirement.
+	reqCut := messageCut(t, m, 6)
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7,
+		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
 	requireNoError(t, m.Close())
 	m = openTestMachine(t, dir)
 	messagesForTest(t, m)
@@ -191,7 +194,7 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	}
 	route := proto.CloneOf(m.Route())
 	route.Target.ClusterIncarnation = []byte("next")
-	image, err := BackupDigest(t.Context(), bytes.NewReader(data.Bytes()), route.Range, 4, nil)
+	image, err := BackupDigest(t.Context(), bytes.NewReader(data.Bytes()), route.Range, reqCut.BackupTs, nil)
 	requireNoError(t, err)
 	if !bytes.Equal(complete.RangeSha256, image.LogicalHash[:]) {
 		t.Fatal("cut digest")
@@ -199,12 +202,12 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	dest, err := Open(t.TempDir(), route.Target, route.Range, telemetry.TarpDatabase{})
 	requireNoError(t, err)
 	defer dest.Close()
-	if bad, e := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, 4, sha256.Sum256(data.Bytes()), image); e == nil {
+	if bad, e := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, reqCut.BackupTs, sha256.Sum256(data.Bytes()), image); e == nil {
 		bad.Close()
 		t.Fatal("restore accepted a missing policy")
 	}
 	messagesForTest(t, dest)
-	restore, err := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, 4, sha256.Sum256(data.Bytes()), image)
+	restore, err := dest.PrepareBackup(t.Context(), bytes.NewReader(data.Bytes()), route, reqCut.BackupTs, sha256.Sum256(data.Bytes()), image)
 	requireNoError(t, err)
 	defer restore.Close()
 	requireNoError(t, restore.Publish())
@@ -216,9 +219,9 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	requireNoError(t, err)
 	reopened, err := topic.OpenPartition(topic.Route(key), raw, 2)
 	requireNoError(t, err)
-	off, err := topic.Append(reopened, restored.Events[0], false)
+	off, err := topic.Append(reopened, restored.Events[0], restored.Generation, restored.First)
 	requireNoError(t, err)
-	if off != 0 || len(reopened.History) != 1 {
+	if off != 1 || len(reopened.History) != 2 {
 		t.Fatal("handoff replay appended again")
 	}
 	floor, err := ReadFloorCommand(m.Target(), 8)
@@ -277,7 +280,7 @@ func TestMessagingTwoPhaseResolutionAndBackup(t *testing.T) {
 	})
 	requireNoError(t, err)
 	requireNoError(t, pin.Close())
-	if len(projected.Events) != 2 {
+	if len(projected.Events) != 2 || projected.Generation != 4 || projected.First != 0 {
 		t.Fatal("late secondary missing from cut")
 	}
 	resolve, err := ResolveCommand(SingleResolveRequest(m.Target(), txn, [][]byte{key}), status)
@@ -313,7 +316,29 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 		applyHistoryTest(t, left, cmd)
 	}
 	want, _ := queued(t, left, pending)
-	split := testSplitStep(left, []byte("m"))
+	topic := left.policy.Topic("default", "events")
+	part := topic.Route(pending)
+	anchor := contract.TopicAnchor(part)
+	snapshot := func(m *Machine) (*cluster.TopicPartitionState, []byte) {
+		t.Helper()
+		raw, digest, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
+		requireNoError(t, err)
+		s, err := topic.OpenPartition(part, raw, 1)
+		requireNoError(t, err)
+		return s, digest
+	}
+	// Lose the first append reply. Move either just its source, or
+	// both the source and the Topic (split exactly at its anchor).
+	partition, rev := snapshot(left)
+	_, err := topic.Append(partition, want.Events[0], want.Generation, want.First)
+	requireNoError(t, err)
+	applyMessageTest(t, left, &cluster.MessageCommand{Target: left.Target(), Keyspace: "default", Key: anchor,
+		ExpectedDigest: rev, CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	boundary := []byte("m")
+	if paged {
+		boundary = anchor
+	}
+	split := testSplitStep(left, boundary)
 	proof, err := left.ProveSplit(t.Context(), split)
 	requireNoError(t, err)
 	applyHistoryTest(t, left, proof.Command)
@@ -328,13 +353,21 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	if len(q.Events) != 1 {
 		t.Fatal("split lost source")
 	}
-	topic := left.policy.Topic("default", "events")
-	partition, err := topic.OpenPartition(topic.Route(done), nil, 1)
+	dest := left
+	if paged {
+		dest = right
+	}
+	partition, rev = snapshot(dest)
+	if partition.Next != 1 || len(partition.Producers) != 1 || !bytes.Equal(partition.Producers[0].Key, pending) {
+		t.Fatal("split lost the producer table")
+	}
+	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], false)
-	requireNoError(t, err)
-	applyMessageTest(t, left, &cluster.MessageCommand{Target: left.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 5, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	partition.History, partition.Producers = partition.History[1:], partition.Producers[1:]
+	applyMessageTest(t, dest, &cluster.MessageCommand{Target: dest.Target(), Keyspace: "default", Key: anchor,
+		ExpectedDigest: rev, CommitTs: 5, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 6,
+		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
 	merge := &cluster.MergeAssignment{LeftTarget: left.Route(), RightSource: right.Route(), MergedRoute: left.Route()}
 	merge.RightSource.Target.RangeEpoch++
 	merge.MergedRoute.Target.RangeEpoch = max(merge.RightSource.Target.RangeEpoch, merge.LeftTarget.Target.RangeEpoch) + 1
@@ -398,6 +431,13 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	if after, _ := queued(t, left, pending); !proto.Equal(after, want) {
 		t.Fatal("merge changed pending source identity")
 	}
+	partition, _ = snapshot(left)
+	replayed, err := topic.Append(partition, want.Events[0], want.Generation, want.First)
+	requireNoError(t, err)
+	if replayed != 0 || partition.Next != 2 || len(partition.Producers) != 2 ||
+		len(partition.History) != 2 || !bytes.Equal(partition.History[1].EventId, q.Events[0].EventId) {
+		t.Fatal("merge lost the second append or duplicated the first after a lost reply")
+	}
 }
 
 func TestMessagingPublishAdmissionAndRollback(t *testing.T) {
@@ -458,26 +498,50 @@ func TestMessagingHandoffSurvivesAppendBehindHead(t *testing.T) {
 	topic := m.policy.Topic("default", "events")
 	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], false)
+	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
 	requireNoError(t, err)
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
 	// The destination reply was in flight when the next CDC mutation arrived.
 	applyTestPut(t, m, 3, "default", key, []byte("second"), 4)
-	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
-	reject := func() {
+	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6,
+		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
+	reject := func(want error) {
+		t.Helper()
 		cmd, err := MessageCommand(retire)
 		requireNoError(t, err)
 		out, err := m.Apply(m.Applied()+1, cmd)
 		requireNoError(t, err)
-		if !errors.Is(CheckOutcome(out), ErrTxnConflict) {
-			t.Fatal("retired an unconfirmed event")
+		if !errors.Is(CheckOutcome(out), want) {
+			t.Fatalf("retirement rejection = %v, want %v", CheckOutcome(out), want)
 		}
 	}
-	reject()
+	reject(ErrTxnConflict)
 	retire.ExpectedDigest = digest
+	retire.CommitTs = m.FenceFloor()
+	retire.First++
+	reject(ErrTxnConflict)
+	retire.First--
+	retire.Generation++
+	reject(ErrTxnConflict)
+	retire.Generation--
+	reject(ErrStaleMessageTimestamp)
+	// A read fence can also overtake a correctly verified prefix.
+	messageCut(t, m, 7)
+	retire.CommitTs = 7
+	reject(ErrStaleMessageTimestamp)
+	txn := transaction(m, "default", []byte("a"), 8)
+	pre, err := PrewriteCommand(&cluster.PrewriteRequest{Target: m.Target(), Transaction: txn,
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(key, []byte("locked"))}}})
+	requireNoError(t, err)
+	applyHistoryTest(t, m, pre)
+	reject(ErrTxnConflict)
+	abort, err := ResolveCommand(SingleResolveRequest(m.Target(), txn, [][]byte{key}), abortedStatus())
+	requireNoError(t, err)
+	applyHistoryTest(t, m, abort)
+	retire.CommitTs = m.FenceFloor() + 1
 	applyMessageTest(t, m, retire)
 	retire.CommitTs++
-	reject()
+	reject(ErrTxnConflict)
 	after, _ := queued(t, m, key)
 	if len(after.Events) != 1 || string(after.Events[0].Change.GetPutValue()) != "second" {
 		t.Fatal("tail was lost or first event remained")

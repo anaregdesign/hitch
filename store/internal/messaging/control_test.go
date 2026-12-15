@@ -42,7 +42,7 @@ func newControlFixture(t *testing.T) *controlFixture {
 	}
 	for i, now := range []int64{10, 20, 20, 30} {
 		s.NowMillis = now
-		if _, err := topic.Append(s, testEvent(uint64(i), 16), true); err != nil {
+		if _, err := topic.Append(s, testEvent(uint64(i), 16), 1, s.Next); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -345,7 +345,7 @@ func TestAckReleasesOnlyOptionalBytes(t *testing.T) {
 		f.topic.RetentionBytes += proto.Size(e)
 	}
 	in := []*cluster.TopicEvent{testEvent(4, 16), testEvent(5, 16)}
-	offset, n, err := f.topic.AppendBatch(f.s, in, true)
+	offset, n, err := f.topic.AppendBatch(f.s, in, 1, f.s.Next)
 	if err != nil || offset != 4 || n != 1 || f.s.History[0].Offset != 1 {
 		t.Fatalf("wrong accepted prefix under mixed byte pressure: %d %d %v", offset, n, err)
 	}

@@ -23,7 +23,7 @@ func effectCommand(t *testing.T, m *Machine) *cluster.MessageCommand {
 	_, err = topic.Append(s, &cluster.TopicEvent{
 		EventId: bytes.Repeat([]byte{1}, 32), TransactionId: bytes.Repeat([]byte{2}, 32), CommitTs: 1,
 		Publication: &kv.Publication{TopicId: "events", Key: key},
-	}, false)
+	}, 1, 0)
 	requireNoError(t, err)
 	sub := &cluster.SubscribeRequest{Target: m.Target(), Topic: s.Topic, Group: "workers", Consumer: "worker", MaxEvents: 1, MaxBytes: 1024}
 	d, err := topic.Subscribe(s, sub, "subscriber", 0)
@@ -41,7 +41,7 @@ func effectCommand(t *testing.T, m *Machine) *cluster.MessageCommand {
 	c.CommitTs, s.NowMillis = 10, 9
 	_, err = topic.Ack(s, c.EffectAck, c.EffectPrincipal)
 	requireNoError(t, err)
-	s.History = nil
+	s.History, s.Producers = nil, nil
 	return c
 }
 

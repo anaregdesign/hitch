@@ -26,7 +26,7 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	}
 	// The first head and its receipt are local to shard 2. Shard 3's
 	// handoff requires a remote proof. Hold the actual quorum-confirmed
-	// reply so the ACK changes the partition after both proofs were read.
+	// reply so the ACK changes the partition after the proof was read.
 	var armed atomic.Bool
 	var proofs atomic.Int32
 	verified := make(chan struct{})
@@ -128,11 +128,11 @@ func TestRelayVerificationAllowsConcurrentAck(t *testing.T) {
 	d := receive(0, first)
 	armed.Store(true)
 	publish(source, second)
-	q, _, term, err := src.node.source(ctx, source, topic.Keyspace, second)
+	q, _, term, err := src.node.source(ctx, source, topic.Keyspace, second, messaging.MaxTransferEvents)
 	if err != nil || len(q.Events) != 1 {
 		t.Fatalf("missing second source head: %v, %v", q, err)
 	}
-	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Events: q.Events})
+	in := connect.NewRequest(&cluster.RelayRequest{Target: target, Source: source, SourceTerm: term, Topic: topic, Events: q.Events, Generation: q.Generation, First: q.First})
 	in.Header().Set("Test-Relay", "manual")
 	done := make(chan struct{})
 	var out *connect.Response[cluster.RelayResponse]
@@ -176,7 +176,7 @@ func TestRelaySkipsStalledPartitionAcrossPages(t *testing.T) {
 		f.start(p.ID)
 	}
 	dst, src := f.leader(2), f.leader(3)
-	gate := dst.node.messages.gate(policy.Topic("default", "slow"), 0).relay
+	gate := dst.node.messages.gate(policy.Topic("default", "slow"), 0)
 	gate <- struct{}{}
 	defer func() { <-gate }()
 	target := src.node.localReplica(3).shardState.Target()
@@ -207,7 +207,7 @@ func TestRelaySkipsStalledPartitionAcrossPages(t *testing.T) {
 	part := policy.Topic("default", "fast").Route(fast)
 	dest := dst.node.localReplica(2).shardState
 	s, err := dest.MessageReceipt(f.ctx, dest.Target(), "default", contract.TopicAnchor(part))
-	if err != nil || s.Next != 7 || s.PendingCount != 7 {
+	if err != nil || s.Next != 7 || len(s.Producers) != 1 || s.Producers[0].Count != 7 {
 		t.Fatalf("expected one handoff covering exactly seven events: %v, %v", s, err)
 	}
 }

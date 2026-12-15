@@ -27,16 +27,14 @@ func PrefixDigest(events []*cluster.TopicEvent) ([]byte, error) {
 	return Fingerprint(&cluster.MessageQueue{Events: events})
 }
 
-// AppendBatch requires a quorum-verified offer and, when replacing a
-// receipt, proof of retirement. The receipt covers exactly the accepted
-// prefix. It survives an empty log and a longer offer on the next attempt.
-func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.TopicEvent, retired bool) (uint64, uint32, error) {
-	if len(events) == 0 || len(events) > MaxTransferEvents {
+// AppendBatch accepts an authoritative FIFO head. Each producer keeps
+// its original interval across intervening appends and history expiry.
+func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.TopicEvent, generation, ordinal uint64) (uint64, uint32, error) {
+	if generation == 0 || ordinal > math.MaxUint64-uint64(len(events)) || len(events) == 0 || len(events) > MaxTransferEvents {
 		return 0, 0, ErrInvalid
 	}
-	head := events[0]
-	key := head.GetPublication().GetKey()
-	if len(key) == 0 || !proto.Equal(s.Topic, t.Route(key)) {
+	key := events[0].GetPublication().GetKey()
+	if len(key) == 0 || len(key) > 16384 || !proto.Equal(s.Topic, t.Route(key)) {
 		return 0, 0, ErrInvalid
 	}
 	for _, e := range events {
@@ -45,19 +43,21 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 			return 0, 0, ErrInvalid
 		}
 	}
-	if bytes.Equal(s.PendingEventId, head.EventId) {
-		k := s.PendingCount
-		if k == 0 || k > uint32(len(events)) || s.Next < uint64(k) || !bytes.Equal(s.PendingKey, key) {
+	if old := producer(s, key); old != nil && old.Generation == generation && old.First == ordinal {
+		k := old.Count
+		if k == 0 || k > uint32(len(events)) {
 			return 0, 0, ErrInvalid
 		}
 		hash, err := PrefixDigest(events[:k])
-		if err != nil || !bytes.Equal(s.PendingDigest, hash) {
+		if err != nil || !bytes.Equal(old.Digest, hash) {
 			return 0, 0, ErrInvalid
 		}
-		return s.Next - uint64(k), k, nil
+		return old.Offset, k, nil
 	}
-	if len(s.PendingEventId) > 0 && !retired {
-		return 0, 0, ErrFenced
+	progress := &cluster.ProducerProgress{Key: key, Generation: generation, First: ordinal, Offset: s.Next}
+	table, err := advance(s.Producers, progress, nil)
+	if err != nil {
+		return 0, 0, err
 	}
 
 	// Charge the mandatory suffix first, then the largest fitting
@@ -100,8 +100,8 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 		}
 		s.History = s.History[first:]
 	}
-	s.PendingEventId, s.PendingKey = head.EventId, key
-	s.PendingDigest, s.PendingCount = hash, uint32(len(added))
+	progress.Digest, progress.Count = hash, uint32(len(added))
+	s.Producers = table
 	s.History = append(s.History, added...)
 	s.Next += uint64(len(added))
 	if t.RetainUntilAck {
@@ -109,5 +109,5 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 		// the receipt is needed, including on a lost append reply.
 		t.Trim(s)
 	}
-	return start, s.PendingCount, nil
+	return start, progress.Count, nil
 }

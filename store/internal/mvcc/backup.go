@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	backupMagic            = "hitch-logical-shard\x05"
+	backupMagic            = "hitch-logical-shard\x06"
 	BackupShardMagic       = backupMagic
 	defaultBackupChunkSize = 256 << 10
 )
@@ -581,6 +581,11 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 				if t == nil || s.Topic.GetPartition() >= t.Partitions || t.CheckPositions(s, s.Next-uint64(len(s.History))) != nil {
 					return errors.New("invalid restored subscription state")
 				}
+				for _, p := range s.Producers {
+					if !proto.Equal(t.Route(p.Key), s.Topic) {
+						return errors.New("restored producer belongs to another partition")
+					}
+				}
 			}
 			return batch.restoreMessages(ctx, key, binary.BigEndian.Uint64(value), rec)
 		}
@@ -679,7 +684,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		}
 		result.Records++
 		if family != indexFamily {
-			if err := validatePrivateBackup(family, key, value); err != nil {
+			if err := validatePrivateBackup(family, key, value, timestamp); err != nil {
 				return result, err
 			}
 			addr := MessageBackupAddress(uint32(family), key)

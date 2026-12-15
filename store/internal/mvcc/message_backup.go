@@ -144,7 +144,7 @@ func (p *BackupExportPin) projectReservation(ctx context.Context, rec *cluster.B
 	if err != nil || len(events) == 0 || ts < hold.minimum {
 		return errCorrupt
 	}
-	q := new(cluster.MessageQueue)
+	q := &cluster.MessageQueue{Generation: ts}
 	if len(rec.Value) > 0 && (proto.Unmarshal(rec.Value, q) != nil || len(q.Events) == 0) {
 		return errCorrupt
 	}
@@ -213,7 +213,7 @@ func WriteBackupEntry(w io.Writer, rec *cluster.BackupRecord) error {
 	return writeBackupRow(w, byte(f), PhysicalPosition(rec.GetKeyspace(), rec.GetLogicalKey()), rec.GetCommitTs(), rec.GetValue())
 }
 
-func validatePrivateBackup(f byte, address, value []byte) error {
+func validatePrivateBackup(f byte, address, value []byte, ts uint64) error {
 	ks, key, ok := SplitPhysicalPosition(address)
 	if !ok {
 		return errCorrupt
@@ -221,8 +221,7 @@ func validatePrivateBackup(f byte, address, value []byte) error {
 	if f == topicFamily {
 		s := new(cluster.TopicPartitionState)
 		if proto.Unmarshal(value, s) != nil || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key) || uint64(len(s.History)) > s.Next ||
-			len(s.Groups) > maxGroups || s.PendingCount > messaging.MaxTransferEvents || uint64(s.PendingCount) > s.Next ||
-			(s.Next != 0 && (s.PendingCount == 0 || len(s.PendingEventId) != 32 || len(s.PendingDigest) != 32 || !validLogicalKey(s.PendingKey))) {
+			len(s.Groups) > maxGroups || messaging.ValidateProgress(s) != nil {
 			return errCorrupt
 		}
 		seen := make(map[string]bool, len(s.Groups))
@@ -240,19 +239,29 @@ func validatePrivateBackup(f byte, address, value []byte) error {
 		return nil
 	}
 	q := new(cluster.MessageQueue)
-	if proto.Unmarshal(value, q) != nil || len(q.Events) == 0 || len(value) > messaging.MaxQueueBytes {
+	if proto.Unmarshal(value, q) != nil || len(q.Events) == 0 || len(value) > messaging.MaxQueueBytes ||
+		q.Generation == 0 || q.First > math.MaxUint64-uint64(len(q.Events)) ||
+		q.First == 0 && q.Events[0].CommitTs != q.Generation {
 		return errCorrupt
 	}
+	h := messageHead{data: q.PolicyDigest}
+	lower := q.Generation
 	for _, event := range q.Events {
-		if !bytes.Equal(event.Publication.GetKey(), key) || len(event.EventId) != 32 || event.CommitTs == 0 || len(event.Publication.TopicId) == 0 || len(event.Publication.TopicId) > 64 {
+		if !bytes.Equal(event.Publication.GetKey(), key) || len(event.EventId) != 32 || event.CommitTs < lower ||
+			event.CommitTs > ts || len(event.Publication.TopicId) == 0 || len(event.Publication.TopicId) > 64 {
 			return errCorrupt
 		}
+		lower = event.CommitTs
+		h.eventBytes += uint32(fieldBytes(proto.Size(event)))
+	}
+	if h.queueBytes() > messaging.MaxQueueBytes {
+		return errCorrupt
 	}
 	return nil
 }
 
-// Restore a logical cut into a fresh generation, rebuilding only live
-// references. No prior generation or GC cursor crosses the restore.
+// Rebuild only live references. Physical history and GC cursors stay
+// behind, but source sequences must still match destination receipts.
 func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint64, rec proto.Message) error {
 	ks, logical, ok := SplitPhysicalPosition(key[1:])
 	if !ok {
@@ -263,8 +272,8 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 	switch data := rec.(type) {
 	case *cluster.MessageQueue:
 		events = data.Events
-		h.generation = ts
-		h.next = uint64(len(events))
+		h.generation, h.first = data.Generation, data.First
+		h.next = h.first + uint64(len(events))
 		h.topicID = events[0].Publication.TopicId
 		h.sourceMillis = events[0].SourceUnixMillis
 		h.data = data.PolicyDigest
@@ -272,6 +281,15 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 		events = data.History
 		h.next = data.Next
 		h.first = h.next - uint64(len(events))
+		if h.next != 0 {
+			row, err := h.encodeProgress(data)
+			if err != nil {
+				return err
+			}
+			if err := b.put(keyedTimestamp(producerFamily, ks, logical, ts), row); err != nil {
+				return err
+			}
+		}
 		for slot, g := range data.Groups {
 			row, err := deterministic.Marshal(g)
 			if err != nil {

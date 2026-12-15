@@ -64,9 +64,10 @@ var (
 	ErrMergeMismatch         = errors.New("merge chunk or digest does not match staged state")
 	ErrAckCondition          = errors.New("ACK effect condition failed")
 	ErrAckPlacement          = errors.New("ACK effects must belong to the Topic shard")
+	ErrStaleMessageTimestamp = errors.New("Outbox retirement timestamp lost local fence race")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch, ErrOperationExpired, ErrMergeClearing, ErrAckCondition, ErrAckPlacement}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch, ErrOperationExpired, ErrMergeClearing, ErrAckCondition, ErrAckPlacement, ErrStaleMessageTimestamp}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.

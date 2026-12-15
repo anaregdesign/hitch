@@ -232,7 +232,7 @@ func TestSplitSeedExportPreservesEncodedFamilyOrderAndBounds(t *testing.T) {
 				batch.Put(key, key)
 				addresses[string(key)] = address
 			}
-			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily, topicEventFamily} {
+			for _, family := range []byte{versionFamily, primaryFamily, decidedFamily, workFamily, resolvedFamily, priorTopicFamily, priorOutboxFamily, topicEventFamily, producerFamily} {
 				for _, ts := range []uint64{1, math.MaxUint64} {
 					key := keyedTimestamp(family, keyspace, logical, ts)
 					batch.Put(key, key)
