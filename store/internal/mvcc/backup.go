@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	backupMagic            = "hitch-logical-shard\x06"
+	backupMagic            = "hitch-logical-shard\x07"
 	BackupShardMagic       = backupMagic
 	defaultBackupChunkSize = 256 << 10
 )
@@ -581,9 +581,11 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 				if t == nil || s.Topic.GetPartition() >= t.Partitions || t.CheckPositions(s, s.Next-uint64(len(s.History))) != nil {
 					return errors.New("invalid restored subscription state")
 				}
-				for _, p := range s.Producers {
-					if !proto.Equal(t.Route(p.Key), s.Topic) {
-						return errors.New("restored producer belongs to another partition")
+				for _, lane := range s.Lanes {
+					for _, p := range lane.Prefixes {
+						if !proto.Equal(t.Route(p.Key), s.Topic) {
+							return errors.New("restored receipt belongs to another partition")
+						}
 					}
 				}
 			}

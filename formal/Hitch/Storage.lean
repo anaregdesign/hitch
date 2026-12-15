@@ -372,9 +372,9 @@ theorem maintenanceYieldsToForeground (budget : MaintenanceBudget) (bytes io cat
     permitsPhysicalSort budget bytes io catchUp = false := by
   simp [permitsPhysicalSort, pressured]
 
-/-! ### Chunked `> 2 GiB` Checkpoints (`format = 11`), Stream Resume, and Co-Located Split Ingest -/
+/-! ### Chunked `> 2 GiB` Checkpoints (`format = 12`), Stream Resume, and Co-Located Split Ingest -/
 
-def checkpointFormat : Nat := 11
+def checkpointFormat : Nat := 12
 def legacyMonolithicCapBytes : Nat := 2147483648
 
 structure SnapshotBinding where

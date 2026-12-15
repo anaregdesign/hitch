@@ -69,14 +69,38 @@ func (f *producerCluster) publish(key []byte, body string) {
 	f.apply(3, r)
 }
 
-func (f *producerCluster) offer(key []byte, count int) *cluster.RelayRequest {
+func (f *producerCluster) offer(count int, keys ...[]byte) *cluster.RelayRequest {
 	f.t.Helper()
-	q, _, term, err := f.src.node.source(f.ctx, f.source, f.topic.Keyspace, key, messaging.MaxTransferEvents)
-	if err != nil || len(q.Events) != count || q.Generation == 0 || q.First != 0 {
-		f.t.Fatalf("unexpected head for %x: %v, %v", key, q, err)
+	prefixes := make([]*cluster.PrefixRequest, len(keys))
+	for i, key := range keys {
+		prefixes[i] = &cluster.PrefixRequest{Key: key, Count: uint32(count)}
 	}
-	return &cluster.RelayRequest{Target: f.target, Topic: f.topic, Source: f.source, SourceTerm: term,
-		Generation: q.Generation, First: q.First, Events: q.Events}
+	queues, term, err := f.src.node.source(f.ctx, f.source, f.topic.Keyspace, prefixes)
+	if err != nil || len(queues) != len(keys) || term == 0 {
+		f.t.Fatalf("source cut for %x: %v term=%d, %v", keys, queues, term, err)
+	}
+	in := &cluster.RelayRequest{Target: f.target, Topic: f.topic, Source: f.source, SourceTerm: term}
+	for i, q := range queues {
+		if len(q.GetEvents()) != count || q.Generation == 0 || q.First != 0 {
+			f.t.Fatalf("unexpected head for %x: %v", keys[i], q)
+		}
+		in.Batches = append(in.Batches, &cluster.SourcePrefix{
+			Key: keys[i], Generation: q.Generation, First: q.First, Events: q.Events,
+		})
+	}
+	return in
+}
+
+func (f *producerCluster) receipt(batch *cluster.SourcePrefix, offset uint64) *cluster.PrefixReceipt {
+	f.t.Helper()
+	digest, err := messaging.PrefixDigest(batch.Events)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return &cluster.PrefixReceipt{
+		Key: batch.Key, Generation: batch.Generation, First: batch.First,
+		Count: uint32(len(batch.Events)), Digest: digest, Offset: offset,
+	}
 }
 
 func (f *producerCluster) waitRetired(key []byte) {
@@ -108,9 +132,9 @@ func (f *producerCluster) snapshot(p *qualificationStore) *cluster.TopicPartitio
 	return s
 }
 
-// Lose A's successful response between the actual quorum commit and the
-// caller. B must progress on the same partition before A can retire. Then
-// trim every payload, reopen a replica and change both Leaders before retry.
+// Lose the response for A+B after one actual quorum commit. Retry only
+// B, trim every payload, reopen a replica and change both Leaders. Retry
+// A with a longer queue and mix B with a new key, all before retirement.
 func TestRelayProducerRecovery(t *testing.T) {
 	var dropped, resume atomic.Bool
 	wrap := func(next http.Handler) http.Handler {
@@ -136,16 +160,25 @@ func TestRelayProducerRecovery(t *testing.T) {
 	f := openProducerCluster(t, wrap)
 	topic, target, dst := f.topic, f.target, f.dst
 	standby := f.stores[(1+2+3)-f.src.ID-dst.ID]
-	a, b := []byte{0x90}, []byte{0x91}
+	a, b, c := []byte{0x90}, []byte{0x91}, []byte{0x92}
 	f.publish(a, "first")
-	first := f.offer(a, 1)
+	f.publish(b, "second")
+	first := f.offer(1, a, b)
+	wantA, wantB := f.receipt(first.Batches[0], 0), f.receipt(first.Batches[1], 1)
 	if _, err := f.relay(first, "lose"); err == nil || !dropped.Load() {
 		t.Fatalf("did not lose a committed response: %v", err)
 	}
-	f.publish(b, "second")
-	second := f.offer(b, 1)
-	if out, err := f.relay(second, "manual"); err != nil || out.Msg.Offset != 1 || out.Msg.Count != 1 {
-		t.Fatalf("pending A blocked B or changed its interval: %v, %v", out, err)
+	state := f.snapshot(dst)
+	if state.Next != 2 || len(state.Lanes) != 1 || state.Lanes[0].Sequence != 0 ||
+		len(state.Lanes[0].Prefixes) != 2 || !proto.Equal(state.Lanes[0].Prefixes[0], wantA) ||
+		!proto.Equal(state.Lanes[0].Prefixes[1], wantB) {
+		t.Fatalf("expected one contiguous lane for A and B: %v", state)
+	}
+	if out, err := f.relay(f.offer(1, b), "manual"); err != nil || len(out.Msg.Receipts) != 1 || !proto.Equal(out.Msg.Receipts[0], wantB) {
+		t.Fatalf("B could not recover its subinterval independently: %v, %v", out, err)
+	}
+	if !proto.Equal(state, f.snapshot(dst)) {
+		t.Fatal("subset replay mutated the partition")
 	}
 	// ACK both messages while neither source prefix has retired.
 	ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
@@ -162,7 +195,8 @@ func TestRelayProducerRecovery(t *testing.T) {
 	}
 	d := stream.Msg()
 	if len(d.Events) != 2 || d.NextOffset != 0 || d.EndOffset != 2 ||
-		!bytes.Equal(d.Events[0].EventId, first.Events[0].EventId) || !bytes.Equal(d.Events[1].EventId, second.Events[0].EventId) {
+		!bytes.Equal(d.Events[0].EventId, first.Batches[0].Events[0].EventId) ||
+		!bytes.Equal(d.Events[1].EventId, first.Batches[1].Events[0].EventId) {
 		t.Fatalf("unexpected pre-trim history: %v", d)
 	}
 	ack, err := client.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
@@ -174,8 +208,8 @@ func TestRelayProducerRecovery(t *testing.T) {
 	f.publish(a, "third")
 	persisted := func() bool {
 		s := f.snapshot(standby)
-		return s.Next == 2 && len(s.History) == 0 && len(s.Producers) == 2 &&
-			bytes.Equal(s.Producers[0].Key, a) && bytes.Equal(s.Producers[1].Key, b)
+		return s.Next == 2 && len(s.History) == 0 && len(s.Lanes) == 1 &&
+			proto.Equal(s.Lanes[0], state.Lanes[0])
 	}
 	f.wait("both receipts and complete trim on standby", persisted)
 	f.stop(standby)
@@ -189,22 +223,44 @@ func TestRelayProducerRecovery(t *testing.T) {
 	if _, err := f.relay(first, "manual"); connect.CodeOf(err) != connect.CodeAborted {
 		t.Fatalf("previous source term authorized a retry: %v", err)
 	}
-	longer := f.offer(a, 2)
-	if longer.Generation != first.Generation || longer.SourceTerm == first.SourceTerm {
+	longer := f.offer(2, a)
+	if longer.Batches[0].Generation != wantA.Generation || longer.SourceTerm == first.SourceTerm {
 		t.Fatalf("source generation or leadership mismatch: %v", longer)
 	}
-	if out, err := f.relay(longer, "manual"); err != nil || out.Msg.Offset != 0 || out.Msg.Count != 1 {
+	if out, err := f.relay(longer, "manual"); err != nil || len(out.Msg.Receipts) != 1 || !proto.Equal(out.Msg.Receipts[0], wantA) {
 		t.Fatalf("retry did not recover exactly the first interval: %v, %v", out, err)
 	}
 	if !persisted() {
 		t.Fatal("replay changed the trimmed partition")
 	}
+	f.publish(c, "independent")
+	mixed := f.offer(1, b, c)
+	wantC := f.receipt(mixed.Batches[1], 2)
+	out, err := f.relay(mixed, "manual")
+	if err != nil || len(out.Msg.Receipts) != 2 {
+		t.Fatalf("mixed replay and fresh transfer: %v, %v", out, err)
+	}
+	r0, r1 := out.Msg.Receipts[0], out.Msg.Receipts[1]
+	if bytes.Equal(r0.Key, c) {
+		r0, r1 = r1, r0
+	}
+	if !proto.Equal(r0, wantB) || !proto.Equal(r1, wantC) {
+		t.Fatalf("wrong intervals in mixed reply: %v", out.Msg)
+	}
+	after := f.snapshot(f.dst)
+	if after.Next != 3 || len(after.Lanes) != 2 || !proto.Equal(after.Lanes[0], state.Lanes[0]) ||
+		after.Lanes[1].Slot == after.Lanes[0].Slot || after.Lanes[1].Sequence != 2 ||
+		len(after.Lanes[1].Prefixes) != 1 || !proto.Equal(after.Lanes[1].Prefixes[0], wantC) {
+		t.Fatalf("only C should have advanced the partition: %v", after)
+	}
 	resume.Store(true)
 	f.waitRetired(a)
 	f.waitRetired(b)
+	f.waitRetired(c)
 	final := f.snapshot(f.dst)
-	if final.Next != 3 || len(final.History) != 1 || final.History[0].Offset != 2 ||
-		!bytes.Equal(final.History[0].EventId, longer.Events[1].EventId) {
+	if final.Next != 4 || len(final.History) != 2 || final.History[0].Offset != 2 || final.History[1].Offset != 3 ||
+		!bytes.Equal(final.History[0].EventId, mixed.Batches[1].Events[0].EventId) ||
+		!bytes.Equal(final.History[1].EventId, longer.Batches[0].Events[1].EventId) {
 		t.Fatalf("missing suffix or duplicate after recovery: %v", final)
 	}
 	// An identical payload after drain is a new admission at position
@@ -212,36 +268,45 @@ func TestRelayProducerRecovery(t *testing.T) {
 	f.publish(a, "first")
 	f.waitRetired(a)
 	fresh := f.snapshot(f.dst)
-	if fresh.Next != 4 || len(fresh.History) != 2 || len(fresh.Producers) != 2 ||
-		fresh.Producers[1].Generation <= first.Generation || fresh.Producers[1].First != 0 ||
-		fresh.Producers[1].Offset != 3 || bytes.Equal(fresh.History[1].EventId, first.Events[0].EventId) {
+	if fresh.Next != 5 || len(fresh.History) != 3 || len(fresh.Lanes) == 0 ||
+		bytes.Equal(fresh.History[2].EventId, first.Batches[0].Events[0].EventId) {
 		t.Fatalf("new generation mistaken for old replay: %v", fresh)
+	}
+	last := fresh.Lanes[len(fresh.Lanes)-1]
+	if last.Sequence != 4 || len(last.Prefixes) != 1 || !bytes.Equal(last.Prefixes[0].Key, a) ||
+		last.Prefixes[0].Generation <= wantA.Generation || last.Prefixes[0].First != 0 ||
+		last.Prefixes[0].Offset != 4 || last.Prefixes[0].Count != 1 {
+		t.Fatalf("new generation started at wrong position: %v", last)
 	}
 }
 
-// The same never-seen slot is absent before a verification and after an
-// intervening append, retirement and reclamation. The old quorum reply
-// cannot authorize a second append even though the key fits again.
-func TestRelayProducerReclamationFencesDelayedProof(t *testing.T) {
-	var paused atomic.Bool
-	verified := make(chan struct{})
+// Hold one successful VerifySource reply after the quorum read but
+// before destination admission. Background Relay is controlled separately.
+type producerProofPause struct {
+	*producerCluster
+	background, armed atomic.Bool
+	verified          chan struct{}
+	release           context.CancelFunc
+}
+
+func openPausedProducerCluster(t *testing.T) *producerProofPause {
+	t.Helper()
 	hold, release := context.WithCancel(t.Context())
-	defer release()
-	wrap := func(next http.Handler) http.Handler {
+	f := &producerProofPause{verified: make(chan struct{}), release: release}
+	f.producerCluster = openProducerCluster(t, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case clusterv1connect.MessagingServiceRelayProcedure:
-				if !paused.Load() && r.Header.Get("Test-Relay") == "" {
-					http.Error(w, "manual offer must verify first", http.StatusServiceUnavailable)
+				if !f.background.Load() && r.Header.Get("Test-Relay") == "" {
+					http.Error(w, "background retry paused", http.StatusServiceUnavailable)
 					return
 				}
 			case clusterv1connect.MessagingServiceVerifySourceProcedure:
-				if !paused.Load() {
+				if f.armed.CompareAndSwap(true, false) {
 					reply := httptest.NewRecorder()
 					next.ServeHTTP(reply, r)
 					if reply.Code == http.StatusOK {
-						paused.Store(true)
-						close(verified)
+						close(f.verified)
 						select {
 						case <-hold.Done():
 						case <-r.Context().Done():
@@ -258,45 +323,119 @@ func TestRelayProducerReclamationFencesDelayedProof(t *testing.T) {
 			}
 			next.ServeHTTP(w, r)
 		})
-	}
-	f := openProducerCluster(t, wrap)
-	a := []byte{0x90}
-	f.publish(a, "first")
-	offer := f.offer(a, 1)
+	})
+	t.Cleanup(release)
+	return f
+}
+
+func (f *producerProofPause) delay(offer *cluster.RelayRequest) func() error {
+	f.t.Helper()
+	f.armed.Store(true)
 	done := make(chan error, 1)
 	go func() {
 		_, err := f.relay(offer, "manual")
 		done <- err
 	}()
 	select {
-	case <-verified:
+	case <-f.verified:
 	case err := <-done:
-		t.Fatalf("first request returned before delayed proof: %v", err)
+		f.t.Fatalf("first request returned before delayed proof: %v", err)
 	case <-f.ctx.Done():
-		t.Fatal("missing source verification")
+		f.t.Fatal("missing source verification")
 	}
-	f.waitRetired(a)
-	// Four quarter-budget keys plus framing force collection of A
-	// and one large key. That leaves room to erroneously re-admit A.
-	for i := range 4 {
-		key := bytes.Repeat([]byte{0xa0 + byte(i)}, messaging.MaxProducerBytes/4)
-		f.publish(key, "pressure")
-		f.waitRetired(key)
+	return func() error {
+		f.release()
+		return <-done
 	}
-	before := f.snapshot(f.dst)
-	if before.Next != 5 || before.ReclaimedAt != 5 || len(before.Producers) != 3 {
-		t.Fatalf("unexpected eviction state: next=%d fence=%d producers=%d", before.Next, before.ReclaimedAt, len(before.Producers))
-	}
-	for _, p := range before.Producers {
-		if bytes.Equal(p.Key, a) {
-			t.Fatal("the first record was not evicted")
+}
+
+// If A was absent at sampling, collecting its new lane raises the
+// watermark above the sampled tail. If A was already present, the
+// watermark only reaches that tail and the sampled receipt itself
+// must fence the retry.
+func TestRelayProducerReclamationFencesDelayedProof(t *testing.T) {
+	t.Run("absent", func(t *testing.T) { delayedProducerProof(t, false) })
+	t.Run("present", func(t *testing.T) { delayedProducerProof(t, true) })
+}
+
+func delayedProducerProof(t *testing.T, present bool) {
+	t.Helper()
+	f := openPausedProducerCluster(t)
+	a := []byte{0x90}
+	f.publish(a, "first")
+	offer := f.offer(1, a)
+	if present {
+		if out, err := f.relay(offer, "manual"); err != nil || len(out.Msg.Receipts) != 1 ||
+			!proto.Equal(out.Msg.Receipts[0], f.receipt(offer.Batches[0], 0)) {
+			t.Fatalf("missing initial receipt: %v, %v", out, err)
 		}
 	}
-	release()
-	if err := <-done; connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "reclaimed") {
+	resume := f.delay(offer)
+	f.background.Store(true)
+	f.waitRetired(a)
+	prior := f.snapshot(f.dst)
+	if prior.Next != 1 || prior.ReclaimedAt != 0 || len(prior.Lanes) != 1 || prior.Lanes[0].Sequence != 0 {
+		t.Fatalf("expected a single append before collection: %v", prior)
+	}
+	// The same owner can prove A is retired when offering B. Reuse A's
+	// slot with a distinct sequence and leave capacity for a stale append.
+	b := []byte{0x91}
+	f.publish(b, "replacement")
+	f.waitRetired(b)
+	before := f.snapshot(f.dst)
+	if before.Next != 2 || before.ReclaimedAt != 1 || len(before.Lanes) != 1 ||
+		before.Lanes[0].Slot != prior.Lanes[0].Slot || before.Lanes[0].Sequence != 1 ||
+		len(before.Lanes[0].Prefixes) != 1 || !bytes.Equal(before.Lanes[0].Prefixes[0].Key, b) {
+		t.Fatalf("expected slot reuse at old exclusive end: %v", before)
+	}
+	if err := resume(); connect.CodeOf(err) != connect.CodeUnavailable || !strings.Contains(err.Error(), "reclaimed") {
 		t.Fatalf("stale verification not fenced: %v", err)
 	}
 	if after := f.snapshot(f.dst); !proto.Equal(before, after) {
 		t.Fatalf("stale verification mutated partition, next=%d", after.Next)
+	}
+}
+
+// C's source proof can retire the lane that held A. While that proof is
+// in flight, B reuses A's slot. An exact slot+sequence comparison keeps
+// B replayable without forcing C to repeat an unrelated quorum read.
+func TestRelayProducerStaleCollection(t *testing.T) {
+	f := openPausedProducerCluster(t)
+	a, b, c := []byte{0x90}, []byte{0x91}, []byte{0x92}
+	f.background.Store(true)
+	f.publish(a, "retired")
+	f.waitRetired(a)
+	f.background.Store(false)
+	prior := f.snapshot(f.dst)
+	if prior.Next != 1 || len(prior.Lanes) != 1 {
+		t.Fatalf("missing initial lane: %v", prior)
+	}
+	f.publish(c, "delayed")
+	delayed := f.offer(1, c)
+	resume := f.delay(delayed)
+	f.publish(b, "replacement")
+	replacement := f.offer(1, b)
+	wantB := f.receipt(replacement.Batches[0], 1)
+	if out, err := f.relay(replacement, "manual"); err != nil || len(out.Msg.Receipts) != 1 ||
+		!proto.Equal(out.Msg.Receipts[0], wantB) {
+		t.Fatalf("failed to collect retired A and append B: %v, %v", out, err)
+	}
+	before := f.snapshot(f.dst)
+	if before.Next != 2 || before.ReclaimedAt != 1 || len(before.Lanes) != 1 ||
+		before.Lanes[0].Slot != prior.Lanes[0].Slot || before.Lanes[0].Sequence != 1 {
+		t.Fatalf("expected B to occupy A's slot: %v", before)
+	}
+	if err := resume(); err != nil {
+		t.Fatalf("unrelated collection fenced C: %v", err)
+	}
+	after := f.snapshot(f.dst)
+	if after.Next != 3 || after.ReclaimedAt != 1 || len(after.Lanes) != 2 ||
+		!proto.Equal(after.Lanes[0], before.Lanes[0]) || after.Lanes[1].Sequence != 2 ||
+		len(after.Lanes[1].Prefixes) != 1 || !proto.Equal(after.Lanes[1].Prefixes[0], f.receipt(delayed.Batches[0], 2)) {
+		t.Fatalf("delayed C did not preserve B: %v", after)
+	}
+	if out, err := f.relay(replacement, "manual"); err != nil || len(out.Msg.Receipts) != 1 ||
+		!proto.Equal(out.Msg.Receipts[0], wantB) || !proto.Equal(after, f.snapshot(f.dst)) {
+		t.Fatalf("B changed on retry: %v, %v", out, err)
 	}
 }

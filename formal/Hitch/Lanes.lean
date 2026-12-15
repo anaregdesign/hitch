@@ -661,4 +661,70 @@ theorem fenced_recovery {request now : Authority} {s : State} (proposed : State)
   simp only [applyAt, ite_eq_right diff]
   exact ⟨trivial, cut, linked cut⟩
 
+/-! Idle scan fairness. Fix the finite sorted eligible keys of one Shard
+and start each attempt without outstanding jobs or reservations. The
+first ready key has a full source read budget. Count only that key per
+attempt, even if later jobs (including a wrapped page) make progress.
+Later dispatches cannot overwrite the cursor of the first dispatch.
+This is an attempt bound under stable eligibility, not a time bound. -/
+
+def firstDispatches {α : Type} : Nat → List α → List α
+  | 0, _ => []
+  | _ + 1, [] => []
+  | n + 1, x :: xs => x :: firstDispatches n (xs ++ [x])
+
+-- The rank of any not-yet-first head drops by exactly one on each
+-- rotation. The initial circular order is (strictly after cursor)
+-- followed by (at or below cursor), with a single wrap.
+theorem idle_rotation {α : Type} (prior rest : List α) (n : Nat) :
+    firstDispatches (prior.length + n) (prior ++ rest) =
+      prior ++ firstDispatches n (rest ++ prior) := by
+  induction prior generalizing rest with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.length_cons, Nat.succ_add, List.cons_append, firstDispatches,
+      List.append_assoc, ih (rest ++ [x])]
+    simp
+
+theorem idle_scan_bound {α : Type} (higher wrapped : List α) :
+    firstDispatches (higher ++ wrapped).length (higher ++ wrapped) = higher ++ wrapped := by
+  simpa [firstDispatches] using idle_rotation (higher ++ wrapped) [] 0
+
+theorem idle_rank {α : Type} (prior rest : List α) (x : α) :
+    prior.length < (prior ++ x :: rest).length ∧
+    firstDispatches (prior.length + 1) (prior ++ x :: rest) = prior ++ [x] := by
+  rw [idle_rotation]
+  simp [firstDispatches]
+
+-- A saturated destination needs no free slot to confirm the stored
+-- prefix when its key reaches the front. The source may have grown.
+theorem idle_replay {s p d r limit} (past : History initial s) (seen : Has s p d r)
+    (same : r.seq = (s.fifo p).seq) (fits : r.rows.length ≤ limit)
+    (prior rest : List ProducerId) :
+    firstDispatches (prior.length + 1) (prior ++ p :: rest) = prior ++ [p] ∧
+    Replays s p d ⟨(s.fifo p).seq, (s.fifo p).pending.take limit, 0⟩ r := by
+  obtain ⟨tail, pending⟩ := (current_entry past seen same).2.2.2.1
+  exact ⟨(idle_rank prior rest p).2, seen, same, by simp [pending, List.take_take, Nat.min_eq_left fits]⟩
+
+-- Counterexample to saving the last dispatch. A=0 and B=1 each use
+-- the entire 128-event budget of their page, C=2 holds a replay. With
+-- all lanes pinned neither fresh offer can make the eligible set shrink.
+-- Starting after A, the page [B,C] offers B and the wrap [A] offers A.
+private def lastDispatches : Nat → Nat → List Nat
+  | 0, _ => []
+  | n + 1, cursor =>
+    let keys := [0, 1, 2]
+    let pages := [keys.filter (cursor < ·), keys.filter (· ≤ cursor)]
+    let offered := pages.filterMap List.head?
+    offered ++ lastDispatches n (offered.getLast?.getD cursor)
+
+theorem last_dispatch_starves (n : Nat) :
+    2 ∉ lastDispatches n 0 ∧ 2 ∈ firstDispatches 2 [1, 2, 0] := by
+  refine ⟨?_, by decide⟩
+  induction n with
+  | zero => simp [lastDispatches]
+  | succ n ih =>
+    change 2 ∉ [1, 0] ++ lastDispatches n 0
+    simp [ih]
+
 end Hitch.Messaging.Lanes

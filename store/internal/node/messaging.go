@@ -107,15 +107,15 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 		s, expired, err := t.OpenForUpdate(topic, raw, time.Now().UnixMilli())
 		return s, expired, digest, messageFailure(err)
 	}
-	var fence uint64
+
 	if verify != nil {
-		// Sample the GC fence before verifying source authority. Never hold
-		// a snapshot handle or the writer gate while waiting on a peer.
+		// Sample receipts and tail before the source check. Never hold
+		// a snapshot handle or the writer gate during a peer call.
 		s, err := r.shardState.MessageReceipt(ctx, target, topic.Keyspace, anchor)
 		if err != nil {
 			return stateError(err, r)
 		}
-		fence = s.ReclaimedAt
+
 		if err := verify(s); err != nil {
 			return messageFailure(err)
 		}
@@ -144,9 +144,6 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	if err != nil {
 		return err
 	}
-	if verify != nil && state.ReclaimedAt != fence {
-		return rpcError(connect.CodeUnavailable, "producer progress reclaimed during verification")
-	}
 	// Idle checks, duplicate receipts and repeated ACKs can linearize at
 	// the quorum read. An append advances Next. Other transitions only
 	// modify Group positions or trim expired history.
@@ -173,7 +170,7 @@ func partitionDelta(before, state *cluster.TopicPartitionState) (uint64, *cluste
 		History: state.History[max(oldest, before.Next)-oldest:],
 	}
 	if state.Next > before.Next {
-		delta.Producers = state.Producers[len(state.Producers)-1:]
+		delta.Lanes = state.Lanes[len(state.Lanes)-1:]
 	}
 	for i, g := range state.Groups {
 		if i >= len(before.Groups) || !proto.Equal(g, before.Groups[i]) {
@@ -212,20 +209,20 @@ func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]
 	return connect.NewResponse(out), nil
 }
 
-func (n *Node) source(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte, count uint32) (*cluster.MessageQueue, []byte, uint64, error) {
+func (n *Node) source(ctx context.Context, target *cluster.ShardTarget, ks string, prefixes []*cluster.PrefixRequest) ([]*cluster.MessageQueue, uint64, error) {
 	r, err := n.routeTarget(target)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
 	term, err := r.raft.QuorumLeaderTerm(ctx)
 	if err != nil {
-		return nil, nil, 0, proposalError(err)
+		return nil, 0, proposalError(err)
 	}
-	q, digest, err := r.shardState.QueuePrefix(ctx, target, ks, key, count)
+	qs, err := r.shardState.QueuePrefixes(ctx, target, ks, prefixes)
 	if err != nil {
-		return nil, nil, 0, stateError(err, r)
+		return nil, 0, stateError(err, r)
 	}
-	return q, digest, term, nil
+	return qs, term, nil
 }
 
 func (n *Node) VerifySource(ctx context.Context, req *connect.Request[cluster.VerifySourceRequest]) (*connect.Response[cluster.VerifySourceResponse], error) {
@@ -233,28 +230,132 @@ func (n *Node) VerifySource(ctx context.Context, req *connect.Request[cluster.Ve
 		return nil, err
 	}
 	in := req.Msg
-	if in.Count > messaging.MaxTransferEvents {
+	var events uint64
+	if len(in.Prefixes) == 0 || len(in.Prefixes) > messaging.MaxTransferKeys+messaging.MaxReceipts {
 		return nil, messageFailure(messaging.ErrInvalid)
 	}
-	q, digest, term, err := n.source(ctx, in.Target, in.Keyspace, in.Key, in.Count)
+	for _, p := range in.Prefixes {
+		events += uint64(p.GetCount())
+		if len(p.GetKey()) == 0 || len(p.Key) > 16384 || events > messaging.MaxTransferEvents {
+			return nil, messageFailure(messaging.ErrInvalid)
+		}
+	}
+	qs, term, err := n.source(ctx, in.Target, in.Keyspace, in.Prefixes)
 	if err != nil {
 		return nil, err
 	}
-	out := &cluster.VerifySourceResponse{Term: term, Generation: q.Generation, First: q.First}
-	if in.Count != 0 && in.Count <= uint32(len(q.Events)) {
-		if in.Count > 1 {
-			digest, err = messaging.PrefixDigest(q.Events[:in.Count])
+	if len(qs) != len(in.Prefixes) {
+		return nil, messageFailure(messaging.ErrFenced)
+	}
+	out := &cluster.VerifySourceResponse{Term: term}
+	for i, q := range qs {
+		p := &cluster.SourceProof{Owned: q != nil, Generation: q.GetGeneration(), First: q.GetFirst()}
+		if count := in.Prefixes[i].Count; count != 0 {
+			if q == nil || len(q.Events) != int(count) {
+				return nil, messageFailure(messaging.ErrFenced)
+			}
+			p.HeadDigest, err = messaging.PrefixDigest(q.Events)
 			if err != nil {
 				return nil, messageFailure(err)
 			}
 		}
-		out.HeadDigest = digest
+		out.Proofs = append(out.Proofs, p)
 	}
 	return connect.NewResponse(out), nil
 }
 
-// Relay verifies the current source head without holding the partition
-// writer gate. A different producer needs no knowledge of this handoff.
+func (n *Node) verifyPrefixes(ctx context.Context, remote *storePeer, target *cluster.ShardTarget, ks string, heads []*cluster.PrefixRequest) (*cluster.VerifySourceResponse, error) {
+	req := connect.NewRequest(&cluster.VerifySourceRequest{Target: target, Keyspace: ks, Prefixes: heads})
+	var res *connect.Response[cluster.VerifySourceResponse]
+	var err error
+	if remote == nil {
+		res, err = n.VerifySource(n.storeCaller(ctx), req)
+	} else {
+		res, err = remote.messaging.VerifySource(ctx, req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Msg.Proofs) != len(heads) {
+		return nil, messaging.ErrFenced
+	}
+	return res.Msg, nil
+}
+
+// Verify all payloads and gather retirement evidence at the same cut.
+// Most collections need no cross-owner lookup. After a split, query a
+// foreign owner only when we cannot make progress without its receipts.
+func (n *Node) verifyOffer(ctx context.Context, remote *storePeer, in *cluster.RelayRequest, s *cluster.TopicPartitionState) ([]*cluster.LaneRef, error) {
+	ks := in.Topic.Keyspace
+	var heads []*cluster.PrefixRequest
+	proofs := make(map[string]*cluster.SourceProof)
+	for _, b := range in.Batches {
+		heads = append(heads, &cluster.PrefixRequest{Key: b.Key, Count: uint32(len(b.Events))})
+		proofs[string(b.Key)] = nil
+	}
+	for _, l := range s.Lanes {
+		for _, p := range l.Prefixes {
+			if _, seen := proofs[string(p.Key)]; !seen {
+				heads = append(heads, &cluster.PrefixRequest{Key: p.Key})
+				proofs[string(p.Key)] = nil
+			}
+		}
+	}
+	result, err := n.verifyPrefixes(ctx, remote, in.Source, ks, heads)
+	if err != nil {
+		return nil, err
+	}
+	if result.Term != in.SourceTerm {
+		return nil, messaging.ErrFenced
+	}
+	var unknown []*cluster.PrefixRequest
+	for i, h := range heads {
+		p := result.Proofs[i]
+		proofs[string(h.Key)] = p
+		if h.Count == 0 {
+			if !p.GetOwned() {
+				unknown = append(unknown, h)
+			}
+			continue
+		}
+		b := in.Batches[i]
+		digest, err := messaging.PrefixDigest(b.Events)
+		if err != nil || !p.GetOwned() || p.Generation != b.Generation || p.First != b.First || !bytes.Equal(digest, p.HeadDigest) {
+			return nil, messaging.ErrFenced
+		}
+	}
+	refs := messaging.Collectible(s, proofs)
+	for len(unknown) > 0 && messaging.NeedsSpace(s, in.Batches, refs) {
+		// Query all remaining keys at this owner together. Ownership, even of
+		// the route key, can change between the hint and the quorum read.
+		group, err := callTxnOwner(ctx, n, txnMessaging, ks, unknown[0].Key, txnOwnerRoute{}, func(ctx context.Context, route *cluster.ShardRoute, peer *storePeer) (*cluster.VerifySourceResponse, error) {
+			group, err := n.verifyPrefixes(ctx, peer, route.Target, ks, unknown)
+			if err == nil && !group.Proofs[0].GetOwned() {
+				return nil, messaging.ErrFenced
+			}
+			return group, err
+		})
+		if err != nil {
+			unknown = unknown[1:]
+			continue
+		}
+		rest := unknown[:0]
+		for i, h := range unknown {
+			if p := group.Proofs[i]; p.GetOwned() {
+				proofs[string(h.Key)] = p
+			} else {
+				rest = append(rest, h)
+			}
+		}
+		unknown = rest
+		refs = messaging.Collectible(s, proofs)
+	}
+	return refs, nil
+}
+
+// Relay verifies source authority outside writer admission. The
+// destination CAS then publishes exactly one ordered interval, even for
+// a mixed offer containing previously accepted keys.
 func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequest]) (*connect.Response[cluster.RelayResponse], error) {
 	caller, err := permit(ctx, identity.StoreRole)
 	if err != nil {
@@ -264,92 +365,87 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 	if !ok {
 		return nil, messageFailure(messaging.ErrDenied)
 	}
+	var remote *storePeer
+	if sender != n.cfg.StoreID {
+		remote = n.storePeer(sender)
+		if remote == nil {
+			return nil, messageFailure(messaging.ErrDenied)
+		}
+	}
 	in := req.Msg
 	topic := in.Topic
 	t := n.cfg.Messaging.Topic(topic.GetKeyspace(), topic.GetTopicId())
-	if t == nil || len(in.Events) == 0 || len(in.Events) > messaging.MaxTransferEvents || len(in.Events[0].GetPublication().GetKey()) == 0 || in.SourceTerm == 0 || in.Generation == 0 {
+	if t == nil || in.SourceTerm == 0 || in.Source == nil || t.ValidateOffer(topic, in.Batches) != nil {
 		return nil, messageFailure(messaging.ErrInvalid)
 	}
-	key := in.Events[0].Publication.Key
-	verify := func(ctx context.Context, remote *storePeer, target *cluster.ShardTarget, key []byte, count uint32) (*connect.Response[cluster.VerifySourceResponse], error) {
-		request := connect.NewRequest(&cluster.VerifySourceRequest{Target: target, Keyspace: topic.Keyspace, Key: key, Count: count})
-		if remote == nil {
-			return n.VerifySource(n.storeCaller(ctx), request)
-		}
-		return remote.messaging.VerifySource(ctx, request)
+	var sample *cluster.TopicPartitionState
+	var refs []*cluster.LaneRef
+	verify := func(prior *cluster.TopicPartitionState) error {
+		sample = prior
+		var err error
+		refs, err = n.verifyOffer(ctx, remote, in, prior)
+		return err
 	}
 	out := new(cluster.RelayResponse)
-	var victims []*cluster.ProducerProgress
-	checkSource := func(prior *cluster.TopicPartitionState) error {
-		var remote *storePeer
-		if sender != n.cfg.StoreID {
-			remote = n.storePeer(sender)
-			if remote == nil {
-				return messaging.ErrDenied
+	err = n.partitionCommand(ctx, in.Target, topic, t, verify, func(s *cluster.TopicPartitionState, cmd *cluster.MessageCommand) error {
+		if !messaging.Recheck(sample, s, in.Batches) {
+			return rpcError(connect.CodeUnavailable, "producer progress reclaimed during verification")
+		}
+		// Skip obsolete collection plans. Never apply old evidence to a
+		// replacement that happens to occupy the same slot.
+		var forget []*cluster.LaneRef
+		for _, l := range s.Lanes {
+			for _, ref := range refs {
+				if l.Slot == ref.Slot && l.Sequence == ref.Sequence {
+					forget = append(forget, ref)
+					break
+				}
 			}
 		}
-		proof, err := verify(ctx, remote, in.Source, key, uint32(len(in.Events)))
+		before := s.Next
+		receipts, err := t.Transfer(s, in.Batches, forget)
 		if err != nil {
 			return err
 		}
-		hash, err := messaging.PrefixDigest(in.Events)
-		if err != nil {
-			return err
+		if s.Next != before {
+			cmd.ForgetLanes = forget
 		}
-		if proof.Msg.Term != in.SourceTerm || proof.Msg.Generation != in.Generation ||
-			proof.Msg.First != in.First || !bytes.Equal(proof.Msg.HeadDigest, hash) {
-			return messaging.ErrFenced
-		}
-		victims, err = messaging.PlanReclaim(prior, key, func(p *cluster.ProducerProgress) bool {
-			// A lookup failure proves nothing. Only the current queue owner
-			// can prove a record no longer protects a pending prefix.
-			old, err := callTxnOwner(ctx, n, txnMessaging, topic.Keyspace, p.Key, txnOwnerRoute{}, func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*connect.Response[cluster.VerifySourceResponse], error) {
-				return verify(ctx, remote, route.Target, p.Key, 0)
-			})
-			return err == nil && (old.Msg.Generation == 0 && old.Msg.First == 0 ||
-				messaging.Past(p, old.Msg.Generation, old.Msg.First))
-		})
-		return err
-	}
-	err = n.partitionCommand(ctx, in.Target, topic, t, checkSource, func(s *cluster.TopicPartitionState, cmd *cluster.MessageCommand) error {
-		forget, err := messaging.Reclaim(s, key, victims)
-		if err != nil {
-			return err
-		}
-		out.Offset, out.Count, err = t.AppendBatch(s, in.Events, in.Generation, in.First)
-		if err == nil && len(forget) != 0 {
-			s.ReclaimedAt, cmd.ForgetProducers = s.Next, forget
-		}
-		return err
+		out.Receipts = receipts
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return connect.NewResponse(out), nil
 }
-
-func (n *Node) relayHead(ctx context.Context, r *raftReplica, target *cluster.ShardTarget, address []byte, topic *cluster.TopicPartition) error {
-	ks, key, ok := mvcc.SplitPhysicalPosition(address)
-	if !ok {
-		return messaging.ErrInvalid
+func (n *Node) relayHead(ctx context.Context, r *raftReplica, target *cluster.ShardTarget, keys [][]byte, topic *cluster.TopicPartition) error {
+	ks := topic.Keyspace
+	heads := make([]*cluster.PrefixRequest, len(keys))
+	for i, key := range keys {
+		heads[i] = &cluster.PrefixRequest{Key: key, Count: messaging.MaxTransferEvents}
 	}
-	q, digest, term, err := n.source(ctx, target, ks, key, messaging.MaxTransferEvents)
-	if err != nil || len(q.Events) == 0 {
+	queues, term, err := n.source(ctx, target, ks, heads)
+	if err != nil {
 		return err
 	}
-	events := q.Events
-	for i, event := range events {
-		if event.Publication.TopicId != topic.TopicId {
-			events = events[:i]
-			break
+	var batches []*cluster.SourcePrefix
+	for i, q := range queues {
+		events := q.Events
+		for j, e := range events {
+			if e.Publication.TopicId != topic.TopicId {
+				events = events[:j]
+				break
+			}
+		}
+		if len(events) > 0 {
+			batches = append(batches, &cluster.SourcePrefix{Key: keys[i], Generation: q.Generation, First: q.First, Events: events})
 		}
 	}
-	if len(events) == 0 {
-		// The scheduling hint raced a retirement. Rescan the current owner.
+	if len(batches) == 0 {
 		return messaging.ErrFenced
 	}
 	resp, err := callTxnOwner(ctx, n, txnMessaging, ks, contract.TopicAnchor(topic), txnOwnerRoute{}, func(ctx context.Context, route *cluster.ShardRoute, remote *storePeer) (*connect.Response[cluster.RelayResponse], error) {
-		in := connect.NewRequest(&cluster.RelayRequest{Target: route.Target, Source: target, SourceTerm: term, Topic: topic, Events: events, Generation: q.Generation, First: q.First})
+		in := connect.NewRequest(&cluster.RelayRequest{Target: route.Target, Source: target, SourceTerm: term, Topic: topic, Batches: batches})
 		if remote == nil {
 			return n.Relay(n.storeCaller(ctx), in)
 		}
@@ -358,27 +454,19 @@ func (n *Node) relayHead(ctx context.Context, r *raftReplica, target *cluster.Sh
 	if err != nil {
 		return err
 	}
-	count := resp.Msg.Count
-	if count == 0 || count > uint32(len(events)) {
-		return messaging.ErrInvalid
+	count, err := messaging.CheckReceipts(batches, resp.Msg.Receipts)
+	if err != nil {
+		return err
 	}
-	if count > 1 {
-		digest, err = messaging.PrefixDigest(events[:count])
-		if err != nil {
-			return err
-		}
-	}
-	retire := &cluster.MessageCommand{
-		Generation: q.Generation, First: q.First,
-		Target: target, Keyspace: ks, Key: key, ExpectedDigest: digest, RetireCount: count,
-		Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: events[0].EventId},
-	}
+	retire := &cluster.MessageCommand{Target: target, Keyspace: ks, Operation: &cluster.MessageCommand_Retire{
+		Retire: &cluster.RetireBatch{Prefixes: resp.Msg.Receipts},
+	}}
 	err = n.storeMessage(ctx, r, term, retire)
 	if errors.Is(err, mvcc.ErrStaleMessageTimestamp) {
 		err = n.storeMessage(ctx, r, term, retire)
 	}
 	if err == nil {
-		n.relayHandoffs.Add(uint64(count))
+		n.relayHandoffs.Add(count)
 	}
 	return err
 }

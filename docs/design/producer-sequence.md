@@ -42,7 +42,12 @@ on the existing partition gate or consensus.
    destination partition without waiting to fill the batch. Exclude
    unresolved intents and locally reserved keys. Admit eight jobs per
    Store and at most four for one destination. Release reservations on
-   completion. A crash discards only these scheduling hints.
+   completion. A crash discards only these scheduling hints. Advance the
+   cursor to the **first** newly dispatched key in the whole scan. Later
+   pages and wraparound cannot overwrite it. With a stable set of N
+   eligible heads and idle workers at the start of each pass, each head
+   gets first use of the source budget within N passes. Under ongoing
+   contention progress still requires fair scheduling.
 2. Read one quorum-confirmed cut of the source. Offer up to 32 distinct
    nonempty prefixes and 128 events in total within the 1536 KiB queue
    budget. Keep each FIFO prefix intact up to its Topic boundary and
@@ -122,6 +127,9 @@ reinstallation in one slot cannot reuse the same sequence.
 
 ## Verification
 
+- `Hitch.Messaging.Lanes.last_dispatch_starves` exhibits a wrapped scan that can keep retrying two full offers forever.
+- `Hitch.Messaging.Lanes.idle_scan_bound` gives each stable eligible key first priority within one rotation of idle passes.
+- `Hitch.Messaging.Lanes.idle_replay` shows why a pinned receipt becomes replayable even with the table full.
 - `Hitch.Messaging.Lanes.accounting` partitions every FIFO into retired, appended but pending, and unappended rows, preserving order and uniqueness.
 - `Hitch.Messaging.Lanes.linked` establishes physical receipt coverage for every unreleased logical prefix.
 - `Hitch.Messaging.Lanes.delayed_quorum` permits a new append after intervening steps only under both absence checks and the watermark test.

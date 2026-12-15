@@ -79,7 +79,9 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 		delta := proto.CloneOf(state)
 		delta.History = delta.History[len(delta.History)-added:]
 		if added == 0 {
-			delta.Producers = nil
+			delta.Lanes = nil
+		} else {
+			delta.Lanes = delta.Lanes[len(delta.Lanes)-1:]
 		}
 		delta.Groups = nil
 		if group != "" {
@@ -100,8 +102,7 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 			events[i] = &cluster.TopicEvent{EventId: id, TransactionId: id, CommitTs: ts - 1,
 				Publication: &kv.Publication{TopicId: "events", Key: key, Payload: bytes.Repeat([]byte{42}, 2048)}}
 		}
-		_, _, err := topic.AppendBatch(state, events, 1, state.Next)
-		requireNoError(t, err)
+		transferPrefix(t, topic, state, 1, state.Next, events...)
 		apply(ts, n, "")
 	}
 	appendEvents(messaging.MaxTransferEvents, 2)
@@ -207,28 +208,21 @@ func TestMessagingOutboxGenerationAndVerifiedPrefix(t *testing.T) {
 	publish(2, "one", 12)
 	q, head := queued(t, m, key)
 	for _, count := range []uint32{0, 1, 7, 13} {
-		prefix, d, err := m.QueuePrefix(t.Context(), m.Target(), "default", key, count)
+		prefixes, err := m.QueuePrefixes(t.Context(), m.Target(), "default", []*cluster.PrefixRequest{{Key: key, Count: count}})
 		requireNoError(t, err)
 		want := proto.CloneOf(q)
 		want.Events = want.Events[:min(len(want.Events), int(count))]
-		if !proto.Equal(prefix, want) || count == 0 && d != nil || count != 0 && !bytes.Equal(d, head) {
+		if len(prefixes) != 1 || !proto.Equal(prefixes[0], want) {
 			t.Fatalf("incorrect prefix for count %d", count)
 		}
 	}
 	cut := messageCut(t, m, 3)
 	publish(4, "two", 1)
-	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: head,
-		Generation: q.Generation, First: q.First,
-		CommitTs: 5, RetireCount: uint32(len(q.Events)), Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
+	receipt := &cluster.PrefixReceipt{Key: key, Digest: head, Generation: q.Generation, First: q.First, Count: uint32(len(q.Events))}
+	retire := retireMessage(m, 5, receipt)
 	// A proof of the first event cannot authorize the rest of its range.
-	bad, err := MessageCommand(retire)
-	requireNoError(t, err)
-	out, err := m.Apply(m.Applied()+1, bad)
-	requireNoError(t, err)
-	if !errors.Is(CheckOutcome(out), ErrTxnConflict) {
-		t.Fatal("accepted a mismatched prefix digest")
-	}
-	retire.ExpectedDigest, err = messaging.PrefixDigest(q.Events)
+	rejectMessage(t, m, retire, ErrTxnConflict)
+	receipt.Digest, err = messaging.PrefixDigest(q.Events)
 	requireNoError(t, err)
 	applyMessageTest(t, m, retire)
 	remaining, head := queued(t, m, key)
@@ -239,16 +233,15 @@ func TestMessagingOutboxGenerationAndVerifiedPrefix(t *testing.T) {
 		heads[0].SourceUnixMillis != remaining.Events[0].SourceUnixMillis {
 		t.Fatal("partial retirement lost the other destination")
 	}
-	retire.CommitTs, retire.RetireCount, retire.ExpectedDigest = 6, 1, head
-	retire.First = remaining.First
-	retire.Operation = &cluster.MessageCommand_RetireEventId{RetireEventId: remaining.Events[0].EventId}
+	retire.CommitTs, receipt.Count, receipt.Digest = 6, 1, head
+	receipt.First = remaining.First
 	applyMessageTest(t, m, retire)
 	if m.state.outbox.bytes != 0 {
 		t.Fatal("fully drained source still consumes admission capacity")
 	}
-	drained, _, err := m.QueuePrefix(t.Context(), m.Target(), "default", key, 0)
+	drained, err := m.QueuePrefixes(t.Context(), m.Target(), "default", []*cluster.PrefixRequest{{Key: key}})
 	requireNoError(t, err)
-	if drained.Generation != 0 || drained.First != 0 {
+	if len(drained) != 1 || drained[0] == nil || drained[0].Generation != 0 || drained[0].First != 0 {
 		t.Fatal("drained queue still reports a live sequence")
 	}
 	publish(7, "one", 1)
@@ -308,33 +301,30 @@ func TestMessagingReclaimAndAppendShareRevision(t *testing.T) {
 		s, err := topic.OpenPartition(part, raw, 1)
 		requireNoError(t, err)
 		key := bytes.Repeat([]byte{byte(i)}, MaxKeyBytes)
-		victims, err := messaging.PlanReclaim(s, key, func(p *cluster.ProducerProgress) bool { return p.Offset == 0 })
-		requireNoError(t, err)
-		forget, err := messaging.Reclaim(s, key, victims)
-		requireNoError(t, err)
+		var forget []*cluster.LaneRef
+		if i == 2 {
+			forget = []*cluster.LaneRef{{Slot: s.Lanes[0].Slot, Sequence: s.Lanes[0].Sequence}}
+		}
 		event := &cluster.TopicEvent{
 			EventId: messaging.Digest(key), TransactionId: messaging.Digest(key), CommitTs: 1,
 			Publication: &kv.Publication{TopicId: topic.ID, Key: key},
 		}
-		_, err = topic.Append(s, event, 1, 0)
+		_, err = topic.Transfer(s, []*cluster.SourcePrefix{{Key: key, Events: []*cluster.TopicEvent{event}, Generation: 1}}, forget)
 		requireNoError(t, err)
 		s.History = s.History[len(s.History)-1:]
-		s.Producers = s.Producers[len(s.Producers)-1:]
+		s.Lanes = s.Lanes[len(s.Lanes)-1:]
 		c := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, CommitTs: uint64(2 + i),
-			ExpectedDigest: rev, ForgetProducers: forget, Operation: &cluster.MessageCommand_Topic{Topic: s}}
+			ExpectedDigest: rev, ForgetLanes: forget, Operation: &cluster.MessageCommand_Topic{Topic: s}}
 		if i == 2 {
-			if len(forget) != 1 {
-				t.Fatal("expected one retired producer")
+			if s.ReclaimedAt != 1 {
+				t.Fatal("collection did not fence the exact removed interval")
 			}
-			// Forgetting a receipt without advancing the fence is invalid.
-			cmd, err := MessageCommand(c)
-			requireNoError(t, err)
-			out, err := m.Apply(m.Applied()+1, cmd)
-			requireNoError(t, err)
-			if !errors.Is(CheckOutcome(out), ErrInvalid) {
-				t.Fatal("producer eviction did not fence older verification")
-			}
+			// Neither a stale watermark nor advancing to the new tail is valid.
+			s.ReclaimedAt = 0
+			rejectMessage(t, m, c, ErrInvalid)
 			s.ReclaimedAt = s.Next
+			rejectMessage(t, m, c, ErrInvalid)
+			s.ReclaimedAt = 1
 		}
 		// The same revision must remain usable after a rejected proposal.
 		applyMessageTest(t, m, c)
@@ -345,8 +335,49 @@ func TestMessagingReclaimAndAppendShareRevision(t *testing.T) {
 	messagesForTest(t, m)
 	s, err := m.MessageReceipt(t.Context(), m.Target(), "default", anchor)
 	requireNoError(t, err)
-	if s.Next != 3 || s.ReclaimedAt != 3 || len(s.Producers) != 2 ||
-		s.Producers[0].Offset != 1 || s.Producers[1].Offset != 2 || len(s.History) != 0 {
+	if s.Next != 3 || s.ReclaimedAt != 1 || len(s.Lanes) != 2 ||
+		s.Lanes[0].Sequence != 1 || s.Lanes[1].Sequence != 2 || len(s.History) != 0 {
 		t.Fatal("producer table and reclamation fence diverged across GC or restart")
+	}
+}
+
+func TestMessagingQueuePrefixesBudgetAndProofErrors(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	publish := func(key string, count, size int) *cluster.PrefixRequest {
+		t.Helper()
+		ts := m.Applied() + 1
+		req := singlePut(m, "default", []byte(key), nil, ts)
+		for range count {
+			req.Request.Publications = append(req.Request.Publications, &kv.Publication{TopicId: "events", Key: []byte(key), Payload: make([]byte, size)})
+		}
+		cmd, err := ApplyCommand(req, ts+1)
+		requireNoError(t, err)
+		applyHistoryTest(t, m, cmd)
+		return &cluster.PrefixRequest{Key: []byte(key), Count: messaging.MaxTransferEvents}
+	}
+	read := func(requests ...*cluster.PrefixRequest) []*cluster.MessageQueue {
+		t.Helper()
+		queues, err := m.QueuePrefixes(t.Context(), m.Target(), "default", requests)
+		requireNoError(t, err)
+		return queues
+	}
+	a, b := publish("a", 127, 0), publish("b", 2, 0)
+	if queues := read(a, b); len(queues) != 1 || len(queues[0].Events) != 127 {
+		t.Fatal("event budget split the second queue")
+	}
+	a.Count = 126
+	if queues := read(a, b); len(queues) != 2 || len(queues[1].Events) != 2 {
+		t.Fatal("exact event limit refused")
+	}
+	x, y, z := publish("x", 1, messaging.MaxPayload), publish("y", 1, messaging.MaxPayload), publish("z", 1, messaging.MaxPayload)
+	if queues := read(x, y, z); len(queues) != 2 {
+		t.Fatal("byte budget failed to include event framing")
+	}
+	// Even a metadata read that follows an absent key must fail closed.
+	requireNoError(t, m.db.Put(addressKey(outboxFamily, "default", b.Key), []byte("corrupt")))
+	queries := []*cluster.PrefixRequest{{Key: []byte("unknown")}, {Key: b.Key}}
+	if queues, err := m.QueuePrefixes(t.Context(), m.Target(), "default", queries); queues != nil || !errors.Is(err, errCorrupt) {
+		t.Fatalf("partial proof on metadata error: %v, %v", queues, err)
 	}
 }

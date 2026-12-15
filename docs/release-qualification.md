@@ -161,9 +161,9 @@ See [#51](https://github.com/anaregdesign/hitch/issues/51),
 
 For a format transition, verify rejection of old volumes. Restore an
 old-release logical backup only when its manifest is supported. For Store
-format 11, verify that a format 4 manifest fails before any destination
+format 12, verify that a format 5 manifest fails before any destination
 data is written. Follow the [storage transition](specification.md#shared-raft-journal-and-recovery)
-to move application data. Restore a verified format 5 cut into a fresh
+to move application data. Restore a verified format 6 cut into a fresh
 incarnation to qualify same-format recovery. Test guarded writes
 and readback after removing access to the cut and restarting the new Stores.
 The v0.6.0 same-volume comparison in [#102](https://github.com/anaregdesign/hitch/issues/102)

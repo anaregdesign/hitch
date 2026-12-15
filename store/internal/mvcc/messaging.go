@@ -238,7 +238,8 @@ func (m *Machine) releaseReservation(batch txnWrites, next *state, view mvccRead
 }
 
 func MessageCommand(c *cluster.MessageCommand) ([]byte, error) {
-	if c.GetCommitTs() == 0 || len(c.GetExpectedDigest()) != 32 {
+	if c.GetCommitTs() == 0 || c.GetTopic() != nil && len(c.ExpectedDigest) != 32 ||
+		c.GetTopic() == nil && (c.GetRetire() == nil || len(c.Key) != 0 || len(c.ExpectedDigest) != 0) {
 		return nil, ErrInvalid
 	}
 	return command(messageUpdate, nil, c)
@@ -261,9 +262,6 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 	if err := m.checkActiveTarget(c.Target); err != nil {
 		return err
 	}
-	if err := m.owns(c.Keyspace, c.Key); err != nil {
-		return err
-	}
 	if c.CommitTs <= next.phaseFloor {
 		return ErrTxnConflict
 	}
@@ -271,13 +269,16 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 		return ErrInvalid
 	}
 	if c.GetTopic() != nil {
+		if err := m.owns(c.Keyspace, c.Key); err != nil {
+			return err
+		}
 		if c.CommitTs <= max(next.lastCommit, next.readFence) {
 			return ErrTxnConflict
 		}
 		if err := m.updateTopic(batch, next, view, c); err != nil {
 			return err
 		}
-	} else if err := m.retirePrefix(batch, next, view, c); err != nil {
+	} else if err := m.retirePrefixes(batch, next, view, c); err != nil {
 		return err
 	}
 	next.mutations++
@@ -285,20 +286,75 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 	return nil
 }
 
-func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cluster.MessageCommand) error {
-	if len(c.GetRetireEventId()) != 32 || c.RetireCount == 0 || c.RetireCount > messaging.MaxTransferEvents ||
-		c.Oldest != 0 || c.Generation == 0 || len(c.ForgetProducers) != 0 {
+type retirement struct {
+	head     messageHead
+	prior    messageHistory
+	released int
+}
+
+// A receipt may be a replay from a different lane than its neighbors.
+// Validate every source CAS in one view before staging any change. Keep
+// only the new heads and their before-images between checks.
+func (m *Machine) retirePrefixes(batch txnWrites, next *state, v mvccReader, c *cluster.MessageCommand) error {
+	prefixes := c.GetRetire().GetPrefixes()
+	if len(prefixes) == 0 || len(prefixes) > messaging.MaxTransferKeys || len(c.Key) != 0 ||
+		len(c.ExpectedDigest) != 0 || c.Oldest != 0 || len(c.ForgetLanes) != 0 {
 		return ErrInvalid
 	}
+	seen := make(map[string]bool, len(prefixes))
+	var count uint32
+	for _, p := range prefixes {
+		if p.GetGeneration() == 0 || p.Count == 0 || p.Count > messaging.MaxTransferEvents-count ||
+			len(p.Digest) != 32 || seen[string(p.Key)] {
+			return ErrInvalid
+		}
+		if err := m.owns(c.Keyspace, p.Key); err != nil {
+			return err
+		}
+		count += p.Count
+		seen[string(p.Key)] = true
+	}
+	changes := make([]retirement, len(prefixes))
+	floor := max(next.lastCommit, next.readFence)
+	var released int
+	for i, p := range prefixes {
+		if err := m.checkRetirement(v, c.Keyspace, p, &changes[i]); err != nil {
+			return err
+		}
+		released += changes[i].released
+		floor = max(floor, changes[i].head.revision)
+	}
+	// Only a valid, unlocked batch can retry with a fresh timestamp
+	// without another trip to the destination.
+	if c.CommitTs <= floor {
+		return ErrStaleMessageTimestamp
+	}
+	if err := m.measureOutbox(next); err != nil {
+		return err
+	}
+	if released > next.outbox.bytes {
+		return errCorrupt
+	}
+	for i, change := range changes {
+		change.head.revision = c.CommitTs
+		if err := change.prior.replace(batch, c.Keyspace, prefixes[i].Key, outboxFamily, change.head); err != nil {
+			return err
+		}
+	}
+	next.outbox.bytes -= released
+	return nil
+}
+
+func (m *Machine) checkRetirement(v mvccReader, ks string, p *cluster.PrefixReceipt, change *retirement) error {
 	ctx := context.Background()
-	lock, err := loadIntent(ctx, v, c.Keyspace, c.Key)
+	lock, err := loadIntent(ctx, v, ks, p.Key)
 	if err != nil {
 		return err
 	}
 	if lock != nil {
 		return ErrTxnConflict
 	}
-	raw, err := lookup(ctx, v, addressKey(outboxFamily, c.Keyspace, c.Key))
+	raw, err := lookup(ctx, v, addressKey(outboxFamily, ks, p.Key))
 	if err != nil {
 		return err
 	}
@@ -306,7 +362,7 @@ func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cl
 	if err != nil {
 		return err
 	}
-	if c.Generation != h.generation || c.First != h.first || uint64(c.RetireCount) > h.next-h.first {
+	if p.Generation != h.generation || p.First != h.first || uint64(p.Count) > h.next-h.first {
 		return ErrTxnConflict
 	}
 	if !bytes.Equal(h.data, m.policy.Fingerprint()) {
@@ -314,46 +370,35 @@ func (m *Machine) retirePrefix(batch txnWrites, next *state, v mvccReader, c *cl
 	}
 	// Verify exactly the accepted prefix. A concurrent append may have
 	// extended the tail. Read one more row for the next scheduling hint.
-	end := h.first + uint64(c.RetireCount)
+	end := h.first + uint64(p.Count)
 	readEnd := end
 	if end < h.next {
 		readEnd++
 	}
-	q, err := h.queue(ctx, v, c.Keyspace, c.Key, readEnd)
+	q, err := h.queue(ctx, v, ks, p.Key, readEnd)
 	if err != nil {
 		return err
 	}
-	retired := q.Events[:c.RetireCount]
+	retired := q.Events[:p.Count]
 	digest, err := messaging.PrefixDigest(retired)
-	if err != nil || !bytes.Equal(digest, c.ExpectedDigest) || !bytes.Equal(retired[0].EventId, c.GetRetireEventId()) {
+	if err != nil || !bytes.Equal(digest, p.Digest) {
 		return ErrTxnConflict
 	}
-	// Only a valid, unlocked prefix can retry with a fresh timestamp
-	// without another trip to the destination.
-	if c.CommitTs <= max(next.lastCommit, next.readFence) {
-		return ErrStaleMessageTimestamp
-	}
-	if err := m.measureOutbox(next); err != nil {
-		return err
-	}
-	next.outbox.bytes -= h.charge(c.Keyspace, c.Key)
-	if next.outbox.bytes < 0 {
-		return errCorrupt
-	}
-	r := messageHistory{head: raw, events: c.RetireCount}
+	r := messageHistory{head: raw, events: p.Count}
 	for _, e := range retired {
 		r.payload += uint32(fieldBytes(proto.Size(e)))
 	}
 	if r.payload > h.eventBytes {
 		return errCorrupt
 	}
-	h.revision, h.first, h.eventBytes = c.CommitTs, end, h.eventBytes-r.payload
+	old := h.charge(ks, p.Key)
+	h.first, h.eventBytes = end, h.eventBytes-r.payload
 	if end < h.next {
-		e := q.Events[c.RetireCount]
+		e := q.Events[p.Count]
 		h.topicID, h.sourceMillis = e.Publication.TopicId, e.SourceUnixMillis
 	}
-	next.outbox.bytes += h.charge(c.Keyspace, c.Key)
-	return r.replace(batch, c.Keyspace, c.Key, outboxFamily, h)
+	change.head, change.prior, change.released = h, r, old-h.charge(ks, p.Key)
+	return nil
 }
 
 // Pin a single applied view across metadata and referenced rows. Release
@@ -373,7 +418,7 @@ func (m *Machine) messageView(target *cluster.ShardTarget, ks string, key []byte
 	return m.appliedView()
 }
 
-// MessageReceipt reads the compact anchor and producer table before remote verification.
+// MessageReceipt reads the compact anchor and lane table before remote verification.
 // The caller rechecks the receipt against a fresh full view before proposing.
 func (m *Machine) MessageReceipt(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.TopicPartitionState, error) {
 	v, err := m.messageView(target, ks, key)
@@ -425,39 +470,104 @@ func (m *Machine) MessageSnapshot(ctx context.Context, target *cluster.ShardTarg
 }
 
 func (m *Machine) QueueSnapshot(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte) (*cluster.MessageQueue, []byte, error) {
-	return m.QueuePrefix(ctx, target, ks, key, math.MaxUint32)
-}
-
-// QueuePrefix reads at most count source events and fingerprints the first
-// one. A zero count reads only the head, so proving retirement never needs
-// payloads. Only an absent queue returns a zero generation.
-func (m *Machine) QueuePrefix(ctx context.Context, target *cluster.ShardTarget, ks string, key []byte, count uint32) (*cluster.MessageQueue, []byte, error) {
 	v, err := m.messageView(target, ks, key)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer v.base.Close()
-	raw, err := lookup(ctx, v, addressKey(outboxFamily, ks, key))
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(raw) == 0 {
-		return new(cluster.MessageQueue), nil, nil
-	}
-	h, err := parseHead(raw, false)
-	if err != nil || !bytes.Equal(h.data, m.policy.Fingerprint()) {
-		return nil, nil, errCorrupt
-	}
-	end := h.first + min(h.next-h.first, uint64(count))
-	q, err := h.queue(ctx, v, ks, key, end)
-	if err != nil {
-		return nil, nil, err
-	}
-	if count == 0 {
-		return q, nil, nil
+	q, err := m.readQueue(ctx, v, ks, key, math.MaxUint32)
+	if err != nil || len(q.Events) == 0 {
+		return q, nil, err
 	}
 	digest, err := messaging.Fingerprint(q.Events[0])
 	return q, digest, err
+}
+
+func (m *Machine) readQueue(ctx context.Context, v keyGetter, ks string, key []byte, count uint32) (*cluster.MessageQueue, error) {
+	raw, err := lookup(ctx, v, addressKey(outboxFamily, ks, key))
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return new(cluster.MessageQueue), nil
+	}
+	h, err := parseHead(raw, false)
+	if err != nil || h.generation == 0 || !bytes.Equal(h.data, m.policy.Fingerprint()) {
+		return nil, errCorrupt
+	}
+	end := h.first + min(h.next-h.first, uint64(count))
+	return h.queue(ctx, v, ks, key, end)
+}
+
+// Capture ownership together with the applied view. A metadata query may
+// legitimately name a key that moved across a split. Never infer that
+// its queue is empty from a missing local row.
+func (m *Machine) prefixView(target *cluster.ShardTarget, ks string, entries []*cluster.PrefixRequest, owned []bool) (*batchOverlayView, error) {
+	m.readMu.Lock()
+	defer m.readMu.Unlock()
+	if m.db == nil {
+		return nil, tarp.ErrClosed
+	}
+	if err := m.checkActiveTarget(target); err != nil {
+		return nil, err
+	}
+	var payloads, heads int
+	for i, entry := range entries {
+		if entry.GetCount() == 0 {
+			heads++
+		} else {
+			payloads++
+		}
+		if heads > messaging.MaxReceipts || payloads > messaging.MaxTransferKeys || entry.GetCount() > messaging.MaxTransferEvents {
+			return nil, ErrInvalid
+		}
+		err := m.owns(ks, entry.GetKey())
+		if err != nil && !(entry.GetCount() == 0 && errors.Is(err, ErrWrongShard)) {
+			return nil, err
+		}
+		owned[i] = err == nil
+	}
+	return m.appliedView()
+}
+
+// QueuePrefixes returns one applied cut in request order. Only metadata
+// for a different owner produces nil. The scheduler requests a full limit
+// per key, so stop before a prefix that would overflow the shared budget.
+// Verification requests exact counts and must receive every entry.
+func (m *Machine) QueuePrefixes(ctx context.Context, target *cluster.ShardTarget, ks string, entries []*cluster.PrefixRequest) ([]*cluster.MessageQueue, error) {
+	var owned [messaging.MaxReceipts + messaging.MaxTransferKeys]bool
+	if len(entries) == 0 || len(entries) > len(owned) {
+		return nil, ErrInvalid
+	}
+	v, err := m.prefixView(target, ks, entries, owned[:])
+	if err != nil {
+		return nil, err
+	}
+	defer v.base.Close()
+	queues := make([]*cluster.MessageQueue, len(entries))
+	var count, size int
+	for i, entry := range entries {
+		if !owned[i] {
+			continue
+		}
+		q, err := m.readQueue(ctx, v, ks, entry.Key, entry.Count)
+		if err != nil {
+			return nil, err
+		}
+		count += len(q.Events)
+		for _, e := range q.Events {
+			size += fieldBytes(proto.Size(e))
+		}
+		if count > messaging.MaxTransferEvents || size > messaging.MaxQueueBytes {
+			queues = queues[:i]
+			break
+		}
+		queues[i] = q
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return queues, nil
 }
 
 type PendingHead struct {
@@ -490,6 +600,7 @@ func (m *Machine) PendingHeads(ctx context.Context, target *cluster.ShardTarget,
 	// the pinned base, then revalidate each head through its quorum owner.
 	snap, err := m.appliedView()
 	bounds := m.bounds
+	hasIntents := m.state.intents != 0
 	m.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -506,6 +617,17 @@ func (m *Machine) PendingHeads(ctx context.Context, target *cluster.ShardTarget,
 		if e != nil {
 			return nil, e
 		}
+		// A reserved queue cannot retire and would stall other keys
+		// transferred with it. Recheck on apply if an intent races us.
+		if hasIntents {
+			intent, err := lookup(ctx, snap, append([]byte{intentFamily}, key[1:]...))
+			if err != nil {
+				return nil, err
+			}
+			if intent != nil {
+				continue
+			}
+		}
 		raw, err := lookup(ctx, snap, key)
 		if err != nil {
 			return nil, err
@@ -515,7 +637,7 @@ func (m *Machine) PendingHeads(ctx context.Context, target *cluster.ShardTarget,
 			return nil, errCorrupt
 		}
 		keys = append(keys, PendingHead{Address: bytes.Clone(key[1:]), TopicID: h.topicID, SourceUnixMillis: h.sourceMillis})
-		if len(keys) == 32 {
+		if len(keys) == messaging.MaxTransferKeys {
 			break
 		}
 	}

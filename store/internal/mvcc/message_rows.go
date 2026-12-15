@@ -34,7 +34,7 @@ type messageHead struct {
 	eventBytes                        uint32   // protobuf repeated field bytes for [first,next)
 	position                          uint32   // Topic byte position at next, modulo 2^32
 	groups                            []uint64 // current revision for each stable slot, in creation order
-	progressRevision                  uint64   // immutable producer table, replaced only on append
+	progressRevision                  uint64   // immutable lane table, replaced only on append
 	progressBytes                     uint32   // encoded table size for admission on Group updates
 	data                              []byte   // compact TopicPartitionState or Outbox policy fingerprint
 	topicID                           string   // fixed-size scheduling hint in an Outbox head
@@ -168,7 +168,7 @@ func (h messageHead) charge(ks string, key []byte) int {
 // The last repeated field of TopicPartitionState is one immutable row.
 // Group updates keep its reference, including when a trim removes all events.
 func (h *messageHead) encodeProgress(s *cluster.TopicPartitionState) ([]byte, error) {
-	raw, err := deterministic.Marshal(&cluster.TopicPartitionState{Producers: s.Producers})
+	raw, err := deterministic.Marshal(&cluster.TopicPartitionState{Lanes: s.Lanes})
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +176,7 @@ func (h *messageHead) encodeProgress(s *cluster.TopicPartitionState) ([]byte, er
 		return nil, ErrInvalid
 	}
 	h.progressRevision, h.progressBytes = h.revision, uint32(len(raw))
-	s.Producers = nil
+	s.Lanes = nil
 	return raw, nil
 }
 
@@ -197,7 +197,7 @@ func (h messageHead) progress(ctx context.Context, v keyGetter, ks string, key [
 func (h messageHead) topic(ctx context.Context, v keyGetter, ks string, key []byte, withProgress bool) (*cluster.TopicPartitionState, error) {
 	s := new(cluster.TopicPartitionState)
 	if h.revision != 0 && (proto.Unmarshal(h.data, s) != nil || len(s.Groups) != 0 || len(s.History) != 0 ||
-		len(s.Producers) != 0 || s.Next != h.next || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key)) {
+		len(s.Lanes) != 0 || s.Next != h.next || s.Topic.GetKeyspace() != ks || !bytes.Equal(contract.TopicAnchor(s.Topic), key)) {
 		return nil, errCorrupt
 	}
 	if withProgress && h.next != 0 {
@@ -209,7 +209,7 @@ func (h messageHead) topic(ctx context.Context, v keyGetter, ks string, key []by
 		if proto.Unmarshal(raw, &table) != nil {
 			return nil, errCorrupt
 		}
-		s.Producers = table.Producers
+		s.Lanes = table.Lanes
 		if messaging.ValidateProgress(s) != nil {
 			return nil, errCorrupt
 		}
@@ -331,7 +331,7 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 	}
 	// In TopicPartitionState fields 1 and 2 precede History and Groups.
 	// The compact header contains those two followed by fields 5–7.
-	// The immutable producer table supplies the final repeated field.
+	// The immutable lane table supplies the final repeated field.
 	prefix := 0
 	for prefix < len(h.data) {
 		num, _, n := protowire.ConsumeField(h.data[prefix:])

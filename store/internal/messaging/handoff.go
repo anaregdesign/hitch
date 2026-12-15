@@ -27,68 +27,151 @@ func PrefixDigest(events []*cluster.TopicEvent) ([]byte, error) {
 	return Fingerprint(&cluster.MessageQueue{Events: events})
 }
 
-// AppendBatch accepts an authoritative FIFO head. Each producer keeps
-// its original interval across intervening appends and history expiry.
-func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.TopicEvent, generation, ordinal uint64) (uint64, uint32, error) {
-	if generation == 0 || ordinal > math.MaxUint64-uint64(len(events)) || len(events) == 0 || len(events) > MaxTransferEvents {
-		return 0, 0, ErrInvalid
+// ValidateOffer bounds peer-controlled work before quorum verification.
+func (t *Topic) ValidateOffer(partition *cluster.TopicPartition, batches []*cluster.SourcePrefix) error {
+	if len(batches) == 0 || len(batches) > MaxTransferKeys {
+		return ErrInvalid
 	}
-	key := events[0].GetPublication().GetKey()
-	if len(key) == 0 || len(key) > 16384 || !proto.Equal(s.Topic, t.Route(key)) {
-		return 0, 0, ErrInvalid
-	}
-	for _, e := range events {
-		if len(e.GetEventId()) != 32 || len(e.TransactionId) != 32 || e.GetPublication().GetTopicId() != t.ID ||
-			!bytes.Equal(e.Publication.Key, key) || e.Offset != 0 || e.AcceptedUnixMillis != 0 || e.CommitTs == 0 {
-			return 0, 0, ErrInvalid
+	seen := make(map[string]bool, len(batches))
+	var count, size int
+	for _, b := range batches {
+		if b == nil || b.Generation == 0 || b.First > math.MaxUint64-uint64(len(b.Events)) ||
+			len(b.Events) == 0 || len(b.Key) == 0 || len(b.Key) > 16384 || seen[string(b.Key)] || !proto.Equal(partition, t.Route(b.Key)) {
+			return ErrInvalid
+		}
+		seen[string(b.Key)] = true
+		count += len(b.Events)
+		if count > MaxTransferEvents {
+			return ErrInvalid
+		}
+		for _, e := range b.Events {
+			if len(e.GetEventId()) != 32 || len(e.TransactionId) != 32 || e.GetPublication().GetTopicId() != t.ID ||
+				!bytes.Equal(e.Publication.Key, b.Key) || e.Offset != 0 || e.AcceptedUnixMillis != 0 || e.CommitTs == 0 {
+				return ErrInvalid
+			}
+		}
+		size += proto.Size(&cluster.MessageQueue{Events: b.Events})
+		if size > MaxQueueBytes {
+			return ErrInvalid
 		}
 	}
-	if old := producer(s, key); old != nil && old.Generation == generation && old.First == ordinal {
-		k := old.Count
-		if k == 0 || k > uint32(len(events)) {
-			return 0, 0, ErrInvalid
-		}
-		hash, err := PrefixDigest(events[:k])
-		if err != nil || !bytes.Equal(old.Digest, hash) {
-			return 0, 0, ErrInvalid
-		}
-		return old.Offset, k, nil
+	return nil
+}
+
+func confirms(b *cluster.SourcePrefix, p *cluster.PrefixReceipt) bool {
+	if p == nil || b == nil || p.Generation != b.Generation || p.First != b.First || p.Count == 0 || uint64(p.Count) > uint64(len(b.Events)) || p.Offset > math.MaxUint64-uint64(p.Count) {
+		return false
 	}
-	progress := &cluster.ProducerProgress{Key: key, Generation: generation, First: ordinal, Offset: s.Next}
-	table, err := advance(s.Producers, progress, nil)
+	digest, err := PrefixDigest(b.Events[:p.Count])
+	return err == nil && bytes.Equal(p.Digest, digest)
+}
+
+// CheckReceipts binds the entire source retirement to the original offer.
+func CheckReceipts(batches []*cluster.SourcePrefix, receipts []*cluster.PrefixReceipt) (uint64, error) {
+	if len(receipts) == 0 || len(receipts) > len(batches) {
+		return 0, ErrInvalid
+	}
+	pending := make(map[string]*cluster.SourcePrefix, len(batches))
+	for _, b := range batches {
+		pending[string(b.Key)] = b
+	}
+	var total uint64
+	for _, p := range receipts {
+		if !confirms(pending[string(p.GetKey())], p) {
+			return 0, ErrInvalid
+		}
+		delete(pending, string(p.Key))
+		total += uint64(p.Count)
+	}
+	return total, nil
+}
+
+// Transfer runs on a private image after verification. Process every
+// replay even at capacity. Only fresh prefixes enter the new interval.
+func (t *Topic) Transfer(s *cluster.TopicPartitionState, batches []*cluster.SourcePrefix, forget []*cluster.LaneRef) ([]*cluster.PrefixReceipt, error) {
+	if err := t.ValidateOffer(s.Topic, batches); err != nil {
+		return nil, err
+	}
+	table, err := remaining(s, forget)
 	if err != nil {
-		return 0, 0, err
+		return nil, err
+	}
+	var fresh []*cluster.SourcePrefix
+	var confirmed []*cluster.PrefixReceipt
+	for _, b := range batches {
+		if old := match(s, b); old != nil {
+			if !confirms(b, old) {
+				return nil, ErrInvalid
+			}
+			if len(forget) > 0 && match(&cluster.TopicPartitionState{Lanes: table.lanes}, b) == nil {
+				return nil, ErrFenced
+			}
+			confirmed = append(confirmed, old)
+			continue
+		}
+		for _, l := range s.Lanes {
+			for _, old := range l.Prefixes {
+				if bytes.Equal(old.Key, b.Key) && !Past(old, b.Generation, b.First) {
+					return nil, ErrFenced
+				}
+			}
+		}
+		fresh = append(fresh, b)
+	}
+	if len(fresh) == 0 {
+		return confirmed, nil
 	}
 
-	// Charge the mandatory suffix first, then the largest fitting
-	// incoming prefix. Only older replay rows can yield to byte pressure.
+	// Charge protected history first, then retain as much replay as fits.
 	low := s.Next - uint64(len(s.History))
 	first := max(t.ProtectedFloor(s), low) - low
 	free := t.RetentionBytes
 	for _, e := range s.History[first:] {
 		free -= proto.Size(e)
 	}
-	start := s.Next
-	added := make([]*cluster.TopicEvent, 0, len(events))
-	for i, e := range events {
-		if math.MaxUint64-start <= uint64(i) {
+	var added []*cluster.TopicEvent
+	lane := table.allocate(s.Next)
+	next := s.Next
+	for _, b := range fresh {
+		if !table.fits(b.Key) {
 			break
 		}
-		row := proto.CloneOf(e)
-		row.Offset, row.AcceptedUnixMillis = start+uint64(i), s.NowMillis
-		size := proto.Size(row)
-		if size > free {
+		start := next
+		for _, e := range b.Events {
+			if next == math.MaxUint64 {
+				break
+			}
+			row := proto.CloneOf(e)
+			row.Offset, row.AcceptedUnixMillis = next, s.NowMillis
+			size := proto.Size(row)
+			if size > free {
+				break
+			}
+			free -= size
+			added = append(added, row)
+			next++
+		}
+		if next == start {
 			break
 		}
-		free -= size
-		added = append(added, row)
+		count := next - start
+		hash, err := PrefixDigest(b.Events[:count])
+		if err != nil {
+			return nil, err
+		}
+		p := &cluster.PrefixReceipt{Key: b.Key, Generation: b.Generation, First: b.First, Count: uint32(count), Digest: hash, Offset: start}
+		lane.Prefixes = append(lane.Prefixes, p)
+		table.count++
+		table.used += charge(b.Key)
+		if count < uint64(len(b.Events)) {
+			break
+		}
 	}
 	if len(added) == 0 {
-		return 0, 0, ErrFull
-	}
-	hash, err := PrefixDigest(events[:len(added)])
-	if err != nil {
-		return 0, 0, err
+		if len(confirmed) == 0 {
+			return nil, ErrFull
+		}
+		return confirmed, nil
 	}
 	if !t.RetainUntilAck {
 		for first > 0 {
@@ -100,14 +183,11 @@ func (t *Topic) AppendBatch(s *cluster.TopicPartitionState, events []*cluster.To
 		}
 		s.History = s.History[first:]
 	}
-	progress.Digest, progress.Count = hash, uint32(len(added))
-	s.Producers = table
+	s.Lanes = append(table.lanes, lane)
+	s.Next, s.ReclaimedAt = next, table.watermark
 	s.History = append(s.History, added...)
-	s.Next += uint64(len(added))
 	if t.RetainUntilAck {
-		// After the last protected subscription has been removed only
-		// the receipt is needed, including on a lost append reply.
 		t.Trim(s)
 	}
-	return start, progress.Count, nil
+	return append(confirmed, lane.Prefixes...), nil
 }

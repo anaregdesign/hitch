@@ -77,11 +77,10 @@ func TestMessagingNoticeOnlyForPublishedPartition(t *testing.T) {
 	key := []byte("c")
 	state, err := topic.OpenPartition(topic.Route(key), nil, 1)
 	requireNoError(t, err)
-	_, err = topic.Append(state, &cluster.TopicEvent{
+	transferPrefix(t, topic, state, 1, 0, &cluster.TopicEvent{
 		EventId: bytes.Repeat([]byte{1}, 32), TransactionId: bytes.Repeat([]byte{2}, 32), CommitTs: 1,
 		Publication: &kv.Publication{TopicId: "events", Key: key},
-	}, 1, 0)
-	requireNoError(t, err)
+	})
 	var calls int
 	m.ObserveMessages(func(got *cluster.TopicPartitionState) {
 		calls++
@@ -113,11 +112,38 @@ func queued(t *testing.T, m *Machine, key []byte) (*cluster.MessageQueue, []byte
 	return q, d
 }
 
+func transferPrefix(t *testing.T, topic *messaging.Topic, s *cluster.TopicPartitionState, generation, first uint64, events ...*cluster.TopicEvent) *cluster.PrefixReceipt {
+	t.Helper()
+	b := &cluster.SourcePrefix{Key: events[0].Publication.Key, Generation: generation, First: first, Events: events}
+	receipts, err := topic.Transfer(s, []*cluster.SourcePrefix{b}, nil)
+	requireNoError(t, err)
+	if len(receipts) != 1 || int(receipts[0].Count) != len(events) {
+		t.Fatalf("partial transfer of %d events: %v", len(events), receipts)
+	}
+	return receipts[0]
+}
+
+func retireMessage(m *Machine, ts uint64, receipts ...*cluster.PrefixReceipt) *cluster.MessageCommand {
+	return &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", CommitTs: ts,
+		Operation: &cluster.MessageCommand_Retire{Retire: &cluster.RetireBatch{Prefixes: receipts}}}
+}
+
 func applyMessageTest(t *testing.T, m *Machine, c *cluster.MessageCommand) {
 	t.Helper()
 	raw, err := MessageCommand(c)
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, raw)))
+}
+
+func rejectMessage(t *testing.T, m *Machine, c *cluster.MessageCommand, want error) {
+	t.Helper()
+	cmd, err := MessageCommand(c)
+	requireNoError(t, err)
+	out, err := m.Apply(m.Applied()+1, cmd)
+	requireNoError(t, err)
+	if !errors.Is(CheckOutcome(out), want) {
+		t.Fatalf("message rejection = %v, want %v", CheckOutcome(out), want)
+	}
 }
 
 func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
@@ -142,7 +168,7 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	if resp.GetResponse().GetConditionFailed() == nil {
 		t.Fatal("guard accepted")
 	}
-	q, digest := queued(t, m, key)
+	q, _ := queued(t, m, key)
 	if len(q.Events) != 2 || q.Events[0].Change != nil || q.Events[1].Change == nil {
 		t.Fatalf("duplicate or missing obligations: %v", q)
 	}
@@ -150,25 +176,29 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	anchor := contract.TopicAnchor(topic.Route(key))
 	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
-	requireNoError(t, err)
+	accepted := transferPrefix(t, topic, partition, q.Generation, q.First, q.Events[0])
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 5,
-		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
-	q, digest = queued(t, m, key)
+	applyMessageTest(t, m, retireMessage(m, 5, accepted))
+	q, _ = queued(t, m, key)
 	if q.Generation != 2 || q.First != 1 || len(q.Events) != 1 {
 		t.Fatal("partial retirement changed the source generation or lost the next ordinal")
 	}
+	other := []byte("c2")
+	applyTestPut(t, m, m.Applied()+1, "default", other, []byte("second source"), 5)
+	second, _ := queued(t, m, other)
 	_, topicDigest, err := m.MessageSnapshot(t.Context(), m.Target(), "default", anchor, true)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
+	receipts, err := topic.Transfer(partition, []*cluster.SourcePrefix{
+		{Key: key, Generation: q.Generation, First: q.First, Events: q.Events},
+		{Key: other, Generation: second.Generation, First: second.First, Events: second.Events},
+	}, nil)
 	requireNoError(t, err)
 	partition.History = partition.History[1:] // Append delta contains only the new suffix.
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: topicDigest, CommitTs: 6, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	partition.Lanes = partition.Lanes[1:]
+	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: anchor, ExpectedDigest: topicDigest, CommitTs: 7, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
 	// The cut sees the second append, but not its source retirement.
-	reqCut := messageCut(t, m, 6)
-	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: digest, CommitTs: 7,
-		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+	reqCut := messageCut(t, m, 7)
+	applyMessageTest(t, m, retireMessage(m, 8, receipts...))
 	requireNoError(t, m.Close())
 	m = openTestMachine(t, dir)
 	messagesForTest(t, m)
@@ -189,8 +219,8 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	})
 	requireNoError(t, err)
 	requireNoError(t, pin.Close())
-	if complete.RecordCount != 3 {
-		t.Fatalf("cut should include document, Topic and pending source: %v", complete)
+	if complete.RecordCount != 5 {
+		t.Fatalf("cut should include two documents, Topic and both pending sources: %v", complete)
 	}
 	route := proto.CloneOf(m.Route())
 	route.Target.ClusterIncarnation = []byte("next")
@@ -219,12 +249,17 @@ func TestMessagingAtomicDecisionAndRestoreDuringHandoff(t *testing.T) {
 	requireNoError(t, err)
 	reopened, err := topic.OpenPartition(topic.Route(key), raw, 2)
 	requireNoError(t, err)
-	off, err := topic.Append(reopened, restored.Events[0], restored.Generation, restored.First)
-	requireNoError(t, err)
-	if off != 1 || len(reopened.History) != 2 {
+	replay := transferPrefix(t, topic, reopened, restored.Generation, restored.First, restored.Events[0])
+	otherRestored, _ := queued(t, dest, other)
+	replayOther := transferPrefix(t, topic, reopened, otherRestored.Generation, otherRestored.First, otherRestored.Events...)
+	if replay.Offset != 1 || replayOther.Offset != 2 || len(reopened.History) != 3 || len(reopened.Lanes) != 2 {
 		t.Fatal("handoff replay appended again")
 	}
-	floor, err := ReadFloorCommand(m.Target(), 8)
+	applyMessageTest(t, dest, retireMessage(dest, 8, replayOther, replay))
+	if dest.state.outbox.bytes != 0 {
+		t.Fatal("restored multi-key receipt did not retire both prefixes")
+	}
+	floor, err := ReadFloorCommand(m.Target(), 9)
 	requireNoError(t, err)
 	requireNoError(t, CheckOutcome(applyHistoryTest(t, m, floor)))
 	var cursor []byte
@@ -307,8 +342,8 @@ func TestMessagingSplitMergeKeepsOnlyCurrentHeads(t *testing.T) {
 func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	left := openTestMachine(t, t.TempDir())
 	messagesForTest(t, left)
-	done, pending := []byte("r1"), []byte("r2")
-	for i, key := range [][]byte{done, pending} {
+	done, pending, other := []byte("r1"), []byte("p"), []byte("r2")
+	for i, key := range [][]byte{done, pending, other} {
 		req := singlePut(left, "default", key, []byte("value"), uint64(i+1))
 		req.Request.Publications = []*kv.Publication{{TopicId: "events", Key: key, Payload: key}}
 		cmd, err := ApplyCommand(req, uint64(i+2))
@@ -327,14 +362,19 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 		requireNoError(t, err)
 		return s, digest
 	}
-	// Lose the first append reply. Move either just its source, or
-	// both the source and the Topic (split exactly at its anchor).
+	// Lose the first multi-key reply. Split its sources between owners,
+	// or move both sources and the Topic (split exactly at its anchor).
 	partition, rev := snapshot(left)
-	_, err := topic.Append(partition, want.Events[0], want.Generation, want.First)
+	second, _ := queued(t, left, other)
+	receipts, err := topic.Transfer(partition, []*cluster.SourcePrefix{
+		{Key: pending, Generation: want.Generation, Events: want.Events},
+		{Key: other, Generation: second.Generation, Events: second.Events},
+	}, nil)
 	requireNoError(t, err)
 	applyMessageTest(t, left, &cluster.MessageCommand{Target: left.Target(), Keyspace: "default", Key: anchor,
-		ExpectedDigest: rev, CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	boundary := []byte("m")
+		ExpectedDigest: rev, CommitTs: 5, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	old := left.Target()
+	boundary := done
 	if paged {
 		boundary = anchor
 	}
@@ -349,25 +389,43 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	messagesForTest(t, right)
 	_, _, err = left.SeedSplitChild(t.Context(), child, right, nil)
 	requireNoError(t, err)
-	q, digest := queued(t, right, done)
+	q, _ := queued(t, right, done)
 	if len(q.Events) != 1 {
 		t.Fatal("split lost source")
 	}
 	dest := left
 	if paged {
 		dest = right
+	} else {
+		requests := []*cluster.PrefixRequest{{Key: pending, Count: 1}, {Key: other}}
+		if _, err := left.QueuePrefixes(t.Context(), old, "default", requests); !errors.Is(err, ErrStaleTarget) {
+			t.Fatalf("pre-split owner: %v", err)
+		}
+		queues, err := left.QueuePrefixes(t.Context(), left.Target(), "default", requests)
+		requireNoError(t, err)
+		if len(queues) != 2 || !proto.Equal(queues[0], want) || queues[1] != nil {
+			t.Fatal("split sibling was treated as owned")
+		}
+		requests[1].Count = 1
+		if _, err := left.QueuePrefixes(t.Context(), left.Target(), "default", requests); !errors.Is(err, ErrWrongShard) {
+			t.Fatalf("split owner served sibling payload: %v", err)
+		}
+		rejectMessage(t, left, retireMessage(left, 6, receipts...), ErrWrongShard)
 	}
 	partition, rev = snapshot(dest)
-	if partition.Next != 1 || len(partition.Producers) != 1 || !bytes.Equal(partition.Producers[0].Key, pending) {
-		t.Fatal("split lost the producer table")
+	if partition.Next != 2 || len(partition.Lanes) != 1 || len(partition.Lanes[0].Prefixes) != 2 {
+		t.Fatal("split lost the multi-key lane")
 	}
-	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
-	requireNoError(t, err)
-	partition.History, partition.Producers = partition.History[1:], partition.Producers[1:]
+	retry := transferPrefix(t, topic, partition, second.Generation, second.First, second.Events...)
+	if !proto.Equal(retry, receipts[1]) {
+		t.Fatal("regrouped retry after split lost its original receipt")
+	}
+	applyMessageTest(t, right, retireMessage(right, 6, retry))
+	accepted := transferPrefix(t, topic, partition, q.Generation, q.First, q.Events[0])
+	partition.History, partition.Lanes = partition.History[2:], partition.Lanes[1:]
 	applyMessageTest(t, dest, &cluster.MessageCommand{Target: dest.Target(), Keyspace: "default", Key: anchor,
-		ExpectedDigest: rev, CommitTs: 5, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
-	applyMessageTest(t, right, &cluster.MessageCommand{Target: right.Target(), Keyspace: "default", Key: done, ExpectedDigest: digest, CommitTs: 6,
-		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}})
+		ExpectedDigest: rev, CommitTs: 7, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
+	applyMessageTest(t, right, retireMessage(right, 8, accepted))
 	merge := &cluster.MergeAssignment{LeftTarget: left.Route(), RightSource: right.Route(), MergedRoute: left.Route()}
 	merge.RightSource.Target.RangeEpoch++
 	merge.MergedRoute.Target.RangeEpoch = max(merge.RightSource.Target.RangeEpoch, merge.LeftTarget.Target.RangeEpoch) + 1
@@ -376,6 +434,9 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	cmd, err := right.ProveMergeFence(t.Context(), fence)
 	requireNoError(t, err)
 	applyHistoryTest(t, right, cmd)
+	if _, err := right.QueuePrefixes(t.Context(), right.Target(), "default", []*cluster.PrefixRequest{{Key: done}}); !errors.Is(err, ErrStaleTarget) {
+		t.Fatalf("fenced metadata proof: %v", err)
+	}
 	if _, _, err := right.MessageSnapshot(t.Context(), right.Target(), "default", pending, false); !errors.Is(err, ErrStaleTarget) {
 		t.Fatalf("fenced source read: %v", err)
 	}
@@ -428,14 +489,16 @@ func exerciseSplitMergeMessaging(t *testing.T, paged bool) {
 	if after, _ := queued(t, left, done); len(after.Events) != 0 {
 		t.Fatal("merge resurrected the retired source from the frozen parent")
 	}
+	if after, _ := queued(t, left, other); len(after.Events) != 0 {
+		t.Fatal("merge resurrected the second receipt")
+	}
 	if after, _ := queued(t, left, pending); !proto.Equal(after, want) {
 		t.Fatal("merge changed pending source identity")
 	}
 	partition, _ = snapshot(left)
-	replayed, err := topic.Append(partition, want.Events[0], want.Generation, want.First)
-	requireNoError(t, err)
-	if replayed != 0 || partition.Next != 2 || len(partition.Producers) != 2 ||
-		len(partition.History) != 2 || !bytes.Equal(partition.History[1].EventId, q.Events[0].EventId) {
+	replayed := transferPrefix(t, topic, partition, want.Generation, want.First, want.Events...)
+	if !proto.Equal(replayed, receipts[0]) || partition.Next != 3 || len(partition.Lanes) != 2 ||
+		len(partition.History) != 3 || !bytes.Equal(partition.History[2].EventId, q.Events[0].EventId) {
 		t.Fatal("merge lost the second append or duplicated the first after a lost reply")
 	}
 }
@@ -498,32 +561,22 @@ func TestMessagingHandoffSurvivesAppendBehindHead(t *testing.T) {
 	topic := m.policy.Topic("default", "events")
 	partition, err := topic.OpenPartition(topic.Route(key), nil, 1)
 	requireNoError(t, err)
-	_, err = topic.Append(partition, q.Events[0], q.Generation, q.First)
-	requireNoError(t, err)
+	accepted := transferPrefix(t, topic, partition, q.Generation, q.First, q.Events[0])
 	applyMessageTest(t, m, &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(partition.Topic), ExpectedDigest: messaging.Digest(nil), CommitTs: 3, Operation: &cluster.MessageCommand_Topic{Topic: partition}})
 	// The destination reply was in flight when the next CDC mutation arrived.
 	applyTestPut(t, m, 3, "default", key, []byte("second"), 4)
-	retire := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: key, ExpectedDigest: messaging.Digest(nil), CommitTs: 6,
-		Generation: q.Generation, First: q.First, RetireCount: 1, Operation: &cluster.MessageCommand_RetireEventId{RetireEventId: q.Events[0].EventId}}
-	reject := func(want error) {
-		t.Helper()
-		cmd, err := MessageCommand(retire)
-		requireNoError(t, err)
-		out, err := m.Apply(m.Applied()+1, cmd)
-		requireNoError(t, err)
-		if !errors.Is(CheckOutcome(out), want) {
-			t.Fatalf("retirement rejection = %v, want %v", CheckOutcome(out), want)
-		}
-	}
+	retire := retireMessage(m, 6, accepted)
+	accepted.Digest = messaging.Digest(nil)
+	reject := func(want error) { t.Helper(); rejectMessage(t, m, retire, want) }
 	reject(ErrTxnConflict)
-	retire.ExpectedDigest = digest
+	accepted.Digest = digest
 	retire.CommitTs = m.FenceFloor()
-	retire.First++
+	accepted.First++
 	reject(ErrTxnConflict)
-	retire.First--
-	retire.Generation++
+	accepted.First--
+	accepted.Generation++
 	reject(ErrTxnConflict)
-	retire.Generation--
+	accepted.Generation--
 	reject(ErrStaleMessageTimestamp)
 	// A read fence can also overtake a correctly verified prefix.
 	messageCut(t, m, 7)
@@ -545,5 +598,69 @@ func TestMessagingHandoffSurvivesAppendBehindHead(t *testing.T) {
 	after, _ := queued(t, m, key)
 	if len(after.Events) != 1 || string(after.Events[0].Change.GetPutValue()) != "second" {
 		t.Fatal("tail was lost or first event remained")
+	}
+}
+
+func TestMessagingAtomicRetirementAndIntent(t *testing.T) {
+	m := openTestMachine(t, t.TempDir())
+	messagesForTest(t, m)
+	first, last := []byte("c1"), []byte("c2")
+	applyTestPut(t, m, 1, "default", first, []byte("first"), 1)
+	applyTestPut(t, m, 2, "default", last, []byte("last"), 2)
+	request := []*cluster.PrefixRequest{{Key: first, Count: 1}, {Key: last, Count: 1}}
+	queues, err := m.QueuePrefixes(t.Context(), m.Target(), "default", request)
+	requireNoError(t, err)
+	topic := m.policy.Topic("default", "events")
+	s, err := topic.OpenPartition(topic.Route(first), nil, 1)
+	requireNoError(t, err)
+	receipts, err := topic.Transfer(s, []*cluster.SourcePrefix{
+		{Key: first, Generation: queues[0].Generation, Events: queues[0].Events},
+		{Key: last, Generation: queues[1].Generation, Events: queues[1].Events},
+	}, nil)
+	requireNoError(t, err)
+	appendCmd := &cluster.MessageCommand{Target: m.Target(), Keyspace: "default", Key: contract.TopicAnchor(s.Topic),
+		ExpectedDigest: messaging.Digest(nil), CommitTs: 4, Operation: &cluster.MessageCommand_Topic{Topic: s}}
+	malformed := proto.CloneOf(appendCmd)
+	malformed.GetTopic().History[1].Publication.Key = first
+	rejectMessage(t, m, malformed, ErrInvalid)
+	applyMessageTest(t, m, appendCmd)
+	before := m.state.outbox.bytes
+	retire := retireMessage(m, 5, receipts...)
+	rejectMessage(t, m, retireMessage(m, 5, receipts[0], receipts[0]), ErrInvalid)
+	malformed = proto.CloneOf(retire)
+	malformed.GetRetire().Prefixes[1].Digest[0] ^= 1
+	rejectMessage(t, m, malformed, ErrTxnConflict)
+	// An intent acquired after append blocks the entire retirement.
+	txn := transaction(m, "default", []byte("a"), 6)
+	pre, err := PrewriteCommand(&cluster.PrewriteRequest{Target: m.Target(), Transaction: txn,
+		WriteSet: &cluster.TxnWriteSet{Mutations: []*kv.Mutation{put(last, []byte("locked"))}}})
+	requireNoError(t, err)
+	applyHistoryTest(t, m, pre)
+	heads, err := m.PendingHeads(t.Context(), m.Target(), nil)
+	requireNoError(t, err)
+	if len(heads) != 1 || !bytes.Equal(heads[0].Address, PhysicalPosition("default", first)) {
+		t.Fatal("locked queue blocked an independent ready head")
+	}
+	rejectMessage(t, m, retire, ErrTxnConflict)
+	abort, err := ResolveCommand(SingleResolveRequest(m.Target(), txn, [][]byte{last}), abortedStatus())
+	requireNoError(t, err)
+	applyHistoryTest(t, m, abort)
+	messageCut(t, m, 8)
+	rejectMessage(t, m, retire, ErrStaleMessageTimestamp)
+	live, err := m.QueuePrefixes(t.Context(), m.Target(), "default", request)
+	requireNoError(t, err)
+	if m.state.outbox.bytes != before || !proto.Equal(live[0], queues[0]) || !proto.Equal(live[1], queues[1]) {
+		t.Fatal("failed retirement advanced a prefix or changed admission")
+	}
+	applyTestPut(t, m, m.Applied()+1, "default", last, []byte("tail"), 9)
+	retire.CommitTs = 11
+	applyMessageTest(t, m, retire)
+	retire.CommitTs++
+	rejectMessage(t, m, retire, ErrTxnConflict)
+	live, err = m.QueuePrefixes(t.Context(), m.Target(), "default", request)
+	requireNoError(t, err)
+	if live[0] == nil || live[0].Generation != 0 || live[1].First != 1 || live[1].Generation != queues[1].Generation ||
+		len(live[1].Events) != 1 || string(live[1].Events[0].Change.GetPutValue()) != "tail" {
+		t.Fatal("retirement lost the concurrent tail or repeated a prefix")
 	}
 }

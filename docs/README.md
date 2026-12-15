@@ -17,7 +17,7 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 ## Architecture designs
 
-Core guides above describe `v0.15.0` behavior (`pb@v0.12.0`, `sdk@v0.11.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
+Core guides above describe `v0.16.0` behavior (`pb@v0.13.0`, `sdk@v0.12.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
 
 | Issue | Design specification | Scope |
 | --- | --- | --- |
