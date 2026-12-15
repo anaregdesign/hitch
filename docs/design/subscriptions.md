@@ -96,7 +96,7 @@ against a newer revision.
 
 | Action | Preconditions and transition |
 | --- | --- |
-| CREATE | Absent or deleted name, policy and explicit start. Start unmanaged with a new generation. |
+| CREATE | Absent or deleted name, policy and explicit start. Start unmanaged with a new generation and a new roster sequence. |
 | UPDATE | Replace grants and retention policy, preserve selector. Revoke current leases. Demotion requires explicit protection release. |
 | SEEK | Supply expected_next and a start. Forward movement of a protected cursor requires explicit release. |
 | DELETE | Tombstone the slot. Protected deletion requires explicit release. Name reuse preserves revision fencing. |
@@ -118,6 +118,9 @@ acceptance time in log order, or the tail. With a reclaimed prefix reject
 times at or before the first visible timestamp, including ties, and reject
 time seek on a fully reclaimed log. Return OutOfRange for lost or ambiguous
 history. An offset above the tail is invalid.
+
+Removing the last Group on a pure protected queue leaves no consumers.
+Future appends keep only a handoff receipt until a new Group exists.
 
 The deployment watches membership and invokes SDK Rebalance with at most
 256 distinct workers, a monotone roster revision and the pre-read partition
@@ -180,6 +183,9 @@ assumptions in the messaging contract. Deduplicate external effects.
 - `Hitch.Messaging.Subscription.reuse_fences_generation` distinguishes successive definitions.
 - `Hitch.Messaging.Subscription.discovery_order_irrelevant` removes roster enumeration order from assignment.
 - `Hitch.Messaging.Subscription.return_requires_resubscribe` covers ownership returning to an old worker.
+- `Hitch.Messaging.Subscription.roster_cannot_cross_reuse` clears the old worker roster when creating a fresh definition.
+- `Hitch.Messaging.Subscription.promotion_requires_visible_cursor` rules out converting an expired replay cursor to a protected one.
+- `Hitch.Messaging.Subscription.release_preserves_assignment` separates a quarantine release from worker ownership.
 - `Hitch.Messaging.Subscription.filter_prefix` limits automatic skips to the contiguous rejected prefix.
 - `Hitch.Messaging.Subscription.outstanding_blocks_filter` prevents filtering across an outstanding range.
 - `Hitch.Messaging.Subscription.threshold_quarantines_atomically` links head movement to the quarantine pin.

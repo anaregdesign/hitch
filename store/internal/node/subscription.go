@@ -169,7 +169,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		return err
 	}
 	in := req.Msg
-	t, err := n.cfg.Messaging.Authorize(in.Topic, in.Group, id.ID)
+	t, err := n.messageTopic(in.Topic)
 	if err != nil {
 		return messageFailure(err)
 	}
@@ -226,7 +226,11 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 			room := count > 0 && credit > 0
 			if n := len(out.Events); n > 0 {
 				frameEnd = out.Events[n-1].Offset + 1
-				more = frameEnd < issued || (room && issued < s.Next && proto.Size(s.History[issued-out.OldestOffset]) <= int(credit))
+				more = frameEnd < issued
+				if !more && room && issued < s.Next {
+					next := s.History[issued-(s.Next-uint64(len(s.History)))]
+					more = t.Matches(t.PolicyFor(g, g.Group), next) && proto.Size(next) <= int(credit)
+				}
 			}
 			n.messages.arm(w, g, issued, room && issued == s.Next)
 			return nil

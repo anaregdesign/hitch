@@ -24,13 +24,14 @@ type SeedStore struct {
 	Origin  string
 }
 
-// Credentials authenticates a transaction coordinator and verifies Store certificates.
+// Credentials authenticates the caller and verifies Store certificates.
 type Credentials struct {
 	Certificate tls.Certificate
 	RootCAs     *x509.CertPool
 }
 
-// Config selects the Catalog voters and coordinator mTLS identity.
+// Config selects the Catalog voters and mTLS identity. NewClient requires a
+// coordinator certificate and NewMessagingAdmin requires an operator certificate.
 type Config struct {
 	SeedStores  []SeedStore
 	Credentials Credentials
@@ -66,30 +67,35 @@ type Client struct {
 	operationTimeout time.Duration
 }
 
-// NewClient validates configuration and prepares connections on demand.
-func NewClient(cfg Config) (*Client, error) {
+func newStoreRouter(cfg Config, role string) (*routing.Router, string, time.Duration, error) {
 	if len(cfg.SeedStores) != 3 {
-		return nil, errors.New("three Catalog seed Stores are required")
+		return nil, "", 0, errors.New("three Catalog seed Stores are required")
 	}
 	if cfg.OperationTimeout < 0 {
-		return nil, errors.New("operation timeout must be nonnegative")
+		return nil, "", 0, errors.New("operation timeout must be nonnegative")
 	}
 	if cfg.OperationTimeout == 0 {
 		cfg.OperationTimeout = defaultOperationTimeout
 	}
-	credentials, err := prepareCredentials(cfg.Credentials)
+	credentials, err := prepareCredentials(cfg.Credentials, role)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
 	for _, seed := range cfg.SeedStores {
 		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
 	}
 	router, err := routing.New(seeds, credentials.storeClient)
+	return router, credentials.id, cfg.OperationTimeout, err
+}
+
+// NewClient validates configuration and prepares connections on demand.
+func NewClient(cfg Config) (*Client, error) {
+	router, id, timeout, err := newStoreRouter(cfg, "coordinator")
 	if err != nil {
 		return nil, err
 	}
-	coordinator := kv.New(router, credentials.id)
+	coordinator := kv.New(router, id)
 	prewriteLimit := cfg.ParallelSecondaryPrewriteLimit
 	if prewriteLimit == 0 {
 		prewriteLimit = defaultParallelSecondaryPrewriteLimit
@@ -101,8 +107,8 @@ func NewClient(cfg Config) (*Client, error) {
 	}
 	streams, stopStreams := context.WithCancel(context.Background())
 	return &Client{streams: streams, stopStreams: stopStreams,
-		router: router, coordinator: coordinator, coordinatorID: credentials.id,
-		operationTimeout: cfg.OperationTimeout,
+		router: router, coordinator: coordinator, coordinatorID: id,
+		operationTimeout: timeout,
 	}, nil
 }
 
@@ -152,7 +158,7 @@ func (c *Client) UpdateCredentials(cfg Credentials) error {
 	if c == nil || c.router == nil {
 		return invalidRequest("a configured Hitch client is required")
 	}
-	credentials, err := prepareCredentials(cfg)
+	credentials, err := prepareCredentials(cfg, "coordinator")
 	if err != nil {
 		return err
 	}

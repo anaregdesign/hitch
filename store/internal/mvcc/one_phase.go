@@ -41,18 +41,9 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		return nil, err
 	}
 	txn := req.Transaction
-	keys := make(map[string]version, len(req.Request.Checks)+len(req.Request.Mutations))
-	for _, check := range req.Request.Checks {
-		if err := m.owns(txn.Keyspace, check.Key); err != nil {
-			return nil, err
-		}
-		keys[string(check.Key)] = version{}
-	}
-	for _, mutation := range req.Request.Mutations {
-		if err := m.owns(txn.Keyspace, mutation.Key); err != nil {
-			return nil, err
-		}
-		keys[string(mutation.Key)] = version{}
+	keys, err := m.onePhaseKeys(req.Request)
+	if err != nil {
+		return nil, err
 	}
 	input, err := deterministic.MarshalAppend(binary.BigEndian.AppendUint64(nil, req.GetMinAfterTs()), req.Request)
 	if err != nil {
@@ -86,18 +77,59 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		return nil, ErrStaleOnePhaseCommitTs
 	}
 	record := primaryRecord{mode: onePhaseMode, txn: txn, minimum: commitTs, requestHash: hash, status: abortedStatus()}
-	if next.rangeGuard {
+	failed, err := checkOnePhase(next, snapshot, req.Target, req.Request, keys, commitTs)
+	if errors.Is(err, ErrTxnConflict) {
 		return nil, onePhaseConflict(batch, record)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if failed != nil {
+		record.status.OnePhaseResult = &kv.ApplyResponse{Result: &kv.ApplyResponse_ConditionFailed{ConditionFailed: failed}}
+	} else {
+		applied, err := m.writeOnePhase(batch, next, snapshot, txn, req.Request, keys, commitTs, next.replayTime)
+		if err != nil {
+			return nil, err
+		}
+		record.status = committedStatus(commitTs)
+		record.status.OnePhaseResult = &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: applied}}
+	}
+	return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
+}
+
+func (m *Machine) onePhaseKeys(req *kv.ApplyRequest) (map[string]version, error) {
+	keys := make(map[string]version, len(req.Checks)+len(req.Mutations))
+	for _, check := range req.Checks {
+		if err := m.owns(req.Keyspace, check.Key); err != nil {
+			return nil, err
+		}
+		keys[string(check.Key)] = version{}
+	}
+	for _, mutation := range req.Mutations {
+		if err := m.owns(req.Keyspace, mutation.Key); err != nil {
+			return nil, err
+		}
+		keys[string(mutation.Key)] = version{}
+	}
+	return keys, nil
+}
+
+// Ordinary Apply and ACK effects share isolation and write semantics.
+// Only the caller can decide which receipt, if any, to store on failure.
+func checkOnePhase(next *state, snapshot mvccReader, target *cluster.ShardTarget, req *kv.ApplyRequest, keys map[string]version, commitTs uint64) (*kv.ConditionFailed, error) {
+	if next.rangeGuard {
+		return nil, ErrTxnConflict
+	}
+	ctx := context.Background()
 	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		intent, err := loadIntent(ctx, snapshot, txn.Keyspace, []byte(key))
+		intent, err := loadIntent(ctx, snapshot, req.Keyspace, []byte(key))
 		if err != nil {
 			return nil, err
 		}
 		if intent != nil {
-			return nil, onePhaseConflict(batch, record)
+			return nil, ErrTxnConflict
 		}
-		current, err := snapshot.latestVersion(ctx, txn.Keyspace, []byte(key), math.MaxUint64)
+		current, err := snapshot.latestVersion(ctx, req.Keyspace, []byte(key), math.MaxUint64)
 		if err != nil {
 			return nil, err
 		}
@@ -106,21 +138,22 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 		}
 		keys[key] = current
 	}
-	for index, check := range req.Request.Checks {
+	for index, check := range req.Checks {
 		if len(check.ReadView) != 0 && next.intents != 0 {
-			return nil, onePhaseConflict(batch, record)
+			return nil, ErrTxnConflict
 		}
-		if !guardMatches(check, keys[string(check.Key)], *next, req.Target, txn.Keyspace) {
-			record.status.OnePhaseResult = &kv.ApplyResponse{
-				Result: &kv.ApplyResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: uint32(index)}},
-			}
-			return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
+		if !guardMatches(check, keys[string(check.Key)], *next, target, req.Keyspace) {
+			return &kv.ConditionFailed{CheckIndex: uint32(index)}, nil
 		}
 	}
+	return nil, nil
+}
+
+func (m *Machine) writeOnePhase(batch txnWrites, next *state, snapshot mvccReader, txn *cluster.TxnRef, req *kv.ApplyRequest, keys map[string]version, commitTs, admitted uint64) (*kv.Applied, error) {
 	applied := &kv.Applied{}
-	var messageWork int
-	for _, mutation := range req.Request.Mutations {
-		if err := m.enqueue(batch, next, snapshot, txn, mutation, req.Request.Publications, keys[string(mutation.Key)], commitTs, nil, &messageWork); err != nil {
+	work := messageWork{admitted: admitted}
+	for _, mutation := range req.Mutations {
+		if err := m.enqueue(batch, next, snapshot, txn, mutation, req.Publications, keys[string(mutation.Key)], commitTs, nil, &work); err != nil {
 			return nil, err
 		}
 		if mutation.GetPublishOnly() != nil {
@@ -131,9 +164,7 @@ func (m *Machine) applyOnePhaseWithView(batch txnWrites, next *state, snapshot m
 			applied.Revision = Revision(txn.ClusterIncarnation, commitTs)
 		}
 	}
-	record.status = committedStatus(commitTs)
-	record.status.OnePhaseResult = &kv.ApplyResponse{Result: &kv.ApplyResponse_Applied{Applied: applied}}
-	return publicResult(record.status.OnePhaseResult), storePrimary(batch, record)
+	return applied, nil
 }
 
 func onePhaseConflict(batch txnWrites, record primaryRecord) error {

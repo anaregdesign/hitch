@@ -62,9 +62,11 @@ var (
 	ErrMergeQuiesceExpired   = errors.New("merge quiesce window expired before fencing")
 	ErrMergeClearing         = errors.New("merge staging must continue clearing the frozen range")
 	ErrMergeMismatch         = errors.New("merge chunk or digest does not match staged state")
+	ErrAckCondition          = errors.New("ACK effect condition failed")
+	ErrAckPlacement          = errors.New("ACK effects must belong to the Topic shard")
 )
 
-var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch, ErrOperationExpired, ErrMergeClearing}
+var outcomes = []error{nil, ErrInvalid, ErrTooLarge, ErrWrongShard, ErrStaleTarget, ErrIncarnation, ErrTxnConflict, ErrReadView, ErrPending, ErrSplitSeedTooLarge, ErrReadTooOld, ErrPhaseSealed, ErrSplitExpired, ErrStaleOnePhaseCommitTs, ErrMergeNotQuiesced, ErrMergeQuiesceExpired, ErrMergeMismatch, ErrOperationExpired, ErrMergeClearing, ErrAckCondition, ErrAckPlacement}
 
 // CheckOutcome checks the replicated outcome. Machine.Apply errors report
 // storage or command corruption, which must stop the replica's state machine.

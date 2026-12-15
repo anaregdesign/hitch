@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.13.0` uses `sdk@v0.9.0` with the tagged
-[Protobuf module](../pb/README.md) `pb@v0.10.0`.
+cluster over Connect. Hitch `v0.14.0` uses `sdk@v0.10.0` with the tagged
+[Protobuf module](../pb/README.md) `pb@v0.11.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.9.0
+go get github.com/anaregdesign/hitch/sdk@v0.10.0
 ```
 
 The unused `Config.CachedPrimaryFinishRoute` field has been removed.
@@ -158,10 +158,104 @@ whole outstanding window. Each range has a fixed 30-second deadline and the
 earliest outstanding deadline governs expiry. Reconnecting within an assignment
 replays only incomplete ranges. Reassignment can redeliver every event from
 the durable cursor and invalidates old tokens.
-Use a pointer to zero to require complete history at creation. An expired
-replay cursor returns `sdk.ErrOffsetExpired` and the retained lower bound.
+For an uninitialized bootstrap Group, pass a pointer to zero to require
+complete history. On an expired replay cursor, `Receive` returns
+`sdk.ErrOffsetExpired` and a delivery with the retained lower bound. Use
+`errors.Is(err, sdk.ErrOffsetExpired)` for ACK and administrative errors too.
 For lossless recovery under the [stated assumptions](../docs/design/messaging.md),
 provision protected retention before accepting writes.
+
+### Administer and consume a durable Group
+
+This example assumes a single-partition Topic named `jobs` in Keyspace
+`orders`. Provision the protected Group before publishing. Run `provision`
+with a `hitch://operator/<id>` certificate. Run `project` separately with
+a Keyspace handle from a `hitch://coordinator/projector` client and a unique
+process ID. The worker saves the latest valid JSON payload in a public KV
+record. Reserve the Topic anchor bytes as that record's key so both writes
+stay on the same shard. The private Topic log has its own storage namespace.
+
+```go
+package projector
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+
+    "github.com/anaregdesign/hitch/pb/contract"
+    cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+    kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+    "github.com/anaregdesign/hitch/sdk"
+)
+
+func provision(ctx context.Context, cfg sdk.Config) error {
+    admin, err := sdk.NewMessagingAdmin(cfg)
+    if err != nil { return err }
+    defer admin.Close()
+    topic := &cluster.TopicPartition{Keyspace: "orders", TopicId: "jobs"}
+    state, err := admin.Inspect(ctx, topic, "latest")
+    if err != nil { return err }
+    if state.Partitions != 1 || state.Exists || state.Revision != 0 {
+        return errors.New("review Topic and Group history before provisioning")
+    }
+    _, err = admin.Control(ctx, &cluster.ControlRequest{
+        Topic: topic, Group: "latest", Reason: "initialize JSON projection",
+        ExpectedIncarnation: state.Incarnation, ExpectedRevision: state.Revision,
+        Action: cluster.ControlAction_CONTROL_ACTION_CREATE,
+        Start: &cluster.ControlRequest_Offset{Offset: 0},
+        Policy: &cluster.SubscriptionPolicy{
+            Principals: []string{"projector"}, Protected: true, MaxNacks: 3,
+            Kind: cluster.EventKind_EVENT_KIND_PUBLICATION,
+        },
+    })
+    return err
+}
+
+func project(ctx context.Context, space *sdk.Keyspace, consumer string) (*cluster.NackResponse, error) {
+    sub := sdk.Subscription{TopicID: "jobs", Group: "latest", Consumer: consumer}
+    state, err := space.Inspect(ctx, sub)
+    if err != nil { return nil, err }
+    sub.Generation, sub.ClusterIncarnation = state.Generation, state.Incarnation
+    stream, err := space.Subscribe(ctx, sub, nil, 1, 1<<20)
+    if err != nil { return nil, err }
+    defer stream.Close()
+    key := contract.TopicAnchor(&cluster.TopicPartition{Keyspace: space.Name(), TopicId: sub.TopicID})
+    for {
+        d, err := stream.Receive()
+        if err != nil { return nil, err }
+        if len(d.Events) == 0 { continue }
+        payload := d.Events[0].Publication.Payload
+        if !json.Valid(payload) {
+            return space.Nack(ctx, sub, d.AckToken, "invalid JSON")
+        }
+        effects := &kv.ApplyRequest{Mutations: []*kv.Mutation{sdk.PutMutation(key, payload)}}
+        if _, err := space.AckWithEffects(ctx, sub, d.AckToken, effects); err != nil {
+            return nil, err
+        }
+    }
+}
+```
+
+After `Nack` the stream must close. Back off before reopening. When
+`Quarantined` is true, inspect the held event, remediate it and explicitly
+release its retention pin. A second terminal failure blocks while the
+quarantine is occupied. For `AckWithEffects`, omit operation IDs and
+publications. A failed guard or nonlocal key returns `FailedPrecondition`.
+Retry an uncertain ACK only with identical effects and token. Otherwise
+reconcile the Group cursor and projection together.
+
+For discovery-driven assignment, collect `admin.Inspect` for each partition
+in one incarnation. Pass `admin.Rebalance` an `sdk.RebalancePlan` with
+`Keyspace`, `TopicID`, `Group`, `Reason`, `ClusterIncarnation`, a strictly
+increasing roster `Revision`, the observed `ExpectedRevisions` indexed by
+partition and up to 256 distinct `sdk.Worker{Principal, Consumer}` pairs.
+An empty roster parks every partition. On partial failure, the result
+contains the confirmed prefix. Keep the entire plan unchanged for a
+transient retry. A competing change requires a fresh inspection and
+reconciliation. Streams stop on fencing. Reopen only under the current
+assignment. See [durable subscriptions](../docs/design/subscriptions.md)
+for seek, protection release, filtering and quarantine rules.
 
 ## Single-shard and bulk batch helpers
 
@@ -189,6 +283,10 @@ a common read point or group atomicity.
 - `Hitch.Documentation.Client.cas_second_submission_requires_a_failed_condition` Requires a definite failed condition before another submission.
 - `Hitch.Documentation.Client.cas_unknown_commit_stops_without_replay` Preserves uncertainty and stops submitting after an unknown commit.
 - `Hitch.Documentation.Client.cas_exhaustion_preserves_the_last_failed_check` Retains the final failed check when RetryCAS exhausts its attempt budget.
+- `Hitch.Messaging.Subscription.control_authority` Requires operator authority and the observed incarnation and revision or an exact retry.
+- `Hitch.Messaging.Subscription.discovery_order_irrelevant` Preserves assignment across reorderings of a worker roster.
+- `Hitch.Messaging.Subscription.effect_atomic` Couples a projection mutation to its acknowledged range.
+- `Hitch.Messaging.Subscription.nack_lost_reply` Preserves attempt count when a negative receipt is retried.
 
 The SDK Go and integration tests exercise TLS and host verification, Go
 examples, payload encoding, batch regrouping and result reassembly, and

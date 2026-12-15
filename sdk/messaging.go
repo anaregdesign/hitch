@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,13 +10,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/anaregdesign/hitch/sdk/internal/routing"
-
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
+	"github.com/anaregdesign/hitch/sdk/internal/routing"
+	"google.golang.org/protobuf/proto"
 )
 
 var ErrOffsetExpired = errors.New("requested Topic offset is no longer retained")
@@ -47,6 +49,10 @@ type Subscription struct {
 	Partition uint32
 	Group     string
 	Consumer  string
+	// Copy Generation and ClusterIncarnation from Inspect for an administered
+	// Group. A stream never acquires a newer generation on reconnect.
+	Generation         uint64
+	ClusterIncarnation []byte
 	// MaxInFlight bounds outstanding ranges (1..16). Zero selects one.
 	// The event and byte credits are shared across all ranges.
 	MaxInFlight uint32
@@ -67,39 +73,70 @@ type Delivery struct {
 	OutstandingBytes uint32
 }
 
-func (s *Keyspace) messageRPC(ctx context.Context, sub Subscription, invoke func(context.Context, clusterv1connect.MessagingServiceClient, *cluster.ShardTarget, *cluster.TopicPartition) error) error {
-	if s == nil || s.client == nil || sub.TopicID == "" || len(sub.TopicID) > 64 || sub.Group == "" || sub.Consumer == "" {
-		return invalidRequest("invalid subscription")
+type messageClient struct {
+	router  *routing.Router
+	timeout time.Duration
+}
+
+func (s *Keyspace) messages() messageClient {
+	if s == nil || s.client == nil {
+		return messageClient{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
+	return messageClient{s.client.router, s.client.operationTimeout}
+}
+
+func (s *Keyspace) topic(sub Subscription) *cluster.TopicPartition {
+	if s == nil {
+		return nil
+	}
+	return &cluster.TopicPartition{Keyspace: s.name, TopicId: sub.TopicID, Partition: sub.Partition}
+}
+
+type messageCall func(context.Context, clusterv1connect.MessagingServiceClient, *cluster.ShardTarget) error
+
+func (m messageClient) call(ctx context.Context, topic *cluster.TopicPartition, group string, incarnation []byte, invoke messageCall) error {
+	if m.router == nil || !ValidKeyspace(topic.GetKeyspace()) || !ValidKeyspace(topic.GetTopicId()) ||
+		topic.Partition >= 256 || !ValidKeyspace(group) || len(incarnation) > 64 {
+		return invalidRequest("invalid Topic partition or Group")
+	}
+	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	t := &cluster.TopicPartition{Keyspace: s.name, TopicId: sub.TopicID, Partition: sub.Partition}
-	pos := append(append([]byte(s.name), 0), contract.TopicAnchor(t)...)
+	pos := append(append([]byte(topic.Keyspace), 0), contract.TopicAnchor(topic)...)
 	var last error
-	lookup := s.client.router.Lookup
+	lookup := m.router.Lookup
 	for range 2 {
 		route, err := lookup(ctx, pos)
 		if err != nil {
 			return err
 		}
-		lookup = s.client.router.Refresh
+		lookup = m.router.Refresh
+		if len(incarnation) == 0 {
+			incarnation = route.Target.ClusterIncarnation
+		} else if !bytes.Equal(incarnation, route.Target.ClusterIncarnation) {
+			// A cached route may be stale. Refresh once, never change the pin.
+			last = connect.NewError(connect.CodeAborted, routing.ErrClusterIncarnationChanged)
+			continue
+		}
 		for pass := range 2 {
 			for _, rep := range route.Replicas {
 				if rep.Learner || (rep.ReplicaId == route.LeaderReplicaId) != (pass == 0) {
 					continue
 				}
-				c, err := s.client.router.Messages(rep.Store)
+				c, err := m.router.Messages(rep.Store)
 				if err != nil {
 					return err
 				}
-				last = invoke(ctx, c, route.Target, t)
+				last = invoke(ctx, c, route.Target)
 				if last == nil {
 					return nil
 				}
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if connect.CodeOf(last) != connect.CodeFailedPrecondition && connect.CodeOf(last) != connect.CodeUnavailable {
+				if connect.CodeOf(last) == connect.CodeOutOfRange {
+					return errors.Join(ErrOffsetExpired, last)
+				}
+				if connect.CodeOf(last) != connect.CodeUnavailable && !routing.IsMessageRedirect(last) {
 					return last
 				}
 			}
@@ -130,7 +167,8 @@ type SubscriptionStream struct {
 // the leader. Only the initial open can request a start position. An empty
 // readiness frame or heartbeat needs no Ack.
 func (s *Keyspace) Subscribe(ctx context.Context, sub Subscription, start *uint64, count, credit uint32) (*SubscriptionStream, error) {
-	if s == nil || s.client == nil || s.client.streams == nil || !ValidKeyspace(sub.TopicID) || !ValidKeyspace(sub.Group) || !ValidKeyspace(sub.Consumer) || count == 0 || count > 128 || credit == 0 || credit > 4<<20 || sub.MaxInFlight > maxDeliveryRanges {
+	if s == nil || s.client == nil || s.client.streams == nil || !sub.valid() ||
+		count == 0 || count > 128 || credit == 0 || credit > 4<<20 || sub.MaxInFlight > maxDeliveryRanges {
 		return nil, invalidRequest("invalid subscription or credit")
 	}
 	if err := ctx.Err(); err != nil {
@@ -140,12 +178,18 @@ func (s *Keyspace) Subscribe(ctx context.Context, sub Subscription, start *uint6
 		return nil, errors.New("Hitch client is closed")
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	sub.ClusterIncarnation = bytes.Clone(sub.ClusterIncarnation)
 	stream := &SubscriptionStream{ctx: ctx, cancel: cancel, stop: context.AfterFunc(s.client.streams, cancel), space: s, sub: sub, count: count, credit: credit}
 	if start != nil {
 		initial := *start
 		stream.start = &initial
 	}
 	return stream, nil
+}
+
+func (sub Subscription) valid() bool {
+	return ValidKeyspace(sub.TopicID) && sub.Partition < 256 && ValidKeyspace(sub.Group) && ValidKeyspace(sub.Consumer) &&
+		len(sub.ClusterIncarnation) <= 64 && (sub.Generation == 0 || len(sub.ClusterIncarnation) != 0)
 }
 
 // Close cancels both a live connection and any pending reconnect.
@@ -156,14 +200,18 @@ func (s *SubscriptionStream) Close() error {
 }
 
 // Keep the operation deadline for lookup and handshake only. A successful
-// connection must survive the return from messageRPC.
+// connection must survive the return from the routing call.
 func (s *SubscriptionStream) open() (*cluster.SubscribeResponse, error) {
 	var first *cluster.SubscribeResponse
-	err := s.space.messageRPC(s.ctx, s.sub, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget, t *cluster.TopicPartition) error {
+	t := s.space.topic(s.sub)
+	err := s.space.messages().call(s.ctx, t, s.sub.Group, s.sub.ClusterIncarnation, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+		if len(s.sub.ClusterIncarnation) == 0 {
+			s.sub.ClusterIncarnation = bytes.Clone(target.ClusterIncarnation)
+		}
 		ctx, cancel := context.WithCancel(s.ctx)
 		stop := context.AfterFunc(attempt, cancel)
 		wire, err := c.Subscribe(ctx, connect.NewRequest(&cluster.SubscribeRequest{
-			Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer,
+			Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation,
 			StartOffset: s.start, MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
 		}))
 		if err == nil && !wire.Receive() {
@@ -220,8 +268,10 @@ func (s *SubscriptionStream) drop() {
 
 func temporaryDelivery(err error) bool {
 	switch connect.CodeOf(err) {
-	case connect.CodeUnavailable, connect.CodeDeadlineExceeded, connect.CodeFailedPrecondition:
+	case connect.CodeUnavailable, connect.CodeDeadlineExceeded:
 		return true
+	case connect.CodeFailedPrecondition:
+		return routing.IsMessageRedirect(err)
 	}
 	// Preserve terminal application statuses even if the message describes
 	// a reset. Only locally synthesized errors can be transport failures.
@@ -299,6 +349,23 @@ func (s *Keyspace) Ack(ctx context.Context, sub Subscription, token []byte) (uin
 // Retrying the last successful request in the same order is idempotent
 // within the assignment.
 func (s *Keyspace) AckCompleted(ctx context.Context, sub Subscription, tokens [][]byte) (uint64, error) {
+	return s.ack(ctx, sub, tokens, nil)
+}
+
+// AckWithEffects atomically confirms the first outstanding range and applies
+// a nonempty KV mutation batch on the Topic's shard. Omit the operation ID
+// and publications. After an uncertain outcome retry only the same token
+// and effects, or inspect both the Group and application state.
+func (s *Keyspace) AckWithEffects(ctx context.Context, sub Subscription, token []byte, effects *pb.ApplyRequest) (uint64, error) {
+	if err := kv.ValidateAckEffects(s.Name(), effects); err != nil {
+		return 0, publicError(err)
+	}
+	request := proto.CloneOf(effects)
+	request.Keyspace = s.name
+	return s.ack(ctx, sub, [][]byte{token}, request)
+}
+
+func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, effects *pb.ApplyRequest) (uint64, error) {
 	if s == nil || s.client == nil || len(tokens) == 0 || len(tokens) > maxDeliveryRanges {
 		return 0, invalidRequest("expected 1..16 ACK tokens")
 	}
@@ -309,26 +376,62 @@ func (s *Keyspace) AckCompleted(ctx context.Context, sub Subscription, tokens []
 		}
 		seen[[32]byte(token)] = true
 	}
+	t := s.topic(sub)
+	var next uint64
+	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+		res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
+			Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
+			AckToken: tokens[0], AdditionalTokens: tokens[1:], Effects: effects,
+		}))
+		if err == nil {
+			next = res.Msg.NextOffset
+		}
+		return err
+	})
+	return next, err
+}
+
+// Nack records a failed head delivery for a protected Group configured with
+// max_nacks. Close the old stream and Subscribe again after backoff. Inspect
+// any quarantined event before explicitly releasing its pin.
+func (s *Keyspace) Nack(ctx context.Context, sub Subscription, token []byte, reason string) (*cluster.NackResponse, error) {
+	if len(token) != 32 || !validReason(reason) {
+		return nil, invalidRequest("NACK requires a 32-byte ACK token and a nonblank reason of at most 128 bytes")
+	}
+	t := s.topic(sub)
+	var out *cluster.NackResponse
+	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+		res, err := c.Nack(ctx, connect.NewRequest(&cluster.NackRequest{
+			Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
+			AckToken: token, Reason: reason,
+		}))
+		if err == nil {
+			out = res.Msg
+		}
+		return err
+	})
+	return out, err
+}
+
+func (s *Keyspace) confirm(ctx context.Context, sub Subscription, topic *cluster.TopicPartition, invoke messageCall) error {
+	if s == nil || s.client == nil || !sub.valid() {
+		return invalidRequest("invalid subscription")
+	}
 	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
 	defer cancel()
-	var next uint64
 	for attempt := 0; ; attempt++ {
-		err := s.messageRPC(ctx, sub, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget, t *cluster.TopicPartition) error {
-			res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
-				Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
-				AckToken: tokens[0], AdditionalTokens: tokens[1:],
-			}))
-			if err == nil {
-				next = res.Msg.NextOffset
+		err := s.messages().call(ctx, topic, sub.Group, sub.ClusterIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+			if len(sub.ClusterIncarnation) == 0 {
+				sub.ClusterIncarnation = target.ClusterIncarnation
 			}
-			return err
+			return invoke(ctx, c, target)
 		})
 		if err == nil || attempt >= 3 || !temporaryDelivery(err) {
-			return next, err
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return ctx.Err()
 		case <-time.After((20 * time.Millisecond) << attempt):
 		}
 	}

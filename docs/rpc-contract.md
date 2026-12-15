@@ -84,6 +84,27 @@ Issue or accept a view only if the snapshot has no unresolved intents in the sha
 
 For example, a client can scan index keys and use the returned view to fetch the corresponding records. Both calls must fit within the same shard. If a mutation occurs between the reads, the client retries the whole query page or uses a covering index. A covering index stores the fields needed for the result in entries returned by the scan.
 
+## Subscription RPCs
+
+Use the data-shard MessagingService in `hitch.cluster.v1`. Apply handles
+publication. Store peers alone call Relay and VerifySource. Coordinators
+consume via server-streaming Subscribe and unary Ack or Nack. Inspect
+requires operator credentials or a live Group grant. Control requires
+operator credentials and compares incarnation and administrative revision.
+All five calls address one Topic partition through its anchor. See
+[durable subscriptions](design/subscriptions.md) for request fields,
+response semantics, boundaries and examples.
+
+| Connect code | Meaning and response |
+| --- | --- |
+| PermissionDenied | Missing role or Group grant. Check the current policy. |
+| InvalidArgument | Malformed operation, selector change, incompatible policy or offset above tail. |
+| Aborted | A stale assignment, token, revision or cursor. Read Inspect and reconcile. |
+| OutOfRange | History no longer available for ACK or administration. Subscribe sends an offset_expired frame. Explicitly choose a new start. |
+| ResourceExhausted | Pressure, credit limit, exhausted slots or occupied quarantine. Relieve the cause before retry. |
+| FailedPrecondition | Follow a typed routing redirect. A failed effect guard, nonlocal placement or isolated restore is terminal for this attempt. |
+| Unavailable | Leadership change or a conflicting proposal. Retry the identical operation within its deadline. |
+
 ## Conditional Apply
 
 The public `Apply` accepts checks and mutations over logical keys in one selected Keyspace. Each key inherits the request’s Keyspace name. The SDK routes the corresponding physical keys to their current shards and coordinates one transaction within that Keyspace. A shard split or replica move preserves the atomicity of that transaction. A new unprepared invocation evaluates the checks again. A prepared retry uses the saved identity.
@@ -244,7 +265,7 @@ deadline. Retired pending messages release queue capacity when a replacement
 replica begins sending, while already-sent messages retain their charge and
 order until the active RPC completes.
 
-An incoming Raft snapshot stream (`format_version = 9`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
+An incoming Raft snapshot stream (`format_version = 10`) starts with one `SnapshotHeader` (`total_chunks`, `start_chunk_index`, `total_entries`, `payload_length`, `payload_sha256`) followed by indexed `SnapshotChunk` frames (`chunk_index`, `section`, `chunk_sha256`, `data`) of at most 1 MiB. Senders may query `QuerySnapshotProgress` before streaming to resume an interrupted multi-GiB transfer from `verified_chunks` / `verified_bytes`; no application bytes or local paths appear in the inner Raft message. Reject incompatible Raft envelopes before admitting them. Authenticate the header against the Raft state and local assignment before staging chunks. Verify per-chunk and total SHA-256 digests, prepare a full new application generation outside the replica loop, and revalidate lifecycle, membership and target before accepting it. Publish and fsync the shard artifact before recording the Raft pointer and truncating its log, then select the prepared application generation before acknowledging success. After interruption, a durable pointer lets reopen complete the application publication.
 
 If the receiver has already durably applied the same authorized snapshot, it can acknowledge an identical retry without installing it again. Identity includes index, term, effective Raft membership, length and digest. If a later state supersedes the incoming snapshot before installation, reject it and let normal Raft progress report the newer position. Never roll the state machine back to acknowledge a retry. The encoded frame limit is 1 MiB plus 64 KiB for framing and bounded metadata. [Checkpoint budgets](operations.md#checkpoint-budgets-and-format) · [etcd Raft integration](https://github.com/etcd-io/raft/blob/main/README.md)
 

@@ -176,7 +176,7 @@ def backupRanges (manifest : Manifest) : List KeyRange :=
     | .shard _ range => some range
 
 def validRestoreImages (manifest : Manifest) (readImages : List Image) (hash : Digest) : Bool :=
-  (manifest.format == 3) &&
+  (manifest.format == 4) &&
   completeLayout (manifest.catalogAndShards.map (·.state)) &&
   (readImages == manifest.catalogAndShards) &&
   readImages.all (fun image => image.boundedAt manifest.timestampHighWater) &&

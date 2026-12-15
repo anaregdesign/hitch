@@ -43,6 +43,7 @@ type Topic struct {
 	RetentionBytes  int                 `json:"retention_bytes"`
 	RetentionMillis int64               `json:"retention_millis"`
 	RetainUntilAck  bool                `json:"retain_until_ack,omitempty"`
+	ProtectedGroups []string            `json:"protected_groups,omitempty"`
 	ChangeRange     *kv.KeyRange        `json:"cdc,omitempty"`
 }
 type Policy struct {
@@ -55,7 +56,7 @@ func (t *Topic) validRetention() bool {
 		return false
 	}
 	if t.RetainUntilAck {
-		return t.RetentionMillis == 0
+		return t.RetentionMillis == 0 && len(t.ProtectedGroups) == 0
 	}
 	return t.RetentionMillis >= 1 && t.RetentionMillis <= 31536000000
 }
@@ -106,6 +107,14 @@ func Parse(raw string) (*Policy, error) {
 				return nil, ErrInvalid
 			}
 		}
+		// Protection is a set. Its serialized order must not affect the
+		// bootstrap digest, and a typo must not silently drop a pin.
+		slices.Sort(t.ProtectedGroups)
+		for j, name := range t.ProtectedGroups {
+			if t.Groups[name] == nil || j > 0 && t.ProtectedGroups[j-1] == name {
+				return nil, ErrInvalid
+			}
+		}
 		if slices.Contains(t.Publishers, "") {
 			return nil, ErrInvalid
 		}
@@ -138,12 +147,49 @@ func (p *Policy) Topic(ks, id string) *Topic {
 	return nil
 }
 
-func (p *Policy) Authorize(topic *cluster.TopicPartition, group, principal string) (*Topic, error) {
-	t := p.Topic(topic.GetKeyspace(), topic.GetTopicId())
-	if t == nil || topic.Partition >= t.Partitions || !slices.Contains(t.Groups[group], principal) {
-		return nil, ErrDenied
+func (t *Topic) bootstrapProtected(name string) bool {
+	if t.RetainUntilAck {
+		return t.Groups[name] != nil
 	}
-	return t, nil
+	_, ok := slices.BinarySearch(t.ProtectedGroups, name)
+	return ok
+}
+
+// PolicyFor returns the effective read-only grant for a single partition.
+// A tombstone shadows the bootstrap grant even after restart.
+func (t *Topic) PolicyFor(g *cluster.GroupPosition, name string) *cluster.SubscriptionPolicy {
+	if c := g.GetControl(); c != nil {
+		if c.Deleted {
+			return nil
+		}
+		if c.Policy != nil {
+			return c.Policy
+		}
+	}
+	if ids := t.Groups[name]; ids != nil {
+		return &cluster.SubscriptionPolicy{Principals: ids, Protected: t.bootstrapProtected(name)}
+	}
+	return nil
+}
+
+// Matches evaluates only immutable fields. Both explicit publications
+// and CDC events carry the logical key in Publication.
+func (t *Topic) Matches(p *cluster.SubscriptionPolicy, event *cluster.TopicEvent) bool {
+	if p == nil || event.GetPublication() == nil || !bytes.HasPrefix(event.Publication.Key, p.KeyPrefix) {
+		return false
+	}
+	switch p.Kind {
+	case cluster.EventKind_EVENT_KIND_UNSPECIFIED:
+		return true
+	case cluster.EventKind_EVENT_KIND_PUBLICATION:
+		return event.Change == nil
+	case cluster.EventKind_EVENT_KIND_PUT:
+		return event.Change != nil && isPut(event.Change)
+	case cluster.EventKind_EVENT_KIND_DELETE:
+		return event.Change.GetDelete() != nil
+	default:
+		return false
+	}
 }
 
 func Digest(b []byte) []byte { d := sha256.Sum256(b); return d[:] }

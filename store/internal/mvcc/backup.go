@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	backupMagic            = "hitch-logical-shard\x04"
+	backupMagic            = "hitch-logical-shard\x05"
 	BackupShardMagic       = backupMagic
 	defaultBackupChunkSize = 256 << 10
 )
@@ -575,6 +575,12 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 			}
 			if policy == nil || len(value) < 9 || proto.Unmarshal(value[8:], rec) != nil || !bytes.Equal(rec.GetPolicyDigest(), policy.Fingerprint()) {
 				return errors.New("restore requires the original messaging policy")
+			}
+			if s, ok := rec.(*cluster.TopicPartitionState); ok {
+				t := policy.Topic(s.Topic.GetKeyspace(), s.Topic.GetTopicId())
+				if t == nil || s.Topic.GetPartition() >= t.Partitions || t.CheckPositions(s, s.Next-uint64(len(s.History))) != nil {
+					return errors.New("invalid restored subscription state")
+				}
 			}
 			return batch.restoreMessages(ctx, key, binary.BigEndian.Uint64(value), rec)
 		}

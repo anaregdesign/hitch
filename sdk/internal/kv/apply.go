@@ -436,6 +436,20 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 	return nil, false, detail(CodeUnavailable, pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT, "Apply outcome is unknown")
 }
 
+// ValidateAckEffects enforces the public Apply shape before the effects
+// are cloned for an ACK. Their only operation identity is the ACK token.
+func ValidateAckEffects(keyspace string, in *pb.ApplyRequest) error {
+	if len(in.GetMutations()) == 0 || len(in.OperationId) != 0 || len(in.Publications) != 0 ||
+		(in.Keyspace != "" && in.Keyspace != keyspace) {
+		return status(CodeInvalidArgument, "ACK requires mutations in the same Keyspace without publications or operation ID")
+	}
+	if err := validateRequest(keyspace, in); err != nil {
+		return err
+	}
+	_, err := applyKeys(in)
+	return err
+}
+
 func applyKeys(request *pb.ApplyRequest) ([][]byte, error) {
 	total := len(request.Checks) + len(request.Mutations)
 	if total > maxOperations {

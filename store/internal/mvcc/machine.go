@@ -268,7 +268,14 @@ func (m *Machine) publishState(next state) {
 	}
 	m.notifyStateWaiters()
 	if notify && m.messageApplied != nil {
-		m.messageApplied(notice.partition)
+		// An ACK with a projection may change both the cursor and a CDC
+		// queue. Wake both readers only after their shared cut is visible.
+		if notice.outbox {
+			m.messageApplied(nil)
+		}
+		if notice.partition != nil {
+			m.messageApplied(notice.partition)
+		}
 	}
 }
 

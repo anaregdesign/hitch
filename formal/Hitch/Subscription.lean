@@ -363,8 +363,10 @@ theorem discovery_order_irrelevant {score : Score} {xs ys : List Worker}
 /-! A2/A3/A4. The key of a Row is fixed to one cluster, Topic, partition
 and Group. Admin is a canonical request, including actor, reason and any
 additional immutable fields summarized by extra. A controller is trusted
-to provide the discovery order and winner. Resolve sought times and the
-effective replay interval against the same preimage as prepare below. -/
+to provide the discovery order and winner. Requests are well formed,
+with valid policy, grants and slot budget. Resolve sought times and the
+effective replay interval against the same preimage. Creation uses the
+new policy's horizon. Promotion checks the previous reader's horizon. -/
 inductive Assignment where
   | unmanaged | managed (worker : Option Worker)
   deriving DecidableEq
@@ -413,11 +415,15 @@ structure Row where
 def grant (s : Row) (q : Admin) :=
   q.releaseProtection && decide (q.expectedNext = some s.window.next)
 
+def cursorCheck (s : Row) (q : Admin) :=
+  (q.expectedNext.isNone && !q.releaseProtection) || decide (q.expectedNext = some s.window.next)
+
 def allowed (s : Row) (q : Admin) (low tail : Nat) : Bool :=
   match q.action with
   | .create offset _ _ => !s.active && s.held.isNone && decide (low ≤ offset ∧ offset ≤ tail)
   | .edit protect selector =>
     s.active && s.held.isNone && decide (selector = s.selector) &&
+      (!protect || decide (low ≤ s.window.next)) &&
       (!s.protect || protect || grant s q)
   | .remove => s.active && s.held.isNone && (!s.protect || grant s q)
   | .reset offset =>
@@ -425,7 +431,7 @@ def allowed (s : Row) (q : Admin) (low tail : Nat) : Bool :=
       decide (low ≤ offset ∧ offset ≤ tail) &&
       (!s.protect || decide (offset ≤ s.window.next) || grant s q)
   | .assign rev _ => s.active && decide (s.membership < rev)
-  | .release id => s.active && s.held.any (fun h => decide (h.2 = id))
+  | .release id => s.active && s.held.any (fun h => decide (h.2 = id)) && grant s q
 
 def invalidate (s : Row) (offset : Nat) : Row :=
   {s with generation := s.generation + 1, window := {fence s.window 0 0 with next := offset}}
@@ -433,9 +439,12 @@ def invalidate (s : Row) (offset : Nat) : Row :=
 def modify (s : Row) (action : Action) : Row :=
   match action with
   | .create offset protect selector =>
-      {invalidate s offset with active := true, protect, selector, assignment := .unmanaged}
+      {invalidate s offset with
+        active := true, protect, selector, membership := 0, assignment := .unmanaged}
   | .edit protect _ => {invalidate s s.window.next with protect}
-  | .remove => {invalidate s s.window.next with active := false, protect := false}
+  | .remove =>
+      {invalidate s s.window.next with
+        active := false, protect := false, membership := 0, assignment := .unmanaged}
   | .reset offset => invalidate s offset
   | .assign rev worker =>
       let target := Assignment.managed worker
@@ -450,7 +459,7 @@ def applyAdmin (s : Row) (q : Admin) : Row :=
 def control (s : Row) (q : Admin) (operator : Bool) (low tail : Nat) : Option Row :=
   if operator ∧ q.incarnation = s.incarnation then
     if s.audit.map Audit.request = some q then some s
-    else if q.revision = s.revision ∧ allowed s q low tail then some (applyAdmin s q)
+    else if q.revision = s.revision ∧ cursorCheck s q ∧ allowed s q low tail then some (applyAdmin s q)
     else none
   else none
 
@@ -458,7 +467,7 @@ theorem control_authority {s t : Row} {q : Admin} {operator : Bool} {low tail : 
     (ok : control s q operator low tail = some t) :
     operator = true ∧ q.incarnation = s.incarnation ∧
     ((s.audit.map Audit.request = some q ∧ t = s) ∨
-      (q.revision = s.revision ∧ allowed s q low tail = true ∧
+      (q.revision = s.revision ∧ cursorCheck s q = true ∧ allowed s q low tail = true ∧
         t = applyAdmin s q ∧ t.revision = s.revision + 1 ∧
         t.audit = some ⟨q, s.window.next, t.window.next⟩)) := by
   unfold control at ok
@@ -472,7 +481,7 @@ theorem control_authority {s t : Row} {q : Admin} {operator : Bool} {low tail : 
     · split at ok
       · rename_i check
         cases ok
-        exact .inr ⟨check.1, check.2, rfl, rfl, rfl⟩
+        exact .inr ⟨check.1, check.2.1, check.2.2, rfl, rfl, rfl⟩
       · contradiction
   · contradiction
 
@@ -529,10 +538,11 @@ theorem selector_change_rejected (s : Row) (q : Admin) (low tail : Nat)
 theorem held_blocks_redefinition (s : Row) (q : Admin) (low tail : Nat)
     (held : s.held ≠ none) (ok : allowed s q low tail = true) :
     (∃ rev w, q.action = .assign rev w) ∨
-      (∃ id offset, q.action = .release id ∧ s.held = some (offset, id)) := by
+      (∃ id offset, q.action = .release id ∧ s.held = some (offset, id) ∧
+        q.releaseProtection = true ∧ q.expectedNext = some s.window.next) := by
   obtain ⟨⟨offset, id⟩, eq⟩ := Option.ne_none_iff_exists'.mp held
-  cases h : q.action <;> simp [allowed, h, eq] at ok ⊢
-  exact ok.2
+  cases h : q.action <;> simp [allowed, h, eq, grant] at ok ⊢
+  exact ⟨ok.1.2, ok.2⟩
 
 theorem membership_monotone (s : Row) (q : Admin) (low tail rev : Nat)
     (worker : Option Worker) (act : q.action = .assign rev worker)
@@ -559,13 +569,41 @@ theorem takeover_fences_tokens (s : Row) (q : Admin) (rev now : Nat)
   simpa [applyAdmin, act, modify, changed, invalidate, fence] using
     (stale_token s.window r now 0 0 old).1
 
-theorem reuse_fences_generation (s : Row) (offset : Nat) (protect : Bool) (selector : Selector) :
-    let retired := modify s .remove
-    let newGroup := modify retired (.create offset protect selector)
+theorem reuse_fences_generation (s : Row) (drop create : Admin) (offset : Nat)
+    (protect : Bool) (selector : Selector) :
+    let retired := applyAdmin s {drop with action := .remove}
+    let newGroup := applyAdmin retired {create with action := .create offset protect selector}
     retired.active = false ∧ newGroup.active = true ∧
-      newGroup.generation > s.generation ∧ newGroup.window.epoch > s.window.epoch := by
-  simp [modify, invalidate, fence]
-  omega
+      retired.assignment = .unmanaged ∧ newGroup.assignment = .unmanaged ∧
+      newGroup.membership = 0 ∧ newGroup.generation = s.generation + 2 ∧
+      newGroup.window.epoch = s.window.epoch + 2 ∧ newGroup.revision = s.revision + 2 := by
+  simp [applyAdmin, modify, invalidate, fence]
+
+-- A high roster revision from a former incarnation of the name cannot
+-- replace an unmanaged subscription, even after the roster resets to zero.
+theorem roster_cannot_cross_reuse (s : Row) (drop create old : Admin) (offset low tail rev : Nat)
+    (protect : Bool) (selector : Selector) (w : Option Worker)
+    (assignment : old.action = .assign rev w) (stale : old.revision ≤ s.revision) :
+    let retired := applyAdmin s {drop with action := .remove}
+    let newGroup := applyAdmin retired {create with action := .create offset protect selector}
+    control newGroup old true low tail = none := by
+  apply competing_control_fenced
+  · exact Nat.le.step stale
+  · intro same
+    simp [same] at assignment
+
+theorem promotion_requires_visible_cursor (s : Row) (q : Admin) (low tail : Nat) (f : Selector)
+    (act : q.action = .edit true f) (ok : allowed s q low tail = true) :
+    low ≤ s.window.next := by
+  simp [allowed, act] at ok
+  exact ok.2
+
+theorem release_preserves_assignment (s : Row) (q : Admin) (id : Nat)
+    (release : q.action = .release id) :
+    let t := applyAdmin s q
+    t.held = none ∧ t.revision = s.revision + 1 ∧ t.window = s.window ∧
+      t.generation = s.generation ∧ t.assignment = s.assignment := by
+  simp [applyAdmin, modify, release]
 
 -- An independent command on partition A cannot instantaneously change B.
 theorem controls_are_partition_local (a b : Row) (q : Admin) (d e : Nat)

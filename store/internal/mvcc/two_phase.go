@@ -263,7 +263,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 		}
 	}
 	baseIntents, baseOutbox := next.intents, next.outbox
-	var messageWork int
+	work := messageWork{admitted: next.replayTime}
 	ctx := context.Background()
 	var existing *primaryRecord
 	var manifest *cluster.PrimaryPrewrite
@@ -344,7 +344,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 				Result: &cluster.PrewriteResponse_ConditionFailed{ConditionFailed: &kv.ConditionFailed{CheckIndex: op.check.RequestIndex}},
 			}, nil
 		}
-		if err := m.enqueue(batch, next, snapshot, txn, op.mutation, nil, current, 0, nil, &messageWork); err != nil {
+		if err := m.enqueue(batch, next, snapshot, txn, op.mutation, nil, current, 0, nil, &work); err != nil {
 			return nil, err
 		}
 		err = storeIntent(batch, []byte(key), intentRecord{txn: txn, hash: hash, minimum: minimum, mutation: op.mutation})

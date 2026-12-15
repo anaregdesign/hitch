@@ -38,6 +38,7 @@ func (m *Machine) ConfigureMessaging(p *messaging.Policy) { m.policy = p }
 type messageNotice struct {
 	index     uint64
 	partition *cluster.TopicPartitionState
+	outbox    bool
 }
 
 // ObserveMessages is installed before consensus starts. The callback
@@ -102,10 +103,15 @@ func messageError(err error) error {
 	}
 }
 
+type messageWork struct {
+	admitted uint64
+	bytes    int
+}
+
 // Every point intent reserves the only writer for this logical key. Relay
 // retirement waits behind it, so the exact queue used by admission cannot
 // grow before resolution. Size the reservation with a maximal commit varint.
-func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cluster.TxnRef, mu *kv.Mutation, explicit []*kv.Publication, current version, commit uint64, prepared *messageReservation, work *int) error {
+func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cluster.TxnRef, mu *kv.Mutation, explicit []*kv.Publication, current version, commit uint64, prepared *messageReservation, work *messageWork) error {
 	if mu == nil || m.policy == nil && len(explicit) == 0 && len(mu.Publications) == 0 {
 		return nil
 	}
@@ -113,9 +119,11 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	if commit == 0 {
 		ts = math.MaxUint64
 	}
-	admitted := next.replayTime
+	var admitted uint64
 	if prepared != nil {
 		admitted = prepared.admitted
+	} else {
+		admitted = work.admitted
 	}
 	events, err := m.policy.Project(txn, mu, explicit, current.timestamp != 0 && !current.deleted, ts, admitted)
 	if err != nil {
@@ -167,11 +175,11 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	if work != nil {
 		// Reserve work for new rows plus the metadata replacement. Never
 		// charge the backlog a second time just because a key is hot.
-		*work += charge + 48*len(events) + 48
+		work.bytes += charge + 48*len(events) + 48
 		if len(raw) > 0 {
-			*work += len(key) + 2*len(raw) + len(orderedKey(priorOutboxFamily, txn.Keyspace, mu.Key)) + 8 + historyHeader + 48
+			work.bytes += len(key) + 2*len(raw) + len(orderedKey(priorOutboxFamily, txn.Keyspace, mu.Key)) + 8 + historyHeader + 48
 		}
-		if *work > messaging.MaxQueueBytes {
+		if work.bytes > messaging.MaxQueueBytes {
 			return ErrTooLarge
 		}
 	}
@@ -192,7 +200,7 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	if err := (messageHistory{head: raw}).replace(batch, txn.Keyspace, mu.Key, outboxFamily, h); err != nil {
 		return err
 	}
-	next.messages = messageNotice{index: next.applied}
+	next.messages = messageNotice{index: next.applied, outbox: true}
 	next.mutations++ // Private before-images also schedule history reclamation.
 	next.lastCommit = max(next.lastCommit, commit)
 	return nil
@@ -258,6 +266,9 @@ func (m *Machine) applyMessageWithView(batch txnWrites, next *state, view mvccRe
 	}
 	if c.CommitTs <= max(next.lastCommit, next.readFence, next.phaseFloor) {
 		return ErrTxnConflict
+	}
+	if (c.EffectAck == nil) != (c.EffectPrincipal == "") || c.EffectAck != nil && c.GetTopic() == nil {
+		return ErrInvalid
 	}
 	if c.GetTopic() != nil {
 		if err := m.updateTopic(batch, next, view, c); err != nil {

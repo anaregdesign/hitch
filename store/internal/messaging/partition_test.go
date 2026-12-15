@@ -104,12 +104,12 @@ func TestRelayCrashRedeliveryAndExpiry(t *testing.T) {
 	topic := p.Topic("shop", "orders")
 	key := []byte("b")
 	partition := topic.Route(key)
-	if _, e := p.Authorize(partition, "audit", "bank"); !errors.Is(e, ErrDenied) {
-		t.Fatal("cross-Group access")
-	}
 	state, err := topic.OpenPartition(partition, nil, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, e := topic.Access(state, "audit", "bank", "reader"); !errors.Is(e, ErrDenied) {
+		t.Fatal("cross-Group access")
 	}
 	e := &cluster.TopicEvent{EventId: Digest([]byte("1")), TransactionId: Digest([]byte("id")), Publication: &kv.Publication{Key: key, TopicId: "orders", Payload: []byte("body")}, CommitTs: 2}
 	if offset, err := topic.Append(state, e, false); err != nil || offset != 0 {

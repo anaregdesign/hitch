@@ -56,6 +56,9 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 			observe(Event{Kind: EventRouteRefresh})
 		},
 	})
+	if coordinator == nil {
+		return
+	}
 	coordinator.SetApplyObserver(func(mode string, duration time.Duration, result *pb.ApplyResponse, err error) {
 		if mode == "" {
 			return
@@ -88,6 +91,14 @@ func storeOperation(request connect.AnyRequest) string {
 		return "scan"
 	case clusterv1connect.StoreKVServiceApplyProcedure:
 		return "apply"
+	case clusterv1connect.MessagingServiceInspectProcedure:
+		return "inspect"
+	case clusterv1connect.MessagingServiceControlProcedure:
+		return "control"
+	case clusterv1connect.MessagingServiceAckProcedure:
+		return "ack"
+	case clusterv1connect.MessagingServiceNackProcedure:
+		return "nack"
 	case clusterv1connect.TransactionServicePrewriteProcedure:
 		if prewrite, ok := request.Any().(*cluster.PrewriteRequest); ok {
 			if prewrite.GetPrimary() != nil {

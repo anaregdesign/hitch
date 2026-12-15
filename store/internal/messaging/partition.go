@@ -34,15 +34,11 @@ func (t *Topic) OpenForUpdate(topic *cluster.TopicPartition, raw []byte, now int
 	}
 	size := len(s.History)
 	s.NowMillis = max(s.NowMillis, now)
-	if t.RetainUntilAck {
-		if t.ackFloor(s) != s.Next-uint64(size) {
-			return nil, false, ErrInvalid
-		}
-		return s, false, nil
+	low, pin := s.Next-uint64(size), t.ProtectedFloor(s)
+	if pin < low || t.RetainUntilAck && pin != low {
+		return nil, false, ErrInvalid
 	}
-	for len(s.History) > 0 && s.History[0].AcceptedUnixMillis <= s.NowMillis-t.RetentionMillis {
-		s.History = s.History[1:]
-	}
+	t.trimBefore(s, pin)
 	return s, size != len(s.History), nil
 }
 
@@ -84,15 +80,23 @@ func DeliveryCredits(g *cluster.GroupPosition, in *cluster.SubscribeRequest) (ui
 }
 
 // sent is the exclusive end already delivered on this stream, zero on open.
-// It controls replay on this connection only. Only Ack advances g.Next.
+// It controls replay on this connection only. A filter can advance g.Next
+// over an excluded prefix only when the durable window is empty.
 func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeRequest, principal string, sent uint64) (*cluster.SubscribeResponse, error) {
 	if !valid(in.Consumer) || in.MaxEvents == 0 || in.MaxEvents > 128 || in.MaxBytes == 0 || in.MaxBytes > 4<<20 || in.MaxInFlight > maxDeliveryRanges {
 		return nil, ErrInvalid
 	}
-	low := s.Next - uint64(len(s.History))
+	p, err := t.Access(s, in.Group, principal, in.Consumer)
+	if err != nil {
+		return nil, err
+	}
 	g := FindGroup(s, in.Group)
+	if in.Generation != g.GetControl().GetGeneration() {
+		return nil, ErrFenced
+	}
+	low := t.ReplayFloor(s, p)
 	if g == nil {
-		if t.RetainUntilAck && in.GetStartOffset() != 0 {
+		if p.Protected && in.GetStartOffset() != 0 {
 			return nil, ErrInvalid
 		}
 		next := low
@@ -119,7 +123,7 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		return nil, ErrInvalid
 	}
 	same := g.Principal == principal && g.Owner == in.Consumer
-	current := bytes.Equal(g.Incarnation, in.Target.ClusterIncarnation) && g.LeaseUntilMillis > s.NowMillis
+	current := bytes.Equal(g.Incarnation, in.Target.GetClusterIncarnation()) && g.LeaseUntilMillis > s.NowMillis
 	if current && !same {
 		return nil, ErrFenced
 	}
@@ -129,11 +133,25 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		}
 		g.Owner, g.Principal = in.Consumer, principal
 		g.Epoch++
-		g.Incarnation = bytes.Clone(in.Target.ClusterIncarnation)
+		g.Incarnation = bytes.Clone(in.Target.GetClusterIncarnation())
 		g.Ranges, g.LastAck = nil, nil
 	}
 	if !current || len(g.Ranges) == 0 && g.LeaseUntilMillis <= s.NowMillis+AssignmentMillis/2 {
 		g.LeaseUntilMillis = s.NowMillis + AssignmentMillis
+	}
+	// Replay limits can shadow an older protected prefix. Index immutable
+	// rows from the physical start, never from the per-Group horizon.
+	base := s.Next - uint64(len(s.History))
+	if len(g.Ranges) == 0 {
+		for g.Next < s.Next && !t.Matches(p, s.History[g.Next-base]) {
+			g.Next++
+		}
+		if g.Next != out.NextOffset {
+			g.Nack = nil
+			t.Trim(s)
+			base = s.Next - uint64(len(s.History))
+			out.NextOffset, out.OldestOffset = g.Next, t.ReplayFloor(s, p)
+		}
 	}
 	// A reconnect must cover the entire existing window before replaying
 	// any of it. A smaller window cannot silently truncate an old range.
@@ -147,15 +165,18 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 	start := g.Next
 	for _, r := range g.Ranges {
 		if !r.Completed && r.End > sent {
-			out.Events = append(out.Events, s.History[start-low:r.End-low]...)
+			out.Events = append(out.Events, s.History[start-base:r.End-base]...)
 			out.AckToken = bytes.Clone(r.Token)
 			out.OutstandingBytes = r.EncodedBytes
 			return out, nil
 		}
 		start = r.End
 	}
-	for _, e := range s.History[tail-low:] {
-		if count == 0 {
+	if p.MaxNacks > 0 {
+		count = min(count, 1)
+	}
+	for _, e := range s.History[tail-base:] {
+		if count == 0 || !t.Matches(p, e) {
 			break
 		}
 		size := uint32(proto.Size(e))
@@ -186,73 +207,4 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 	g.LeaseUntilMillis = g.Ranges[0].DeadlineMillis
 	out.AckToken = bytes.Clone(r.Token)
 	return out, nil
-}
-
-// Each authorized Group gets a durable position on its first subscription.
-// Missing positions pin offset zero.
-func (t *Topic) ackFloor(s *cluster.TopicPartitionState) uint64 {
-	if len(s.Groups) < len(t.Groups) {
-		return 0
-	}
-	floor := s.Next
-	for _, g := range s.Groups {
-		floor = min(floor, g.Next)
-	}
-	return floor
-}
-
-func (t *Topic) Ack(s *cluster.TopicPartitionState, in *cluster.AckRequest, principal string) (*cluster.AckResponse, error) {
-	g := FindGroup(s, in.Group)
-	if g == nil || g.Owner != in.Consumer || g.Principal != principal ||
-		!bytes.Equal(g.Incarnation, in.Target.ClusterIncarnation) || g.LeaseUntilMillis <= s.NowMillis {
-		return nil, ErrFenced
-	}
-	if len(in.AdditionalTokens) >= maxDeliveryRanges {
-		return nil, ErrInvalid
-	}
-	tokens := append([][]byte{in.AckToken}, in.AdditionalTokens...)
-	requested := make(map[[32]byte]bool, len(tokens))
-	for _, token := range tokens {
-		if len(token) != 32 || requested[[32]byte(token)] {
-			return nil, ErrInvalid
-		}
-		requested[[32]byte(token)] = true
-	}
-	// Fixed-width tokens make the exact order unambiguous. The digest
-	// survives prefix reclamation and is cleared on every reassignment.
-	digest := Digest(bytes.Join(tokens, nil))
-	if bytes.Equal(digest, g.LastAck) {
-		return &cluster.AckResponse{NextOffset: g.Next}, nil
-	}
-	// Resolve every token before touching even one completion mark.
-	var matched []*cluster.DeliveryRange
-	for _, r := range g.Ranges {
-		if len(r.Token) != 32 || r.End > s.Next {
-			return nil, ErrInvalid
-		}
-		if requested[[32]byte(r.Token)] {
-			matched = append(matched, r)
-		}
-	}
-	if len(matched) != len(tokens) {
-		return nil, ErrFenced
-	}
-	for _, r := range matched {
-		r.Completed = true
-	}
-	g.LastAck = digest
-	for len(g.Ranges) > 0 && g.Ranges[0].Completed {
-		g.Next = g.Ranges[0].End
-		g.Ranges = g.Ranges[1:]
-	}
-	if len(g.Ranges) > 0 {
-		g.LeaseUntilMillis = g.Ranges[0].DeadlineMillis
-	}
-	if t.RetainUntilAck {
-		// Commit the common prefix removal with the ACK. A source may
-		// still need the last append receipt after the history empties.
-		low := s.Next - uint64(len(s.History))
-		s.History = s.History[t.ackFloor(s)-low:]
-	}
-	return &cluster.AckResponse{NextOffset: g.Next}, nil
 }
