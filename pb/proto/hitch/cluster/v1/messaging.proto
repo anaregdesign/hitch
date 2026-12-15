@@ -83,38 +83,50 @@ message AckResponse {
   uint64 next_offset = 1;
 }
 
+message SourcePrefix {
+  bytes key = 1;
+  uint64 generation = 2;
+  uint64 first = 3;
+  repeated TopicEvent events = 4;
+}
+
 message RelayRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
-  // A nonempty, ordered prefix of one source queue for one Topic.
-  repeated TopicEvent events = 3;
+  repeated SourcePrefix batches = 3;
   ShardTarget source = 4;
   uint64 source_term = 5;
-  // Absolute position in the logical source key's FIFO across all Topics.
-  uint64 generation = 6;
-  uint64 first = 7;
 }
 
 message RelayResponse {
-  // First accepted offset and exact length, including on retry.
-  uint64 offset = 1;
+  // One receipt per confirmed prefix. Unconfirmed keys remain pending.
+  repeated PrefixReceipt receipts = 1;
+}
+
+message PrefixRequest {
+  bytes key = 1;
+  // Zero requests position only for retirement checks.
   uint32 count = 2;
 }
 
 message VerifySourceRequest {
   ShardTarget target = 1;
   string keyspace = 2;
-  bytes key = 3;
-  // Zero requests a position only, to prove an old prefix retired.
-  uint32 count = 4;
+  repeated PrefixRequest prefixes = 3;
+}
+
+message SourceProof {
+  // A different owner is never evidence of an empty FIFO.
+  bool owned = 1;
+  uint64 generation = 2;
+  uint64 first = 3;
+  bytes head_digest = 4;
 }
 
 message VerifySourceResponse {
   uint64 term = 1;
-  bytes head_digest = 2;
-  // Generation zero denotes an empty FIFO.
-  uint64 generation = 3;
-  uint64 first = 4;
+  // Same order as the requests, one applied cut.
+  repeated SourceProof proofs = 2;
 }
 
 // Durable private state. Each record belongs to exactly one data shard.
@@ -148,9 +160,8 @@ message GroupPosition {
   DeadLetter dead_letter = 12;
 }
 
-// Last accepted prefix for one source key in a Topic partition. The
-// digest covers ordered source events before assignment of offsets.
-message ProducerProgress {
+// Digest covers the ordered source events before assigning offsets.
+message PrefixReceipt {
   bytes key = 1;
   uint64 generation = 2;
   uint64 first = 3;
@@ -159,17 +170,33 @@ message ProducerProgress {
   uint64 offset = 6;
 }
 
+message ProducerLane {
+  uint32 slot = 1;
+  // Partition tail immediately before this append.
+  uint64 sequence = 2;
+  repeated PrefixReceipt prefixes = 3;
+}
+
+message LaneRef {
+  uint32 slot = 1;
+  uint64 sequence = 2;
+}
+
+message RetireBatch {
+  repeated PrefixReceipt prefixes = 1;
+}
+
 message TopicPartitionState {
   TopicPartition topic = 1;
   uint64 next = 2;
   repeated TopicEvent history = 3;
   repeated GroupPosition groups = 4;
-  // Exclusive tail at the last eviction, or zero before any eviction.
+  // Maximum exclusive end of any collected lane, initially zero.
   uint64 reclaimed_at = 5;
   int64 now_millis = 6;
   bytes policy_digest = 7;
-  // Sorted by offset. A Raft delta carries just the appended prefix.
-  repeated ProducerProgress producers = 8;
+  // Sorted by sequence. A Raft delta carries only the new lane.
+  repeated ProducerLane lanes = 8;
 }
 
 // A CAS over the exact preimage verified by the leader. The timestamp is
@@ -183,19 +210,13 @@ message MessageCommand {
   oneof operation {
     // Complete metadata, newly appended events and changed Groups only.
     TopicPartitionState topic = 6;
-    bytes retire_event_id = 7;
+    RetireBatch retire = 7;
   }
   // New inclusive retention floor for a Topic delta.
   uint64 oldest = 8;
-  // Exact confirmed prefix length for a source retirement.
-  uint32 retire_count = 9;
-  AckRequest effect_ack = 10;
-  string effect_principal = 11;
-  // Source retirement binds the exact head even across queue recreation.
-  uint64 generation = 12;
-  uint64 first = 13;
-  // Collected keys verified under the same destination revision as append.
-  repeated bytes forget_producers = 14;
+  AckRequest effect_ack = 9;
+  string effect_principal = 10;
+  repeated LaneRef forget_lanes = 11;
 }
 
 // Operator controls are conditional on one partition, its incarnation and
