@@ -96,22 +96,20 @@ below it. Independent keys may interleave. Partition offsets order
 appends. Different partitions can expose one transaction at different
 times. Use one envelope when simultaneous receipt matters.
 
-1. The source Leader offers up to 128 adjacent events for the same Topic
-   from a single key's current head. Admit at most eight simultaneous
-   transfers per Store and one per active key. Bound each offer by the
-   queue byte limit. Process available work without a collection delay.
-2. Follow the [Producer sequence protocol](producer-sequence.md).
-   Verify the source head under quorum. Append a fitting prefix and
-   record its interval under the logical source key in one decision.
-   Another key can append while the first retirement is still pending.
-3. For a lost reply to [a,b], a later offer [a,b,c] returns the original
-   interval for [a,b] even after other appends and complete history trim.
-   Reject conflicting retries. Reclaim progress only after authoritative
-   proof of retirement and advance the partition reclamation fence.
-4. Retire exactly the confirmed prefix under the original sequence, term,
-   first ID, count and digest. A later suffix survives. Retry a definitive
-   timestamp collision once locally. Recover uncertain results by scanning
-   the durable state after a failure, restart or Leader change.
+1. Pipeline up to four jobs per destination and eight per Store. Reserve
+   a key for only one local job. Combine available same-destination heads
+   of one source Shard and Keyspace, without a collection delay. Bound
+   each offer to 32 keys, 128 events and one queue byte budget.
+2. Follow the [producer lane protocol](producer-sequence.md). Verify
+   all heads at one source cut. Record the fitting prefixes in one lane
+   with the existing partition tail as its sequence.
+3. Replay confirmed prefixes independently of the grouping, including
+   after Split or complete trim. A longer offer returns the original
+   interval. Collect a lane only with proof for all its members.
+4. Retire the confirmed subset together under the original target,
+   term and per-key sequence and digest. Preserve suffixes. Retry a
+   definitive timestamp collision once locally. Recover uncertain
+   results by scanning durable heads after failure or Leader change.
 
 Freeze routing until outstanding obligations drain and old authority is
 revoked. A reused name must never acquire events for a previous Topic.
@@ -134,8 +132,8 @@ alone must not force a recheck. Waiters keep hints and no event payloads.
 Never clear a latched signal. A failed proposal closes the attempt.
 
 Verify source heads concurrently outside the partition writer gate.
-Under that gate recheck replica, target, term, reclamation fence and
-per-producer progress against fresh state. Preserve intervening ACKs,
+Under that gate recheck replica, target, term, collection watermark and
+individual receipts against fresh state. Preserve intervening ACKs,
 trims and appends. Compare the latest revision at apply and release
 the gate before stream sends.
 
@@ -452,7 +450,7 @@ never appear as metric labels.
 
 ## Verification
 
-- `Hitch.Messaging.Producer.concurrent_verification` covers same-partition appends during verification.
+- `Hitch.Messaging.Lanes.delayed_quorum` covers same-partition appends during verification.
 
 - `Hitch.Messaging.Progress.joint_trace` and `Hitch.Messaging.Progress.joint_recovery` preserve the joint safety invariant over legal committed transitions and restored prefixes.
 - `Hitch.Messaging.Progress.materialize_prefix`, `Hitch.Messaging.Progress.replay_after_flush` and `Hitch.Messaging.Progress.no_early_release` separate visibility from permission to release journal entries.
@@ -508,7 +506,7 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.bounded_recheck` bounds the scheduled delays for idle, progressing and blocked work.
 - `Hitch.Messaging.Stream.wake_rechecks_now` makes a latched change eligible for immediate recheck independent of the lease timer.
 - `Hitch.Messaging.Stream.quiet_publication` shows which changes cannot affect a waiting Group.
-- `Hitch.Messaging.Stream.no_intervening_append` checks the stricter unchanged-tail case. Producer verification also permits independent appends with an unchanged reclamation fence.
+- `Hitch.Messaging.Stream.no_intervening_append` checks the stricter unchanged-tail case. Producer verification also permits independent appends when the watermark is at most the sampled tail and the head was absent at both checks.
 - `Hitch.Messaging.Stream.relay_preserves_ack` preserves the latest Group cursor and requires the fresh revision when completing a handoff.
 - `Hitch.Messaging.Stream.optimistic_resume_skips` loses an unacknowledged event by resuming after the locally delivered range.
 - `Hitch.Messaging.Stream.naive_reoffer_extends_token` exhibits a second append invalidating the original delivery.

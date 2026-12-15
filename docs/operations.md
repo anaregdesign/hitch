@@ -702,9 +702,9 @@ accepted writes.
 ## Operating durable subscriptions
 
 [Producer progress](design/producer-sequence.md) survives retention and
-travels with its Topic anchor. A partition holds up to 128 producers
-within 48 KiB. At capacity a new key may wait for an authoritative
-retirement check. Restore source quorum and resolve blocked intents.
+travels with its Topic anchor. Each partition has 16 reusable slots for up to 128
+prefix receipts within 48 KiB. At capacity fresh work can wait for
+retirement checks on every key of one lane, possibly across Shards. Restore source quorum and resolve blocked intents.
 Never clear progress independently of the queues or reset queue ordinals.
 Preserve both sides at the same backup cut.
 
