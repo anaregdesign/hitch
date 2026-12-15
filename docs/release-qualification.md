@@ -213,6 +213,15 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.15.0 beta record](../.github/qualification/releases/v0.15.0.json)
+pins the Store and Gateway from [the service commit](https://github.com/anaregdesign/hitch/commit/412f186b81e9db1488a0fc0933fba8377203684b),
+SDK v0.11.0 and PB v0.12.0. Tarp remains at v0.26.0. Store format 11
+and backup format 5 require a fresh cluster. The [Producer sequence
+contract](design/producer-sequence.md) covers fenced progress and recovery.
+See [#147](https://github.com/anaregdesign/hitch/issues/147) for the
+comparison, including collision recovery and the cost of reclamation.
+Independent-host endurance and production capacity remain unqualified.
+
 The [v0.14.0 beta record](../.github/qualification/releases/v0.14.0.json)
 pins the Store and Gateway from [the service commit](https://github.com/anaregdesign/hitch/commit/f8396b8c503e97cbaa20245083fef7221cb8acd5),
 SDK v0.10.0 and PB v0.11.0. Tarp remains at v0.26.0. Store format 10
@@ -303,7 +312,7 @@ Check the published Stores' reported `build_version` through
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`
-named for the exact service tag (for example `v0.14.0.json`) with its tag
+named for the exact service tag (for example `v0.15.0.json`) with its tag
 revision, actual Store/Gateway index and platform digests, and actual SDK/PB
 versions, revisions and checksums (`sdk@v0.11.0` and `pb@v0.12.0` for `v0.15.0`).
 Require fresh public cache verification of the SDK and PB archives and `go.mod`
@@ -325,11 +334,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.14.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.15.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.14.0`. It runs only when dispatched or called; it cannot
+with `release: v0.15.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
