@@ -41,8 +41,12 @@ on the existing partition gate or consensus.
    cursors. Group available keys of a single source target, Keyspace and
    destination partition without waiting to fill the batch. Exclude
    unresolved intents and locally reserved keys. Admit eight jobs per
-   Store and at most four for one destination. Release reservations on
-   completion. A crash discards only these scheduling hints. Advance the
+   Store and at most two per destination. This lets a new transfer
+   proceed while the previous job awaits its reply or retirement.
+   Limit contention with ACK and delivery at the shared writer gate.
+   The limit applies to all workloads, including CDC. Other Stores may
+   admit jobs independently. Release reservations on completion.
+   A crash discards only these scheduling hints. Advance the
    cursor to the **first** newly dispatched key in the whole scan. Later
    pages and wraparound cannot overwrite it. With a stable set of N
    eligible heads and idle workers at the start of each pass, each head

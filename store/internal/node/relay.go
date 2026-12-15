@@ -10,8 +10,12 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
-// Leave half of the pool for other destinations when one is stalled.
-const relaySlots = 8
+const (
+	relaySlots = 8
+	// Overlap a new transfer with the preceding reply or retirement.
+	// Further offers compete with delivery and ACK on the same writer.
+	relayPerDestination = 2
+)
 
 type relayJob struct {
 	addresses []string
@@ -58,7 +62,7 @@ func (p *relayPool) dispatch(n *Node, r *raftReplica, target *cluster.ShardTarge
 		dst := partitionKey{t, t.Route(key).Partition}
 		job := groups[dst]
 		if job == nil {
-			if p.running == relaySlots || p.busy[dst] >= relaySlots/2 {
+			if p.running == relaySlots || p.busy[dst] >= relayPerDestination {
 				continue
 			}
 			job = &relayJob{dst: dst}
