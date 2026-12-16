@@ -31,7 +31,7 @@ trusted application authorization layer or separate clusters for isolation.
 | `Get`, `BatchGet` | One linearizable read point per call. `BatchGet` preserves order, duplicates and misses across shards by validating the observations together. A supplied read view remains shard-local. |
 | `Scan` | Ascending byte order and one linearizable read point **per page**; there is no global scan snapshot. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
 | Read view | A guard on a shard-local observation, not a cursor or snapshot across shards. If the view changed, rerun the dependent query only if a fresh read point is allowed. Do not ignore a rejected guard when the result depends on the original view. |
-| `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Attach `sdk.ReadSet` via `ApplyWithOptions` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
+| `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Use `sdk.ReadSet.ApplyRequest` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
 
 Budget **16 KiB per logical key**, **512 KiB per value**, and **4 MiB per
 encoded Protobuf request or response before framing**. `BatchGet` accepts up to
@@ -63,20 +63,20 @@ retry with jittered exponential backoff via `Keyspace.RetryCAS` while keeping
 `Keyspace.Apply` single-attempt:
 
 ```go
-resp, err := space.RetryCAS(ctx, sdk.CASOptions{MaxAttempts: 8}, func(ctx context.Context, attempt int) (*kv.ApplyRequest, error) {
-    cur, err := space.Get(ctx, &kv.GetRequest{Key: key})
+resp, err := space.RetryCAS(ctx, sdk.CASOptions{MaxAttempts: 8}, func(ctx context.Context, attempt int) (*sdk.ApplyRequest, error) {
+    cur, err := space.Get(ctx, &sdk.GetRequest{Key: key})
     if err != nil {
         return nil, err
     }
-    var check *kv.Check
+    var check *sdk.Check
     if cur.GetRecord() == nil {
-        check = &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}
+        check = &sdk.Check{Key: key, Condition: &sdk.Check_Existence{Existence: sdk.Existence_EXISTENCE_ABSENT}}
     } else {
-        check = &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: cur.Record.Revision}}
+        check = &sdk.Check{Key: key, Condition: &sdk.Check_Revision{Revision: cur.Record.Revision}}
     }
-    return &kv.ApplyRequest{
-        Checks:    []*kv.Check{check},
-        Mutations: []*kv.Mutation{sdk.PutMutation(key, nextValue(cur.GetRecord()))},
+    return &sdk.ApplyRequest{
+        Checks:    []*sdk.Check{check},
+        Mutations: []*sdk.Mutation{sdk.PutMutation(key, nextValue(cur.GetRecord()))},
     }, nil
 })
 ```
@@ -87,8 +87,8 @@ response alongside `sdk.ErrCASMaxAttemptsExceeded`.
 
 When a transaction reads keys on multiple shards and writes based on their joint
 state (such as checking two accounts before withdrawing from one), record the
-observed point reads in an `sdk.ReadSet` and pass `sdk.WriteOptions{ReadSet: rs}`
-to `ApplyWithOptions`. The SDK lowers each recorded key into a revision or
+observed point reads in `rs := sdk.NewReadSet()` and submit
+`space.Apply(ctx, rs.ApplyRequest(mutations...))`. The SDK lowers each recorded key into a revision or
 `EXISTENCE_ABSENT` `Check` so concurrent writes to any observed key conflict
 cleanly under both `1PC` and Percolator `2PC` without writing dummy mutations.
 

@@ -8,7 +8,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
@@ -59,7 +58,7 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 	if coordinator == nil {
 		return
 	}
-	coordinator.SetApplyObserver(func(mode string, duration time.Duration, result *pb.ApplyResponse, err error) {
+	coordinator.SetApplyObserver(func(mode string, duration time.Duration, result *ApplyResponse, err error) {
 		if mode == "" {
 			return
 		}
@@ -127,7 +126,7 @@ func outcome(err error, response connect.AnyResponse) string {
 	if err == nil {
 		if response != nil {
 			switch result := response.Any().(type) {
-			case *pb.ApplyResponse:
+			case *ApplyResponse:
 				if result.GetConditionFailed() != nil {
 					return "condition_failed"
 				}
@@ -158,22 +157,22 @@ func outcome(err error, response connect.AnyResponse) string {
 				continue
 			}
 			switch message := message.(type) {
-			case *pb.ErrorDetail:
+			case *ErrorDetail:
 				switch message.Reason {
-				case pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
+				case ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
 					return "unknown_commit"
-				case pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
+				case ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
 					return "transaction_conflict"
-				case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
+				case ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 					return "read_view_changed"
 				}
-			case *cluster.RoutingFailure:
+			case *ClusterRoutingFailure:
 				switch message.Reason {
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER:
+				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER:
 					return "not_leader"
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET:
+				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET:
 					return "stale_shard_target"
-				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
+				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
 					return "wrong_shard"
 				}
 			}

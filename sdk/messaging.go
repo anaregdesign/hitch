@@ -14,7 +14,6 @@ import (
 	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
@@ -22,20 +21,20 @@ import (
 
 var ErrOffsetExpired = errors.New("requested Topic offset is no longer retained")
 
-func publishRequest(operationID []byte, p *pb.Publication) *pb.ApplyRequest {
-	return &pb.ApplyRequest{OperationId: operationID, Publications: []*pb.Publication{p}, Mutations: []*pb.Mutation{{Key: p.GetKey(), Operation: &pb.Mutation_PublishOnly{PublishOnly: &pb.PublishOnly{}}}}}
+func publishRequest(operationID []byte, p *Publication) *ApplyRequest {
+	return &ApplyRequest{OperationId: operationID, Publications: []*Publication{p}, Mutations: []*Mutation{{Key: p.GetKey(), Operation: &Mutation_PublishOnly{PublishOnly: &PublishOnly{}}}}}
 }
 
 // PreparePublish fixes the complete request before its first dispatch.
 // Persist the returned request for LookupApply after an uncertain reply.
-func (s *Keyspace) PreparePublish(ctx context.Context, publication *pb.Publication) (*pb.ApplyRequest, error) {
+func (s *Keyspace) PreparePublish(ctx context.Context, publication *Publication) (*ApplyRequest, error) {
 	return s.PrepareApply(ctx, publishRequest(nil, publication))
 }
 
 // Publish records one durable obligation without modifying a public record.
 // Use the operation ID returned by PreparePublish. Include Publications in
 // Apply instead when a business change must share the same decision.
-func (s *Keyspace) Publish(ctx context.Context, operationID []byte, publication *pb.Publication) (*pb.ApplyResponse, error) {
+func (s *Keyspace) Publish(ctx context.Context, operationID []byte, publication *Publication) (*ApplyResponse, error) {
 	if len(operationID) == 0 || publication == nil {
 		return nil, invalidRequest("Publish requires a prepared operation ID and publication")
 	}
@@ -64,7 +63,7 @@ const maxDeliveryRanges = 16
 // delivery needs no acknowledgment. NextOffset is the durable resume cursor
 // and can precede Events[0].Offset when several ranges are in flight.
 type Delivery struct {
-	Events       []*cluster.TopicEvent
+	Events       []*ClusterTopicEvent
 	AckToken     []byte
 	NextOffset   uint64
 	OldestOffset uint64
@@ -85,23 +84,29 @@ func (s *Keyspace) messages() messageClient {
 	return messageClient{s.client.router, s.client.operationTimeout}
 }
 
-func (s *Keyspace) topic(sub Subscription) *cluster.TopicPartition {
+// TopicAnchor returns the routing key for a Topic partition. Use it to
+// co-locate an AckWithEffects mutation with that partition.
+func TopicAnchor(topic *ClusterTopicPartition) []byte {
+	return contract.TopicAnchor(topic)
+}
+
+func (s *Keyspace) topic(sub Subscription) *ClusterTopicPartition {
 	if s == nil {
 		return nil
 	}
-	return &cluster.TopicPartition{Keyspace: s.name, TopicId: sub.TopicID, Partition: sub.Partition}
+	return &ClusterTopicPartition{Keyspace: s.name, TopicId: sub.TopicID, Partition: sub.Partition}
 }
 
-type messageCall func(context.Context, clusterv1connect.MessagingServiceClient, *cluster.ShardTarget) error
+type messageCall func(context.Context, clusterv1connect.MessagingServiceClient, *ClusterShardTarget) error
 
-func (m messageClient) call(ctx context.Context, topic *cluster.TopicPartition, group string, incarnation []byte, invoke messageCall) error {
+func (m messageClient) call(ctx context.Context, topic *ClusterTopicPartition, group string, incarnation []byte, invoke messageCall) error {
 	if m.router == nil || !ValidKeyspace(topic.GetKeyspace()) || !ValidKeyspace(topic.GetTopicId()) ||
 		topic.Partition >= 256 || !ValidKeyspace(group) || len(incarnation) > 64 {
 		return invalidRequest("invalid Topic partition or Group")
 	}
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	pos := append(append([]byte(topic.Keyspace), 0), contract.TopicAnchor(topic)...)
+	pos := append(append([]byte(topic.Keyspace), 0), TopicAnchor(topic)...)
 	var last error
 	lookup := m.router.Lookup
 	for range 2 {
@@ -204,7 +209,7 @@ func (s *SubscriptionStream) Close() error {
 func (s *SubscriptionStream) open() (*cluster.SubscribeResponse, error) {
 	var first *cluster.SubscribeResponse
 	t := s.space.topic(s.sub)
-	err := s.space.messages().call(s.ctx, t, s.sub.Group, s.sub.ClusterIncarnation, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := s.space.messages().call(s.ctx, t, s.sub.Group, s.sub.ClusterIncarnation, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 		if len(s.sub.ClusterIncarnation) == 0 {
 			s.sub.ClusterIncarnation = bytes.Clone(target.ClusterIncarnation)
 		}
@@ -356,7 +361,7 @@ func (s *Keyspace) AckCompleted(ctx context.Context, sub Subscription, tokens []
 // a nonempty KV mutation batch on the Topic's shard. Omit the operation ID
 // and publications. After an uncertain outcome retry only the same token
 // and effects, or inspect both the Group and application state.
-func (s *Keyspace) AckWithEffects(ctx context.Context, sub Subscription, token []byte, effects *pb.ApplyRequest) (uint64, error) {
+func (s *Keyspace) AckWithEffects(ctx context.Context, sub Subscription, token []byte, effects *ApplyRequest) (uint64, error) {
 	if err := kv.ValidateAckEffects(s.Name(), effects); err != nil {
 		return 0, publicError(err)
 	}
@@ -365,7 +370,7 @@ func (s *Keyspace) AckWithEffects(ctx context.Context, sub Subscription, token [
 	return s.ack(ctx, sub, [][]byte{token}, request)
 }
 
-func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, effects *pb.ApplyRequest) (uint64, error) {
+func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, effects *ApplyRequest) (uint64, error) {
 	if s == nil || s.client == nil || len(tokens) == 0 || len(tokens) > maxDeliveryRanges {
 		return 0, invalidRequest("expected 1..16 ACK tokens")
 	}
@@ -378,7 +383,7 @@ func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, e
 	}
 	t := s.topic(sub)
 	var next uint64
-	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 		res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
 			Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
 			AckToken: tokens[0], AdditionalTokens: tokens[1:], Effects: effects,
@@ -394,13 +399,13 @@ func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, e
 // Nack records a failed head delivery for a protected Group configured with
 // max_nacks. Close the old stream and Subscribe again after backoff. Inspect
 // any quarantined event before explicitly releasing its pin.
-func (s *Keyspace) Nack(ctx context.Context, sub Subscription, token []byte, reason string) (*cluster.NackResponse, error) {
+func (s *Keyspace) Nack(ctx context.Context, sub Subscription, token []byte, reason string) (*ClusterNackResponse, error) {
 	if len(token) != 32 || !validReason(reason) {
 		return nil, invalidRequest("NACK requires a 32-byte ACK token and a nonblank reason of at most 128 bytes")
 	}
 	t := s.topic(sub)
-	var out *cluster.NackResponse
-	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	var out *ClusterNackResponse
+	err := s.confirm(ctx, sub, t, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 		res, err := c.Nack(ctx, connect.NewRequest(&cluster.NackRequest{
 			Target: target, Topic: t, Group: sub.Group, Consumer: sub.Consumer,
 			AckToken: token, Reason: reason,
@@ -413,14 +418,14 @@ func (s *Keyspace) Nack(ctx context.Context, sub Subscription, token []byte, rea
 	return out, err
 }
 
-func (s *Keyspace) confirm(ctx context.Context, sub Subscription, topic *cluster.TopicPartition, invoke messageCall) error {
+func (s *Keyspace) confirm(ctx context.Context, sub Subscription, topic *ClusterTopicPartition, invoke messageCall) error {
 	if s == nil || s.client == nil || !sub.valid() {
 		return invalidRequest("invalid subscription")
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
 	defer cancel()
 	for attempt := 0; ; attempt++ {
-		err := s.messages().call(ctx, topic, sub.Group, sub.ClusterIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+		err := s.messages().call(ctx, topic, sub.Group, sub.ClusterIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 			if len(sub.ClusterIncarnation) == 0 {
 				sub.ClusterIncarnation = target.ClusterIncarnation
 			}

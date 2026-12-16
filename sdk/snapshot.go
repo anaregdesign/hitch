@@ -12,7 +12,6 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 	"google.golang.org/protobuf/proto"
@@ -129,18 +128,18 @@ func snapshotRead[Req snapshotRequest, Resp any](ctx context.Context, s *Snapsho
 }
 
 // Get reads one record as of the snapshot, including a possible absence.
-func (s *Snapshot) Get(ctx context.Context, q *pb.GetRequest) (*pb.GetResponse, error) {
+func (s *Snapshot) Get(ctx context.Context, q *GetRequest) (*GetResponse, error) {
 	return snapshotRead(ctx, s, q, bindGetRequest, (*kv.Coordinator).Get)
 }
 
 // BatchGet preserves input order, duplicates and absences across shards.
-func (s *Snapshot) BatchGet(ctx context.Context, q *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
+func (s *Snapshot) BatchGet(ctx context.Context, q *BatchGetRequest) (*BatchGetResponse, error) {
 	return snapshotRead(ctx, s, q, bindBatchGetRequest, (*kv.Coordinator).SnapshotBatchGet)
 }
 
 // Scan reads one page. A continuation belongs only to this handle and range.
 // Keep the original bounds, including on an empty page with a continuation.
-func (s *Snapshot) Scan(ctx context.Context, q *pb.ScanRequest) (*pb.ScanResponse, error) {
+func (s *Snapshot) Scan(ctx context.Context, q *ScanRequest) (*ScanResponse, error) {
 	if s.expired() {
 		return nil, ErrSnapshotExpired
 	}

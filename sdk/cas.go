@@ -6,8 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"time"
-
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 )
 
 const (
@@ -35,20 +33,20 @@ type CASOptions struct {
 // (or [Keyspace.ApplySingleShard] when opts.SingleShard is true).
 //
 // On each attempt (0 .. MaxAttempts-1), build inspects current state (for example
-// via Get or BatchGet) and constructs a conditional [*pb.ApplyRequest]:
+// via Get or BatchGet) and constructs a conditional [*ApplyRequest]:
 //   - If build returns a non-nil error, RetryCAS stops and returns that error immediately.
 //   - If build returns (nil, nil), RetryCAS treats the operation as already satisfied
 //     and returns (nil, nil) without calling Apply.
 //   - If Apply succeeds with Applied, RetryCAS returns (resp, nil).
 //   - If Apply returns ConditionFailed, RetryCAS backs off with exponential delay
 //     and jitter within ctx and retries until MaxAttempts is exhausted, returning
-//     both the final ConditionFailed [*pb.ApplyResponse] and an error matching
+//     both the final ConditionFailed [*ApplyResponse] and an error matching
 //     [ErrCASMaxAttemptsExceeded].
 func (s *Keyspace) RetryCAS(
 	ctx context.Context,
 	opts CASOptions,
-	build func(ctx context.Context, attempt int) (*pb.ApplyRequest, error),
-) (*pb.ApplyResponse, error) {
+	build func(ctx context.Context, attempt int) (*ApplyRequest, error),
+) (*ApplyResponse, error) {
 	if s == nil || s.client == nil {
 		return nil, invalidRequest("a configured Keyspace handle is required")
 	}
@@ -80,7 +78,7 @@ func (s *Keyspace) RetryCAS(
 		apply = s.ApplySingleShard
 	}
 
-	var lastResp *pb.ApplyResponse
+	var lastResp *ApplyResponse
 	for attempt := range maxAttempts {
 		if err := ctx.Err(); err != nil {
 			return lastResp, err

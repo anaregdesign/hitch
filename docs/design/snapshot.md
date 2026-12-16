@@ -7,7 +7,7 @@ from 1 ms through 60 s. Acquisition consumes part of this budget. Keep the
 same handle for every point read, batch and page belonging to one result.
 
 ```go
-func readCatalog(ctx context.Context, space *sdk.Keyspace) (rows []*kv.Record, err error) {
+func readCatalog(ctx context.Context, space *sdk.Keyspace) (rows []*sdk.Record, err error) {
     view, err := space.OpenSnapshot(ctx, 30*time.Second)
     if err != nil {
         return nil, err
@@ -17,7 +17,7 @@ func readCatalog(ctx context.Context, space *sdk.Keyspace) (rows []*kv.Record, e
         defer cancel()
         err = errors.Join(err, view.Close(release))
     }()
-    request := &kv.ScanRequest{Limit: 64}
+    request := &sdk.ScanRequest{Limit: 64}
     for {
         page, err := view.Scan(ctx, request)
         if err != nil {
@@ -32,7 +32,7 @@ func readCatalog(ctx context.Context, space *sdk.Keyspace) (rows []*kv.Record, e
 }
 ```
 
-Here `kv` is `github.com/anaregdesign/hitch/pb/hitch/kv/v1`. The example
+The example
 collects a small catalog in memory. Stream larger outputs to private staging
 and publish only after the last page succeeds. An empty page can still have
 a continuation. The continuation authenticates the underlying cursor with

@@ -4,8 +4,6 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
-
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 )
 
 // BulkResult is one independent result at the corresponding input position.
@@ -16,16 +14,16 @@ type BulkResult[T any] struct {
 }
 
 // BulkGet runs independent reads. Keys need not share a snapshot.
-func (s *Keyspace) BulkGet(ctx context.Context, keys [][]byte) []BulkResult[pb.GetResponse] {
-	return runBulk(ctx, keys, func(ctx context.Context, key []byte) (*pb.GetResponse, error) {
-		return s.Get(ctx, &pb.GetRequest{Key: key})
+func (s *Keyspace) BulkGet(ctx context.Context, keys [][]byte) []BulkResult[GetResponse] {
+	return runBulk(ctx, keys, func(ctx context.Context, key []byte) (*GetResponse, error) {
+		return s.Get(ctx, &GetRequest{Key: key})
 	})
 }
 
 // BulkApply runs independent atomic requests in unspecified order. Do not
 // submit dependent writes together. Save each prepared request before using
 // this method if the caller must reconcile an uncertain result.
-func (s *Keyspace) BulkApply(ctx context.Context, in []*pb.ApplyRequest) []BulkResult[pb.ApplyResponse] {
+func (s *Keyspace) BulkApply(ctx context.Context, in []*ApplyRequest) []BulkResult[ApplyResponse] {
 	return runBulk(ctx, in, s.Apply)
 }
 
