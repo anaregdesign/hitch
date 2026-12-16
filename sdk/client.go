@@ -1,4 +1,8 @@
 // Package sdk provides a Go client that connects directly to Hitch Stores.
+//
+// Protobuf messages and enums in the public API are aliases of the generated
+// types. KV names are unchanged. Cluster names and their enum constants use
+// the Cluster prefix to distinguish them from KV and SDK names such as EventKind.
 package sdk
 
 import (
@@ -8,7 +12,6 @@ import (
 	"errors"
 	"time"
 
-	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
@@ -81,9 +84,9 @@ func newStoreRouter(cfg Config, role string) (*routing.Router, string, time.Dura
 	if err != nil {
 		return nil, "", 0, err
 	}
-	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
+	seeds := make([]*ClusterStoreEndpoint, 0, len(cfg.SeedStores))
 	for _, seed := range cfg.SeedStores {
-		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
+		seeds = append(seeds, &ClusterStoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
 	}
 	router, err := routing.New(seeds, credentials.storeClient)
 	return router, credentials.id, cfg.OperationTimeout, err

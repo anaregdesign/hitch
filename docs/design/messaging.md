@@ -316,17 +316,16 @@ reopening consumer access. Reissue subscriptions in the new incarnation.
 ## Direct SDK examples
 
 Here `space` is the Direct SDK Keyspace handle for `shop`. Import
-`github.com/anaregdesign/hitch/sdk` and alias
-`github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. In these snippets
+`github.com/anaregdesign/hitch/sdk`. In these snippets
 `save` durably stores the complete prepared protobuf request before
 dispatch. Use the publisher credential for the write.
 
 ```go
 key := []byte("orders/42")
-pub := &kv.Publication{TopicId: "orders", Key: key, Payload: []byte("paid")}
-op, err := space.PrepareApply(ctx, &kv.ApplyRequest{
-    Mutations:    []*kv.Mutation{sdk.PutMutation(key, []byte("paid"))},
-    Publications: []*kv.Publication{pub},
+pub := &sdk.Publication{TopicId: "orders", Key: key, Payload: []byte("paid")}
+op, err := space.PrepareApply(ctx, &sdk.ApplyRequest{
+    Mutations:    []*sdk.Mutation{sdk.PutMutation(key, []byte("paid"))},
+    Publications: []*sdk.Publication{pub},
 })
 if err != nil {
     return err

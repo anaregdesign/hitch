@@ -3,11 +3,11 @@
 ## Connect directly
 
 The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Hitch `v0.16.0` uses `sdk@v0.12.0` with the tagged
+cluster over Connect. Use `sdk@v0.13.0` with Hitch `v0.16.0` and the tagged
 [Protobuf module](../pb/README.md) `pb@v0.13.0`.
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.12.0
+go get github.com/anaregdesign/hitch/sdk@v0.13.0
 ```
 
 The unused `Config.CachedPrimaryFinishRoute` field has been removed.
@@ -34,7 +34,7 @@ space, err := client.Keyspace("orders") // or sdk.DefaultKeyspace ("default")
 if err != nil {
     return err
 }
-record, err := space.Get(ctx, &kv.GetRequest{Key: []byte("jobs/7")})
+record, err := space.Get(ctx, &sdk.GetRequest{Key: []byte("jobs/7")})
 if err != nil {
     return err
 }
@@ -43,7 +43,15 @@ if record.Record != nil {
 }
 ```
 
-Import `github.com/anaregdesign/hitch/sdk` as `sdk` and `github.com/anaregdesign/hitch/pb/hitch/kv/v1` as `kv`. Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
+Import `github.com/anaregdesign/hitch/sdk`. KV messages, enums and oneof
+wrappers keep their generated names. Cluster types and constants gain the
+`Cluster` prefix, so `sdk.ClusterEventKind` selects a subscription filter
+and `sdk.EventKind` still identifies telemetry events. Existing code using
+generated types works unchanged. The aliases preserve type identity and
+add no conversion, copy or allocation. After migrating imports, run
+`go mod tidy` to record `pb` as indirect if nothing else imports it.
+
+Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
 
 Applications that use the optional [Gateway](../gateway/README.md) can connect with the generated `kvv1connect.KVServiceClient` and a `hitch://client/<id>` credential.
 
@@ -80,14 +88,14 @@ An application can add a unique receipt to the same Apply as the business writes
 ```go
 receiptKey := []byte("receipts/order-123")
 receiptValue := []byte("operation/order-123/v1")
-request := &kv.ApplyRequest{
-    Checks: []*kv.Check{{
+request := &sdk.ApplyRequest{
+    Checks: []*sdk.Check{{
         Key:       receiptKey,
-        Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT},
+        Condition: &sdk.Check_Existence{Existence: sdk.Existence_EXISTENCE_ABSENT},
     }},
-    Mutations: []*kv.Mutation{
-        {Key: []byte("orders/123"), Operation: &kv.Mutation_PutValue{PutValue: []byte("created")}},
-        {Key: receiptKey, Operation: &kv.Mutation_PutValue{PutValue: receiptValue}},
+    Mutations: []*sdk.Mutation{
+        {Key: []byte("orders/123"), Operation: &sdk.Mutation_PutValue{PutValue: []byte("created")}},
+        {Key: receiptKey, Operation: &sdk.Mutation_PutValue{PutValue: receiptValue}},
     },
 }
 ```
@@ -183,9 +191,6 @@ import (
     "encoding/json"
     "errors"
 
-    "github.com/anaregdesign/hitch/pb/contract"
-    cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-    kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
     "github.com/anaregdesign/hitch/sdk"
 )
 
@@ -193,26 +198,26 @@ func provision(ctx context.Context, cfg sdk.Config) error {
     admin, err := sdk.NewMessagingAdmin(cfg)
     if err != nil { return err }
     defer admin.Close()
-    topic := &cluster.TopicPartition{Keyspace: "orders", TopicId: "jobs"}
+    topic := &sdk.ClusterTopicPartition{Keyspace: "orders", TopicId: "jobs"}
     state, err := admin.Inspect(ctx, topic, "latest")
     if err != nil { return err }
     if state.Partitions != 1 || state.Exists || state.Revision != 0 {
         return errors.New("review Topic and Group history before provisioning")
     }
-    _, err = admin.Control(ctx, &cluster.ControlRequest{
+    _, err = admin.Control(ctx, &sdk.ClusterControlRequest{
         Topic: topic, Group: "latest", Reason: "initialize JSON projection",
         ExpectedIncarnation: state.Incarnation, ExpectedRevision: state.Revision,
-        Action: cluster.ControlAction_CONTROL_ACTION_CREATE,
-        Start: &cluster.ControlRequest_Offset{Offset: 0},
-        Policy: &cluster.SubscriptionPolicy{
+        Action: sdk.ClusterControlAction_CONTROL_ACTION_CREATE,
+        Start: &sdk.ClusterControlRequest_Offset{Offset: 0},
+        Policy: &sdk.ClusterSubscriptionPolicy{
             Principals: []string{"projector"}, Protected: true, MaxNacks: 3,
-            Kind: cluster.EventKind_EVENT_KIND_PUBLICATION,
+            Kind: sdk.ClusterEventKind_EVENT_KIND_PUBLICATION,
         },
     })
     return err
 }
 
-func project(ctx context.Context, space *sdk.Keyspace, consumer string) (*cluster.NackResponse, error) {
+func project(ctx context.Context, space *sdk.Keyspace, consumer string) (*sdk.ClusterNackResponse, error) {
     sub := sdk.Subscription{TopicID: "jobs", Group: "latest", Consumer: consumer}
     state, err := space.Inspect(ctx, sub)
     if err != nil { return nil, err }
@@ -220,7 +225,7 @@ func project(ctx context.Context, space *sdk.Keyspace, consumer string) (*cluste
     stream, err := space.Subscribe(ctx, sub, nil, 1, 1<<20)
     if err != nil { return nil, err }
     defer stream.Close()
-    key := contract.TopicAnchor(&cluster.TopicPartition{Keyspace: space.Name(), TopicId: sub.TopicID})
+    key := sdk.TopicAnchor(&sdk.ClusterTopicPartition{Keyspace: space.Name(), TopicId: sub.TopicID})
     for {
         d, err := stream.Receive()
         if err != nil { return nil, err }
@@ -229,7 +234,7 @@ func project(ctx context.Context, space *sdk.Keyspace, consumer string) (*cluste
         if !json.Valid(payload) {
             return space.Nack(ctx, sub, d.AckToken, "invalid JSON")
         }
-        effects := &kv.ApplyRequest{Mutations: []*kv.Mutation{sdk.PutMutation(key, payload)}}
+        effects := &sdk.ApplyRequest{Mutations: []*sdk.Mutation{sdk.PutMutation(key, payload)}}
         if _, err := space.AckWithEffects(ctx, sub, d.AckToken, effects); err != nil {
             return nil, err
         }
@@ -264,7 +269,7 @@ eight independent calls concurrently. Each result keeps the original input
 position and its own response or error. Do not assume execution order,
 a common read point or group atomicity.
 
-- `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*kv.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
+- `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*sdk.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
 - Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. Range reads include gaps and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.

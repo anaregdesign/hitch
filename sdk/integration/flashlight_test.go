@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
@@ -71,7 +70,7 @@ func exerciseDirectMultiShardBatchGetKeys(t *testing.T, space *sdk.Keyspace) {
 		t.Fatal(err)
 	}
 	tag := hex.EncodeToString(nonce[:])
-	mutations := make([]*kv.Mutation, 0, 140)
+	mutations := make([]*sdk.Mutation, 0, 140)
 	keys := make([][]byte, 0, 145)
 	for i := range 140 {
 		lane := byte(0x10)
@@ -79,9 +78,9 @@ func exerciseDirectMultiShardBatchGetKeys(t *testing.T, space *sdk.Keyspace) {
 			lane = 0xe0
 		}
 		k := append([]byte{lane}, (tag + "/" + hex.EncodeToString([]byte{byte(i)}))...)
-		mutations = append(mutations, &kv.Mutation{
+		mutations = append(mutations, &sdk.Mutation{
 			Key:       k,
-			Operation: &kv.Mutation_PutValue{PutValue: []byte{byte(i)}},
+			Operation: &sdk.Mutation_PutValue{PutValue: []byte{byte(i)}},
 		})
 		keys = append(keys, k)
 	}
@@ -131,13 +130,13 @@ func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {
 	put(t, ctx, second, grant, []byte("second issuer"))
 	redeem := func(space kvKeyspace, issuer string) {
 		record := flashlightRecord(t, ctx, space, grant, []byte(issuer))
-		request := &kv.ApplyRequest{
-			Checks: []*kv.Check{
+		request := &sdk.ApplyRequest{
+			Checks: []*sdk.Check{
 				flashlightRevision(grant, record.Revision),
 				flashlightAbsent(token),
 			},
-			Mutations: []*kv.Mutation{
-				{Key: grant, Operation: &kv.Mutation_Delete{Delete: new(kv.Delete)}},
+			Mutations: []*sdk.Mutation{
+				{Key: grant, Operation: &sdk.Mutation_Delete{Delete: new(sdk.Delete)}},
 				flashlightPut(token, []byte(issuer+" access")),
 			},
 		}
@@ -160,10 +159,10 @@ func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {
 
 	reservation := key(0x21, "unique-email/test@example.invalid")
 	account, duplicate := key(0xe1, "accounts/primary"), key(0xe1, "accounts/duplicate")
-	create := func(document []byte, value string) *kv.ApplyRequest {
-		return &kv.ApplyRequest{
-			Checks: []*kv.Check{flashlightAbsent(reservation)},
-			Mutations: []*kv.Mutation{
+	create := func(document []byte, value string) *sdk.ApplyRequest {
+		return &sdk.ApplyRequest{
+			Checks: []*sdk.Check{flashlightAbsent(reservation)},
+			Mutations: []*sdk.Mutation{
 				flashlightPut(reservation, document),
 				flashlightPut(document, []byte(value)),
 			},
@@ -179,11 +178,11 @@ func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {
 	session := key(0x22, "sessions/old")
 	put(t, ctx, first, session, []byte("active"))
 	original := flashlightRecord(t, ctx, first, account, []byte("old credential"))
-	recovery := &kv.ApplyRequest{
-		Checks: []*kv.Check{flashlightRevision(account, original.Revision)},
-		Mutations: []*kv.Mutation{
+	recovery := &sdk.ApplyRequest{
+		Checks: []*sdk.Check{flashlightRevision(account, original.Revision)},
+		Mutations: []*sdk.Mutation{
 			flashlightPut(account, []byte("replacement credential")),
-			{Key: session, Operation: &kv.Mutation_Delete{Delete: new(kv.Delete)}},
+			{Key: session, Operation: &sdk.Mutation_Delete{Delete: new(sdk.Delete)}},
 		},
 	}
 	flashlightApply(t, ctx, first, recovery)
@@ -197,26 +196,26 @@ func exerciseFlashlight(t *testing.T, first, second kvKeyspace) {
 	indexEnd[len(indexEnd)-1]++
 	indexKey := append(bytes.Clone(indexStart), []byte("primary")...)
 	put(t, ctx, first, indexKey, account)
-	view := flashlightIndexView(t, ctx, first, &kv.KeyRange{Start: indexStart, End: indexEnd}, indexKey, account)
-	query, err := first.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{account}, ReadView: view})
+	view := flashlightIndexView(t, ctx, first, &sdk.KeyRange{Start: indexStart, End: indexEnd}, indexKey, account)
+	query, err := first.BatchGet(ctx, &sdk.BatchGetRequest{Keys: [][]byte{account}, ReadView: view})
 	if err != nil || len(query.GetResults()) != 1 || string(query.Results[0].GetRecord().GetValue()) != "replacement credential" {
 		t.Fatalf("guarded index document = %v, %v", query, err)
 	}
-	if _, err := second.Get(ctx, &kv.GetRequest{Key: account, ReadView: view}); !errors.Is(err, sdk.ErrReadViewChanged) {
+	if _, err := second.Get(ctx, &sdk.GetRequest{Key: account, ReadView: view}); !errors.Is(err, sdk.ErrReadViewChanged) {
 		t.Fatalf("read view reused in another Keyspace: %v", err)
 	}
 	put(t, ctx, first, account, []byte("later credential"))
-	if _, err := first.Get(ctx, &kv.GetRequest{Key: account, ReadView: view}); !errors.Is(err, sdk.ErrReadViewChanged) {
+	if _, err := first.Get(ctx, &sdk.GetRequest{Key: account, ReadView: view}); !errors.Is(err, sdk.ErrReadViewChanged) {
 		t.Fatalf("read view remained usable after the indexed document changed: %v", err)
 	}
 }
 
-func flashlightIndexView(t *testing.T, ctx context.Context, space kvKeyspace, bounds *kv.KeyRange, key, value []byte) []byte {
+func flashlightIndexView(t *testing.T, ctx context.Context, space kvKeyspace, bounds *sdk.KeyRange, key, value []byte) []byte {
 	t.Helper()
 	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		response, err := space.Scan(ctx, &kv.ScanRequest{Range: bounds})
+		response, err := space.Scan(ctx, &sdk.ScanRequest{Range: bounds})
 		if err == nil {
 			if len(response.Records) != 1 || !bytes.Equal(response.Records[0].Key, key) ||
 				!bytes.Equal(response.Records[0].Value, value) || len(response.NextPageToken) != 0 {
@@ -236,7 +235,7 @@ func flashlightIndexView(t *testing.T, ctx context.Context, space kvKeyspace, bo
 	}
 }
 
-func flashlightApply(t *testing.T, ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) []byte {
+func flashlightApply(t *testing.T, ctx context.Context, space kvKeyspace, request *sdk.ApplyRequest) []byte {
 	t.Helper()
 	response, err := flashlightAttempt(ctx, space, request)
 	if err != nil || len(response.GetApplied().GetRevision()) == 0 {
@@ -245,7 +244,7 @@ func flashlightApply(t *testing.T, ctx context.Context, space kvKeyspace, reques
 	return response.GetApplied().GetRevision()
 }
 
-func flashlightRejected(t *testing.T, ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) {
+func flashlightRejected(t *testing.T, ctx context.Context, space kvKeyspace, request *sdk.ApplyRequest) {
 	t.Helper()
 	response, err := flashlightAttempt(ctx, space, request)
 	if err != nil || response.GetConditionFailed() == nil {
@@ -253,7 +252,7 @@ func flashlightRejected(t *testing.T, ctx context.Context, space kvKeyspace, req
 	}
 }
 
-func flashlightAttempt(ctx context.Context, space kvKeyspace, request *kv.ApplyRequest) (*kv.ApplyResponse, error) {
+func flashlightAttempt(ctx context.Context, space kvKeyspace, request *sdk.ApplyRequest) (*sdk.ApplyResponse, error) {
 	ticker := time.NewTicker(30 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -270,9 +269,9 @@ func flashlightAttempt(ctx context.Context, space kvKeyspace, request *kv.ApplyR
 	}
 }
 
-func flashlightRecord(t *testing.T, ctx context.Context, space kvKeyspace, key, expected []byte) *kv.Record {
+func flashlightRecord(t *testing.T, ctx context.Context, space kvKeyspace, key, expected []byte) *sdk.Record {
 	t.Helper()
-	response, err := space.Get(ctx, &kv.GetRequest{Key: key})
+	response, err := space.Get(ctx, &sdk.GetRequest{Key: key})
 	record := response.GetRecord()
 	if err != nil || (expected == nil && record != nil) ||
 		(expected != nil && (record == nil || !bytes.Equal(record.Value, expected))) {
@@ -281,14 +280,14 @@ func flashlightRecord(t *testing.T, ctx context.Context, space kvKeyspace, key, 
 	return record
 }
 
-func flashlightAbsent(key []byte) *kv.Check {
-	return &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}
+func flashlightAbsent(key []byte) *sdk.Check {
+	return &sdk.Check{Key: key, Condition: &sdk.Check_Existence{Existence: sdk.Existence_EXISTENCE_ABSENT}}
 }
 
-func flashlightRevision(key, revision []byte) *kv.Check {
-	return &kv.Check{Key: key, Condition: &kv.Check_Revision{Revision: revision}}
+func flashlightRevision(key, revision []byte) *sdk.Check {
+	return &sdk.Check{Key: key, Condition: &sdk.Check_Revision{Revision: revision}}
 }
 
-func flashlightPut(key, value []byte) *kv.Mutation {
-	return &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}
+func flashlightPut(key, value []byte) *sdk.Mutation {
+	return &sdk.Mutation{Key: key, Operation: &sdk.Mutation_PutValue{PutValue: value}}
 }

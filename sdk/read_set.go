@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"connectrpc.com/connect"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"google.golang.org/protobuf/proto"
 )
@@ -53,7 +52,7 @@ func (rs *ReadSet) Len() int {
 // committed Revision. Observing the same key again with the same state is
 // idempotent; observing a different presence or revision returns an error
 // matching ErrReadSetConflict.
-func (rs *ReadSet) Observe(key []byte, record *pb.Record) error {
+func (rs *ReadSet) Observe(key []byte, record *Record) error {
 	if rs == nil {
 		return invalidRequest("a non-nil ReadSet is required")
 	}
@@ -104,7 +103,7 @@ func (rs *ReadSet) ObserveAbsent(key []byte) error {
 }
 
 // ObserveGet records the observation returned by Keyspace.Get for key.
-func (rs *ReadSet) ObserveGet(key []byte, response *pb.GetResponse) error {
+func (rs *ReadSet) ObserveGet(key []byte, response *GetResponse) error {
 	if response == nil {
 		return invalidRequest("GetResponse is required")
 	}
@@ -113,7 +112,7 @@ func (rs *ReadSet) ObserveGet(key []byte, response *pb.GetResponse) error {
 
 // ObserveBatchGetResults records observations returned by Keyspace.BatchGetKeys
 // or BatchGetResponse.Results aligned 1:1 with keys.
-func (rs *ReadSet) ObserveBatchGetResults(keys [][]byte, results []*pb.BatchGetResult) error {
+func (rs *ReadSet) ObserveBatchGetResults(keys [][]byte, results []*BatchGetResult) error {
 	if rs == nil {
 		return invalidRequest("a non-nil ReadSet is required")
 	}
@@ -129,7 +128,7 @@ func (rs *ReadSet) ObserveBatchGetResults(keys [][]byte, results []*pb.BatchGetR
 }
 
 // ObserveBatchGet records observations returned by Keyspace.BatchGet for keys.
-func (rs *ReadSet) ObserveBatchGet(keys [][]byte, response *pb.BatchGetResponse) error {
+func (rs *ReadSet) ObserveBatchGet(keys [][]byte, response *BatchGetResponse) error {
 	if response == nil {
 		return invalidRequest("BatchGetResponse is required")
 	}
@@ -138,15 +137,15 @@ func (rs *ReadSet) ObserveBatchGet(keys [][]byte, response *pb.BatchGetResponse)
 
 // Checks returns freshly cloned hitch.kv.v1.Check preconditions in the exact
 // order distinct keys were observed.
-func (rs *ReadSet) Checks() []*pb.Check {
+func (rs *ReadSet) Checks() []*Check {
 	if rs == nil || len(rs.entries) == 0 {
 		return nil
 	}
-	checks := make([]*pb.Check, len(rs.entries))
+	checks := make([]*Check, len(rs.entries))
 	for i, entry := range rs.entries {
 		k := bytes.Clone(entry.key)
 		if !entry.point {
-			checks[i] = &pb.Check{Key: k}
+			checks[i] = &Check{Key: k}
 		} else if entry.present {
 			checks[i] = CheckRevision(k, bytes.Clone(entry.revision))
 		} else {
@@ -159,8 +158,8 @@ func (rs *ReadSet) Checks() []*pb.Check {
 
 // ApplyRequest builds an ApplyRequest combining the ReadSet's lowered Check
 // preconditions with mutations.
-func (rs *ReadSet) ApplyRequest(mutations ...*pb.Mutation) *pb.ApplyRequest {
-	return &pb.ApplyRequest{
+func (rs *ReadSet) ApplyRequest(mutations ...*Mutation) *ApplyRequest {
+	return &ApplyRequest{
 		Checks:    rs.Checks(),
 		Mutations: mutations,
 	}
@@ -170,7 +169,7 @@ func (rs *ReadSet) ApplyRequest(mutations ...*pb.Mutation) *pb.ApplyRequest {
 // rs.ApplyRequest to validate observations before relying on the result.
 // A change elsewhere in a covered shard may conservatively abort the Apply.
 // A failed scan leaves rs unchanged.
-func (rs *ReadSet) ObserveRange(ctx context.Context, space *Keyspace, bounds *pb.KeyRange) ([]*pb.Record, error) {
+func (rs *ReadSet) ObserveRange(ctx context.Context, space *Keyspace, bounds *KeyRange) ([]*Record, error) {
 	if rs == nil || space == nil || space.client == nil {
 		return nil, invalidRequest("ReadSet and Keyspace are required")
 	}
@@ -186,7 +185,7 @@ func (rs *ReadSet) ObserveRange(ctx context.Context, space *Keyspace, bounds *pb
 	return rows, nil
 }
 
-func (rs *ReadSet) addViews(guards []*pb.Check) error {
+func (rs *ReadSet) addViews(guards []*Check) error {
 	next := ReadSet{entries: slices.Clone(rs.entries), index: maps.Clone(rs.index)}
 	if next.index == nil {
 		next.index = make(map[string]int)

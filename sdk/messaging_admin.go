@@ -44,22 +44,22 @@ func (a *MessagingAdmin) Close() {
 
 // Inspect reads an authorized live Group. Consumer and Generation are ignored.
 // Supply ClusterIncarnation to reject observations after a restore.
-func (s *Keyspace) Inspect(ctx context.Context, sub Subscription) (*cluster.InspectResponse, error) {
+func (s *Keyspace) Inspect(ctx context.Context, sub Subscription) (*ClusterInspectResponse, error) {
 	return s.messages().inspect(ctx, s.topic(sub), sub.Group, sub.ClusterIncarnation)
 }
 
 // Inspect reads the current Group state, including the revision of a deleted
 // Group. Use the observed incarnation and revision for subsequent changes.
-func (a *MessagingAdmin) Inspect(ctx context.Context, topic *cluster.TopicPartition, group string) (*cluster.InspectResponse, error) {
+func (a *MessagingAdmin) Inspect(ctx context.Context, topic *ClusterTopicPartition, group string) (*ClusterInspectResponse, error) {
 	if a == nil {
 		return nil, invalidRequest("a configured messaging administrator is required")
 	}
 	return a.messages.inspect(ctx, topic, group, nil)
 }
 
-func (m messageClient) inspect(ctx context.Context, topic *cluster.TopicPartition, group string, incarnation []byte) (*cluster.InspectResponse, error) {
-	var out *cluster.InspectResponse
-	err := m.call(ctx, topic, group, incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+func (m messageClient) inspect(ctx context.Context, topic *ClusterTopicPartition, group string, incarnation []byte) (*ClusterInspectResponse, error) {
+	var out *ClusterInspectResponse
+	err := m.call(ctx, topic, group, incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 		res, err := c.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: topic, Group: group}))
 		if err != nil {
 			return err
@@ -80,13 +80,13 @@ func validReason(reason string) bool {
 // Control applies a conditional change to one partition. Leave Target unset.
 // The SDK refreshes routing without changing the expected incarnation, revision
 // or cursor. After an uncertain outcome retry the exact request or Inspect.
-func (a *MessagingAdmin) Control(ctx context.Context, req *cluster.ControlRequest) (*cluster.ControlResponse, error) {
+func (a *MessagingAdmin) Control(ctx context.Context, req *ClusterControlRequest) (*ClusterControlResponse, error) {
 	if a == nil || req == nil || req.Target != nil || len(req.ExpectedIncarnation) == 0 || !validReason(req.Reason) {
 		return nil, invalidRequest("Control requires an observed incarnation, a reason and no routing target")
 	}
 	in := proto.CloneOf(req)
-	var out *cluster.ControlResponse
-	err := a.messages.call(ctx, in.Topic, in.Group, in.ExpectedIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	var out *ClusterControlResponse
+	err := a.messages.call(ctx, in.Topic, in.Group, in.ExpectedIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *ClusterShardTarget) error {
 		in.Target = target
 		res, err := c.Control(ctx, connect.NewRequest(in))
 		if err == nil {
@@ -122,7 +122,7 @@ type RebalancePlan struct {
 // distinct workers. An empty roster parks every partition. Each assignment
 // is independent. On error the result contains the confirmed prefix only.
 // Retry the same plan after transient failure, or reconcile using Inspect.
-func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*cluster.ControlResponse, error) {
+func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*ClusterControlResponse, error) {
 	if a == nil || len(plan.ClusterIncarnation) == 0 || plan.Revision == 0 || !validReason(plan.Reason) ||
 		len(plan.ExpectedRevisions) == 0 || len(plan.ExpectedRevisions) > 256 || len(plan.Workers) > 256 {
 		return nil, invalidRequest("invalid Group rebalance plan")
@@ -134,7 +134,7 @@ func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*
 		}
 		seen[w] = true
 	}
-	topic := &cluster.TopicPartition{Keyspace: plan.Keyspace, TopicId: plan.TopicID}
+	topic := &ClusterTopicPartition{Keyspace: plan.Keyspace, TopicId: plan.TopicID}
 	// Check the vector length before changing any partition. Never replace a
 	// caller-supplied CAS value with the revision observed by this read.
 	state, err := a.messages.inspect(ctx, topic, plan.Group, plan.ClusterIncarnation)
@@ -144,15 +144,15 @@ func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*
 	if int(state.Partitions) != len(plan.ExpectedRevisions) {
 		return nil, invalidRequest("expected one Group revision per partition")
 	}
-	results := make([]*cluster.ControlResponse, 0, len(plan.ExpectedRevisions))
+	results := make([]*ClusterControlResponse, 0, len(plan.ExpectedRevisions))
 	for partition, expected := range plan.ExpectedRevisions {
 		topic.Partition = uint32(partition)
 		w := plan.winner(topic.Partition)
-		result, err := a.Control(ctx, &cluster.ControlRequest{
+		result, err := a.Control(ctx, &ClusterControlRequest{
 			Topic: topic, Group: plan.Group, Reason: plan.Reason,
 			ExpectedIncarnation: plan.ClusterIncarnation, ExpectedRevision: expected,
-			Action:     cluster.ControlAction_CONTROL_ACTION_ASSIGN,
-			Assignment: &cluster.Assignment{Revision: plan.Revision, Principal: w.Principal, Consumer: w.Consumer},
+			Action:     ClusterControlAction_CONTROL_ACTION_ASSIGN,
+			Assignment: &ClusterAssignment{Revision: plan.Revision, Principal: w.Principal, Consumer: w.Consumer},
 		})
 		if err != nil {
 			return results, err

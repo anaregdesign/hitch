@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"connectrpc.com/connect"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
@@ -24,12 +23,12 @@ var (
 // [connect.Error] and its details.
 type RPCError struct {
 	Code   connect.Code
-	Reason pb.ErrorReason
+	Reason ErrorReason
 	cause  error
 }
 
 func (e *RPCError) Error() string {
-	if e.Reason == pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
+	if e.Reason == ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
 		return fmt.Sprintf("%v: %v", ErrUnknownCommit, e.cause)
 	}
 	return e.cause.Error()
@@ -41,17 +40,17 @@ func (e *RPCError) Unwrap() error {
 
 func (e *RPCError) Is(target error) bool {
 	switch e.Reason {
-	case pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED:
+	case ErrorReason_ERROR_REASON_OPERATION_EXPIRED:
 		return target == ErrOperationExpired
-	case pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
+	case ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
 		return target == ErrUnknownCommit
-	case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
+	case ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 		return target == ErrReadViewChanged
-	case pb.ErrorReason_ERROR_REASON_CROSS_SHARD:
+	case ErrorReason_ERROR_REASON_CROSS_SHARD:
 		return target == ErrCrossShard
-	case pb.ErrorReason_ERROR_REASON_INVALID_CURSOR:
+	case ErrorReason_ERROR_REASON_INVALID_CURSOR:
 		return target == ErrInvalidCursor
-	case pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
+	case ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
 		return target == ErrTransactionConflict
 	default:
 		return false
@@ -65,9 +64,9 @@ func publicError(err error) *RPCError {
 	if errors.As(err, &remote) {
 		for _, detail := range remote.Details() {
 			value, err := detail.Value()
-			if reason, ok := value.(*pb.ErrorDetail); err == nil && ok {
+			if reason, ok := value.(*ErrorDetail); err == nil && ok {
 				result.Reason = reason.Reason
-				if result.Reason == pb.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
+				if result.Reason == ErrorReason_ERROR_REASON_UNKNOWN_COMMIT {
 					break
 				}
 			}
@@ -86,8 +85,8 @@ func connectError(err error) error {
 		return failure.Cause
 	}
 	wire = connect.NewError(connectCode(failure.Code), failure.Cause)
-	if failure.Reason != pb.ErrorReason_ERROR_REASON_UNSPECIFIED {
-		detail, err := connect.NewErrorDetail(&pb.ErrorDetail{Reason: failure.Reason})
+	if failure.Reason != ErrorReason_ERROR_REASON_UNSPECIFIED {
+		detail, err := connect.NewErrorDetail(&ErrorDetail{Reason: failure.Reason})
 		if err != nil {
 			return connect.NewError(connect.CodeInternal, fmt.Errorf("encode Hitch error detail: %w", err))
 		}

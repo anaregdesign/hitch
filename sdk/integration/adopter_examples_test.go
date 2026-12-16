@@ -8,27 +8,26 @@ import (
 	"testing"
 
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
-	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
-func reserveRequest(resource, receipt []byte, operationID string) *kv.ApplyRequest {
-	return &kv.ApplyRequest{
-		Checks:    []*kv.Check{adopterAbsent(resource), adopterAbsent(receipt)},
-		Mutations: []*kv.Mutation{adopterPut(resource, []byte(operationID)), adopterPut(receipt, resource)},
+func reserveRequest(resource, receipt []byte, operationID string) *sdk.ApplyRequest {
+	return &sdk.ApplyRequest{
+		Checks:    []*sdk.Check{adopterAbsent(resource), adopterAbsent(receipt)},
+		Mutations: []*sdk.Mutation{adopterPut(resource, []byte(operationID)), adopterPut(receipt, resource)},
 	}
 }
 
-func adopterAbsent(key []byte) *kv.Check {
-	return &kv.Check{Key: key, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}
+func adopterAbsent(key []byte) *sdk.Check {
+	return &sdk.Check{Key: key, Condition: &sdk.Check_Existence{Existence: sdk.Existence_EXISTENCE_ABSENT}}
 }
 
-func adopterPut(key, value []byte) *kv.Mutation {
-	return &kv.Mutation{Key: key, Operation: &kv.Mutation_PutValue{PutValue: value}}
+func adopterPut(key, value []byte) *sdk.Mutation {
+	return &sdk.Mutation{Key: key, Operation: &sdk.Mutation_PutValue{PutValue: value}}
 }
 
-func nextClaim(ctx context.Context, space kvKeyspace, bounds *kv.KeyRange, receipt []byte) (*kv.ApplyRequest, error) {
-	request := &kv.ScanRequest{Range: bounds, Limit: 1}
+func nextClaim(ctx context.Context, space kvKeyspace, bounds *sdk.KeyRange, receipt []byte) (*sdk.ApplyRequest, error) {
+	request := &sdk.ScanRequest{Range: bounds, Limit: 1}
 	for {
 		page, err := space.Scan(ctx, request)
 		if err != nil {
@@ -36,13 +35,13 @@ func nextClaim(ctx context.Context, space kvKeyspace, bounds *kv.KeyRange, recei
 		}
 		if len(page.Records) != 0 {
 			task := page.Records[0]
-			return &kv.ApplyRequest{
-				Checks: []*kv.Check{
-					{Key: task.Key, Condition: &kv.Check_Revision{Revision: task.Revision}},
+			return &sdk.ApplyRequest{
+				Checks: []*sdk.Check{
+					{Key: task.Key, Condition: &sdk.Check_Revision{Revision: task.Revision}},
 					adopterAbsent(receipt),
 				},
-				Mutations: []*kv.Mutation{
-					{Key: task.Key, Operation: &kv.Mutation_Delete{Delete: new(kv.Delete)}},
+				Mutations: []*sdk.Mutation{
+					{Key: task.Key, Operation: &sdk.Mutation_Delete{Delete: new(sdk.Delete)}},
 					adopterPut(receipt, task.Key),
 				},
 			}, nil
@@ -56,8 +55,8 @@ func nextClaim(ctx context.Context, space kvKeyspace, bounds *kv.KeyRange, recei
 
 // reconcileReceipt is called only after an uncertain Apply. Missing stays
 // uncertain; a different receipt is an operation-ID conflict.
-func reconcileReceipt(ctx context.Context, space kvKeyspace, key, expected []byte) (*kv.Record, error) {
-	reply, err := space.Get(ctx, &kv.GetRequest{Key: key})
+func reconcileReceipt(ctx context.Context, space kvKeyspace, key, expected []byte) (*sdk.Record, error) {
+	reply, err := space.Get(ctx, &sdk.GetRequest{Key: key})
 	if err != nil {
 		return nil, errors.Join(err, sdk.ErrUnknownCommit)
 	}
@@ -91,11 +90,11 @@ func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
 	flashlightRecord(t, ctx, space, resource, []byte(id))
 
 	left, boundary := []byte{0x90}, []byte{0xa0}
-	if rows, err := space.BatchGet(ctx, &kv.BatchGetRequest{Keys: [][]byte{left, boundary}}); err != nil || len(rows.GetResults()) != 2 {
+	if rows, err := space.BatchGet(ctx, &sdk.BatchGetRequest{Keys: [][]byte{left, boundary}}); err != nil || len(rows.GetResults()) != 2 {
 		t.Fatalf("BatchGet across the split returned %v", err)
 	}
-	bounds := &kv.KeyRange{Start: []byte{0x9f}, End: []byte{0xa1}}
-	page, err := space.Scan(ctx, &kv.ScanRequest{Range: bounds, Limit: 1})
+	bounds := &sdk.KeyRange{Start: []byte{0x9f}, End: []byte{0xa1}}
+	page, err := space.Scan(ctx, &sdk.ScanRequest{Range: bounds, Limit: 1})
 	if err != nil || len(page.GetRecords()) != 0 || len(page.GetNextPageToken()) == 0 {
 		t.Fatalf("fixture did not present an empty page before the queue: %v, %v", page, err)
 	}
@@ -126,7 +125,7 @@ func (q *parityFixture) adopterExamples(t *testing.T, ctx context.Context) {
 	}
 }
 
-func (q *parityFixture) applyWithLostCommitReply(t *testing.T, ctx context.Context, space kvKeyspace, primary []byte, request *kv.ApplyRequest) []byte {
+func (q *parityFixture) applyWithLostCommitReply(t *testing.T, ctx context.Context, space kvKeyspace, primary []byte, request *sdk.ApplyRequest) []byte {
 	t.Helper()
 	if q.mode == "direct" {
 		cut := q.wire.arm(t, primary, clusterv1connect.TransactionServiceFinishPrimaryProcedure+"/commit", false, false)
