@@ -49,10 +49,11 @@ type gatewayBackend struct {
 }
 
 type gatewayTransport struct {
-	role, id  string
-	hosts     []string
-	current   atomic.Pointer[http.Transport]
-	preferred atomic.Uint64
+	connections connectionSet
+	role, id    string
+	hosts       []string
+	current     atomic.Pointer[http.Transport]
+	preferred   atomic.Uint64
 }
 
 func newGatewayBackend(cfg GatewayConfig, role string) (*gatewayBackend, error) {
@@ -70,7 +71,7 @@ func newGatewayBackend(cfg GatewayConfig, role string) (*gatewayBackend, error) 
 		}
 		b.transport.hosts = append(b.transport.hosts, u.Host)
 	}
-	cred, err := prepareCredentials(cfg.Credentials, role)
+	cred, err := prepareCredentials(cfg.Credentials, role, &b.transport.connections)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +93,7 @@ func newGatewayBackend(cfg GatewayConfig, role string) (*gatewayBackend, error) 
 }
 
 func (c *storeCredentials) gatewayTransport() *http.Transport {
-	return newTransport(&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: c.roots, Certificates: []tls.Certificate{c.certificate}, VerifyConnection: func(s tls.ConnectionState) error {
+	return c.newTransport(&tls.Config{MinVersion: tls.VersionTLS13, RootCAs: c.roots, Certificates: []tls.Certificate{c.certificate}, VerifyConnection: func(s tls.ConnectionState) error {
 		if len(s.VerifiedChains) > 0 && len(s.VerifiedChains[0]) > 0 {
 			if _, ok := hitchIdentity(s.VerifiedChains[0][0], "gateway"); ok {
 				return nil
@@ -151,7 +152,7 @@ func (t *gatewayTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func (b *gatewayBackend) UpdateCredentials(cfg Credentials) error {
 	t := &b.transport
-	c, err := prepareCredentials(cfg, t.role)
+	c, err := prepareCredentials(cfg, t.role, &t.connections)
 	if err != nil {
 		return err
 	}
@@ -180,6 +181,7 @@ func (b *gatewayBackend) CloseIdleConnections() {
 func (b *gatewayBackend) Close() {
 	if tr := b.transport.current.Swap(nil); tr != nil {
 		tr.CloseIdleConnections()
+		b.transport.connections.close()
 	}
 }
 

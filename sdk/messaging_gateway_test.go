@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -153,5 +154,57 @@ func TestGatewayAckRetriesIdenticalEffectsOnlyAfterLostReply(t *testing.T) {
 	}
 	if _, err := space.AckWithEffects(ctx, sub, token, applyReceipt()); !errors.Is(err, sdk.ErrUnavailable) || attempts.Load() != 3 {
 		t.Fatalf("nested retry: %v attempts=%d", err, attempts.Load())
+	}
+}
+
+func TestCloseReleasesHTTP2ConnectionAcrossCredentialRotation(t *testing.T) {
+	p := newTestPKI(t)
+	closed := make(chan struct{}, 1)
+	p.onState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server := p.serve(t, "gateway", "one", gatewayStream{serve: func(ctx context.Context, _ *messaging.SubscribeRequest, out *connect.ServerStream[sdk.Delivery]) error {
+		if err := out.Send(&sdk.Delivery{Incarnation: []byte("cluster")}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}.handler())
+	creds := func() sdk.Credentials {
+		return sdk.Credentials{Certificate: p.mint(t, "client", "worker", x509.ExtKeyUsageClientAuth), RootCAs: p.pool}
+	}
+	c, err := sdk.NewGatewayClient(sdk.GatewayConfig{Endpoint: server.URL, Credentials: creds()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	space, err := c.Keyspace("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := space.Subscribe(ctx, sdk.Subscription{TopicID: "events", Group: "jobs", Consumer: "alpha"}, nil, 1, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err = stream.Receive(); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.UpdateCredentials(creds()); err != nil {
+		t.Fatal(err)
+	}
+	c.CloseIdleConnections()
+	c.Close()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Fatal("retired transport held an HTTP/2 connection after Client.Close")
 	}
 }
