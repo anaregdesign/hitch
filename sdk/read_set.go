@@ -175,7 +175,7 @@ func (rs *ReadSet) ObserveRange(ctx context.Context, space *Keyspace, bounds *Ke
 	}
 	ctx, cancel := context.WithTimeout(ctx, space.client.operationTimeout)
 	defer cancel()
-	rows, guards, err := space.client.coordinator.GuardedScan(ctx, space.name, bounds)
+	rows, guards, err := kv.GuardedScan(ctx, space.name, bounds, space.client.backend.Scan)
 	if err != nil {
 		return nil, publicError(err)
 	}

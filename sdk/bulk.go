@@ -2,8 +2,7 @@ package sdk
 
 import (
 	"context"
-	"sync"
-	"sync/atomic"
+	"github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
 // BulkResult is one independent result at the corresponding input position.
@@ -29,23 +28,12 @@ func (s *Keyspace) BulkApply(ctx context.Context, in []*ApplyRequest) []BulkResu
 
 func runBulk[I, O any](ctx context.Context, in []I, call func(context.Context, I) (*O, error)) []BulkResult[O] {
 	out := make([]BulkResult[O], len(in))
-	var cursor atomic.Uint64
-	var workers sync.WaitGroup
-	for range min(8, len(in)) {
-		workers.Go(func() {
-			for {
-				i := cursor.Add(1) - 1
-				if i >= uint64(len(in)) {
-					return
-				}
-				if err := ctx.Err(); err != nil {
-					out[i].Err = err
-					continue
-				}
-				out[i].Response, out[i].Err = call(ctx, in[i])
-			}
-		})
-	}
-	workers.Wait()
+	kv.Parallel(len(in), func(i int) {
+		if err := ctx.Err(); err != nil {
+			out[i].Err = err
+			return
+		}
+		out[i].Response, out[i].Err = call(ctx, in[i])
+	})
 	return out
 }

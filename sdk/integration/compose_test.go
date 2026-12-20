@@ -153,9 +153,13 @@ func loadCertificate(t *testing.T, dir string) tls.Certificate {
 	return certificate
 }
 
-func keyspace(t *testing.T, client *gatewayClient, name string) kvKeyspace {
+func keyspace(t *testing.T, client *sdk.Client, name string) *sdk.Keyspace {
 	t.Helper()
-	return &gatewayKeyspace{client: client, name: name}
+	space, err := client.Keyspace(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return space
 }
 
 func put(t *testing.T, ctx context.Context, space kvKeyspace, key, value []byte) {

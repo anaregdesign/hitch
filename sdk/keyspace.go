@@ -26,44 +26,9 @@ func (s *Keyspace) Name() string {
 }
 
 type keyspaceRequest interface {
+	comparable
 	proto.Message
 	GetKeyspace() string
-}
-
-func execute[Req keyspaceRequest, Resp any](ctx context.Context, space *Keyspace, request Req,
-	bind func(Req, string), call func(*kv.Coordinator, context.Context, Req) (*Resp, error),
-) (*Resp, error) {
-	if space == nil || space.client == nil {
-		return nil, invalidRequest("a configured Keyspace handle is required")
-	}
-	ctx, cancel := context.WithTimeout(ctx, space.client.operationTimeout)
-	defer cancel()
-	if !request.ProtoReflect().IsValid() {
-		return nil, invalidRequest("request is required")
-	}
-	name := request.GetKeyspace()
-	if name != "" && name != space.name {
-		return nil, invalidRequest("request Keyspace differs from the bound Keyspace")
-	}
-	if name == "" {
-		size := proto.Size(request) + protowire.SizeTag(1) + protowire.SizeBytes(len(space.name))
-		if size > kv.MaxMessageBytes {
-			return nil, publicError(connect.NewError(connect.CodeResourceExhausted, errors.New("request exceeds the 4 MiB limit")))
-		}
-		request = proto.CloneOf(request)
-		bind(request, space.name)
-	}
-	response, err := call(space.client.coordinator, ctx, request)
-	if err != nil {
-		return nil, publicError(err)
-	}
-	return response, nil
-}
-
-// PooledProtoCodec returns a binary Protobuf Connect codec backed by 64 KiB+
-// buffer growth and zero-copy RawResponse marshaling.
-func PooledProtoCodec() connect.Codec {
-	return kv.PooledProtoCodec{}
 }
 
 // RawResponse wraps a pooled buffer holding an encoded hitch.kv.v1 response.
@@ -96,35 +61,52 @@ func (r *RawResponse) Release() {
 		return
 	}
 	r.buf.Release()
+	r.buf = nil
 }
 
-func executeShallow[Req keyspaceRequest, Resp any](ctx context.Context, space *Keyspace, request Req,
-	shallowBind func(Req, string) Req, call func(*kv.Coordinator, context.Context, Req) (*Resp, error),
+func execute[Req keyspaceRequest, Resp any](ctx context.Context, space *Keyspace, request Req,
+	shallowBind func(Req, string) Req, call func(backend, context.Context, Req) (*Resp, error),
 ) (*Resp, error) {
 	if space == nil || space.client == nil {
 		return nil, invalidRequest("a configured Keyspace handle is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, publicError(err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, space.client.operationTimeout)
 	defer cancel()
-	if !request.ProtoReflect().IsValid() {
-		return nil, invalidRequest("request is required")
+	request, err := boundRequest(space, request, shallowBind)
+	if err != nil {
+		return nil, err
 	}
-	name := request.GetKeyspace()
-	if name != "" && name != space.name {
-		return nil, invalidRequest("request Keyspace differs from the bound Keyspace")
-	}
-	if name == "" {
-		size := proto.Size(request) + protowire.SizeTag(1) + protowire.SizeBytes(len(space.name))
-		if size > kv.MaxMessageBytes {
-			return nil, publicError(connect.NewError(connect.CodeResourceExhausted, errors.New("request exceeds the 4 MiB limit")))
-		}
-		request = shallowBind(request, space.name)
-	}
-	response, err := call(space.client.coordinator, ctx, request)
+	response, err := call(space.client.backend, ctx, request)
 	if err != nil {
 		return nil, publicError(err)
 	}
 	return response, nil
+}
+
+func boundRequest[Req keyspaceRequest](space *Keyspace, request Req, shallowBind func(Req, string) Req) (Req, error) {
+	var zero Req
+	if request == zero {
+		return zero, invalidRequest("request is required")
+	}
+	name := request.GetKeyspace()
+	if name != "" && name != space.name {
+		return zero, invalidRequest("request Keyspace differs from the bound Keyspace")
+	}
+	if name == "" {
+		size := proto.Size(request) + protowire.SizeTag(1) + protowire.SizeBytes(len(space.name))
+		if size > kv.MaxMessageBytes {
+			return zero, publicError(connect.NewError(connect.CodeResourceExhausted, errors.New("request exceeds the 4 MiB limit")))
+		}
+		request = shallowBind(request, space.name)
+	}
+	return request, nil
+}
+
+func bindApplyRequest(r *ApplyRequest, name string) *ApplyRequest {
+	return &ApplyRequest{Keyspace: name, Checks: r.Checks, Mutations: r.Mutations, Publications: r.Publications, OperationId: r.OperationId}
 }
 
 func bindGetRequest(r *GetRequest, name string) *GetRequest {
@@ -147,13 +129,13 @@ func bindScanRequest(r *ScanRequest, name string) *ScanRequest {
 
 // Get reads one key. An absent response record denotes a missing key.
 func (s *Keyspace) Get(ctx context.Context, request *GetRequest) (*GetResponse, error) {
-	return executeShallow(ctx, s, request, bindGetRequest, (*kv.Coordinator).Get)
+	return execute(ctx, s, request, bindGetRequest, backend.Get)
 }
 
 // GetRaw reads one key and returns its serialized hitch.kv.v1.GetResponse bytes
 // in a pooled RawResponse without decoding inner Record fields.
 func (s *Keyspace) GetRaw(ctx context.Context, request *GetRequest) (*RawResponse, error) {
-	buf, err := executeShallow(ctx, s, request, bindGetRequest, (*kv.Coordinator).GetRaw)
+	buf, err := execute(ctx, s, request, bindGetRequest, backend.GetRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -162,13 +144,13 @@ func (s *Keyspace) GetRaw(ctx context.Context, request *GetRequest) (*RawRespons
 
 // BatchGet reads a logical batch at a common serialization point and preserves the request order.
 func (s *Keyspace) BatchGet(ctx context.Context, request *BatchGetRequest) (*BatchGetResponse, error) {
-	return executeShallow(ctx, s, request, bindBatchGetRequest, (*kv.Coordinator).BatchGet)
+	return execute(ctx, s, request, bindBatchGetRequest, backend.BatchGet)
 }
 
 // BatchGetRaw reads a consistent logical batch and returns its serialized
 // hitch.kv.v1.BatchGetResponse bytes in a pooled RawResponse.
 func (s *Keyspace) BatchGetRaw(ctx context.Context, request *BatchGetRequest) (*RawResponse, error) {
-	buf, err := executeShallow(ctx, s, request, bindBatchGetRequest, (*kv.Coordinator).BatchGetRaw)
+	buf, err := execute(ctx, s, request, bindBatchGetRequest, backend.BatchGetRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +170,7 @@ func (s *Keyspace) BatchGetKeys(ctx context.Context, keys [][]byte) ([]*BatchGet
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
 	defer cancel()
-	results, err := s.client.coordinator.BatchGetKeys(ctx, s.name, keys)
+	results, err := s.client.backend.BatchGetKeys(ctx, s.name, keys)
 	if err != nil {
 		return nil, publicError(err)
 	}
@@ -198,13 +180,13 @@ func (s *Keyspace) BatchGetKeys(ctx context.Context, keys [][]byte) ([]*BatchGet
 // Scan reads one page. Use the response's continuation with the original
 // range to continue, including when a page has no records.
 func (s *Keyspace) Scan(ctx context.Context, request *ScanRequest) (*ScanResponse, error) {
-	return executeShallow(ctx, s, request, bindScanRequest, (*kv.Coordinator).Scan)
+	return execute(ctx, s, request, bindScanRequest, backend.Scan)
 }
 
 // ScanRaw reads one page and returns its serialized hitch.kv.v1.ScanResponse
 // bytes in a pooled RawResponse without re-encoding Record entries.
 func (s *Keyspace) ScanRaw(ctx context.Context, request *ScanRequest) (*RawResponse, error) {
-	buf, err := executeShallow(ctx, s, request, bindScanRequest, (*kv.Coordinator).ScanRaw)
+	buf, err := execute(ctx, s, request, bindScanRequest, backend.ScanRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -214,14 +196,14 @@ func (s *Keyspace) ScanRaw(ctx context.Context, request *ScanRequest) (*RawRespo
 // Apply coordinates one conditional mutation batch. A failed condition is a
 // result, and an uncertain outcome matches ErrUnknownCommit.
 func (s *Keyspace) Apply(ctx context.Context, request *ApplyRequest) (*ApplyResponse, error) {
-	return execute(ctx, s, request, func(r *ApplyRequest, name string) { r.Keyspace = name }, (*kv.Coordinator).Apply)
+	return execute(ctx, s, request, bindApplyRequest, backend.Apply)
 }
 
 // ApplySingleShard coordinates one conditional mutation batch (1..128 checks
 // and mutations) strictly via 1PC on a single shard. If the keys span more than
 // one current shard, it returns ErrCrossShard without starting 2PC.
 func (s *Keyspace) ApplySingleShard(ctx context.Context, request *ApplyRequest) (*ApplyResponse, error) {
-	return execute(ctx, s, request, func(r *ApplyRequest, name string) { r.Keyspace = name }, (*kv.Coordinator).ApplySingleShard)
+	return execute(ctx, s, request, bindApplyRequest, backend.ApplySingleShard)
 }
 
 // MutationBatchResult records the outcome of one single-shard 1PC batch from
@@ -242,7 +224,7 @@ func (s *Keyspace) ApplyMutations(ctx context.Context, mutations []*Mutation) ([
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
 	defer cancel()
-	batches, err := s.client.coordinator.ApplyMutations(ctx, s.name, mutations)
+	batches, err := s.client.backend.ApplyMutations(ctx, s.name, mutations)
 	if err != nil {
 		return nil, publicError(err)
 	}

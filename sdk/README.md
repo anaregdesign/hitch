@@ -1,68 +1,78 @@
 # Hitch Go SDK
 
-## Connect directly
+## Choose a connection
 
-The SDK (`github.com/anaregdesign/hitch/sdk`) connects directly to a Hitch
-cluster over Connect. Use `sdk@v0.13.0` with Hitch `v0.16.0` and the tagged
-[Protobuf module](../pb/README.md) `pb@v0.13.0`.
-
-```sh
-go get github.com/anaregdesign/hitch/sdk@v0.13.0
-```
-
-The unused `Config.CachedPrimaryFinishRoute` field has been removed.
-Omit it from struct literals. Cached routing is on by default. Set
-`DisableCachedPrimaryFinishRoute: true` to force a fresh Catalog lookup.
-
-Configure the three catalog voter Store IDs and HTTPS origins, a certificate with a `hitch://coordinator/<id>` URI SAN, and the cluster CA roots. The SDK discovers shard replicas through the catalog. Make the advertised Store origins reachable from the SDK process. Each connection verifies the Store hostname and its exact `hitch://store/<id>` identity.
+Import only `github.com/anaregdesign/hitch/sdk` as `sdk`. Install the release
+matching your cluster. Load each certificate with `tls.LoadX509KeyPair` and
+supply the issuing CA bundle as an `*x509.CertPool`. A deployment chooses one
+constructor. Pass the resulting `*sdk.Client` to application code.
 
 ```go
-client, err := sdk.NewClient(sdk.Config{
-    SeedStores: []sdk.SeedStore{
-        {StoreID: 1, Origin: "https://store-1.example:8443"},
-        {StoreID: 2, Origin: "https://store-2.example:8443"},
-        {StoreID: 3, Origin: "https://store-3.example:8443"},
-    },
-    Credentials: sdk.Credentials{Certificate: coordinatorCertificate, RootCAs: clusterRoots},
-})
-if err != nil {
-    return err
+func direct(seeds []sdk.SeedStore, coordinator sdk.Credentials) (*sdk.Client, error) {
+    return sdk.NewDirectClient(sdk.DirectConfig{SeedStores: seeds, Credentials: coordinator})
 }
-defer client.Close()
 
-space, err := client.Keyspace("orders") // or sdk.DefaultKeyspace ("default")
-if err != nil {
-    return err
+func gateway(clientCert sdk.Credentials) (*sdk.Client, error) {
+    return sdk.NewGatewayClient(sdk.GatewayConfig{
+        Endpoint: "https://gateway.example.com", Credentials: clientCert,
+    })
 }
-record, err := space.Get(ctx, &sdk.GetRequest{Key: []byte("jobs/7")})
-if err != nil {
-    return err
-}
-if record.Record != nil {
-    fmt.Println(string(record.Record.Value))
+
+func writeOrder(ctx context.Context, client *sdk.Client) (*sdk.ApplyResponse, error) {
+    space, err := client.Keyspace("orders")
+    if err != nil { return nil, err }
+    key := []byte("orders/123")
+    return space.Apply(ctx, &sdk.ApplyRequest{
+        Checks: []*sdk.Check{sdk.CheckAbsent(key)},
+        Mutations: []*sdk.Mutation{sdk.PutMutation(key, []byte("created"))},
+    })
 }
 ```
 
-Import `github.com/anaregdesign/hitch/sdk`. KV messages, enums and oneof
-wrappers keep their generated names. Cluster types and constants gain the
-`Cluster` prefix, so `sdk.ClusterEventKind` selects a subscription filter
-and `sdk.EventKind` still identifies telemetry events. Existing code using
-generated types works unchanged. The aliases preserve type identity and
-add no conversion, copy or allocation. After migrating imports, run
-`go mod tidy` to record `pb` as indirect if nothing else imports it.
+| Deployment | mTLS identity | Reachability and cost |
+| --- | --- | --- |
+| Direct | `hitch://coordinator/<id>` | Three Catalog seed IDs and HTTPS origins, then every advertised Store. Routes and connections are shared per client. |
+| Gateway | `hitch://client/<id>` | Only the configured HTTPS origin and optional `AdditionalEndpoints`. One extra hop. No Store discovery. Use a TLS passthrough load balancer. |
+| Group administration | `hitch://operator/<id>` | Use `NewDirectMessagingAdmin` or `NewGatewayMessagingAdmin` with the same configuration types and separate credentials. |
 
-Load the client certificate and key with `tls.LoadX509KeyPair`. Populate the trusted root pool from the deployment's CA bundle.
+Both modes require [explicit grants](../docs/configuration.md). A Gateway authenticates its
+outbound SDK separately for each principal. Its replicas must share the ID mapping and
+signing key. Keep saved operation tokens on their original connection mode and cluster.
+The SDK aliases wire messages and oneof variants without copying. The public Group
+control request carries no routing target. The SDK fills in Store routes internally.
 
-Applications that use the optional [Gateway](../gateway/README.md) can connect with the generated `kvv1connect.KVServiceClient` and a `hitch://client/<id>` credential.
+### Client operations
+
+| Scope | Operations in both modes |
+| --- | --- |
+| Client | `Keyspace`, `Ping`, `UpdateCredentials`, `CloseIdleConnections`, `Close` |
+| Reads | `Get`, `BatchGet`, `Scan`, their `Raw` forms, `BatchGetKeys`, `BulkGet` |
+| Writes | `Apply`, `ApplySingleShard`, `ApplyMutations`, `BulkApply`, `RetryCAS`, `PrepareApply`, `LookupApply`, `ReadSet` |
+| Snapshot | `OpenSnapshot`, `Get`, `BatchGet`, `Scan`, `Close` |
+| Messaging | `PreparePublish`, `Publish`, `Subscribe`, `Receive`, `Close`, `Inspect`, `Ack`, `AckCompleted`, `AckWithEffects`, `Nack` |
+| MessagingAdmin | `Inspect`, `Control`, `Rebalance`, `Close` |
+
+`ApplySingleShard` rejects a cross-shard request before 2PC. `ApplyMutations`
+returns independently committed single-shard batches. `BulkApply` submits
+independent atomic requests. Use one `Apply` when all changes must commit together.
+`BatchGetKeys` preserves order and duplicate keys across independent batches.
+Use `BatchGet` for one read point. Call `Release` after consuming a raw response.
+Use `errors.As` with `*sdk.RPCError` and `errors.Is` with SDK sentinels such as
+`ErrPermissionDenied`, `ErrUnavailable`, `ErrResourceExhausted`, `ErrInvalidArgument`,
+`ErrTransactionConflict`, `ErrUnknownCommit`, `ErrSnapshotExpired`, `ErrOffsetExpired`
+or context cancellation and deadline errors. Check unknown outcomes first.
 
 ### Client lifetime and deadlines
 
-Share one client across concurrent calls. The SDK caches routes, tries
-eligible replicas, and refreshes routes after placement changes. The
+Share one client across concurrent calls. Close it on shutdown. Direct caches
+routes, tries eligible replicas and refreshes routes after placement changes.
+Gateway connects only to the configured public origins. A transport failure
+can move a replayable read to the next origin. A failed write moves only the
+next call. The client never automatically resubmits an uncertain Apply. The
 earlier of the caller's deadline and `OperationTimeout` bounds the full
 operation. The default operation timeout is ten seconds. Call `Ping(ctx)`
 to check Catalog connectivity and `UpdateCredentials` to replace the
-certificate and roots while keeping the same coordinator identity.
+certificate and roots while keeping the same authenticated principal.
 
 ## Keyspace handles and reads
 
@@ -106,7 +116,7 @@ After an unknown outcome, read the receipt using the same Keyspace. A matching r
 
 Before dispatch call `saved, err := space.PrepareApply(ctx, request)` and
 durably save the returned Protobuf. Submit `space.Apply(ctx, saved)`. After
-a lost reply a client with the same coordinator ID can call
+a lost reply a client with the same principal and connection mode can call
 `space.LookupApply(ctx, saved)` or repeat the saved request. New admissions
 close after 60 seconds. Results remain available for at least ten minutes
 after decision under the [clock assumptions](../docs/design/durable-decisions.md).
@@ -120,9 +130,33 @@ open `space.OpenSnapshot(ctx, ttl)` for up to one minute and release it with
 
 ## Subscribe to a Topic
 
+```mermaid
+sequenceDiagram
+    participant P as Publisher SDK
+    participant G as Gateway running Direct SDK
+    participant S as Store quorum
+    participant C as Subscriber SDK
+    P->>G: PreparePublish, then Publish with the saved ID
+    G->>S: Atomic Apply including the publication
+    S-->>G: Durable decision
+    G-->>P: Result
+    C->>G: Subscribe with Group and credit
+    G->>S: Open stream as the consumer principal
+    S-->>G: Leased range and ACK token
+    G-->>C: Forward within credit
+    C->>G: AckWithEffects on any replica
+    G->>S: Commit effects and advance the contiguous cursor together
+    S-->>G: Next offset
+    G-->>C: Next offset
+```
+
+Direct publishers and consumers call the same SDK operations. Their process
+runs the coordinator locally. To publish atomically with business data,
+put the publications in the same `ApplyRequest` as the mutations.
+
 `Keyspace.Subscribe` returns a `*sdk.SubscriptionStream`. Call `Receive` from one
 goroutine until canceled. The first call opens a server stream to the partition
-owner. Route recovery and transport retries resume at the durable Group cursor
+owner through the selected backend. Route recovery and transport retries resume at the durable Group cursor
 after the first frame. Keep the subscription context alive and close the
 stream on exit. `Client.Close` also cancels open subscription contexts.
 `OperationTimeout` bounds individual connection attempts and unary calls.
@@ -194,8 +228,8 @@ import (
     "github.com/anaregdesign/hitch/sdk"
 )
 
-func provision(ctx context.Context, cfg sdk.Config) error {
-    admin, err := sdk.NewMessagingAdmin(cfg)
+func provision(ctx context.Context, cfg sdk.DirectConfig) error {
+    admin, err := sdk.NewDirectMessagingAdmin(cfg)
     if err != nil { return err }
     defer admin.Close()
     topic := &sdk.ClusterTopicPartition{Keyspace: "orders", TopicId: "jobs"}
@@ -269,11 +303,11 @@ eight independent calls concurrently. Each result keeps the original input
 position and its own response or error. Do not assume execution order,
 a common read point or group atomicity.
 
-- `space.BatchGetKeys(ctx, keys)` is the multi-shard read counterpart to `ApplyMutations`: it validates `1..N` keys, deduplicates and partitions unique keys by current `ShardRoute` into bounded (`<= 128` keys and `<= 4 MiB`) single-shard `BatchGet` calls with up to `8` concurrent workers (re-partitioning automatically if a shard splits concurrently), and returns `[]*sdk.BatchGetResult` in the exact order and length of `keys` (cloning records for duplicate input keys). Unlike `space.BatchGet`, distinct shards use separate per-shard linearizable read points and do not return a shard-local `ReadView`.
+- `space.BatchGetKeys(ctx, keys)` deduplicates and sorts keys, then returns one result per input in original order. Direct uses cached shard boundaries. Gateway sends bounded batches and splits oversized responses. Independent batches can observe different read points. Use one `BatchGet` or a Snapshot when a consistent cut is required.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
 - Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. Range reads include gaps and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.
-- `space.ApplyMutations(ctx, mutations)` validates unconditional mutations (`sdk.PutMutation` / `sdk.DeleteMutation`) up front, partitions them by current `ShardRoute` into bounded (`<= 128` operations and `<= 4 MiB`) single-shard `1PC` batches (re-partitioning automatically if a shard splits or merges before commit), executes them concurrently across shards without invoking `2PC`, and returns per-batch `MutationBatchResult` entries alongside any combined error.
+- `space.ApplyMutations(ctx, mutations)` validates unconditional writes, then runs independent 1PC batches of up to 128 mutations with at most eight workers. Direct groups by route. Gateway splits only after a definitive cross-shard rejection. Check each batch result before retrying. An uncertain batch must be reconciled as a unit.
 
 ## Verification
 

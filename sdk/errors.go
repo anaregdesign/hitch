@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -9,6 +10,12 @@ import (
 )
 
 var (
+	ErrPermissionDenied  = errors.New("permission denied")
+	ErrUnavailable       = errors.New("service unavailable")
+	ErrResourceExhausted = errors.New("resource exhausted")
+	ErrInvalidArgument   = errors.New("invalid argument")
+	ErrUnauthenticated   = errors.New("unauthenticated")
+
 	ErrOperationExpired       = errors.New("operation ID expired")
 	ErrUnknownCommit          = errors.New("Apply may have committed")
 	ErrReadViewChanged        = errors.New("read view changed")
@@ -39,7 +46,43 @@ func (e *RPCError) Unwrap() error {
 }
 
 func (e *RPCError) Is(target error) bool {
+	switch e.Code {
+	case connect.CodeDeadlineExceeded:
+		if target == context.DeadlineExceeded {
+			return true
+		}
+	case connect.CodeCanceled:
+		if target == context.Canceled {
+			return true
+		}
+	case connect.CodePermissionDenied:
+		if target == ErrPermissionDenied {
+			return true
+		}
+	case connect.CodeUnauthenticated:
+		if target == ErrUnauthenticated {
+			return true
+		}
+	case connect.CodeInvalidArgument:
+		if target == ErrInvalidArgument {
+			return true
+		}
+	case connect.CodeResourceExhausted:
+		if target == ErrResourceExhausted {
+			return true
+		}
+	case connect.CodeUnavailable:
+		if target == ErrUnavailable {
+			return true
+		}
+	case connect.CodeOutOfRange:
+		if target == ErrOffsetExpired {
+			return true
+		}
+	}
 	switch e.Reason {
+	case ErrorReason_ERROR_REASON_SNAPSHOT_EXPIRED:
+		return target == ErrSnapshotExpired
 	case ErrorReason_ERROR_REASON_OPERATION_EXPIRED:
 		return target == ErrOperationExpired
 	case ErrorReason_ERROR_REASON_UNKNOWN_COMMIT:
@@ -57,8 +100,26 @@ func (e *RPCError) Is(target error) bool {
 	}
 }
 
+func normalizeError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return publicError(err)
+}
+
 func publicError(err error) *RPCError {
+	if already, ok := err.(*RPCError); ok {
+		return already
+	}
 	err = connectError(err)
+	if connect.CodeOf(err) == connect.CodeUnknown {
+		switch {
+		case errors.Is(err, context.Canceled):
+			err = connect.NewError(connect.CodeCanceled, err)
+		case errors.Is(err, context.DeadlineExceeded):
+			err = connect.NewError(connect.CodeDeadlineExceeded, err)
+		}
+	}
 	result := &RPCError{Code: connect.CodeOf(err), cause: err}
 	var remote *connect.Error
 	if errors.As(err, &remote) {

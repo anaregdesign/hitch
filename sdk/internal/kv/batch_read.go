@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"context"
 	"slices"
-	"sync"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
-
-const maxConcurrentBatchReads = 8
 
 type keyBatch struct {
 	startIndex int
@@ -59,28 +56,15 @@ func (h *Coordinator) BatchGetKeys(ctx context.Context, keyspace string, keys []
 		workCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		batchErrs := make([]error, len(batches))
-		sem := make(chan struct{}, min(len(batches), maxConcurrentBatchReads))
-		var wg sync.WaitGroup
-		for i, batch := range batches {
-			wg.Add(1)
-			go func(index int, item keyBatch) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-workCtx.Done():
-					return
-				}
-				if workCtx.Err() != nil {
-					return
-				}
-				if err := h.executePartitionedKeyBatch(workCtx, keyspace, item, uniqueRecords, 0); err != nil {
-					batchErrs[index] = err
-					cancel()
-				}
-			}(i, batch)
-		}
-		wg.Wait()
+		Parallel(len(batches), func(index int) {
+			if workCtx.Err() != nil {
+				return
+			}
+			if err := h.executePartitionedKeyBatch(workCtx, keyspace, batches[index], uniqueRecords, 0); err != nil {
+				batchErrs[index] = err
+				cancel()
+			}
+		})
 		for _, batchErr := range batchErrs {
 			if batchErr != nil {
 				if ctx.Err() != nil && failureOf(batchErr) == nil {

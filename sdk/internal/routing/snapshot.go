@@ -34,7 +34,7 @@ func (r *Router) CloseSnapshot(ctx context.Context, lease *cluster.SnapshotLease
 // The caller uses only the read methods of this coordinator. It never runs a
 // guard-only Apply at a newer timestamp to validate historical observations.
 func (r *Router) SnapshotReader(lease *cluster.SnapshotLease) *kv.Coordinator {
-	return kv.New(snapshotRoutes{r, lease}, "")
+	return kv.NewSnapshotReader(snapshotRoutes{r, lease})
 }
 
 type snapshotRoutes struct {

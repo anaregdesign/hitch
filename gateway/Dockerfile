@@ -4,11 +4,9 @@ ENV CGO_ENABLED=0 GOWORK=off GOTOOLCHAIN=local
 
 WORKDIR /src/gateway
 COPY gateway/go.mod gateway/go.sum ./
-COPY sdk/go.mod sdk/go.sum ../sdk/
 RUN go mod download
 COPY gateway/cmd/ ./cmd/
 COPY gateway/internal/ ./internal/
-COPY sdk/ ../sdk/
 RUN go build -trimpath -ldflags="-s -w" -o /out/hitch-gateway ./cmd/gateway
 
 FROM scratch

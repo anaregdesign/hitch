@@ -83,17 +83,17 @@ func managementFixture(t *testing.T, m *managedTopic) (*sdk.MessagingAdmin, *sdk
 	}))
 	store.route.Store(testShard(seed))
 	seeds := []sdk.SeedStore{seed, p.seed(t, 2, store.handler()), p.seed(t, 3, store.handler())}
-	cfg := sdk.Config{SeedStores: seeds, Credentials: p.credentials(t, "proj"), OperationTimeout: 2 * time.Second}
-	if a, err := sdk.NewMessagingAdmin(cfg); err == nil {
+	cfg := sdk.DirectConfig{SeedStores: seeds, Credentials: p.credentials(t, "proj"), OperationTimeout: 2 * time.Second}
+	if a, err := sdk.NewDirectMessagingAdmin(cfg); err == nil {
 		a.Close()
 		t.Fatal("accepted coordinator as operator")
 	}
 	cfg.Credentials.Certificate = p.mint(t, "operator", "ops", x509.ExtKeyUsageClientAuth)
-	if c, err := sdk.NewClient(cfg); err == nil {
+	if c, err := sdk.NewDirectClient(cfg); err == nil {
 		c.Close()
 		t.Fatal("accepted operator as coordinator")
 	}
-	admin, err := sdk.NewMessagingAdmin(cfg)
+	admin, err := sdk.NewDirectMessagingAdmin(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,8 +134,8 @@ func TestControlPinsAndConditionalReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := &cluster.ControlRequest{Topic: topic, Group: "jobs", ExpectedRevision: status.Revision, Reason: "recover",
-		Action: cluster.ControlAction_CONTROL_ACTION_SEEK, Start: &cluster.ControlRequest_Offset{Offset: 5}, ExpectedNext: proto.Uint64(3)}
+	req := &sdk.ClusterControlRequest{Topic: topic, Group: "jobs", ExpectedRevision: status.Revision, Reason: "recover",
+		Action: cluster.ControlAction_CONTROL_ACTION_SEEK, Start: &sdk.ClusterControlRequest_Offset{Offset: 5}, ExpectedNext: proto.Uint64(3)}
 	if _, err := admin.Control(ctx, req); connect.CodeOf(err) != connect.CodeInvalidArgument {
 		t.Fatalf("missing incarnation: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestControlPinsAndConditionalReplay(t *testing.T) {
 	if res, err := admin.Control(ctx, req); err != nil || res.Revision != 12 || calls.Load() != 2 || !proto.Equal(before, req) {
 		t.Fatalf("control retry: %v %v", res, err)
 	}
-	req.ExpectedRevision, req.ExpectedNext, req.Start = 12, proto.Uint64(5), &cluster.ControlRequest_Offset{Offset: 1}
+	req.ExpectedRevision, req.ExpectedNext, req.Start = 12, proto.Uint64(5), &sdk.ClusterControlRequest_Offset{Offset: 1}
 	if _, err := admin.Control(ctx, req); !errors.Is(err, sdk.ErrOffsetExpired) || connect.CodeOf(err) != connect.CodeOutOfRange {
 		t.Fatalf("expiry: %v", err)
 	}

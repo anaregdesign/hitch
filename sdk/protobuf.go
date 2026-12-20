@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	admin "github.com/anaregdesign/hitch/pb/hitch/admin/v1"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 )
@@ -60,6 +61,7 @@ const (
 	ErrorReason_ERROR_REASON_INVALID_CURSOR       = kv.ErrorReason_ERROR_REASON_INVALID_CURSOR
 	ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT = kv.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT
 	ErrorReason_ERROR_REASON_OPERATION_EXPIRED    = kv.ErrorReason_ERROR_REASON_OPERATION_EXPIRED
+	ErrorReason_ERROR_REASON_SNAPSHOT_EXPIRED     = kv.ErrorReason_ERROR_REASON_SNAPSHOT_EXPIRED
 )
 
 // Delivery, inspection and administration of a subscription. The SDK
@@ -75,13 +77,12 @@ type (
 	ClusterControlAudit              = cluster.ControlAudit
 	ClusterDeadLetter                = cluster.DeadLetter
 	ClusterControlAction             = cluster.ControlAction
-	ClusterControlRequest            = cluster.ControlRequest
-	ClusterControlRequest_Offset     = cluster.ControlRequest_Offset
-	ClusterControlRequest_UnixMillis = cluster.ControlRequest_UnixMillis
-	ClusterControlRequest_Latest     = cluster.ControlRequest_Latest
-	ClusterControlRequest_Earliest   = cluster.ControlRequest_Earliest
+	ClusterControlRequest            = admin.ControlRequest
+	ClusterControlRequest_Offset     = admin.ControlRequest_Offset
+	ClusterControlRequest_UnixMillis = admin.ControlRequest_UnixMillis
+	ClusterControlRequest_Latest     = admin.ControlRequest_Latest
+	ClusterControlRequest_Earliest   = admin.ControlRequest_Earliest
 	ClusterControlResponse           = cluster.ControlResponse
-	ClusterShardTarget               = cluster.ShardTarget
 )
 
 const (
@@ -99,22 +100,4 @@ const (
 	ClusterControlAction_CONTROL_ACTION_SEEK                = cluster.ControlAction_CONTROL_ACTION_SEEK
 	ClusterControlAction_CONTROL_ACTION_ASSIGN              = cluster.ControlAction_CONTROL_ACTION_ASSIGN
 	ClusterControlAction_CONTROL_ACTION_RELEASE_DEAD_LETTER = cluster.ControlAction_CONTROL_ACTION_RELEASE_DEAD_LETTER
-)
-
-// Snapshot and routing details on the underlying Connect error.
-type (
-	ClusterSnapshotExpired      = cluster.SnapshotExpired
-	ClusterRoutingFailure       = cluster.RoutingFailure
-	ClusterRoutingFailureReason = cluster.RoutingFailureReason
-	ClusterShardRoute           = cluster.ShardRoute
-	ClusterPhysicalKeyRange     = cluster.PhysicalKeyRange
-	ClusterShardReplica         = cluster.ShardReplica
-	ClusterStoreEndpoint        = cluster.StoreEndpoint
-)
-
-const (
-	ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_UNSPECIFIED        = cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_UNSPECIFIED
-	ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER         = cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER
-	ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET = cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET
-	ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD        = cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD
 )

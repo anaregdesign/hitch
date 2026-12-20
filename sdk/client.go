@@ -1,8 +1,4 @@
-// Package sdk provides a Go client that connects directly to Hitch Stores.
-//
-// Protobuf messages and enums in the public API are aliases of the generated
-// types. KV names are unchanged. Cluster names and their enum constants use
-// the Cluster prefix to distinguish them from KV and SDK names such as EventKind.
+// Package sdk provides a common Keyspace API over Direct and Gateway connections.
 package sdk
 
 import (
@@ -12,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
@@ -27,15 +24,15 @@ type SeedStore struct {
 	Origin  string
 }
 
-// Credentials authenticates the caller and verifies Store certificates.
+// Credentials authenticates the caller and verifies peer certificates.
 type Credentials struct {
 	Certificate tls.Certificate
 	RootCAs     *x509.CertPool
 }
 
-// Config selects the Catalog voters and mTLS identity. NewClient requires a
-// coordinator certificate and NewMessagingAdmin requires an operator certificate.
-type Config struct {
+// DirectConfig selects the Catalog voters and mTLS identity. NewDirectClient requires a
+// coordinator certificate and NewDirectMessagingAdmin requires an operator certificate.
+type DirectConfig struct {
 	SeedStores  []SeedStore
 	Credentials Credentials
 
@@ -64,13 +61,43 @@ type Config struct {
 type Client struct {
 	streams          context.Context
 	stopStreams      context.CancelFunc
-	router           *routing.Router
-	coordinator      *kv.Coordinator
-	coordinatorID    string
+	backend          backend
 	operationTimeout time.Duration
 }
 
-func newStoreRouter(cfg Config, role string) (*routing.Router, string, time.Duration, error) {
+type backend interface {
+	Get(context.Context, *GetRequest) (*GetResponse, error)
+	BatchGet(context.Context, *BatchGetRequest) (*BatchGetResponse, error)
+	Scan(context.Context, *ScanRequest) (*ScanResponse, error)
+	GetRaw(context.Context, *GetRequest) (*kv.RawBuffer, error)
+	BatchGetRaw(context.Context, *BatchGetRequest) (*kv.RawBuffer, error)
+	ScanRaw(context.Context, *ScanRequest) (*kv.RawBuffer, error)
+	BatchGetKeys(context.Context, string, [][]byte) ([]*BatchGetResult, error)
+	Apply(context.Context, *ApplyRequest) (*ApplyResponse, error)
+	ApplySingleShard(context.Context, *ApplyRequest) (*ApplyResponse, error)
+	ApplyMutations(context.Context, string, []*Mutation) ([]kv.MutationBatch, error)
+	PrepareApply(context.Context, *ApplyRequest) (*ApplyRequest, error)
+	LookupApply(context.Context, *ApplyRequest) (*ApplyResponse, error)
+	openSnapshot(context.Context, string, time.Duration) (snapshotReader, time.Duration, error)
+	messagingBackend
+	Ping(context.Context) error
+	UpdateCredentials(Credentials) error
+	CloseIdleConnections()
+	Close()
+}
+
+type directBackend struct {
+	*kv.Coordinator
+	router        *routing.Router
+	coordinatorID string
+}
+
+func newClient(b backend, timeout time.Duration) *Client {
+	streams, cancel := context.WithCancel(context.Background())
+	return &Client{streams: streams, stopStreams: cancel, backend: b, operationTimeout: timeout}
+}
+
+func newStoreRouter(cfg DirectConfig, role string) (*routing.Router, string, time.Duration, error) {
 	if len(cfg.SeedStores) != 3 {
 		return nil, "", 0, errors.New("three Catalog seed Stores are required")
 	}
@@ -84,16 +111,16 @@ func newStoreRouter(cfg Config, role string) (*routing.Router, string, time.Dura
 	if err != nil {
 		return nil, "", 0, err
 	}
-	seeds := make([]*ClusterStoreEndpoint, 0, len(cfg.SeedStores))
+	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
 	for _, seed := range cfg.SeedStores {
-		seeds = append(seeds, &ClusterStoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
+		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
 	}
 	router, err := routing.New(seeds, credentials.storeClient)
 	return router, credentials.id, cfg.OperationTimeout, err
 }
 
-// NewClient validates configuration and prepares connections on demand.
-func NewClient(cfg Config) (*Client, error) {
+// NewDirectClient validates configuration and prepares connections on demand.
+func NewDirectClient(cfg DirectConfig) (*Client, error) {
 	router, id, timeout, err := newStoreRouter(cfg, "coordinator")
 	if err != nil {
 		return nil, err
@@ -108,20 +135,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.Observe != nil {
 		configureObservers(router, coordinator, cfg.Observe)
 	}
-	streams, stopStreams := context.WithCancel(context.Background())
-	return &Client{streams: streams, stopStreams: stopStreams,
-		router: router, coordinator: coordinator, coordinatorID: id,
-		operationTimeout: timeout,
-	}, nil
-}
-
-// ActiveProtocolVersion returns the highest cluster active_protocol_version
-// observed by this client on catalog route lookups, or 0 before any lookup.
-func (c *Client) ActiveProtocolVersion() uint32 {
-	if c == nil || c.router == nil {
-		return 0
-	}
-	return c.router.ActiveProtocolVersion()
+	return newClient(&directBackend{Coordinator: coordinator, router: router, coordinatorID: id}, timeout), nil
 }
 
 // DefaultKeyspace is the conventional default Keyspace name.
@@ -135,7 +149,7 @@ func ValidKeyspace(name string) bool {
 
 // Keyspace binds a validated Keyspace name for future requests.
 func (c *Client) Keyspace(name string) (*Keyspace, error) {
-	if c == nil || c.router == nil {
+	if c == nil || c.backend == nil {
 		return nil, invalidRequest("a configured Hitch client is required")
 	}
 	if !kv.ValidKeyspace(name) {
@@ -144,23 +158,31 @@ func (c *Client) Keyspace(name string) (*Keyspace, error) {
 	return &Keyspace{client: c, name: name}, nil
 }
 
-// Ping verifies connectivity to the Catalog with a fresh route lookup.
+// Ping checks reachability through the configured connection to the Catalog.
 func (c *Client) Ping(ctx context.Context) error {
-	if c == nil || c.router == nil {
+	if c == nil || c.backend == nil {
 		return invalidRequest("a configured Hitch client is required")
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.operationTimeout)
 	defer cancel()
-	_, err := c.router.Refresh(ctx, kv.MinPhysicalPosition)
+	return normalizeError(c.backend.Ping(ctx))
+}
+
+func (b *directBackend) Ping(ctx context.Context) error {
+	_, err := b.router.Refresh(ctx, kv.MinPhysicalPosition)
 	return err
 }
 
-// UpdateCredentials installs a new certificate and trust roots for subsequent
-// Store RPCs. The authenticated coordinator ID must stay the same.
+// UpdateCredentials changes the certificate and roots for new connections.
+// Rotation must keep the authenticated identity.
 func (c *Client) UpdateCredentials(cfg Credentials) error {
-	if c == nil || c.router == nil {
-		return invalidRequest("a configured Hitch client is required")
+	if c == nil || c.backend == nil || c.streams.Err() != nil {
+		return invalidRequest("an open Hitch client is required")
 	}
+	return c.backend.UpdateCredentials(cfg)
+}
+
+func (c *directBackend) UpdateCredentials(cfg Credentials) error {
 	credentials, err := prepareCredentials(cfg, "coordinator")
 	if err != nil {
 		return err
@@ -171,26 +193,25 @@ func (c *Client) UpdateCredentials(cfg Credentials) error {
 	return c.router.ReplaceClientFactory(credentials.storeClient)
 }
 
-// CloseIdleConnections closes idle Store connections. The client remains usable.
+// CloseIdleConnections releases pooled idle connections without closing the client.
 func (c *Client) CloseIdleConnections() {
-	if c != nil && c.router != nil {
-		c.router.DrainIdleConnections()
+	if c != nil && c.backend != nil {
+		c.backend.CloseIdleConnections()
 	}
 }
 
-// Close retires the client, drains background secondary lock pushes, and
-// releases its idle connections.
+func (b *directBackend) CloseIdleConnections() { b.router.DrainIdleConnections() }
+
+// Close interrupts subscriptions, drains coordinator work and closes transports.
 func (c *Client) Close() {
-	if c == nil {
+	if c == nil || c.backend == nil {
 		return
 	}
-	if c.stopStreams != nil {
-		c.stopStreams()
-	}
-	if c.coordinator != nil {
-		c.coordinator.Close()
-	}
-	if c.router != nil {
-		c.router.Close()
-	}
+	c.stopStreams()
+	c.backend.Close()
+}
+
+func (b *directBackend) Close() {
+	b.Coordinator.Close()
+	b.router.Close()
 }

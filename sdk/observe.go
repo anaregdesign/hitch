@@ -166,13 +166,13 @@ func outcome(err error, response connect.AnyResponse) string {
 				case ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 					return "read_view_changed"
 				}
-			case *ClusterRoutingFailure:
+			case *cluster.RoutingFailure:
 				switch message.Reason {
-				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER:
+				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER:
 					return "not_leader"
-				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET:
+				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_STALE_SHARD_TARGET:
 					return "stale_shard_target"
-				case ClusterRoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
+				case cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_WRONG_SHARD:
 					return "wrong_shard"
 				}
 			}

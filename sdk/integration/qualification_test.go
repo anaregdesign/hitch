@@ -99,7 +99,7 @@ func newFixtureTransport(roots *x509.CertPool, cert tls.Certificate) *http.Trans
 
 func qualificationDirect(t *testing.T, dir string, seeds []sdk.SeedStore, name string) kvKeyspace {
 	t.Helper()
-	client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+	client, err := sdk.NewDirectClient(sdk.DirectConfig{SeedStores: seeds, Credentials: sdk.Credentials{
 		RootCAs: loadRoots(t, dir), Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")),
 	}})
 	if err != nil {
@@ -141,8 +141,8 @@ func (q *parityFixture) startGateway(t *testing.T, index int) {
 		"HITCH_GATEWAY_READINESS_ADDR=", "HITCH_GATEWAY_REQUEST_TIMEOUT=10s", "HITCH_STORE_SEEDS="+q.wire.seedEnv(),
 		"HITCH_TLS_CA_FILE="+filepath.Join(server, "ca.pem"),
 		"HITCH_TLS_CERT_FILE="+filepath.Join(server, "cert.pem"), "HITCH_TLS_KEY_FILE="+filepath.Join(server, "key.pem"),
-		"HITCH_COORDINATOR_TLS_CERT_FILE="+filepath.Join(coordinator, "cert.pem"),
-		"HITCH_COORDINATOR_TLS_KEY_FILE="+filepath.Join(coordinator, "key.pem"),
+		"HITCH_GATEWAY_SIGNING_KEY_FILE="+filepath.Join(q.dir, "gateway-signing.key"),
+		qualificationPrincipal(t, coordinator),
 	)
 	startQualificationProcess(t, command, id)
 	q.gateway[index] = command
@@ -295,7 +295,7 @@ func (q *parityFixture) resolveFault(ctx context.Context, t *testing.T, write re
 	for _, event := range events {
 		if event.Forwarded && event.Outcome != "route_rejected" && event.Outcome != "no_connection" &&
 			(strings.Contains(event.Procedure, "Prewrite") || event.Procedure == clusterv1connect.StoreKVServiceApplyProcedure ||
-			strings.Contains(event.Procedure, "FinishPrimary")) {
+				strings.Contains(event.Procedure, "FinishPrimary")) {
 			forwarded[event.Start] = event.ref
 		}
 	}
@@ -513,4 +513,16 @@ func qualificationMetric(t *testing.T, raw []byte, metric string) float64 {
 	}
 	t.Fatalf("missing metric %s", metric)
 	return 0
+}
+
+func qualificationPrincipal(t *testing.T, coordinator string) string {
+	t.Helper()
+	grants, err := json.Marshal([]map[string]any{{
+		"role": "client", "id": "test-client", "keyspaces": []string{"default", "secondary"},
+		"cert_file": filepath.Join(coordinator, "cert.pem"), "key_file": filepath.Join(coordinator, "key.pem"),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "HITCH_GATEWAY_PRINCIPALS=" + string(grants)
 }
