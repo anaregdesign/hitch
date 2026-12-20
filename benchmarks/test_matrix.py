@@ -156,6 +156,26 @@ class EvidenceTest(unittest.TestCase):
             stat['outcome_latency_ms']['condition_failed'] = bad
         return dict(workload=w, counters=[], gauges=[], commit_path_counts={mode: counts})
 
+    def test_precheck_controls_are_fixed_per_arm(self):
+        row = matrix.case('cas', 1, 1, 'cas', offer_rate=10)
+        sample = report.summarize(self.write_window(row, 10), row, 1)
+        pairs = [(Path('a1'), Path('b1')), (Path('a2'), Path('b2'))]
+
+        def compare(*settings):
+            arms = [({}, [dict(sample, started_unix_ms=i, check_before_propose=v)])
+                    for i, v in enumerate(settings)]
+            with patch.object(report, 'read_arm', side_effect=arms):
+                return report.compare([row], pairs, 1, 2)
+
+        self.assertEqual(compare(False, True, False, True)['check_before_propose'],
+                         {'baseline': False, 'candidate': True})
+        self.assertEqual(compare(None, None, None, None)['check_before_propose'],
+                         {'baseline': None, 'candidate': None})
+        with self.assertRaisesRegex(ValueError, 'precheck setting for baseline'):
+            compare(False, True, True, False)
+        with self.assertRaisesRegex(ValueError, 'precheck setting for candidate'):
+            compare(False, True, False, None)
+
     def test_cas_success_tail_does_not_hide_rejections(self):
         row = matrix.case('cas', 1, 1, 'cas', offer_rate=1000)
         op = 'matrix_cas_1pc'

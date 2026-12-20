@@ -20,6 +20,7 @@ import (
 	"connectrpc.com/connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
+	sdkkv "github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
 const (
@@ -739,6 +740,15 @@ type workloadTiming struct {
 	OfferedUntilUnixMS int64           `json:"offered_until_unix_ms"`
 }
 
+// The same driver may be compiled against a baseline SDK predating both
+// retry events. Check the linked coordinator without calling the new method.
+func workloadRetryEventsObserved(path string, coordinator any) bool {
+	_, supported := coordinator.(interface {
+		SetTransactionRetryObserver(func(string, string))
+	})
+	return path == "direct" && supported
+}
+
 type workloadResult struct {
 	workloadTiming
 	RetryEventsObserved bool                      `json:"sdk_retry_events_observed,omitempty"`
@@ -975,7 +985,8 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 		SkippedBusy:     offers.busy, SkippedLate: skippedLate,
 		SuccessLatency: workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
 		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
-		SDK: summarizeWorkload(sdkCalls, duration), RetryEventsObserved: fixture.path == "direct"}
+		SDK:                 summarizeWorkload(sdkCalls, duration),
+		RetryEventsObserved: workloadRetryEventsObserved(fixture.path, (*sdkkv.Coordinator)(nil))}
 	if scheduled != nil {
 		// Slots handed to at most one worker. Keep missed slots out of
 		// quantiles and visible in skipped_busy / skipped_late.

@@ -211,7 +211,11 @@ def read_arm(root, rows, repeats):
                 w['requested_duration_ms'] == config['duration_ms']
                 and w['quiet_ms'] == config['quiet_ms'], 'changed window conditions')
         summaries.append(summarize(item, rows[i % len(rows)], i // len(rows) + 1))
-    policy = read('matrix-policy.json') if (root / 'matrix-policy.json').is_file() else {}
+    policy = {}
+    if (root / 'matrix-policy.json').is_file():
+        policy = read('matrix-policy.json')
+        require(isinstance(policy.get('peer_policy'), str) and type(policy.get('check_before_propose')) is bool,
+                'incomplete matrix policy')
     for window in summaries:
         window['check_before_propose'] = policy.get('check_before_propose')
     resources = [s for s in env if ' CPUs | ' in s and ' bytes' in s]
@@ -286,16 +290,21 @@ def compare(rows, pairs, repeats, trials):
     require(rows and pairs and repeats > 0, 'empty plan or comparison')
     require(len(set(row['name'] for row in rows)) == len(rows), 'duplicate case')
     fixture = None
+    prechecks = {}
     used = set()
     seen_windows = set()
     results = []
     for a, b in pairs:
         arms = []
-        for path in (a, b):
+        for role, path in (('baseline', a), ('candidate', b)):
             require(path.resolve() not in used, 'capture reused')
             used.add(path.resolve())
             current, values = read_arm(path, rows, repeats)
             for window in values:
+                # A deliberate precheck control may differ between arms, but
+                # mixing settings within one arm invalidates paired evidence.
+                setting = window.get('check_before_propose')
+                require(prechecks.setdefault(role, setting) is setting, 'changed precheck setting for ' + role)
                 stamp = window['started_unix_ms']
                 require(stamp not in seen_windows, 'window reused across captures')
                 seen_windows.add(stamp)
@@ -331,7 +340,7 @@ def compare(rows, pairs, repeats, trials):
                             tails=dict(collections.Counter(w['tail_check'] for w in cases))))
         if row['mutation'] == 'delete':
             summary[-1]['delete_state'] = row.get('delete_state', 'uncontrolled')
-    return dict(fixture=fixture, pairs=results, summary=summary)
+    return dict(fixture=fixture, check_before_propose=prechecks, pairs=results, summary=summary)
 
 
 def main():

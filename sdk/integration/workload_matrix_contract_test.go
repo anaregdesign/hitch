@@ -193,6 +193,19 @@ func TestMatrixTailAndPacedWindow(t *testing.T) {
 	runWorkloadWithCrud(t, fixture, p, state, 1, 200*time.Millisecond, 0, [8]byte{}, 0, p.offerRate, new(workloadReadbacks))
 }
 
+type matrixRetryProbe struct{}
+
+func (*matrixRetryProbe) SetTransactionRetryObserver(func(string, string)) {}
+
+func TestMatrixRetryEventCapability(t *testing.T) {
+	var current *matrixRetryProbe
+	type legacyCoordinator struct{}
+	if !workloadRetryEventsObserved("direct", current) || workloadRetryEventsObserved("gateway", current) ||
+		workloadRetryEventsObserved("direct", (*legacyCoordinator)(nil)) {
+		t.Fatal("retry counts require both Direct access and an instrumented SDK")
+	}
+}
+
 func TestMatrixOutcomeLatency(t *testing.T) {
 	samples := []workloadCall{
 		{operation: "cas", outcome: "ok", latency: time.Millisecond},
