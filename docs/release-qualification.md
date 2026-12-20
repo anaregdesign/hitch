@@ -213,6 +213,16 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.17.0 beta record](../.github/qualification/releases/v0.17.0.json)
+pins both images from [the service commit](https://github.com/anaregdesign/hitch/commit/6fadb94ee237f4192cab05f926e71293a4c4c6d2),
+SDK v0.14.2 and PB v0.14.0. The [main CI run](https://github.com/anaregdesign/hitch/actions/runs/50572170076)
+and all five Tier 2 gates passed on that source. Use explicit Store grants,
+principal-specific outbound Gateway certificates and the same signing key
+on each Gateway. Deploy all components together with a fresh cluster.
+See [#160](https://github.com/anaregdesign/hitch/issues/160) for measurements,
+the artifact gate and qualification limits. Independent-host endurance,
+production capacity and automatic topology execution remain unqualified.
+
 The [v0.16.0 beta record](../.github/qualification/releases/v0.16.0.json)
 pins the Store and Gateway from [the service commit](https://github.com/anaregdesign/hitch/commit/ba6a9640be446257ca2a6365a3bbd244bc3fb8ac),
 SDK v0.12.0 and PB v0.13.0. Tarp remains at v0.26.0. Store format 12
@@ -321,9 +331,9 @@ Check the published Stores' reported `build_version` through
 
 Once the matching artifacts are staged, but **before** the GitHub Release
 announcement, add a reviewed record under `.github/qualification/releases/<tag>.json`
-named for the exact service tag (for example `v0.16.0.json`) with its tag
+named for the exact service tag (for example `v0.17.0.json`) with its tag
 revision, actual Store/Gateway index and platform digests, and actual SDK/PB
-versions, revisions and checksums (`sdk@v0.12.0` and `pb@v0.13.0` for `v0.16.0`).
+versions, revisions and checksums (`sdk@v0.14.2` and `pb@v0.14.0` for `v0.17.0`).
 Require fresh public cache verification of the SDK and PB archives and `go.mod`
 files, and exact revision and digest matches for both Linux platforms. The
 workflow binds the fixture to those verified pins. Do not add a placeholder
@@ -343,11 +353,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.16.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.17.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.16.0`. It runs only when dispatched or called; it cannot
+with `release: v0.17.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
@@ -386,7 +396,7 @@ Use a Go toolchain that satisfies the selected SDK's `go.mod`:
 ```sh
 bash .github/qualification/test-release-record.sh
 bash .github/qualification/verify-published.sh \
-  .github/qualification/releases/v0.8.0.json /path/to/new-private-scratch
+  .github/qualification/releases/v0.17.0.json /path/to/new-private-scratch
 ```
 
 The verifier builds `hitch-smoke` for the host OS and architecture. A
