@@ -1,6 +1,7 @@
 package mvcc
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sync"
@@ -178,6 +179,38 @@ func (p *persistence) wait() error {
 		p.waitForProgress()
 	}
 	return p.failed
+}
+
+// waitThrough fences only the prefix a current Scan observed after its
+// quorum barrier. Producers may keep appending while the caller waits.
+// Never hold either Machine lock here.
+func (p *persistence) waitThrough(ctx context.Context, through uint64) error {
+	if p == nil {
+		return ctx.Err()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var stop func() bool
+	for p.failed == nil && len(p.queue) != 0 && p.queue[0].begin <= through {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if stop == nil {
+			// Take the same mutex as Wait to avoid missing a cancellation
+			// between the context check and parking the waiter.
+			stop = context.AfterFunc(ctx, func() {
+				p.mu.Lock()
+				p.changed.Broadcast()
+				p.mu.Unlock()
+			})
+			defer stop()
+		}
+		p.waitForProgress()
+	}
+	if p.failed != nil {
+		return p.failed
+	}
+	return ctx.Err()
 }
 
 func (p *persistence) status() error {

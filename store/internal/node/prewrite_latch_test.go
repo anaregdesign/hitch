@@ -45,7 +45,7 @@ func TestPrewriteSortedKeyLatchesPreventDeadlock(t *testing.T) {
 		})
 		wg.Go(func() {
 			for range 200 {
-				release, err := table.acquire(ctx, sorted)
+				release, err := table.acquire(ctx, sorted, nil)
 				if err != nil {
 					t.Errorf("acquire failed: %v", err)
 					return

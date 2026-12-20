@@ -69,8 +69,8 @@ func TestPrewriteRejectionMetrics(t *testing.T) {
 		held:    map[string]chan struct{}{"hot": make(chan struct{})},
 		waiters: map[string]int{"hot": maxPrewriteLatchWaitersPerKey},
 	}
-	_, latchErr := table.acquire(ctx, []string{"cold", "hot"})
-	if !errors.Is(latchErr, errPrewriteLatchFull) || errors.Is(latchErr, consensus.ErrBusy) || table.held["cold"] != nil {
+	_, latchErr := table.acquire(ctx, []string{"cold", "hot"}, nil)
+	if _, leaked := table.held["cold"]; !errors.Is(latchErr, errPrewriteLatchFull) || errors.Is(latchErr, consensus.ErrBusy) || leaked {
 		t.Fatalf("latch capacity rejection = %v, remaining locks = %v", latchErr, table.held)
 	}
 	raftErr := fullRaftProposalQueue(t, ctx)

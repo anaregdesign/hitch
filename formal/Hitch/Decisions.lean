@@ -61,7 +61,31 @@ theorem flushProgress (q : Queue (State := State) (Cmd := Cmd)) (n : Nat)
   simp only [flush, List.length_drop]
   omega
 
+/-- The Scan waits for the post-quorum cut. A publication may include
+    some later commands without requiring every newer frame to drain. -/
+theorem scanAfterBarrier (s : State) (cut later : List Cmd) (n : Nat)
+    (covers : cut.length ≤ n) :
+    view step s ((cut ++ later).take n) =
+      view step (view step s cut) (later.take (n - cut.length)) := by
+  rw [List.take_append, List.take_of_length_le covers, materialize]
+
+/-- A resolution that is still pending can hide an intent from an older
+    range index if the reader uses the current RAM flag for both prefixes. -/
+theorem scanIntentMismatch :
+    let update := fun (_ : Bool) (intent : Bool) => intent
+    view update false [true] ≠ view update false [true, false] := by decide
+
 end Replica
+
+/-- A local probe can only reject a proven conflict. Under the assumption
+    that this conflict persists, skipping the probe when the latch is free
+    preserves the verdict of the mandatory post-latch check. -/
+theorem uncontendedPrewrite (earlyConflict : Bool) (afterLatch : Option Nat)
+    (irreversible : earlyConflict = true → afterLatch = none) :
+    (if earlyConflict then none else afterLatch) = afterLatch := by
+  split
+  · exact (irreversible ‹_›).symm
+  · rfl
 
 /-- Model the maximum remaining voluntary delay, in microseconds. The
     scheduler and I/O completion times are independent of this bound. -/
