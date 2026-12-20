@@ -219,13 +219,13 @@ func (f *tierFixture) atPrimary(ctx context.Context, ref *cluster.TxnRef, route 
 }
 
 func (f *tierFixture) settle(ctx context.Context, key []byte, reply string) (string, []byte, error) {
-	dispatched := make(map[uint64]*cluster.TxnRef)
+	dispatched := make(map[attemptKey]*cluster.TxnRef)
 	for _, event := range f.wire.forKey(key) {
 		if event.Forwarded && event.Outcome != "route_rejected" && event.Outcome != "no_connection" &&
 			(event.Procedure == clusterv1connect.StoreKVServiceApplyProcedure ||
 				event.Procedure == clusterv1connect.TransactionServicePrewriteProcedure+"/primary" ||
 				event.Procedure == clusterv1connect.TransactionServiceFinishPrimaryProcedure+"/commit") {
-			dispatched[event.Start] = event.ref
+			dispatched[event.identity()] = event.ref
 		}
 	}
 	if len(dispatched) == 0 {

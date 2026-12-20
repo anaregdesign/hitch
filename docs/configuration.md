@@ -22,7 +22,8 @@ online backup, credential rotation, and isolated restore sequences.
 | `HITCH_STORE_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. |
 | `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` on each of the three seed Stores hosting voting replicas of the catalog Raft group. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
 | `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte incarnation input encoded as 32 hexadecimal digits. Use the same input across initial voters. Placement advertises the effective incarnation derived from this input and the shared layout. |
-| `HITCH_STORE_MESSAGING` | Unset | Immutable JSON array of Topics, direct coordinator permissions, Group membership, partition counts, retention and optional CDC ranges. Each Topic requires `retention_bytes`. Supply `retention_millis` for replay, or set `retain_until_ack` to `true` and omit the time limit to protect every Group from offset zero. Use the same policy on every Store before bootstrap and on restore. See [Store policy](design/messaging.md#store-policy) and [backpressure](design/messaging.md#protected-delivery). |
+| `HITCH_STORE_KEYSPACE_GRANTS` | Required | Comma-separated exact grants such as `coordinator/orders=shop,operator/ops=shop`. An explicit `*` grants that principal all names. Deploy the same policy on every voter. |
+| `HITCH_STORE_MESSAGING` | Unset | Immutable JSON array of Topics, coordinator permissions, Group membership, partition counts, retention and optional CDC ranges. Each Topic requires `retention_bytes`. Supply `retention_millis` for replay, or set `retain_until_ack` to `true` and omit the time limit to protect every Group from offset zero. Use the same policy on every Store before bootstrap and on restore. See [Store policy](design/messaging.md#store-policy) and [backpressure](design/messaging.md#protected-delivery). |
 | `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` physical split boundaries in strictly ascending physical key order above `0\x00` (`0x30 0x00`), up to `32` positions (`<= 16,449` physical bytes each). An empty hex suffix (`<keyspace>:`) splits at the bare Keyspace start `<keyspace>\x00`. |
 | `HITCH_STORE_TRAFFIC_SPLIT_MODE` | `off` | `recommend` collects samples and enables [read-only assessment](operations.md#traffic-based-split-recommendations). `execute`, `size` and `size-and-traffic` are aliases for [automatic execution](operations.md#automatic-split-execution-and-placement) with replicated opt-in. Optional `hysteresis` adds age and size gates to traffic splits and allows automatic merges. A size policy alone supplies no split key. No mode provides calibrated defaults or production qualification. |
 | `HITCH_STORE_SPLIT_CONTROLLER_CERT_FILE`, `HITCH_STORE_SPLIT_CONTROLLER_KEY_FILE` | Unset | Optional pair, only in `execute` mode. Enables reconciliation ticks using a separate client-auth leaf with URI `hitch://split-controller/<Store ID>`. Its CA bundle is `HITCH_TLS_CA_FILE`. The role cannot perform manual topology or KV calls. |
@@ -114,14 +115,16 @@ keys or values. Treat a limit or deadline failure as a closed gate, not a pass.
 | `HITCH_TLS_CERT_FILE` | Required | Path to the leaf-first PEM certificate chain. |
 | `HITCH_TLS_KEY_FILE` | Required | Path to the PEM private key for the certificate. |
 | `HITCH_TLS_CA_FILE` | Required | Path to the PEM trust anchors. |
-| `HITCH_COORDINATOR_TLS_CERT_FILE` | Required | Path to the Gateway SDK's outbound leaf-first PEM certificate chain. |
-| `HITCH_COORDINATOR_TLS_KEY_FILE` | Required | Path to the Gateway SDK's outbound PEM private key. |
+| `HITCH_GATEWAY_PRINCIPALS` | Required | JSON array of exact role, ID, Keyspace list and outbound cert and key paths. See the [Gateway example](../gateway/README.md). |
+| `HITCH_GATEWAY_SIGNING_KEY_FILE` | Required | Exactly 32 random bytes shared by all Gateway replicas in this cluster. Persist as a deployment secret independent of leaf rotation. |
 
-Provision a server-auth certificate for the Gateway with the DNS or IP SANs for
-its public origins and one `hitch://gateway/<name>` URI SAN. Provision a separate
-client-auth certificate with `hitch://coordinator/<name>` for the SDK. Both names
-match `HITCH_GATEWAY_ID`. Use `hitch://client/<name>` for public API clients and
-`hitch://operator/<name>` for operators.
+The server certificate carries the public DNS or IP SAN and
+`hitch://gateway/<HITCH_GATEWAY_ID>`. A verified `hitch://client/orders`
+uses only a provisioned `hitch://coordinator/orders` certificate. An
+operator uses a separately provisioned `hitch://operator/<id>` outbound
+credential. Grant the same ID on every Gateway and authorize that principal
+on all Stores. Missing grants fail closed. Replacing the signing key invalidates
+prepared operation IDs and Snapshot tokens. Keep it stable across restarts.
 
 The [Kubernetes reference](../deploy/kubernetes/README.md) defaults to
 Store-only with an independent SDK coordinator identity. The optional

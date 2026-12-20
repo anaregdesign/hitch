@@ -22,7 +22,7 @@ func (n *Node) messageTopic(topic *cluster.TopicPartition) (*messaging.Topic, er
 // Inspect uses a read barrier without taking the write gate or persisting
 // a retention trim. The same snapshot supplies both grants and counters.
 func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.InspectRequest]) (*connect.Response[cluster.InspectResponse], error) {
-	id, err := permit(ctx, identity.OperatorRole, identity.CoordinatorRole)
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.OperatorRole, identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -61,7 +61,7 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 }
 
 func (n *Node) Control(ctx context.Context, req *connect.Request[cluster.ControlRequest]) (*connect.Response[cluster.ControlResponse], error) {
-	id, err := permit(ctx, identity.OperatorRole)
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.OperatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +83,7 @@ func (n *Node) Control(ctx context.Context, req *connect.Request[cluster.Control
 }
 
 func (n *Node) Nack(ctx context.Context, req *connect.Request[cluster.NackRequest]) (*connect.Response[cluster.NackResponse], error) {
-	id, err := permit(ctx, identity.CoordinatorRole)
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}

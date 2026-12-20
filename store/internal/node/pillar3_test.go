@@ -64,6 +64,12 @@ func testChunkedSnapshot(t *testing.T, forgetBase, changeTail bool, start func()
 	// Write > 1.5 MiB so the snapshot spans at least 2 chunks (snapshotChunk == 1 MiB).
 	for i := range 12 {
 		f.apply(group, f.onePhase(target, []byte(fmt.Sprintf("blob-%02d", i)), bytes.Repeat([]byte{byte(i + 1)}, 140<<10)))
+		// Finish persisting each seed blob before admitting the next one.
+		// This keeps a slow setup disk from saturating the write queue.
+		// The interrupted transfer and its post-pause tail remain unfenced.
+		if err := s.shardState.FlushApplied(s.shardState.Applied()); err != nil {
+			t.Fatalf("persist snapshot seed blob %d: %v", i, err)
+		}
 	}
 	f.wait("all voters caught up before pausing recipient", func() bool {
 		for _, peer := range f.stores[1:4] {
@@ -653,13 +659,14 @@ func TestPillar3CoLocatedSplitSeekAndBidirectionalMergeShard(t *testing.T) {
 func TestPillar3HysteresisAndAutomaticMergeController(t *testing.T) {
 	// 1. Default shipping mode must remain "off".
 	baseEnv := map[string]string{
-		"HITCH_STORE_SEEDS":     "1=https://127.0.0.1:9001,2=https://127.0.0.1:9002,3=https://127.0.0.1:9003",
-		"HITCH_STORE_DATA_DIR":  t.TempDir(),
-		"HITCH_TLS_CA_FILE":     "/tmp/ca.pem",
-		"HITCH_TLS_CERT_FILE":   "/tmp/cert.pem",
-		"HITCH_TLS_KEY_FILE":    "/tmp/key.pem",
-		"HITCH_STORE_ID":        "4",
-		"HITCH_STORE_BOOTSTRAP": "false",
+		"HITCH_STORE_SEEDS":           "1=https://127.0.0.1:9001,2=https://127.0.0.1:9002,3=https://127.0.0.1:9003",
+		"HITCH_STORE_KEYSPACE_GRANTS": "coordinator/test-coordinator=default,operator/test-operator=default",
+		"HITCH_STORE_DATA_DIR":        t.TempDir(),
+		"HITCH_TLS_CA_FILE":           "/tmp/ca.pem",
+		"HITCH_TLS_CERT_FILE":         "/tmp/cert.pem",
+		"HITCH_TLS_KEY_FILE":          "/tmp/key.pem",
+		"HITCH_STORE_ID":              "4",
+		"HITCH_STORE_BOOTSTRAP":       "false",
 	}
 	cfg, err := config.Parse(nil, func(k string) (string, bool) {
 		v, ok := baseEnv[k]

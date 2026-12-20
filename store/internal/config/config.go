@@ -31,7 +31,38 @@ const (
 	maxPhysicalKey                      = 64 + 1 + 16*1024
 )
 
+// KeyspaceGrants is a local admission policy. Store-to-Store recovery
+// uses its separate role and must finish even after a coordinator is revoked.
+type KeyspaceGrants map[identity.Identity]map[string]bool
+
+func (g KeyspaceGrants) Allows(who identity.Identity, name string) bool {
+	names := g[who]
+	return names[name] || names["*"]
+}
+
+func parseGrants(raw string) (KeyspaceGrants, error) {
+	grants := make(KeyspaceGrants)
+	for item := range strings.SplitSeq(raw, ",") {
+		principal, name, ok := strings.Cut(item, "=")
+		role, id, found := strings.Cut(principal, "/")
+		who := identity.Identity{Role: identity.Role(role), ID: id}
+		if !ok || !found || !who.Valid() || (who.Role != identity.CoordinatorRole && who.Role != identity.OperatorRole) ||
+			(name != "*" && !mvcc.ValidKeyspace(name)) {
+			return nil, errors.New("expected comma-separated coordinator/<id>=<keyspace> or operator/<id>=<keyspace> grants")
+		}
+		if grants[who] == nil {
+			grants[who] = make(map[string]bool)
+		}
+		if grants.Allows(who, name) || (name == "*" && len(grants[who]) != 0) {
+			return nil, fmt.Errorf("duplicate or redundant Keyspace grant for %s", who)
+		}
+		grants[who][name] = true
+	}
+	return grants, nil
+}
+
 type Config struct {
+	KeyspaceGrants        KeyspaceGrants
 	Messaging             *messaging.Policy
 	StoreID               uint64
 	ListenAddr            string
@@ -82,6 +113,10 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		TarpMemoryBudgetBytes:  DefaultTarpMemoryBudgetBytes,
 	}
 	var err error
+	grantList, _ := lookup("HITCH_STORE_KEYSPACE_GRANTS")
+	if cfg.KeyspaceGrants, err = parseGrants(grantList); err != nil {
+		return Config{}, fmt.Errorf("HITCH_STORE_KEYSPACE_GRANTS: %w", err)
+	}
 	if raw, ok := lookup("HITCH_STORE_MESSAGING"); ok {
 		cfg.Messaging, err = messaging.Parse(raw)
 		if err != nil {

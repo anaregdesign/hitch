@@ -77,7 +77,7 @@ func (q *parityFixture) directResponseLoss(t *testing.T, ctx context.Context, wr
 		if event.ref.CoordinatorId != "test-coordinator" || event.Caller != "hitch://coordinator/test-coordinator" {
 			t.Fatalf("coordinator identity changed: %+v", event)
 		}
-		if event.Start == injected.Start {
+		if event.identity() == injected.identity() {
 			oldRolledBack = oldRolledBack || event.Outcome == "rolled_back"
 		} else {
 			if cross || !before || !oldRolledBack {

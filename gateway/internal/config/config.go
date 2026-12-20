@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	defaultListenAddr                    = ":8443"
-	defaultRequestTimeout                = 10 * time.Second
-	maxParallelSecondaryPrewriteLimit    = 8
+	defaultListenAddr                 = ":8443"
+	defaultRequestTimeout             = 10 * time.Second
+	maxParallelSecondaryPrewriteLimit = 8
 )
 
 type SeedStore struct {
@@ -63,8 +63,7 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		{"HITCH_TLS_CERT_FILE", &cfg.TLS.CertFile},
 		{"HITCH_TLS_KEY_FILE", &cfg.TLS.KeyFile},
 		{"HITCH_TLS_CA_FILE", &cfg.TLS.CAFile},
-		{"HITCH_COORDINATOR_TLS_CERT_FILE", &cfg.TLS.CoordinatorCertFile},
-		{"HITCH_COORDINATOR_TLS_KEY_FILE", &cfg.TLS.CoordinatorKeyFile},
+		{"HITCH_GATEWAY_SIGNING_KEY_FILE", &cfg.TLS.SigningKeyFile},
 	}
 	for _, item := range required {
 		value, ok := lookup(item.name)
@@ -75,7 +74,11 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	}
 
 	seedStoreList, _ := lookup("HITCH_STORE_SEEDS")
+	raw, _ := lookup("HITCH_GATEWAY_PRINCIPALS")
 	var err error
+	if cfg.TLS.Principals, err = identity.ParseGrants(raw); err != nil {
+		return Config{}, fmt.Errorf("HITCH_GATEWAY_PRINCIPALS: %w", err)
+	}
 	if cfg.SeedStores, err = parseSeedStores(seedStoreList); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_SEEDS: %w", err)
 	}

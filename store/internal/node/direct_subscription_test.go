@@ -23,7 +23,7 @@ func TestDirectManagedSubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg sdk.Config
+	var cfg sdk.DirectConfig
 	for _, p := range f.stores[1:] {
 		p.cfg.Messaging = policy
 		f.start(p.ID)
@@ -36,14 +36,14 @@ func TestDirectManagedSubscription(t *testing.T) {
 	defer cancel()
 	tls := f.operator.ClientTLS(identity.Store(1))
 	cfg.Credentials = sdk.Credentials{Certificate: tls.Certificates[0], RootCAs: tls.RootCAs}
-	admin, err := sdk.NewMessagingAdmin(cfg)
+	admin, err := sdk.NewDirectMessagingAdmin(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer admin.Close()
 	tls = f.writer.ClientTLS(identity.Store(1))
 	cfg.Credentials = sdk.Credentials{Certificate: tls.Certificates[0], RootCAs: tls.RootCAs}
-	client, err := sdk.NewClient(cfg)
+	client, err := sdk.NewDirectClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,8 +62,8 @@ func TestDirectManagedSubscription(t *testing.T) {
 			t.Fatalf("initial inspection: %v %v", state, err)
 		}
 		plan.ClusterIncarnation = state.Incarnation
-		reply, err := admin.Control(ctx, &cluster.ControlRequest{Topic: topic, Group: plan.Group, ExpectedIncarnation: state.Incarnation, ExpectedRevision: state.Revision,
-			Action: cluster.ControlAction_CONTROL_ACTION_CREATE, Reason: "start projection", Start: &cluster.ControlRequest_Earliest{Earliest: true},
+		reply, err := admin.Control(ctx, &sdk.ClusterControlRequest{Topic: topic, Group: plan.Group, ExpectedIncarnation: state.Incarnation, ExpectedRevision: state.Revision,
+			Action: cluster.ControlAction_CONTROL_ACTION_CREATE, Reason: "start projection", Start: &sdk.ClusterControlRequest_Earliest{Earliest: true},
 			Policy: &cluster.SubscriptionPolicy{Principals: []string{principal}, Protected: true, MaxNacks: 2, KeyPrefix: []byte{0x90}}})
 		if err != nil {
 			t.Fatal(err)

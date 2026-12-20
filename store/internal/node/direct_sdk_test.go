@@ -15,7 +15,7 @@ func TestDirectReplayAndGuardedRanges(t *testing.T) {
 	ensureTestPKI(t)
 	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
 	tls := f.writer.ClientTLS(identity.Store(1))
-	cfg := sdk.Config{Credentials: sdk.Credentials{Certificate: tls.Certificates[0], RootCAs: tls.RootCAs}}
+	cfg := sdk.DirectConfig{Credentials: sdk.Credentials{Certificate: tls.Certificates[0], RootCAs: tls.RootCAs}}
 	for id := uint64(1); id <= 3; id++ {
 		f.start(id)
 		cfg.SeedStores = append(cfg.SeedStores, sdk.SeedStore{StoreID: id, Origin: f.stores[id].origin})
@@ -24,7 +24,7 @@ func TestDirectReplayAndGuardedRanges(t *testing.T) {
 	f.leader(2)
 	f.leader(3)
 	newClient := func() *sdk.Keyspace {
-		c, e := sdk.NewClient(cfg)
+		c, e := sdk.NewDirectClient(cfg)
 		if e != nil {
 			t.Fatal(e)
 		}

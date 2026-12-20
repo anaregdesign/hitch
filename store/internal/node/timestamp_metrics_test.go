@@ -38,7 +38,7 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 	defer stop()
 	dir := t.TempDir()
-	instance := &Node{ctx: ctx, cfg: config.Config{DataDir: dir, Incarnation: []byte("test incarnation")}, replicas: make(map[uint64]*raftReplica)}
+	instance := &Node{ctx: ctx, cfg: config.Config{KeyspaceGrants: testGrants("gateway"), DataDir: dir, Incarnation: []byte("test incarnation")}, replicas: make(map[uint64]*raftReplica)}
 	instance.operations = instance.StartMaintenance(MaintenanceOptions{Interval: -1})
 	ops := instance.operations
 	// This direct call bypasses the interceptor, so even a local rejection
@@ -166,30 +166,29 @@ func TestTimestampMetricsIncludeColocatedAndPeerAllocations(t *testing.T) {
 		if _, err := mvcc.DecodePrewrite(result); err != nil {
 			t.Fatal(err)
 		}
-		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
-		scan := func(keyspace string, view []byte) error {
-			var start []byte
-			if keyspace != "" {
-				start = mvcc.PhysicalPosition(keyspace, nil)
-			}
+		auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole, ID: "gateway"})
+		// Keep the Keyspace authorized while passing a malformed physical
+		// boundary so the replicated read fence must reject it.
+		lower := mvcc.PhysicalPosition("default", nil)
+		scan := func(start, view []byte) error {
 			_, err := instance.Scan(auth, connect.NewRequest(&cluster.ScanRequest{
-				Target: target, Keyspace: keyspace, ReadView: view,
+				Target: target, Keyspace: "default", ReadView: view,
 				PhysicalRange: &cluster.PhysicalKeyRange{Start: start, End: mvcc.KeyspaceEnd("default")},
 			}))
 			return err
 		}
-		if err := scan("default", nil); err != nil {
+		if err := scan(lower, nil); err != nil {
 			t.Fatalf("scan with an overlapping check-only intent: %v", err)
 		}
-		if err := scan("", []byte{1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		if err := scan(nil, []byte{1}); connect.CodeOf(err) != connect.CodeInvalidArgument {
 			t.Fatalf("malformed guarded scan: %v", err)
 		}
-		if err := scan("default", []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
+		if err := scan(lower, []byte{1}); rpcOutcome(nil, err) != "read_view_changed" {
 			t.Fatalf("guarded scan on a shard with unresolved intents: %v", err)
 		}
 		catalog := instance.replicas[catalogGroupID]
 		delete(instance.replicas, catalogGroupID)
-		err = scan("default", nil)
+		err = scan(lower, nil)
 		instance.replicas[catalogGroupID] = catalog
 		if connect.CodeOf(err) != connect.CodeUnavailable {
 			t.Fatalf("scan without a catalog: %v", err)

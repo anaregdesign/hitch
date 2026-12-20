@@ -79,7 +79,7 @@ func certificateIdentity(cert *x509.Certificate) (Identity, error) {
 			return Identity{}, errors.New("certificate has an invalid Hitch identity SAN")
 		}
 		candidate := Identity{Role: Role(uri.Host), ID: uri.Path[1:]}
-		if !candidate.valid() || uri.String() != candidate.String() {
+		if !candidate.Valid() || uri.String() != candidate.String() {
 			return Identity{}, fmt.Errorf("certificate has an invalid Hitch %q identity", candidate.Role)
 		}
 		found = candidate
@@ -90,7 +90,8 @@ func certificateIdentity(cert *x509.Certificate) (Identity, error) {
 	return found, nil
 }
 
-func (i Identity) valid() bool {
+// Valid reports whether a role and name form a canonical Hitch identity.
+func (i Identity) Valid() bool {
 	switch i.Role {
 	case StoreRole:
 		_, ok := i.StoreID()

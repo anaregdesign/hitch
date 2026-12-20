@@ -7,8 +7,8 @@ profile="${HITCH_KUBE_PROFILE:-store-only}"
 store_image="${HITCH_KUBE_STORE_IMAGE:?set a Store image matching the direct SDK reference}"
 gateway_image=""
 case "$profile" in
-    store-only) ;;
-    gateway) gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:?set the matching Gateway image}" ;;
+    store-only) principal=kind-smoke-sdk ;;
+    gateway) principal=kind-smoke-public; gateway_image="${HITCH_KUBE_GATEWAY_IMAGE:?set the matching Gateway image}" ;;
     *) echo 'HITCH_KUBE_PROFILE must be store-only or gateway' >&2; exit 1 ;;
 esac
 size="${HITCH_KUBE_STORE_SIZE:-1Gi}"
@@ -105,6 +105,7 @@ spec:
             - {name: rpc, containerPort: 8443}
           env:
             - {name: HITCH_STORE_ID, value: "$id"}
+            - {name: HITCH_STORE_KEYSPACE_GRANTS, value: "coordinator/$principal=default,coordinator/$principal=secondary"}
             - {name: HITCH_STORE_DATA_DIR, value: "/var/lib/hitch"}
             - {name: HITCH_STORE_BOOTSTRAP, value: "true"}
             - {name: HITCH_CLUSTER_INCARNATION, value: "$incarnation"}
@@ -213,11 +214,14 @@ spec:
             - {name: HITCH_TLS_CERT_FILE, value: "/etc/hitch/pki/cert.pem"}
             - {name: HITCH_TLS_KEY_FILE, value: "/etc/hitch/pki/key.pem"}
             - {name: HITCH_TLS_CA_FILE, value: "/etc/hitch/pki/ca.pem"}
-            - {name: HITCH_COORDINATOR_TLS_CERT_FILE, value: "/etc/hitch/pki/coordinator-cert.pem"}
-            - {name: HITCH_COORDINATOR_TLS_KEY_FILE, value: "/etc/hitch/pki/coordinator-key.pem"}
+            - {name: HITCH_GATEWAY_SIGNING_KEY_FILE, value: "/etc/hitch/pki/signing.key"}
+            - name: HITCH_GATEWAY_PRINCIPALS
+              value: >-
+                [{"role":"client","id":"$principal","keyspaces":["default","secondary"],"cert_file":"/etc/hitch/pki/coordinator-cert.pem","key_file":"/etc/hitch/pki/coordinator-key.pem"}]
           readinessProbe:
             httpGet: {path: /readyz, port: readiness}
             periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 1
           volumeMounts:
             - {name: credentials, mountPath: /etc/hitch/pki, readOnly: true}

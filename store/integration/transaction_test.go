@@ -172,7 +172,7 @@ func (f *fixture) commitAfterSplit(ctx context.Context, public kvv1connect.KVSer
 	f.t.Helper()
 	txn := f.prepareTransaction([]byte{0x70, 'm'}, []byte{0xa1, 'm'}, "primary and secondary after split")
 	previous := f.lookup(txnPhysical(txn.ref.PrimaryKey), 0)
-	guard := f.client(leaderStore(previous), "coordinator-2", identity.Identity{Role: identity.CoordinatorRole, ID: "gateway-2"})
+	guard := f.client(leaderStore(previous), "coordinator-2", identity.Identity{Role: identity.CoordinatorRole, ID: "test-client"})
 	if _, err := guard.txn.FinishPrimary(ctx, connect.NewRequest(&cluster.FinishPrimaryRequest{
 		Target: previous.Target, Transaction: txn.ref,
 		Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR}},

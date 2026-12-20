@@ -25,7 +25,7 @@ func snapshotExpired() error {
 }
 
 func (n *Node) OpenSnapshot(ctx context.Context, req *connect.Request[cluster.OpenSnapshotRequest]) (*connect.Response[cluster.OpenSnapshotResponse], error) {
-	caller, err := permit(ctx, identity.CoordinatorRole)
+	caller, err := n.permitSpace(ctx, req.Msg.GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (n *Node) OpenSnapshot(ctx context.Context, req *connect.Request[cluster.Op
 }
 
 func (n *Node) CloseSnapshot(ctx context.Context, req *connect.Request[cluster.CloseSnapshotRequest]) (*connect.Response[cluster.CloseSnapshotResponse], error) {
-	caller, err := permit(ctx, identity.CoordinatorRole)
+	caller, err := n.permitSpace(ctx, req.Msg.GetLease().GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +203,7 @@ func snapshotOperation(input *cluster.ReadSnapshotRequest) (proto.Message, *clus
 // A historical read never falls back to a new timestamp. Revalidate the
 // Catalog after reading so expiry or a concurrent close discards the result.
 func (n *Node) ReadSnapshot(ctx context.Context, req *connect.Request[cluster.ReadSnapshotRequest]) (*connect.Response[cluster.ReadSnapshotResponse], error) {
-	caller, err := permit(ctx, identity.CoordinatorRole)
+	caller, err := n.permitSpace(ctx, req.Msg.GetLease().GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}

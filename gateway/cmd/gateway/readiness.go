@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/http"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
@@ -16,9 +17,35 @@ const (
 	catalogCheckTimeout = 2 * time.Second
 )
 
+// Readiness is demand driven. Concurrent probes share a bounded Catalog
+// lookup and its result. No timer, goroutine or RPC runs between probes.
 type readiness struct {
-	ctx   context.Context
-	ready atomic.Bool
+	ctx       context.Context
+	check     func(context.Context) error
+	mu        sync.Mutex
+	listening bool
+	ready     bool
+	next      time.Time
+}
+
+func (r *readiness) start() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.listening, r.ready = true, true
+	r.next = time.Now().Add(catalogCheckEvery)
+}
+
+func (r *readiness) healthy() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.listening || r.ctx.Err() != nil {
+		return false
+	}
+	if !time.Now().Before(r.next) {
+		r.ready = boundedCatalogCheck(r.ctx, r.check) == nil
+		r.next = time.Now().Add(catalogCheckEvery)
+	}
+	return r.ready && r.ctx.Err() == nil
 }
 
 func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -28,7 +55,7 @@ func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case req.Method != http.MethodGet:
 		w.Header().Set("Allow", http.MethodGet)
 		w.WriteHeader(http.StatusMethodNotAllowed)
-	case r.ctx.Err() != nil || !r.ready.Load():
+	case !r.healthy():
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:
 		w.WriteHeader(http.StatusOK)
@@ -42,8 +69,7 @@ func boundedCatalogCheck(ctx context.Context, checkCatalog func(context.Context)
 }
 
 func awaitCatalog(ctx context.Context, checkCatalog func(context.Context) error) error {
-	ticker := time.NewTicker(catalogStartupRetry)
-	defer ticker.Stop()
+	backoff := catalogStartupRetry
 	for {
 		if err := boundedCatalogCheck(ctx, checkCatalog); err == nil {
 			return nil
@@ -51,20 +77,8 @@ func awaitCatalog(ctx context.Context, checkCatalog func(context.Context) error)
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case <-ticker.C:
-		}
-	}
-}
-
-func (r *readiness) monitor(checkCatalog func(context.Context) error) {
-	ticker := time.NewTicker(catalogCheckEvery)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-r.ctx.Done():
-			return
-		case <-ticker.C:
-			r.ready.Store(boundedCatalogCheck(r.ctx, checkCatalog) == nil)
+		case <-time.After(backoff/2 + rand.N(backoff/2)):
+			backoff = min(backoff*2, catalogCheckEvery)
 		}
 	}
 }
@@ -74,12 +88,12 @@ func serveGateway(parent context.Context, public *http.Server, bindPublic func()
 ) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	probe := &readiness{ctx: ctx}
+	probe := &readiness{ctx: ctx, check: checkCatalog}
 	if probeListener != nil {
 		defer probeListener.Close()
 		server := &http.Server{
 			Handler: probe, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 2 * time.Second,
-			WriteTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4 << 10,
+			WriteTimeout: catalogCheckTimeout + time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4 << 10,
 		}
 		defer server.Close()
 		go func() {
@@ -105,13 +119,7 @@ func serveGateway(parent context.Context, public *http.Server, bindPublic func()
 		}
 	}()
 	if probeListener != nil {
-		probe.ready.Store(true)
-		monitored := make(chan struct{})
-		go func() {
-			defer close(monitored)
-			probe.monitor(checkCatalog)
-		}()
-		defer func() { <-monitored }()
+		probe.start()
 	}
 	<-ctx.Done()
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)

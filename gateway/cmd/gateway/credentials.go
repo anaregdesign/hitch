@@ -23,7 +23,7 @@ func credentialAdminHandler(gatewayID string, credentials *identity.Credentials)
 	})
 	errorWriter := connect.NewErrorWriter()
 	return path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !identity.IsOperator(r.TLS) {
+		if !credentials.IsOperator(r.TLS) {
 			_ = errorWriter.Write(w, r, connect.NewError(connect.CodePermissionDenied,
 				errors.New("credential rotation requires the Hitch operator role")))
 			return

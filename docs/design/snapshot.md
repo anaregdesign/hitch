@@ -6,6 +6,14 @@ explicit reader over one Keyspace. The Go SDK exposes this through
 from 1 ms through 60 s. Acquisition consumes part of this budget. Keep the
 same handle for every point read, batch and page belonging to one result.
 
+Both constructors use this API. The Catalog records owner, Keyspace,
+timestamp and expiry. A Gateway returns an authenticated opaque token to
+the SDK. Any authorized replica with the same signing key reconstructs the
+read context, validates the Keyspace and asks Store to check the lease.
+Changing replicas preserves the original deadline. A closed or expired
+snapshot cannot be refreshed in place. Discard partial results and open
+a new snapshot if the operation can restart.
+
 ```go
 func readCatalog(ctx context.Context, space *sdk.Keyspace) (rows []*sdk.Record, err error) {
     view, err := space.OpenSnapshot(ctx, 30*time.Second)

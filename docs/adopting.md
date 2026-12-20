@@ -2,7 +2,7 @@
 
 ## Choose who coordinates transactions
 
-Use the [Go SDK](../sdk/README.md) directly for a trusted application or service.
+Use the [Go SDK](../sdk/README.md) in either mode. Direct suits a trusted application or service.
 It needs coordinator mTLS credentials and network access to **every**
 Catalog-advertised Store HTTPS origin, not just the three bootstrap seeds. It
 verifies both hostname and Store identity. Use the optional Gateway for
@@ -19,17 +19,17 @@ Choose a path based on credentials and network reachability. For performance
 planning, see the [recorded comparisons and their fixtures](https://github.com/anaregdesign/hitch/issues/95)
 and measure the intended workload on the deployment you will operate.
 
-A **Keyspace** (`1..64` ASCII bytes matching `^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `sdk.DefaultKeyspace` = `"default"`) **is an implicit prefix, not an ACL or tenant security
-boundary**. It separates keys with identical bytes; it does not restrict which
-Keyspace an authenticated coordinator or Gateway client can request. Use a
-trusted application authorization layer or separate clusters for isolation.
+A **Keyspace** is an ordered namespace with a 1–64 byte ASCII name matching
+`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`. Both modes require explicit Store
+grants. Gateway also checks the inbound identity against its own Keyspace
+list. Authorize users within that namespace at the application layer.
 
 ## Read and write at the right scope
 
 | Operation | What the caller can rely on |
 | --- | --- |
 | `Get`, `BatchGet` | One linearizable read point per call. `BatchGet` preserves order, duplicates and misses across shards by validating the observations together. A supplied read view remains shard-local. |
-| `Scan` | Ascending byte order and one linearizable read point **per page**; there is no global scan snapshot. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
+| `Scan` | Ascending byte order and one linearizable read point **per page**; use an explicit Snapshot for a shared cut across pages. Keep the logical range and Keyspace unchanged and resume with the returned token, even on an empty page. Stop only when the token is empty. Restart from a fresh scan if the contract rejects your cursor. |
 | Read view | A guard on a shard-local observation, not a cursor or snapshot across shards. If the view changed, rerun the dependent query only if a fresh read point is allowed. Do not ignore a rejected guard when the result depends on the original view. |
 | `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Use `sdk.ReadSet.ApplyRequest` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
 

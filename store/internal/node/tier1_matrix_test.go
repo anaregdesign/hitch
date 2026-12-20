@@ -340,14 +340,14 @@ func tier1Client(f *qualificationCluster, opt tier1Options, observe func(sdk.Eve
 	if !roots.AppendCertsFromPEM(root) {
 		t.Fatal("Tier 1 fixture CA missing")
 	}
-	cfg := sdk.Config{SeedStores: []sdk.SeedStore{
+	cfg := sdk.DirectConfig{SeedStores: []sdk.SeedStore{
 		{StoreID: 1, Origin: f.stores[1].origin}, {StoreID: 2, Origin: f.stores[2].origin}, {StoreID: 3, Origin: f.stores[3].origin},
 	}, Credentials: sdk.Credentials{Certificate: cert, RootCAs: roots}, Observe: observe}
 	if !opt.Shipping {
 		cfg.DisableCachedPrimaryFinishRoute = !opt.Cache
 		cfg.ParallelSecondaryPrewriteLimit = max(opt.Parallel, 1)
 	}
-	client, err := sdk.NewClient(cfg)
+	client, err := sdk.NewDirectClient(cfg)
 	tier1Must(t, err)
 	t.Cleanup(client.Close)
 	space, err := client.Keyspace("default")

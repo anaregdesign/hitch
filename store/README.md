@@ -31,6 +31,7 @@ All three binaries take configuration exclusively through environment variables 
 | --- | --- |
 | `internal/catalog` | Replicated `Catalog` state machine (`group_id = 1`): shard route table, Store registry + capability negotiation (`active_protocol_version`), contiguous timestamp-window high-water mark, online `BackupPin` leases (`min_active_backup_ts`), idempotent `SplitShard` / `MergeShard` / `MoveReplica` workflows, certified transaction `phaseFloor`, and `4x`-hysteresis automatic topology planning. |
 | `internal/consensus` | `go.etcd.io/raft/v3` replica driver with micro-batched proposals, decoupled peer/apply loops, multi-group `StoreJournal` group-commit (`raft-store-wal`), quorum `ReadIndex` barriers, and chunked multi-GiB snapshot streaming with `QuerySnapshotProgress` resume. |
+| `internal/messaging` | Topic and Group policy, delivery limits and messaging identities. |
 | `internal/mvcc` | `Tarp`-backed ordered MVCC engine: linearizable `ReadIndex` and fenced reads, `ReadView` generation tokens, Shard-Leader batch-ordered `1PC`, `Check-Before-Propose` + absent-delete elision, Percolator `2PC` intents/decisions, co-located split-child seek, `MergeShard` absorption, non-blocking online backup export, and foreground-paced history/terminal pruning. |
 | `internal/node` | Connect/HTTP server (`StoreKVService`, `StoreMergeService`, `StoreBackupService`, `TransactionService`, `PlacementService`, `TopologyAdminService`, `BackupAdminService`, `RaftTransportService`, `CredentialAdminService`), sorted key latches, Primary-pushed + pull-fallback batched 2PC lock resolution, min-cost max-flow joint `1 / 1 / 1` leadership balancer, maintenance scheduler, and operator endpoints. |
 | `internal/checkpoint` | Chunked streaming shard snapshot and split/merge staging, per-chunk SHA-256 verification, resume progress tracking, and filesystem free-space admission checks (`256 MiB` reserve). |
@@ -41,10 +42,22 @@ All three binaries take configuration exclusively through environment variables 
 
 ## mTLS identities and operator endpoints
 
-Every inbound TLS connection requires a verified client certificate carrying exactly one Hitch URI SAN:
+Every inbound TLS connection requires a verified certificate with exactly one Hitch URI SAN. A Gateway connects as the coordinator matching the authenticated client's ID. The Store never uses a caller-supplied HTTP header for identity.
+
+On **every** Store, grant explicit Keyspaces to each data coordinator and each Messaging operator. For example, the [Gateway configuration](../gateway/README.md#configuration) for Alice and the operations team requires the following grants.
+
+```sh
+export HITCH_STORE_KEYSPACE_GRANTS='coordinator/alice=users,operator/ops=users'
+```
+
+Repeat a role and ID for multiple Keyspaces. The explicit `*` Keyspace grants every namespace to that principal, including newly created ones. Prefer named grants. The Store denies missing grants before routing data RPCs. Messaging also requires matching Topic and consumer Group policy in `HITCH_STORE_MESSAGING`. A grant does not confer operator rights. Changing grants affects new work and must be coordinated across Stores. Internal recovery can still resolve a transaction after client revocation.
+
+The Catalog records the Snapshot owner and deadline. Read operations check the lease, scope and coordinator identity. Store tracks transaction decisions, consumer offsets, leases and ACK ownership across Gateway replacements. A replacement presents the same coordinator ID through an independently verified certificate.
+
+### Roles
 
 - `hitch://store/<store-id>` — Store-to-Store `RaftTransportService`, `StoreMergeService.ExportMergeSource`, `ReconcileStore`, peer timestamp forwarding, and Store-driven 2PC recovery.
-- `hitch://coordinator/<id>` — Direct Go `sdk.Client` and `hitch-gateway` outbound coordinator RPCs (`LookupShard`, `AllocateTimestamp`, `StoreKVService`, `TransactionService`).
+- `hitch://coordinator/<id>` — Direct Go `sdk.Client` and `hitch-gateway` outbound coordinator RPCs including routed KV, transactions, Snapshots, publication and subscriptions.
 - `hitch://operator/<id>` — Administrative RPCs (`TopologyAdminService`, `BackupAdminService`, `StoreBackupService`, `CredentialAdminService`) and operator HTTP endpoints:
   - `GET /metrics` — Prometheus exposition for Raft, `StoreJournal`, `Tarp`, TSO, read barriers, prechecks, recovery, leadership balance, and MVCC GC.
   - `GET /operator/topology/balance-leaders` and `POST /operator/topology/balance-leaders` — Inspect or converge joint `Catalog + Data Shard` leadership (`{"dry_run": true}` or `{"timeout_ms": 8000}`).
@@ -55,12 +68,14 @@ Every inbound TLS connection requires a verified client certificate carrying exa
 
 Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and replica membership; `LeaderReplicaId` is populated only when the `Catalog` leader Store also hosts a local replica of that shard, so callers use `ShardTarget` and replica membership for authoritative placement.
 
-## Key `HITCH_STORE_*` settings and `v0.16.0` defaults
+## Key `HITCH_STORE_*` settings
 
-| Variable | `v0.16.0` default | Behavior |
+| Variable | Default | Behavior |
 | --- | --- | --- |
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |
+| `HITCH_STORE_KEYSPACE_GRANTS` | Required | Comma-separated `coordinator/<id>=<name>` and `operator/<id>=<name>` grants. |
+| `HITCH_STORE_MESSAGING` | Unset | Topic and consumer Group configuration and access policy. See the [Compose example](../deploy/compose/compose.yaml). |
 | `HITCH_STORE_BOOTSTRAP`, `HITCH_CLUSTER_INCARNATION` | `false` / bootstrap-only | Set `HITCH_STORE_BOOTSTRAP=true` with a shared 32-hex-digit incarnation on the three initial `Catalog` voters; omit incarnation on joining Stores (`store-4+`). |
 | `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` initial shard boundaries in strictly ascending physical key order above `0\x00` (empty hex suffix `<keyspace>:` splits at `<keyspace>\x00`). |
 | `HITCH_STORE_SHARED_STORE_JOURNAL` | `true` | Share one Raft journal across local groups. Use `false` for dedicated journals. Reopening requires the original mode. |

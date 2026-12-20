@@ -23,8 +23,8 @@ replica remains unscheduled. Choose independent failure domains and durable
 storage for HA; three kind nodes on one machine are not three physical hosts.
 
 The Deployments set `HITCH_GATEWAY_READINESS_ADDR=:8080` and kubelet polls
-`GET /readyz` every two seconds. The probe reports whether the Gateway made
-an authenticated catalog lookup. A failed check removes that
+`GET /readyz` every two seconds. The Gateway performs an authenticated Catalog lookup on demand.
+Concurrent probes reuse the result for two seconds. An idle Gateway sends no periodic probe. A failed check removes that
 Gateway from the ready endpoints, and a successful check restores it while
 the Gateway process and its RPC listener keep running. The Service exposes
 only the mTLS RPC port, `8443`. See [Gateway readiness](../../docs/operations.md#gateway-readiness).
@@ -50,7 +50,11 @@ changing a render input does not expand an already bound claim. See
 Prepare the TLS Secrets below. Each Store Secret contains `cert.pem`, `key.pem`
 and `ca.pem` and its certificate supports client and server authentication.
 Each optional Gateway Secret also contains `coordinator-cert.pem` and
-`coordinator-key.pem` for its independent client-auth key pair. Mount all five
+`coordinator-key.pem` for its independent client-auth key pair and
+`signing.key` containing the same 32 random bytes in both Gateway Secrets.
+Generate the signing key once, keep it separate from TLS keys and preserve
+it across replica replacements and TLS rotations. Each Gateway can then
+authorize the other replica's operation and Snapshot tokens. Mount all six
 files together as one read-only credential revision.
 See the [Hitch configuration](../../docs/configuration.md).
 
@@ -59,13 +63,18 @@ See the [Hitch configuration](../../docs/configuration.md).
 | `hitch-store-1-tls` | `hitch://store/1` | `hitch-store-1-0.hitch-store-peer.hitch.svc.cluster.local` | Store leaf |
 | `hitch-store-2-tls` | `hitch://store/2` | `hitch-store-2-0.hitch-store-peer.hitch.svc.cluster.local` | Store leaf |
 | `hitch-store-3-tls` | `hitch://store/3` | `hitch-store-3-0.hitch-store-peer.hitch.svc.cluster.local` | Store leaf |
-| `hitch-gateway-1-tls` | `hitch://gateway/gateway-1` | `hitch-gateway.hitch.svc.cluster.local` | `hitch://coordinator/gateway-1` |
-| `hitch-gateway-2-tls` | `hitch://gateway/gateway-2` | `hitch-gateway.hitch.svc.cluster.local` | `hitch://coordinator/gateway-2` |
+| `hitch-gateway-1-tls` | `hitch://gateway/gateway-1` | `hitch-gateway.hitch.svc.cluster.local` | `hitch://coordinator/kind-smoke-public` |
+| `hitch-gateway-2-tls` | `hitch://gateway/gateway-2` | `hitch-gateway.hitch.svc.cluster.local` | `hitch://coordinator/kind-smoke-public` |
 
-The direct SDK uses a separate `hitch://coordinator/<workload-id>` certificate,
-never a `hitch://client/<id>` certificate. `render.sh --seeds` prints the three
-advertised seed IDs and DNS origins for the same deployment settings. The SDK
-must reach and authenticate all Catalog-advertised Store origins. The Gateway
+The renderer grants the `default` and `secondary` Keyspaces. The Store-only
+example uses `hitch://coordinator/kind-smoke-sdk`. The Gateway example accepts
+`hitch://client/kind-smoke-public` and keeps the corresponding coordinator keys in
+the Gateway Secrets. Change both `HITCH_STORE_KEYSPACE_GRANTS` and
+`HITCH_GATEWAY_PRINCIPALS` to match the identities and Keyspaces of your
+deployment. Group administration requires a separate operator mapping. `render.sh --seeds` prints the three
+advertised seed IDs and DNS origins for the same deployment settings. A Direct SDK client
+and the Gateway must reach and authenticate all Catalog-advertised Store origins.
+A Gateway SDK client only needs the public Gateway endpoint. The Gateway
 Service is an in-cluster origin for public `hitch://client/<id>` certificates.
 For external Gateway access, use a TCP endpoint that passes client TLS through
 and include its DNS name in both Gateway certificates.
@@ -89,13 +98,11 @@ kubectl --context "$HITCH_KUBE_CONTEXT" apply -f hitch.yaml
 Run the incarnation generation once for a new cluster and save the value with
 its deployment settings.
 
-There are no old-tag image defaults on this checkout. Build matching images
+Build matching images
 from the same source revision (`docker build -t "$MATCHING_STORE_IMAGE" store`
 and `docker build -t "$MATCHING_GATEWAY_IMAGE" -f gateway/Dockerfile .`), or
 select matching published digest references once qualified. Ensure the nodes
-can pull or have loaded those images. Reproduce the old release with the
-[v0.2.0 reference at its tag](https://github.com/anaregdesign/hitch/tree/v0.2.0/deploy/kubernetes),
-not with the current renderer or SDK.
+can pull or have loaded those images.
 
 ## Run the isolated kind smoke test
 
@@ -115,8 +122,8 @@ the current shard leader's Store Pod restarts on its original claim. It also
 proves that two eligible workers cannot schedule three Store voters.
 The Gateway drill isolates each Gateway from the Stores, checks readiness
 removal and recovery without a restart, and commits writes with only one
-Gateway ready at a time. The Gateway validates its own coordinator ID, and the
-Store requires that the transaction and mTLS IDs match. The drill then stops
+Gateway ready at a time. Each Gateway uses the same client ID for Store access.
+The Store requires that the transaction and mTLS IDs match. The drill then stops
 one kind worker and verifies reads and writes through the surviving quorum.
 
 The [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)

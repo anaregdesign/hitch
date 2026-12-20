@@ -383,12 +383,14 @@ func opsCredentialGeneration(t *testing.T, root, directory string, expected iden
 	}
 	serverChain := opsCertificateDER(t, filepath.Join(root, directory, "cert.pem"))
 	coordinatorChain := opsCertificateDER(t, filepath.Join(root, coordinatorDirectory(directory), "cert.pem"))
+	otherChain := opsCertificateDER(t, filepath.Join(root, "other-coordinator", "cert.pem"))
+	operatorChain := opsCertificateDER(t, filepath.Join(root, "gateway-operator", "cert.pem"))
 	anchors := opsCertificateDER(t, filepath.Join(root, directory, "ca.pem"))
 	slices.SortFunc(anchors, bytes.Compare)
 	anchors = slices.CompactFunc(anchors, bytes.Equal)
 	digest := sha256.New()
 	digest.Write([]byte("hitch-gateway-credentials-v1\x00"))
-	for _, certificates := range [][][]byte{serverChain, coordinatorChain, anchors} {
+	for _, certificates := range [][][]byte{serverChain, coordinatorChain, otherChain, operatorChain, anchors} {
 		digest.Write(binary.BigEndian.AppendUint32(nil, uint32(len(certificates))))
 		for _, cert := range certificates {
 			digest.Write(binary.BigEndian.AppendUint32(nil, uint32(len(cert))))

@@ -37,6 +37,18 @@ type storeDispatch struct {
 	ref *cluster.TxnRef
 }
 
+// A 1PC attempt uses a random ID and a zero timestamp. The timestamp
+// alone identifies only the 2PC path. Never collapse distinct attempts.
+type attemptKey struct {
+	coordinator string
+	start       uint64
+	attempt     string
+}
+
+func (d storeDispatch) identity() attemptKey {
+	return attemptKey{d.ref.CoordinatorId, d.ref.StartTs, string(d.ref.AttemptId)}
+}
+
 type wireCut struct {
 	key       []byte
 	procedure string

@@ -5,6 +5,8 @@ import (
 	"maps"
 	"strings"
 	"testing"
+
+	"github.com/anaregdesign/hitch/store/internal/identity"
 )
 
 func TestParseBootstrapAndJoin(t *testing.T) {
@@ -207,12 +209,13 @@ func TestTrafficSplitRecommendationRequiresOptIn(t *testing.T) {
 
 func commonEnv() map[string]string {
 	return map[string]string{
-		"HITCH_STORE_ID":       "4",
-		"HITCH_STORE_DATA_DIR": "/test/data",
-		"HITCH_STORE_SEEDS":    "1=https://STORE-1:8443,2=https://store-2:443/,3=https://[::1]:8443",
-		"HITCH_TLS_CERT_FILE":  "/test/cert.pem",
-		"HITCH_TLS_KEY_FILE":   "/test/key.pem",
-		"HITCH_TLS_CA_FILE":    "/test/ca.pem",
+		"HITCH_STORE_ID":              "4",
+		"HITCH_STORE_KEYSPACE_GRANTS": "coordinator/test-coordinator=default,operator/test-operator=default",
+		"HITCH_STORE_DATA_DIR":        "/test/data",
+		"HITCH_STORE_SEEDS":           "1=https://STORE-1:8443,2=https://store-2:443/,3=https://[::1]:8443",
+		"HITCH_TLS_CERT_FILE":         "/test/cert.pem",
+		"HITCH_TLS_KEY_FILE":          "/test/key.pem",
+		"HITCH_TLS_CA_FILE":           "/test/ca.pem",
 	}
 }
 
@@ -240,5 +243,24 @@ func TestClockProfileIsExplicit(t *testing.T) {
 	env["HITCH_STORE_ID"] = "2049"
 	if _, err := Parse(nil, lookup(env)); err == nil {
 		t.Fatal("overlapping lane accepted")
+	}
+}
+
+func TestGrantsRequireExplicitPrincipalAndScope(t *testing.T) {
+	for _, raw := range []string{"", "client/worker=default", "coordinator/-invalid=default", "operator/ops=", "coordinator/worker=default,coordinator/worker=default", "coordinator/worker=*,coordinator/worker=default", "operator/ops=default,operator/ops=*", "coordinator/worker=bad:name", "coordinator/*=default"} {
+		if _, err := parseGrants(raw); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	g, err := parseGrants("coordinator/worker=default,coordinator/worker=private,operator/admin=*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := identity.Identity{Role: identity.CoordinatorRole, ID: "worker"}
+	admin := identity.Identity{Role: identity.OperatorRole, ID: "admin"}
+	if len(g) != 2 || !g.Allows(worker, "default") || !g.Allows(worker, "private") || g.Allows(worker, "other") ||
+		!g.Allows(admin, "other") || g.Allows(identity.Identity{Role: identity.OperatorRole, ID: "worker"}, "default") ||
+		g.Allows(identity.Identity{Role: identity.CoordinatorRole, ID: "admin"}, "other") {
+		t.Fatal(g)
 	}
 }

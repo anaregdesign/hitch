@@ -57,7 +57,8 @@ fi
 for instance in "${instances[@]}"; do
     outbound=()
     if [[ "$instance" == gateway-* ]]; then
-        outbound=(--from-file="coordinator-cert.pem=$HITCH_KUBE_PKI_DIR/$instance-coordinator/cert.pem"
+        outbound=(--from-file="signing.key=$HITCH_KUBE_PKI_DIR/gateway-signing.key"
+                  --from-file="coordinator-cert.pem=$HITCH_KUBE_PKI_DIR/$instance-coordinator/cert.pem"
                   --from-file="coordinator-key.pem=$HITCH_KUBE_PKI_DIR/$instance-coordinator/key.pem")
     fi
     kubectl_fixture -n hitch create secret generic "hitch-$instance-tls" \
@@ -291,7 +292,7 @@ wait_gateways "$isolated_gateway"
 smoke write only-gateway-one -via-gateway-one
 set_catalog_fault "$healthy_gateway" -D
 wait_gateways "$isolated_gateway" "$healthy_gateway"
-echo 'Each isolated Gateway path committed writes with its own coordinator identity'
+echo 'Both isolated Gateway paths committed writes with the same client identity'
 
 lost_node="$(kubectl_fixture -n hitch get "pod/$isolated_gateway" -o jsonpath='{.spec.nodeName}')"
 if [[ "$lost_node" != "$cluster_name-worker"* ||

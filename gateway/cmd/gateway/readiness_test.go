@@ -107,6 +107,19 @@ func TestGatewayShutdownCancelsInFlightReadinessCheck(t *testing.T) {
 	go func() {
 		done <- serveGateway(ctx, public, func() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }, probe, refresh)
 	}()
+	url := "http://" + probe.Addr().String()
+	waitForReadiness(t, ctx, url, http.StatusOK)
+	select {
+	case <-inFlight:
+		t.Fatal("catalog polled without a probe")
+	case <-time.After(catalogCheckEvery + 100*time.Millisecond):
+	}
+	go func() {
+		res, err := http.Get(url + "/readyz")
+		if err == nil {
+			res.Body.Close()
+		}
+	}()
 	select {
 	case check := <-inFlight:
 		if deadline, ok := check.Deadline(); !ok || time.Until(deadline) > catalogCheckTimeout {
@@ -114,7 +127,7 @@ func TestGatewayShutdownCancelsInFlightReadinessCheck(t *testing.T) {
 		}
 		cancel()
 	case <-ctx.Done():
-		t.Fatal("no periodic readiness check")
+		t.Fatal("no on-demand readiness check")
 	}
 	select {
 	case err := <-done:
