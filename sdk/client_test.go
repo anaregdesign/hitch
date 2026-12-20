@@ -27,10 +27,11 @@ import (
 )
 
 type testPKI struct {
-	ca     *x509.Certificate
-	key    ed25519.PrivateKey
-	pool   *x509.CertPool
-	serial int64
+	onState func(net.Conn, http.ConnState)
+	ca      *x509.Certificate
+	key     ed25519.PrivateKey
+	pool    *x509.CertPool
+	serial  int64
 }
 
 func newTestPKI(t *testing.T) *testPKI {
@@ -83,6 +84,7 @@ func (p *testPKI) mint(t *testing.T, role, name string, usage x509.ExtKeyUsage) 
 func (p *testPKI) serve(t *testing.T, role, id string, handler http.Handler) *httptest.Server {
 	t.Helper()
 	server := httptest.NewUnstartedServer(handler)
+	server.Config.ConnState = p.onState
 	server.EnableHTTP2 = true
 	server.TLS = &tls.Config{
 		MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: p.pool,

@@ -35,14 +35,14 @@ type MessagingAdmin struct {
 // NewDirectMessagingAdmin requires an operator certificate. Transaction
 // options in cfg are ignored. Call Close when done.
 func NewDirectMessagingAdmin(cfg DirectConfig) (*MessagingAdmin, error) {
-	router, _, timeout, err := newStoreRouter(cfg, "operator")
+	b, timeout, err := newDirectBackend(cfg, "operator")
 	if err != nil {
 		return nil, err
 	}
 	if cfg.Observe != nil {
-		configureObservers(router, nil, cfg.Observe)
+		configureObservers(b.router, nil, cfg.Observe)
 	}
-	return &MessagingAdmin{backend: &directBackend{router: router}, timeout: timeout}, nil
+	return &MessagingAdmin{backend: b, timeout: timeout}, nil
 }
 
 // NewGatewayMessagingAdmin requires an operator certificate and a matching

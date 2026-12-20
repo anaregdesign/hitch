@@ -87,6 +87,7 @@ type backend interface {
 }
 
 type directBackend struct {
+	connections connectionSet
 	*kv.Coordinator
 	router        *routing.Router
 	coordinatorID string
@@ -97,35 +98,40 @@ func newClient(b backend, timeout time.Duration) *Client {
 	return &Client{streams: streams, stopStreams: cancel, backend: b, operationTimeout: timeout}
 }
 
-func newStoreRouter(cfg DirectConfig, role string) (*routing.Router, string, time.Duration, error) {
+func newDirectBackend(cfg DirectConfig, role string) (*directBackend, time.Duration, error) {
 	if len(cfg.SeedStores) != 3 {
-		return nil, "", 0, errors.New("three Catalog seed Stores are required")
+		return nil, 0, errors.New("three Catalog seed Stores are required")
 	}
 	if cfg.OperationTimeout < 0 {
-		return nil, "", 0, errors.New("operation timeout must be nonnegative")
+		return nil, 0, errors.New("operation timeout must be nonnegative")
 	}
 	if cfg.OperationTimeout == 0 {
 		cfg.OperationTimeout = defaultOperationTimeout
 	}
-	credentials, err := prepareCredentials(cfg.Credentials, role)
+	b := &directBackend{}
+	credentials, err := prepareCredentials(cfg.Credentials, role, &b.connections)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, 0, err
 	}
 	seeds := make([]*cluster.StoreEndpoint, 0, len(cfg.SeedStores))
 	for _, seed := range cfg.SeedStores {
 		seeds = append(seeds, &cluster.StoreEndpoint{StoreId: seed.StoreID, Origin: seed.Origin})
 	}
-	router, err := routing.New(seeds, credentials.storeClient)
-	return router, credentials.id, cfg.OperationTimeout, err
+	b.router, err = routing.New(seeds, credentials.storeClient)
+	if err != nil {
+		return nil, 0, err
+	}
+	b.coordinatorID = credentials.id
+	return b, cfg.OperationTimeout, nil
 }
 
 // NewDirectClient validates configuration and prepares connections on demand.
 func NewDirectClient(cfg DirectConfig) (*Client, error) {
-	router, id, timeout, err := newStoreRouter(cfg, "coordinator")
+	b, timeout, err := newDirectBackend(cfg, "coordinator")
 	if err != nil {
 		return nil, err
 	}
-	coordinator := kv.New(router, id)
+	coordinator := kv.New(b.router, b.coordinatorID)
 	prewriteLimit := cfg.ParallelSecondaryPrewriteLimit
 	if prewriteLimit == 0 {
 		prewriteLimit = defaultParallelSecondaryPrewriteLimit
@@ -133,9 +139,10 @@ func NewDirectClient(cfg DirectConfig) (*Client, error) {
 	coordinator.SetParallelSecondaryPrewriteLimit(prewriteLimit)
 	coordinator.SetCachedPrimaryFinishRoute(!cfg.DisableCachedPrimaryFinishRoute)
 	if cfg.Observe != nil {
-		configureObservers(router, coordinator, cfg.Observe)
+		configureObservers(b.router, coordinator, cfg.Observe)
 	}
-	return newClient(&directBackend{Coordinator: coordinator, router: router, coordinatorID: id}, timeout), nil
+	b.Coordinator = coordinator
+	return newClient(b, timeout), nil
 }
 
 // DefaultKeyspace is the conventional default Keyspace name.
@@ -183,7 +190,7 @@ func (c *Client) UpdateCredentials(cfg Credentials) error {
 }
 
 func (c *directBackend) UpdateCredentials(cfg Credentials) error {
-	credentials, err := prepareCredentials(cfg, "coordinator")
+	credentials, err := prepareCredentials(cfg, "coordinator", &c.connections)
 	if err != nil {
 		return err
 	}
@@ -214,4 +221,5 @@ func (c *Client) Close() {
 func (b *directBackend) Close() {
 	b.Coordinator.Close()
 	b.router.Close()
+	b.connections.close()
 }
