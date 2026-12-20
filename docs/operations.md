@@ -406,6 +406,7 @@ be correlated with a change in its series.
 | Apply outcomes and latency by commit path | `hitch_gateway_apply_total`, `hitch_gateway_apply_duration_seconds` |
 | Distributed Apply phases | `hitch_gateway_2pc_phase_duration_seconds` |
 | Store RPCs and timestamp allocation | `hitch_store_rpc_requests_total`, `hitch_store_rpc_duration_seconds`, `hitch_store_timestamp_in_flight`, `hitch_store_timestamp_requests_total`, `hitch_store_timestamp_duration_seconds`. Use `path="local"` for allocation executed on a Store with a catalog replica, including direct calls, and `path="peer"` for forwarding from another Store. The RPC histogram with `operation="allocate_timestamp"` measures inbound requests. |
+| Prewrite capacity refusals | `hitch_store_prewrite_rejected_total` splits `resource_exhausted` by `role` (primary or secondary) and `reason` (`latch`, `raft_proposal`, `backlog`, `disk` or `other`). A latch refusal occurs before Raft admission. |
 | Store read barrier, pre-proposal check, timestamp, fence and snapshot processing | `hitch_store_read_barrier_duration_seconds`, `hitch_store_apply_precheck_total`, `hitch_store_read_fallbacks_total`, `hitch_store_read_timestamp_duration_seconds`, `hitch_store_read_fence_duration_seconds`, `hitch_store_read_snapshot_duration_seconds` |
 | Locally submitted Raft proposals, checkpoint phases and largest observed artifact per phase | `hitch_store_raft_proposal_duration_seconds`, `hitch_store_raft_checkpoint_duration_seconds`, `hitch_store_snapshot_size_bytes` |
 | Raft Ready journal persistence and write-kind accounting on every replica | `hitch_store_raft_ready_persist_duration_seconds`, `hitch_store_raft_journal_writes_total` |
@@ -416,6 +417,13 @@ be correlated with a change in its series.
 | Outstanding work and recovery | `hitch_store_unresolved_intents`, `hitch_store_recovery_expiry_decisions_total`, `hitch_store_recovery_completed_total`, `hitch_store_recovery_failed_attempts_total`, `hitch_store_recovery_admissions_total`, `hitch_store_recovery_duration_seconds`, `hitch_store_recovery_primary_status_total`, `hitch_store_recovery_routes_total`, `hitch_store_topology_reports_total`, and the Store RPC series for snapshot installs |
 | MVCC history and retained families | `hitch_store_mvcc_read_floor`, `hitch_store_mvcc_history_pruned_bytes_total`, `hitch_store_mvcc_checkpoint_records`, `hitch_store_mvcc_checkpoint_bytes`, `hitch_store_mvcc_checkpoint_sampled_replicas`, `hitch_store_mvcc_checkpoint_sample_max_lag_entries` |
 | Pressure and maintenance | `process_cpu_seconds_total` on Store, `hitch_store_disk_available_bytes`, `hitch_store_disk_read_bytes_total`, `hitch_store_disk_written_bytes_total`, `hitch_store_maintenance_active`, `hitch_store_maintenance_deferred_total`, `hitch_store_maintenance_duration_seconds`, and `hitch_store_tarp_*` |
+
+For Direct SDK clients, count `EventTransactionRetry` in `DirectConfig.Observe`
+when an Apply starts another attempt. A Store response of `retry` only advises
+the client to retry. Count `EventStoreRPCRetry` for a redispatch within one
+routed call. Each redispatch also generates `EventStoreRPC`, so adding these
+counts would double-count work. A Gateway client cannot see the Store calls
+behind the Gateway.
 
 Track condition failures (`condition_failed`) as definite rejections. A transaction
 conflict (`transaction_conflict`) also publishes no mutations. An unknown
