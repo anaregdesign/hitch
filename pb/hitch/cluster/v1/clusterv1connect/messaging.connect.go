@@ -58,10 +58,15 @@ type MessagingServiceClient interface {
 	// The first frame establishes the durable position. Empty frames can also
 	// signal lease renewal. Whole ranges share event and byte credits.
 	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest]) (*connect.ServerStreamForClient[v1.SubscribeResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Nack(context.Context, *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)
@@ -174,10 +179,15 @@ type MessagingServiceHandler interface {
 	// The first frame establishes the durable position. Empty frames can also
 	// signal lease renewal. Whole ranges share event and byte credits.
 	// Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Subscribe(context.Context, *connect.Request[v1.SubscribeRequest], *connect.ServerStream[v1.SubscribeResponse]) error
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Ack(context.Context, *connect.Request[v1.AckRequest]) (*connect.Response[v1.AckResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v1.InspectResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v1.ControlResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
 	Nack(context.Context, *connect.Request[v1.NackRequest]) (*connect.Response[v1.NackResponse], error)
 	Relay(context.Context, *connect.Request[v1.RelayRequest]) (*connect.Response[v1.RelayResponse], error)
 	VerifySource(context.Context, *connect.Request[v1.VerifySourceRequest]) (*connect.Response[v1.VerifySourceResponse], error)

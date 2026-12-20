@@ -41,6 +41,21 @@ const (
 	KVServiceScanProcedure = "/hitch.kv.v1.KVService/Scan"
 	// KVServiceApplyProcedure is the fully-qualified name of the KVService's Apply RPC.
 	KVServiceApplyProcedure = "/hitch.kv.v1.KVService/Apply"
+	// KVServicePrepareApplyProcedure is the fully-qualified name of the KVService's PrepareApply RPC.
+	KVServicePrepareApplyProcedure = "/hitch.kv.v1.KVService/PrepareApply"
+	// KVServiceLookupApplyProcedure is the fully-qualified name of the KVService's LookupApply RPC.
+	KVServiceLookupApplyProcedure = "/hitch.kv.v1.KVService/LookupApply"
+	// KVServiceApplySingleShardProcedure is the fully-qualified name of the KVService's
+	// ApplySingleShard RPC.
+	KVServiceApplySingleShardProcedure = "/hitch.kv.v1.KVService/ApplySingleShard"
+	// KVServiceOpenSnapshotProcedure is the fully-qualified name of the KVService's OpenSnapshot RPC.
+	KVServiceOpenSnapshotProcedure = "/hitch.kv.v1.KVService/OpenSnapshot"
+	// KVServiceReadSnapshotProcedure is the fully-qualified name of the KVService's ReadSnapshot RPC.
+	KVServiceReadSnapshotProcedure = "/hitch.kv.v1.KVService/ReadSnapshot"
+	// KVServiceCloseSnapshotProcedure is the fully-qualified name of the KVService's CloseSnapshot RPC.
+	KVServiceCloseSnapshotProcedure = "/hitch.kv.v1.KVService/CloseSnapshot"
+	// KVServicePingProcedure is the fully-qualified name of the KVService's Ping RPC.
+	KVServicePingProcedure = "/hitch.kv.v1.KVService/Ping"
 )
 
 // KVServiceClient is a client for the hitch.kv.v1.KVService service.
@@ -49,6 +64,22 @@ type KVServiceClient interface {
 	BatchGet(context.Context, *connect.Request[v1.BatchGetRequest]) (*connect.Response[v1.BatchGetResponse], error)
 	Scan(context.Context, *connect.Request[v1.ScanRequest]) (*connect.Response[v1.ScanResponse], error)
 	Apply(context.Context, *connect.Request[v1.ApplyRequest]) (*connect.Response[v1.ApplyResponse], error)
+	// Reserve an identity before dispatch. Persist the original request
+	// and assign the returned opaque operation_id before the first Apply.
+	PrepareApply(context.Context, *connect.Request[v1.PrepareApplyRequest]) (*connect.Response[v1.PrepareApplyResponse], error)
+	// Submit that same prepared request. A missing receipt, timeout or
+	// expired ID cannot establish that the operation was aborted.
+	LookupApply(context.Context, *connect.Request[v1.LookupApplyRequest]) (*connect.Response[v1.LookupApplyResponse], error)
+	// Reject a cross-shard batch before dispatch. No automatic 2PC.
+	ApplySingleShard(context.Context, *connect.Request[v1.ApplySingleShardRequest]) (*connect.Response[v1.ApplySingleShardResponse], error)
+	// Request a lease for 1..60000 ms. Measure the returned remaining_ms
+	// conservatively from the beginning of the OpenSnapshot call.
+	OpenSnapshot(context.Context, *connect.Request[v1.OpenSnapshotRequest]) (*connect.Response[v1.OpenSnapshotResponse], error)
+	// Use the same token, mTLS principal and Keyspace at any replica.
+	// Scan continuations are bound to the snapshot and range.
+	ReadSnapshot(context.Context, *connect.Request[v1.ReadSnapshotRequest]) (*connect.Response[v1.ReadSnapshotResponse], error)
+	CloseSnapshot(context.Context, *connect.Request[v1.CloseSnapshotRequest]) (*connect.Response[v1.CloseSnapshotResponse], error)
+	Ping(context.Context, *connect.Request[v1.PingRequest]) (*connect.Response[v1.PingResponse], error)
 }
 
 // NewKVServiceClient constructs a client for the hitch.kv.v1.KVService service. By default, it uses
@@ -86,15 +117,64 @@ func NewKVServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...c
 			connect.WithSchema(kVServiceMethods.ByName("Apply")),
 			connect.WithClientOptions(opts...),
 		),
+		prepareApply: connect.NewClient[v1.PrepareApplyRequest, v1.PrepareApplyResponse](
+			httpClient,
+			baseURL+KVServicePrepareApplyProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("PrepareApply")),
+			connect.WithClientOptions(opts...),
+		),
+		lookupApply: connect.NewClient[v1.LookupApplyRequest, v1.LookupApplyResponse](
+			httpClient,
+			baseURL+KVServiceLookupApplyProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("LookupApply")),
+			connect.WithClientOptions(opts...),
+		),
+		applySingleShard: connect.NewClient[v1.ApplySingleShardRequest, v1.ApplySingleShardResponse](
+			httpClient,
+			baseURL+KVServiceApplySingleShardProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("ApplySingleShard")),
+			connect.WithClientOptions(opts...),
+		),
+		openSnapshot: connect.NewClient[v1.OpenSnapshotRequest, v1.OpenSnapshotResponse](
+			httpClient,
+			baseURL+KVServiceOpenSnapshotProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("OpenSnapshot")),
+			connect.WithClientOptions(opts...),
+		),
+		readSnapshot: connect.NewClient[v1.ReadSnapshotRequest, v1.ReadSnapshotResponse](
+			httpClient,
+			baseURL+KVServiceReadSnapshotProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("ReadSnapshot")),
+			connect.WithClientOptions(opts...),
+		),
+		closeSnapshot: connect.NewClient[v1.CloseSnapshotRequest, v1.CloseSnapshotResponse](
+			httpClient,
+			baseURL+KVServiceCloseSnapshotProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("CloseSnapshot")),
+			connect.WithClientOptions(opts...),
+		),
+		ping: connect.NewClient[v1.PingRequest, v1.PingResponse](
+			httpClient,
+			baseURL+KVServicePingProcedure,
+			connect.WithSchema(kVServiceMethods.ByName("Ping")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // kVServiceClient implements KVServiceClient.
 type kVServiceClient struct {
-	get      *connect.Client[v1.GetRequest, v1.GetResponse]
-	batchGet *connect.Client[v1.BatchGetRequest, v1.BatchGetResponse]
-	scan     *connect.Client[v1.ScanRequest, v1.ScanResponse]
-	apply    *connect.Client[v1.ApplyRequest, v1.ApplyResponse]
+	get              *connect.Client[v1.GetRequest, v1.GetResponse]
+	batchGet         *connect.Client[v1.BatchGetRequest, v1.BatchGetResponse]
+	scan             *connect.Client[v1.ScanRequest, v1.ScanResponse]
+	apply            *connect.Client[v1.ApplyRequest, v1.ApplyResponse]
+	prepareApply     *connect.Client[v1.PrepareApplyRequest, v1.PrepareApplyResponse]
+	lookupApply      *connect.Client[v1.LookupApplyRequest, v1.LookupApplyResponse]
+	applySingleShard *connect.Client[v1.ApplySingleShardRequest, v1.ApplySingleShardResponse]
+	openSnapshot     *connect.Client[v1.OpenSnapshotRequest, v1.OpenSnapshotResponse]
+	readSnapshot     *connect.Client[v1.ReadSnapshotRequest, v1.ReadSnapshotResponse]
+	closeSnapshot    *connect.Client[v1.CloseSnapshotRequest, v1.CloseSnapshotResponse]
+	ping             *connect.Client[v1.PingRequest, v1.PingResponse]
 }
 
 // Get calls hitch.kv.v1.KVService.Get.
@@ -117,12 +197,63 @@ func (c *kVServiceClient) Apply(ctx context.Context, req *connect.Request[v1.App
 	return c.apply.CallUnary(ctx, req)
 }
 
+// PrepareApply calls hitch.kv.v1.KVService.PrepareApply.
+func (c *kVServiceClient) PrepareApply(ctx context.Context, req *connect.Request[v1.PrepareApplyRequest]) (*connect.Response[v1.PrepareApplyResponse], error) {
+	return c.prepareApply.CallUnary(ctx, req)
+}
+
+// LookupApply calls hitch.kv.v1.KVService.LookupApply.
+func (c *kVServiceClient) LookupApply(ctx context.Context, req *connect.Request[v1.LookupApplyRequest]) (*connect.Response[v1.LookupApplyResponse], error) {
+	return c.lookupApply.CallUnary(ctx, req)
+}
+
+// ApplySingleShard calls hitch.kv.v1.KVService.ApplySingleShard.
+func (c *kVServiceClient) ApplySingleShard(ctx context.Context, req *connect.Request[v1.ApplySingleShardRequest]) (*connect.Response[v1.ApplySingleShardResponse], error) {
+	return c.applySingleShard.CallUnary(ctx, req)
+}
+
+// OpenSnapshot calls hitch.kv.v1.KVService.OpenSnapshot.
+func (c *kVServiceClient) OpenSnapshot(ctx context.Context, req *connect.Request[v1.OpenSnapshotRequest]) (*connect.Response[v1.OpenSnapshotResponse], error) {
+	return c.openSnapshot.CallUnary(ctx, req)
+}
+
+// ReadSnapshot calls hitch.kv.v1.KVService.ReadSnapshot.
+func (c *kVServiceClient) ReadSnapshot(ctx context.Context, req *connect.Request[v1.ReadSnapshotRequest]) (*connect.Response[v1.ReadSnapshotResponse], error) {
+	return c.readSnapshot.CallUnary(ctx, req)
+}
+
+// CloseSnapshot calls hitch.kv.v1.KVService.CloseSnapshot.
+func (c *kVServiceClient) CloseSnapshot(ctx context.Context, req *connect.Request[v1.CloseSnapshotRequest]) (*connect.Response[v1.CloseSnapshotResponse], error) {
+	return c.closeSnapshot.CallUnary(ctx, req)
+}
+
+// Ping calls hitch.kv.v1.KVService.Ping.
+func (c *kVServiceClient) Ping(ctx context.Context, req *connect.Request[v1.PingRequest]) (*connect.Response[v1.PingResponse], error) {
+	return c.ping.CallUnary(ctx, req)
+}
+
 // KVServiceHandler is an implementation of the hitch.kv.v1.KVService service.
 type KVServiceHandler interface {
 	Get(context.Context, *connect.Request[v1.GetRequest]) (*connect.Response[v1.GetResponse], error)
 	BatchGet(context.Context, *connect.Request[v1.BatchGetRequest]) (*connect.Response[v1.BatchGetResponse], error)
 	Scan(context.Context, *connect.Request[v1.ScanRequest]) (*connect.Response[v1.ScanResponse], error)
 	Apply(context.Context, *connect.Request[v1.ApplyRequest]) (*connect.Response[v1.ApplyResponse], error)
+	// Reserve an identity before dispatch. Persist the original request
+	// and assign the returned opaque operation_id before the first Apply.
+	PrepareApply(context.Context, *connect.Request[v1.PrepareApplyRequest]) (*connect.Response[v1.PrepareApplyResponse], error)
+	// Submit that same prepared request. A missing receipt, timeout or
+	// expired ID cannot establish that the operation was aborted.
+	LookupApply(context.Context, *connect.Request[v1.LookupApplyRequest]) (*connect.Response[v1.LookupApplyResponse], error)
+	// Reject a cross-shard batch before dispatch. No automatic 2PC.
+	ApplySingleShard(context.Context, *connect.Request[v1.ApplySingleShardRequest]) (*connect.Response[v1.ApplySingleShardResponse], error)
+	// Request a lease for 1..60000 ms. Measure the returned remaining_ms
+	// conservatively from the beginning of the OpenSnapshot call.
+	OpenSnapshot(context.Context, *connect.Request[v1.OpenSnapshotRequest]) (*connect.Response[v1.OpenSnapshotResponse], error)
+	// Use the same token, mTLS principal and Keyspace at any replica.
+	// Scan continuations are bound to the snapshot and range.
+	ReadSnapshot(context.Context, *connect.Request[v1.ReadSnapshotRequest]) (*connect.Response[v1.ReadSnapshotResponse], error)
+	CloseSnapshot(context.Context, *connect.Request[v1.CloseSnapshotRequest]) (*connect.Response[v1.CloseSnapshotResponse], error)
+	Ping(context.Context, *connect.Request[v1.PingRequest]) (*connect.Response[v1.PingResponse], error)
 }
 
 // NewKVServiceHandler builds an HTTP handler from the service implementation. It returns the path
@@ -156,6 +287,48 @@ func NewKVServiceHandler(svc KVServiceHandler, opts ...connect.HandlerOption) (s
 		connect.WithSchema(kVServiceMethods.ByName("Apply")),
 		connect.WithHandlerOptions(opts...),
 	)
+	kVServicePrepareApplyHandler := connect.NewUnaryHandler(
+		KVServicePrepareApplyProcedure,
+		svc.PrepareApply,
+		connect.WithSchema(kVServiceMethods.ByName("PrepareApply")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServiceLookupApplyHandler := connect.NewUnaryHandler(
+		KVServiceLookupApplyProcedure,
+		svc.LookupApply,
+		connect.WithSchema(kVServiceMethods.ByName("LookupApply")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServiceApplySingleShardHandler := connect.NewUnaryHandler(
+		KVServiceApplySingleShardProcedure,
+		svc.ApplySingleShard,
+		connect.WithSchema(kVServiceMethods.ByName("ApplySingleShard")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServiceOpenSnapshotHandler := connect.NewUnaryHandler(
+		KVServiceOpenSnapshotProcedure,
+		svc.OpenSnapshot,
+		connect.WithSchema(kVServiceMethods.ByName("OpenSnapshot")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServiceReadSnapshotHandler := connect.NewUnaryHandler(
+		KVServiceReadSnapshotProcedure,
+		svc.ReadSnapshot,
+		connect.WithSchema(kVServiceMethods.ByName("ReadSnapshot")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServiceCloseSnapshotHandler := connect.NewUnaryHandler(
+		KVServiceCloseSnapshotProcedure,
+		svc.CloseSnapshot,
+		connect.WithSchema(kVServiceMethods.ByName("CloseSnapshot")),
+		connect.WithHandlerOptions(opts...),
+	)
+	kVServicePingHandler := connect.NewUnaryHandler(
+		KVServicePingProcedure,
+		svc.Ping,
+		connect.WithSchema(kVServiceMethods.ByName("Ping")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/hitch.kv.v1.KVService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case KVServiceGetProcedure:
@@ -166,6 +339,20 @@ func NewKVServiceHandler(svc KVServiceHandler, opts ...connect.HandlerOption) (s
 			kVServiceScanHandler.ServeHTTP(w, r)
 		case KVServiceApplyProcedure:
 			kVServiceApplyHandler.ServeHTTP(w, r)
+		case KVServicePrepareApplyProcedure:
+			kVServicePrepareApplyHandler.ServeHTTP(w, r)
+		case KVServiceLookupApplyProcedure:
+			kVServiceLookupApplyHandler.ServeHTTP(w, r)
+		case KVServiceApplySingleShardProcedure:
+			kVServiceApplySingleShardHandler.ServeHTTP(w, r)
+		case KVServiceOpenSnapshotProcedure:
+			kVServiceOpenSnapshotHandler.ServeHTTP(w, r)
+		case KVServiceReadSnapshotProcedure:
+			kVServiceReadSnapshotHandler.ServeHTTP(w, r)
+		case KVServiceCloseSnapshotProcedure:
+			kVServiceCloseSnapshotHandler.ServeHTTP(w, r)
+		case KVServicePingProcedure:
+			kVServicePingHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -189,4 +376,32 @@ func (UnimplementedKVServiceHandler) Scan(context.Context, *connect.Request[v1.S
 
 func (UnimplementedKVServiceHandler) Apply(context.Context, *connect.Request[v1.ApplyRequest]) (*connect.Response[v1.ApplyResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.Apply is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) PrepareApply(context.Context, *connect.Request[v1.PrepareApplyRequest]) (*connect.Response[v1.PrepareApplyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.PrepareApply is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) LookupApply(context.Context, *connect.Request[v1.LookupApplyRequest]) (*connect.Response[v1.LookupApplyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.LookupApply is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) ApplySingleShard(context.Context, *connect.Request[v1.ApplySingleShardRequest]) (*connect.Response[v1.ApplySingleShardResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.ApplySingleShard is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) OpenSnapshot(context.Context, *connect.Request[v1.OpenSnapshotRequest]) (*connect.Response[v1.OpenSnapshotResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.OpenSnapshot is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) ReadSnapshot(context.Context, *connect.Request[v1.ReadSnapshotRequest]) (*connect.Response[v1.ReadSnapshotResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.ReadSnapshot is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) CloseSnapshot(context.Context, *connect.Request[v1.CloseSnapshotRequest]) (*connect.Response[v1.CloseSnapshotResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.CloseSnapshot is not implemented"))
+}
+
+func (UnimplementedKVServiceHandler) Ping(context.Context, *connect.Request[v1.PingRequest]) (*connect.Response[v1.PingResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.kv.v1.KVService.Ping is not implemented"))
 }

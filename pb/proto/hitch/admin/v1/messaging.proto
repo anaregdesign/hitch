@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package hitch.admin.v1;
+
+import "hitch/cluster/v1/messaging_public.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/admin/v1;adminv1";
+
+// Only authenticated Group operators can inspect deleted or absent Groups,
+// create a Group, change its policy, alter cursors or reassign consumers.
+// Gateway and Store deliberately share target-free response types.
+service MessagingAdminService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Inspect(InspectRequest) returns (hitch.cluster.v1.InspectResponse);
+  // One partition per call. After an uncertain response use Inspect or
+  // repeat the same conditional request, never refresh its preconditions.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Control(ControlRequest) returns (hitch.cluster.v1.ControlResponse);
+}
+
+message InspectRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+}
+
+message ControlRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  bytes expected_incarnation = 3;
+  uint64 expected_revision = 4;
+  hitch.cluster.v1.ControlAction action = 5;
+  string reason = 6;
+  hitch.cluster.v1.SubscriptionPolicy policy = 7;
+  hitch.cluster.v1.Assignment assignment = 8;
+  // CREATE or SEEK. Time selects the first retained event accepted at or after it.
+  oneof start {
+    uint64 offset = 9;
+    int64 unix_millis = 10;
+    bool latest = 11;
+    bool earliest = 12;
+  }
+  optional uint64 expected_next = 13;
+  bool release_protection = 14;
+  bytes dead_letter_id = 15;
+}

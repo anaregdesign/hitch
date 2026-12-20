@@ -2,43 +2,30 @@ syntax = "proto3";
 
 package hitch.cluster.v1;
 
+import "hitch/cluster/v1/messaging_public.proto";
 import "hitch/cluster/v1/routing.proto";
 import "hitch/kv/v1/kv.proto";
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/cluster/v1;clusterv1";
 
 // Publish uses Apply. Relay and VerifySource are restricted to Store peers.
+// Gateway and Store deliberately share target-free response types.
 service MessagingService {
   // The first frame establishes the durable position. Empty frames can also
   // signal lease renewal. Whole ranges share event and byte credits.
   // Ack completed ranges independently or together. Reopen with the same Group after disconnect to resume or redeliver.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc Ack(AckRequest) returns (AckResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc Inspect(InspectRequest) returns (InspectResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc Control(ControlRequest) returns (ControlResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
   rpc Nack(NackRequest) returns (NackResponse);
   rpc Relay(RelayRequest) returns (RelayResponse);
   rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);
-}
-
-message TopicPartition {
-  string keyspace = 1;
-  string topic_id = 2;
-  uint32 partition = 3;
-}
-
-message TopicEvent {
-  bytes event_id = 1;
-  bytes transaction_id = 2;
-  hitch.kv.v1.Publication publication = 3;
-  uint64 commit_ts = 4;
-  // If present, this event represents a registered user change.
-  hitch.kv.v1.Mutation change = 5;
-  uint64 offset = 6;
-  int64 accepted_unix_millis = 7;
-  // Replicated wall clock at source admission (prewrite for 2PC).
-  // This observability timestamp never determines visibility or ordering.
-  uint64 source_unix_millis = 8;
 }
 
 message SubscribeRequest {
@@ -56,17 +43,6 @@ message SubscribeRequest {
   uint64 generation = 9;
 }
 
-message SubscribeResponse {
-  repeated TopicEvent events = 1;
-  bytes ack_token = 2;
-  uint64 next_offset = 3;
-  uint64 oldest_offset = 4;
-  bool offset_expired = 5;
-  // Exclusive high-water mark and byte credit held by this delivery.
-  uint64 end_offset = 6;
-  uint32 outstanding_bytes = 7;
-}
-
 message AckRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
@@ -77,10 +53,6 @@ message AckRequest {
   repeated bytes additional_tokens = 6;
   // Optional atomic, shard-local conditional KV update with the first range.
   hitch.kv.v1.ApplyRequest effects = 7;
-}
-
-message AckResponse {
-  uint64 next_offset = 1;
 }
 
 message SourcePrefix {
@@ -219,56 +191,6 @@ message MessageCommand {
   repeated LaneRef forget_lanes = 11;
 }
 
-// Operator controls are conditional on one partition, its incarnation and
-// its last administrative revision. A new generation fences old readers.
-message SubscriptionPolicy {
-  repeated string principals = 1;
-  bool protected = 2;
-  bytes key_prefix = 3;
-  EventKind kind = 4;
-  // Positive enables single-event delivery and one durable quarantine slot.
-  uint32 max_nacks = 5;
-  // Zero inherits the partition limit. Overrides only restrict replay.
-  uint32 replay_bytes = 6;
-  int64 replay_millis = 7;
-}
-
-enum EventKind {
-  EVENT_KIND_UNSPECIFIED = 0;
-  EVENT_KIND_PUBLICATION = 1;
-  EVENT_KIND_PUT = 2;
-  EVENT_KIND_DELETE = 3;
-}
-
-message Assignment {
-  uint64 revision = 1;
-  // Both empty parks the subscription until a later assignment.
-  string principal = 2;
-  string consumer = 3;
-}
-
-message ControlAudit {
-  string actor = 1;
-  ControlAction action = 2;
-  string reason = 3;
-  int64 unix_millis = 4;
-  uint64 previous_offset = 5;
-  uint64 next_offset = 6;
-  bytes digest = 7;
-  uint64 revision = 8;
-  bytes incarnation = 9;
-}
-
-enum ControlAction {
-  CONTROL_ACTION_UNSPECIFIED = 0;
-  CONTROL_ACTION_CREATE = 1;
-  CONTROL_ACTION_UPDATE = 2;
-  CONTROL_ACTION_DELETE = 3;
-  CONTROL_ACTION_SEEK = 4;
-  CONTROL_ACTION_ASSIGN = 5;
-  CONTROL_ACTION_RELEASE_DEAD_LETTER = 6;
-}
-
 message ControlRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
@@ -291,44 +213,10 @@ message ControlRequest {
   bytes dead_letter_id = 16;
 }
 
-message ControlResponse {
-  uint64 revision = 1;
-  uint64 generation = 2;
-}
-
 message InspectRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
   string group = 3;
-}
-
-message InspectResponse {
-  bytes incarnation = 1;
-  bool exists = 2;
-  uint64 revision = 3;
-  uint64 generation = 4;
-  uint64 next_offset = 5;
-  uint64 oldest_offset = 6;
-  uint64 end_offset = 7;
-  uint64 pending_bytes = 8;
-  int64 oldest_age_millis = 9;
-  uint32 outstanding_ranges = 10;
-  uint32 completed_ranges = 11;
-  uint64 epoch = 12;
-  int64 lease_until_millis = 13;
-  bool offset_expired = 14;
-  uint32 nack_count = 15;
-  string last_reason = 16;
-  SubscriptionPolicy policy = 17;
-  Assignment assignment = 18;
-  ControlAudit audit = 19;
-  TopicEvent dead_letter = 20;
-  uint64 retained_bytes = 21;
-  uint64 capacity_bytes = 22;
-  string owner = 23;
-  uint32 partitions = 24;
-  bytes policy_digest = 25;
-  DeadLetter dead_letter_info = 26;
 }
 
 message NackRequest {
@@ -338,12 +226,6 @@ message NackRequest {
   string consumer = 4;
   bytes ack_token = 5;
   string reason = 6;
-}
-
-message NackResponse {
-  uint64 next_offset = 1;
-  uint32 attempts = 2;
-  bool quarantined = 3;
 }
 
 // Durable lifecycle, including a tombstone after deletion.
@@ -365,12 +247,4 @@ message NegativeAck {
   bool quarantined = 7;
   uint64 next_offset = 8;
   int64 unix_millis = 9;
-}
-
-message DeadLetter {
-  uint64 offset = 1;
-  string reason = 2;
-  string principal = 3;
-  uint32 attempts = 4;
-  int64 unix_millis = 5;
 }
