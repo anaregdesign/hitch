@@ -229,7 +229,7 @@ func (n *Node) readFenceAttempt(ctx context.Context, current *raftReplica, req p
 }
 
 func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]) (*connect.Response[cluster.GetResponse], error) {
-	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
+	if _, err := n.permitSpace(ctx, req.Msg.GetRequest().GetKeyspace(), identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -258,7 +258,7 @@ func (n *Node) Get(ctx context.Context, req *connect.Request[cluster.GetRequest]
 }
 
 func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchGetRequest]) (*connect.Response[cluster.BatchGetResponse], error) {
-	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
+	if _, err := n.permitSpace(ctx, req.Msg.GetRequest().GetKeyspace(), identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -296,7 +296,7 @@ func (n *Node) BatchGet(ctx context.Context, req *connect.Request[cluster.BatchG
 }
 
 func (n *Node) Scan(ctx context.Context, req *connect.Request[cluster.ScanRequest]) (*connect.Response[cluster.ScanResponse], error) {
-	if _, err := permit(ctx, identity.CoordinatorRole); err != nil {
+	if _, err := n.permitSpace(ctx, req.Msg.GetKeyspace(), identity.CoordinatorRole); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -335,7 +335,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if err != nil {
 		return nil, err
 	}
-	if err := requireCoordinator(req.Msg.Transaction, string(id.ID)); err != nil {
+	if err := n.requireCoordinator(req.Msg.Transaction, id); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -461,7 +461,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 	if err != nil {
 		return nil, err
 	}
-	if err := requireCoordinator(req.Msg.Transaction, string(id.ID)); err != nil {
+	if err := n.requireCoordinator(req.Msg.Transaction, id); err != nil {
 		return nil, err
 	}
 	current, err := n.routeTarget(req.Msg.Target)
@@ -514,7 +514,7 @@ func (n *Node) FinishPrimary(ctx context.Context, req *connect.Request[cluster.F
 		if err != nil {
 			return nil, err
 		}
-		if err := requireCoordinator(req.Msg.Transaction, string(id.ID)); err != nil {
+		if err := n.requireCoordinator(req.Msg.Transaction, id); err != nil {
 			return nil, err
 		}
 	}
@@ -551,7 +551,7 @@ func (n *Node) GetPrimaryStatus(ctx context.Context, req *connect.Request[cluste
 		return nil, err
 	}
 	if id.Role == identity.CoordinatorRole {
-		if err := requireCoordinator(req.Msg.Transaction, id.ID); err != nil {
+		if err := n.requireCoordinator(req.Msg.Transaction, id); err != nil {
 			return nil, err
 		}
 	}
@@ -594,12 +594,12 @@ func (n *Node) recordReadSnapshot(operation string, start time.Time, err error) 
 	}
 }
 
-func requireCoordinator(txn *cluster.TxnRef, authenticatedID string) error {
+func (n *Node) requireCoordinator(txn *cluster.TxnRef, caller identity.Identity) error {
 	if txn == nil {
 		return rpcError(connect.CodeInvalidArgument, "transaction reference is required")
 	}
-	if txn.CoordinatorId != authenticatedID {
-		return rpcError(connect.CodePermissionDenied, "transaction coordinator does not match the authenticated identity")
+	if txn.CoordinatorId != caller.ID || !n.cfg.KeyspaceGrants.Allows(caller, txn.Keyspace) {
+		return rpcError(connect.CodePermissionDenied, "principal does not own this transaction or lacks Keyspace access")
 	}
 	return nil
 }

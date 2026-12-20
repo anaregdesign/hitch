@@ -19,8 +19,6 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
-	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/kv/v1/kvv1connect"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
@@ -69,19 +67,19 @@ func check() error {
 	switch phase {
 	case "write":
 		// The first transaction spans the default split at Keyspace "default" / 0x80.
-		if err := put(ctx, first, low, []*pb.Mutation{mutation(low, "lower"), mutation(high, "upper")}); err != nil {
+		if err := put(ctx, first, low, []*sdk.Mutation{mutation(low, "lower"), mutation(high, "upper")}); err != nil {
 			return err
 		}
-		if err := put(ctx, second, low, []*pb.Mutation{mutation(low, "another-keyspace")}); err != nil {
+		if err := put(ctx, second, low, []*sdk.Mutation{mutation(low, "another-keyspace")}); err != nil {
 			return err
 		}
 	case "read":
 	case "absent":
 		for _, item := range []struct {
-			space smokeKeyspace
+			space *sdk.Keyspace
 			key   []byte
 		}{{first, low}, {first, high}, {second, low}} {
-			reply, err := item.space.Get(ctx, &pb.GetRequest{Key: item.key})
+			reply, err := item.space.Get(ctx, &sdk.GetRequest{Key: item.key})
 			if err != nil {
 				return err
 			}
@@ -95,11 +93,11 @@ func check() error {
 		return fmt.Errorf("HITCH_SMOKE_PHASE must be write, read, absent or (direct only) leader")
 	}
 	for _, item := range []struct {
-		space smokeKeyspace
+		space *sdk.Keyspace
 		key   []byte
 		want  string
 	}{{first, low, "lower"}, {first, high, "upper"}, {second, low, "another-keyspace"}} {
-		reply, err := item.space.Get(ctx, &pb.GetRequest{Key: item.key})
+		reply, err := item.space.Get(ctx, &sdk.GetRequest{Key: item.key})
 		if err != nil {
 			return err
 		}
@@ -111,31 +109,20 @@ func check() error {
 	return nil
 }
 
-type smokeKeyspace interface {
-	Get(context.Context, *pb.GetRequest) (*pb.GetResponse, error)
-	Apply(context.Context, *pb.ApplyRequest) (*pb.ApplyResponse, error)
-}
-
-func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.CertPool) (smokeKeyspace, smokeKeyspace, func(), error) {
+func connectKeyspaces(origin string, certificate tls.Certificate, roots *x509.CertPool) (*sdk.Keyspace, *sdk.Keyspace, func(), error) {
+	credentials := sdk.Credentials{Certificate: certificate, RootCAs: roots}
+	var client *sdk.Client
+	var err error
 	if origin != "" {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = nil
-		transport.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots,
+		client, err = sdk.NewGatewayClient(sdk.GatewayConfig{Endpoint: origin, Credentials: credentials})
+	} else {
+		var seeds []sdk.SeedStore
+		seeds, err = smokeSeeds()
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		client := kvv1connect.NewKVServiceClient(&http.Client{
-			Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}, origin)
-		return gatewayKeyspace{sdk.DefaultKeyspace, client}, gatewayKeyspace{"secondary", client}, transport.CloseIdleConnections, nil
+		client, err = sdk.NewDirectClient(sdk.DirectConfig{SeedStores: seeds, Credentials: credentials})
 	}
-	seeds, err := smokeSeeds()
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	client, err := sdk.NewClient(sdk.Config{
-		SeedStores:  seeds,
-		Credentials: sdk.Credentials{Certificate: certificate, RootCAs: roots},
-	})
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -179,7 +166,7 @@ func reportShardLeader(ctx context.Context, certificate tls.Certificate, roots *
 		return err
 	}
 	// Use the SDK's seed validation before probing the fixture's leader hint.
-	client, err := sdk.NewClient(sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+	client, err := sdk.NewDirectClient(sdk.DirectConfig{SeedStores: seeds, Credentials: sdk.Credentials{
 		Certificate: certificate, RootCAs: roots,
 	}})
 	if err != nil {
@@ -226,33 +213,10 @@ func reportShardLeader(ctx context.Context, certificate tls.Certificate, roots *
 	return fmt.Errorf("discover shard leader: %w", ctx.Err())
 }
 
-type gatewayKeyspace struct {
-	name   string
-	client kvv1connect.KVServiceClient
-}
-
-func (s gatewayKeyspace) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse, error) {
-	req.Keyspace = s.name
-	reply, err := s.client.Get(ctx, connect.NewRequest(req))
-	if err != nil {
-		return nil, err
-	}
-	return reply.Msg, nil
-}
-
-func (s gatewayKeyspace) Apply(ctx context.Context, req *pb.ApplyRequest) (*pb.ApplyResponse, error) {
-	req.Keyspace = s.name
-	reply, err := s.client.Apply(ctx, connect.NewRequest(req))
-	if err != nil {
-		return nil, err
-	}
-	return reply.Msg, nil
-}
-
-func waitForReads(ctx context.Context, space smokeKeyspace, key []byte) error {
+func waitForReads(ctx context.Context, space *sdk.Keyspace, key []byte) error {
 	for {
 		request, cancel := context.WithTimeout(ctx, time.Second)
-		_, err := space.Get(request, &pb.GetRequest{Key: key})
+		_, err := space.Get(request, &sdk.GetRequest{Key: key})
 		cancel()
 		if err == nil {
 			return nil
@@ -265,9 +229,9 @@ func waitForReads(ctx context.Context, space smokeKeyspace, key []byte) error {
 	}
 }
 
-func put(ctx context.Context, space smokeKeyspace, key []byte, mutations []*pb.Mutation) error {
-	response, err := space.Apply(ctx, &pb.ApplyRequest{
-		Checks:    []*pb.Check{{Key: key, Condition: &pb.Check_Existence{Existence: pb.Existence_EXISTENCE_ABSENT}}},
+func put(ctx context.Context, space *sdk.Keyspace, key []byte, mutations []*sdk.Mutation) error {
+	response, err := space.Apply(ctx, &sdk.ApplyRequest{
+		Checks:    []*sdk.Check{sdk.CheckAbsent(key)},
 		Mutations: mutations,
 	})
 	if err != nil {
@@ -279,6 +243,6 @@ func put(ctx context.Context, space smokeKeyspace, key []byte, mutations []*pb.M
 	return nil
 }
 
-func mutation(key []byte, value string) *pb.Mutation {
-	return &pb.Mutation{Key: key, Operation: &pb.Mutation_PutValue{PutValue: []byte(value)}}
+func mutation(key []byte, value string) *sdk.Mutation {
+	return sdk.PutMutation(key, []byte(value))
 }

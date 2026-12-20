@@ -15,7 +15,7 @@ open Hitch.Operations (AuthenticatedPeer Role bindCoordinator)
 
 /-- Procedures sharing an authorization rule use the same constructor. -/
 inductive Procedure where
-  | publicKV
+  | publicKV -- Client data procedures, including Messaging.
   | operatorAction
   | storeKV
   | lookupShard
@@ -73,23 +73,23 @@ theorem timestamp_allocation_uses_wire_count_default (high floor count : Nat)
     rfl
   · simp at allocated
 
-def gatewayForward (gatewayID : String) (inbound outbound : AuthenticatedPeer) : Bool :=
-  admits .publicKV inbound && bindCoordinator outbound gatewayID
+def gatewayForward (granted : Bool) (inbound outbound : AuthenticatedPeer) : Bool :=
+  granted && admits .publicKV inbound && bindCoordinator outbound inbound.identity.name
 
-theorem gateway_forward_binds_both_credential_roles (gatewayID : String)
+theorem gateway_forward_binds_both_credential_roles (granted : Bool)
     (inbound outbound : AuthenticatedPeer)
-    (forwarded : gatewayForward gatewayID inbound outbound = true) :
-    (inbound.mutualAuthentication = true ∧ inbound.identity.role = .client) ∧
+    (forwarded : gatewayForward granted inbound outbound = true) :
+    granted = true ∧ (inbound.mutualAuthentication = true ∧ inbound.identity.role = .client) ∧
       (outbound.mutualAuthentication = true ∧ outbound.identity.role = .coordinator ∧
-        outbound.identity.name = gatewayID) := by
+        outbound.identity.name = inbound.identity.name) := by
   simpa [gatewayForward, admits, allowedRoles, bindCoordinator, and_assoc] using forwarded
 
-theorem gateway_cannot_reuse_the_inbound_credential_for_stores (gatewayID : String)
-    (peer : AuthenticatedPeer) : gatewayForward gatewayID peer peer = false := by
-  cases forwarded : gatewayForward gatewayID peer peer
+theorem gateway_cannot_reuse_the_inbound_credential_for_stores (granted : Bool)
+    (peer : AuthenticatedPeer) : gatewayForward granted peer peer = false := by
+  cases forwarded : gatewayForward granted peer peer
   · rfl
-  · obtain ⟨⟨_, client⟩, _, coordinator, _⟩ :=
-      gateway_forward_binds_both_credential_roles gatewayID peer peer forwarded
+  · obtain ⟨_, ⟨_, client⟩, _, coordinator, _⟩ :=
+      gateway_forward_binds_both_credential_roles granted peer peer forwarded
     have impossible : Role.client = Role.coordinator := client.symm.trans coordinator
     cases impossible
 
@@ -97,17 +97,29 @@ inductive PublicOperation where
   | get
   | batchGet
   | scan
+  | ping
+  | prepareApply
   | apply
+  | applySingleShard
+  | lookupApply
+  | openSnapshot
+  | readSnapshot
+  | closeSnapshot
+  | subscribe
+  | ack
+  | nack
+  | inspect
   deriving DecidableEq
 
 /-- The HTTP adapter supplies the recognized binary-Protobuf media type. -/
 def usesRawRead (operation : PublicOperation) (post binaryProtobuf : Bool) : Bool :=
-  post && binaryProtobuf && decide (operation ≠ .apply)
+  post && binaryProtobuf && decide (operation = .get ∨ operation = .batchGet ∨ operation = .scan)
 
 theorem raw_handler_requires_binary_protobuf_post_and_read (operation : PublicOperation)
     (post binaryProtobuf : Bool) :
     usesRawRead operation post binaryProtobuf = true ↔
-      post = true ∧ binaryProtobuf = true ∧ operation ≠ .apply := by
+      post = true ∧ binaryProtobuf = true ∧
+        (operation = .get ∨ operation = .batchGet ∨ operation = .scan) := by
   simp [usesRawRead, and_assoc]
 
 theorem gateway_apply_always_uses_typed_handler (post binaryProtobuf : Bool) :

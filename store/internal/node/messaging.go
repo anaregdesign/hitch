@@ -181,7 +181,7 @@ func partitionDelta(before, state *cluster.TopicPartitionState) (uint64, *cluste
 }
 
 func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]) (*connect.Response[cluster.AckResponse], error) {
-	id, err := permit(ctx, identity.CoordinatorRole)
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return nil, err
 	}

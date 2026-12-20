@@ -24,7 +24,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	dir := t.TempDir()
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: []byte("point read fixture")}, replicas: make(map[uint64]*raftReplica)}
+	instance := &Node{ctx: ctx, cfg: config.Config{KeyspaceGrants: testGrants("gateway"), StoreID: 1, Incarnation: []byte("point read fixture")}, replicas: make(map[uint64]*raftReplica)}
 	instance.operations = instance.StartMaintenance(MaintenanceOptions{Interval: -1})
 	target := &cluster.ShardTarget{ShardId: 2, RangeEpoch: 1, MembershipVersion: 1, ClusterIncarnation: instance.cfg.Incarnation}
 	data, err := mvcc.Open(filepath.Join(dir, "state"), target, &cluster.PhysicalKeyRange{}, telemetry.TarpDatabase{})
@@ -66,7 +66,7 @@ func TestPointReadUsesAppliedBarrierWithoutCatalog(t *testing.T) {
 		}
 	}
 	propose(command)
-	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole, ID: "gateway"})
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	applied := group.Applied()
 	latest, err := instance.Get(auth, connect.NewRequest(get))
@@ -217,10 +217,10 @@ func TestPointReadRejectsIsolatedLeader(t *testing.T) {
 	}()
 	leader := groups[1]
 	campaignForMetricsTest(t, ctx, leader)
-	instance := &Node{cfg: config.Config{StoreID: 1, Incarnation: incarnation}, replicas: map[uint64]*raftReplica{
+	instance := &Node{cfg: config.Config{KeyspaceGrants: testGrants("gateway"), StoreID: 1, Incarnation: incarnation}, replicas: map[uint64]*raftReplica{
 		target.ShardId: {shardState: data, raft: leader, replicaID: 1},
 	}}
-	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole})
+	auth := context.WithValue(ctx, callerIdentityKey{}, identity.Identity{Role: identity.CoordinatorRole, ID: "gateway"})
 	key := []byte("absent")
 	get := &cluster.GetRequest{Target: target, Request: &kv.GetRequest{Keyspace: "default", Key: key}}
 	if _, err := instance.Get(auth, connect.NewRequest(get)); err != nil {

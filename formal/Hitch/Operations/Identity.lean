@@ -63,7 +63,7 @@ inductive CredentialTarget where
     resistance and X.509 validation are supplied at the transport boundary. -/
 structure CredentialGeneration where
   serverChain : List (List UInt8)
-  coordinatorChain : Option (List (List UInt8))
+  outboundChains : List (List (List UInt8))
   trustAnchors : List (List UInt8)
   deriving DecidableEq
 
@@ -73,8 +73,8 @@ structure ActiveCredentials where
   localKeySet : Nat
 
 def properShape (target : CredentialTarget) (generation : CredentialGeneration) : Bool :=
-  match target, generation.coordinatorChain with
-  | .store _, none | .gateway _, some _ => true
+  match target, generation.outboundChains with
+  | .store _, [] | .gateway _, _ :: _ => true
   | _, _ => false
 
 structure CandidateCredentials where

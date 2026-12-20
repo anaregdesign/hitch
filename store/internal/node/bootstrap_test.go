@@ -199,14 +199,15 @@ func TestRestoredBootstrapReopensWithoutBackupAfterInitialization(t *testing.T) 
 func testBootstrapConfig(t *testing.T, overrides map[string]string) config.Config {
 	t.Helper()
 	values := map[string]string{
-		"HITCH_STORE_BOOTSTRAP":     "true",
-		"HITCH_STORE_ID":            "1",
-		"HITCH_STORE_DATA_DIR":      t.TempDir(),
-		"HITCH_CLUSTER_INCARNATION": "00112233445566778899aabbccddeeff",
-		"HITCH_STORE_SEEDS":         "1=https://a,2=https://b,3=https://c:8443",
-		"HITCH_TLS_CERT_FILE":       "/cert.pem",
-		"HITCH_TLS_KEY_FILE":        "/key.pem",
-		"HITCH_TLS_CA_FILE":         "/ca.pem",
+		"HITCH_STORE_BOOTSTRAP":       "true",
+		"HITCH_STORE_ID":              "1",
+		"HITCH_STORE_KEYSPACE_GRANTS": "coordinator/test-coordinator=default,coordinator/test-coordinator=accounts,operator/test-operator=default",
+		"HITCH_STORE_DATA_DIR":        t.TempDir(),
+		"HITCH_CLUSTER_INCARNATION":   "00112233445566778899aabbccddeeff",
+		"HITCH_STORE_SEEDS":           "1=https://a,2=https://b,3=https://c:8443",
+		"HITCH_TLS_CERT_FILE":         "/cert.pem",
+		"HITCH_TLS_KEY_FILE":          "/key.pem",
+		"HITCH_TLS_CA_FILE":           "/ca.pem",
 	}
 	for key, value := range overrides {
 		values[key] = value

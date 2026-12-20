@@ -11,7 +11,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -37,18 +36,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestWireErrorPreservesOutcomeDetail(t *testing.T) {
-	status := connect.NewError(connect.CodeUnavailable, errors.New("Apply outcome is unknown"))
-	detail, err := connect.NewErrorDetail(&kv.ErrorDetail{Reason: kv.ErrorReason_ERROR_REASON_UNKNOWN_COMMIT})
-	if err != nil {
-		t.Fatal(err)
-	}
-	status.AddDetail(detail)
-	if got := wireError(fmt.Errorf("SDK: %w", status)); got != status {
-		t.Fatalf("wire error = %v, want %v with its unknown commit detail", got, status)
-	}
-}
-
 type fakeClusterStore struct {
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedStoreKVServiceHandler
@@ -66,7 +53,7 @@ func (f *fakeClusterStore) LookupShard(_ context.Context, _ *connect.Request[clu
 				ClusterIncarnation: f.incarnation,
 			},
 			Range: &cluster.PhysicalKeyRange{
-				Start: []byte("default\x00"),
+				Start: []byte("0\x00"), // Include the Catalog ping position.
 				End:   []byte("secondary\x00"),
 			},
 			Replicas: []*cluster.ShardReplica{{
@@ -118,7 +105,16 @@ func (f *fakeClusterStore) Scan(_ context.Context, _ *connect.Request[cluster.Sc
 	}), nil
 }
 
-func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
+type gatewayFixture struct {
+	files                   identity.Files
+	direct                  sdk.DirectConfig
+	client, operator, other sdk.Credentials
+	creds                   *identity.Credentials
+	observability           *metrics.Metrics
+}
+
+func newGatewayFixture(t *testing.T, registerStore func(*http.ServeMux)) *gatewayFixture {
+	t.Helper()
 	dir := t.TempDir()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -198,14 +194,21 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 	store2Pair, _, _ := issue(3, "hitch://store/2", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
 	store3Pair, _, _ := issue(4, "hitch://store/3", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
 	_, gwCert, gwKey := issue(5, "hitch://gateway/gw-1", []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
-	_, coordCert, coordKey := issue(6, "hitch://coordinator/gw-1", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	coordinatorPair, coordCert, coordKey := issue(6, "hitch://coordinator/app-1", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	clientPair, _, _ := issue(7, "hitch://client/app-1", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	operatorPair, _, _ := issue(8, "hitch://operator/ops-1", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+
+	_, otherCert, otherKey := issue(9, "hitch://coordinator/app-2", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	otherPair, _, _ := issue(10, "hitch://client/app-2", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	_, operatorCert, operatorKey := issue(11, "hitch://operator/ops-1", []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 
 	fakeStore := &fakeClusterStore{incarnation: bytes.Repeat([]byte{0x42}, 16)}
 	storeMux := http.NewServeMux()
 	storeMux.Handle(clusterv1connect.NewPlacementServiceHandler(fakeStore))
 	storeMux.Handle(clusterv1connect.NewStoreKVServiceHandler(fakeStore))
+	if registerStore != nil {
+		registerStore(storeMux)
+	}
 	startStore := func(pair tls.Certificate) *httptest.Server {
 		srv := httptest.NewUnstartedServer(storeMux)
 		srv.EnableHTTP2 = true
@@ -226,13 +229,15 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 	fakeStore.origin = store1Srv.URL
 
 	observability := metrics.New()
-	creds, err := identity.Load(identity.Files{
-		CertFile:            gwCert,
-		KeyFile:             gwKey,
-		CAFile:              caPath,
-		CoordinatorCertFile: coordCert,
-		CoordinatorKeyFile:  coordKey,
-	}, "gw-1", sdk.Config{
+	signingPath := filepath.Join(dir, "signing-key")
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(signingPath, key, 0600); err != nil {
+		t.Fatal(err)
+	}
+	direct := sdk.DirectConfig{
 		SeedStores: []sdk.SeedStore{
 			{StoreID: 1, Origin: store1Srv.URL},
 			{StoreID: 2, Origin: store2Srv.URL},
@@ -240,26 +245,54 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 		},
 		OperationTimeout: 5 * time.Second,
 		Observe:          observability.Observe,
-	})
+	}
+	files := identity.Files{
+		CertFile: gwCert, KeyFile: gwKey, CAFile: caPath, SigningKeyFile: signingPath,
+		Principals: []identity.Grant{
+			{Role: "client", ID: "app-1", Keyspaces: []string{"default"}, CertFile: coordCert, KeyFile: coordKey},
+			{Role: "client", ID: "app-2", Keyspaces: []string{"default"}, CertFile: otherCert, KeyFile: otherKey},
+			{Role: "operator", ID: "ops-1", Keyspaces: []string{"default"}, CertFile: operatorCert, KeyFile: operatorKey},
+		},
+	}
+	creds, err := identity.Load(files, "gw-1", direct)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(creds.Close)
 
-	path, service := newKVServiceHandler(kvService{creds},
+	direct.Credentials = sdk.Credentials{Certificate: coordinatorPair, RootCAs: roots}
+	return &gatewayFixture{
+		direct: direct, creds: creds, observability: observability, files: files,
+		client:   sdk.Credentials{Certificate: clientPair, RootCAs: roots},
+		other:    sdk.Credentials{Certificate: otherPair, RootCAs: roots},
+		operator: sdk.Credentials{Certificate: operatorPair, RootCAs: roots},
+	}
+}
+
+func (f *gatewayFixture) serve(t *testing.T, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.TLS = f.creds.ServerTLS()
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
+	fixture := newGatewayFixture(t, nil)
+	observability, creds := fixture.observability, fixture.creds
+	clientPair, operatorPair, roots := fixture.client.Certificate, fixture.operator.Certificate, fixture.client.RootCAs
+	path, service := sdk.NewGatewayKVHandler(identity.Client, identity.SigningKey,
 		connect.WithReadMaxBytes(maxPublicMessageBytes),
 		connect.WithSendMaxBytes(maxPublicMessageBytes),
-		connect.WithInterceptors(observability.Interceptor()),
+		connect.WithInterceptors(observability),
 	)
 	gwMux := http.NewServeMux()
-	gwMux.Handle(path, requireClient(service, 5*time.Second))
+	gwMux.Handle(path, requirePrincipal(creds, "client", service, 5*time.Second))
 	gwMux.HandleFunc("/metrics", observability.ServeHTTP)
 
-	gwSrv := httptest.NewUnstartedServer(gwMux)
-	gwSrv.EnableHTTP2 = true
-	gwSrv.TLS = creds.ServerTLS()
-	gwSrv.StartTLS()
-	t.Cleanup(gwSrv.Close)
+	gwSrv := fixture.serve(t, gwMux)
 
 	clientHTTP := &http.Client{
 		Transport: &http.Transport{
@@ -285,6 +318,11 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 			if connect.CodeOf(badErr) != connect.CodeInvalidArgument {
 				t.Fatalf("Get(%q) code = %v, want invalid_argument", badKS, connect.CodeOf(badErr))
 			}
+		}
+		forged := connect.NewRequest(&kv.GetRequest{Keyspace: "private", Key: []byte("doc-1")})
+		forged.Header().Set("X-Hitch-Principal", "admin")
+		if _, err := client.Get(t.Context(), forged); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Fatalf("forged principal escaped grant: %v", err)
 		}
 		getResp, err := client.Get(t.Context(), connect.NewRequest(&kv.GetRequest{
 			Keyspace: "default",
@@ -396,6 +434,9 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 			},
 		},
 	}
+	if _, err := kvv1connect.NewKVServiceClient(opsHTTP, gwSrv.URL).Get(t.Context(), connect.NewRequest(&kv.GetRequest{Keyspace: "default", Key: []byte("doc-1")})); connect.CodeOf(err) != connect.CodePermissionDenied {
+		t.Fatalf("operator executed client request: %v", err)
+	}
 	mResp, err := opsHTTP.Get(gwSrv.URL + "/metrics")
 	if err != nil {
 		t.Fatal(err)
@@ -419,4 +460,3 @@ func TestGatewayLeanReadFastPathProtoGRPCJSONAndMetrics(t *testing.T) {
 		}
 	}
 }
-

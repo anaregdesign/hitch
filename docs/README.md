@@ -7,7 +7,7 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 | Task | Start with | Contents |
 | --- | --- | --- |
-| Use Hitch in an application | [Adopting Hitch](adopting.md) | Choose the Direct Go SDK or Gateway. Read the Keyspace, consistency, `ReadSet`, receipt reconciliation, `RetryCAS`, and queue contracts. |
+| Use Hitch in an application | [Adopting Hitch](adopting.md) | Choose Direct or Gateway when constructing the SDK client. Read the Keyspace, consistency, `ReadSet`, receipt reconciliation, `RetryCAS`, and queue contracts. |
 | Deploy Hitch | [Deployment profiles](../deploy/README.md) and [configuration](configuration.md) | Select Compose or Kubernetes, set identities and endpoints, and choose configuration for the Store and Gateway. |
 | Operate a cluster | [Operations](operations.md) | Split or merge shards, relocate voters, upgrade cluster protocol versions, balance leaders, interpret metrics, rotate credentials, back up online, and restore. |
 | Implement or change behavior | [Specification](specification.md) and [RPC contract](rpc-contract.md) | Find architecture and invariants, then look up wire behavior, limits, scopes, and retries. |
@@ -17,7 +17,7 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 ## Architecture designs
 
-Core guides above describe `v0.16.0` behavior (`pb@v0.13.0`, `sdk@v0.13.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
+Core guides above describe `v0.17.0` behavior (`pb@v0.14.0`, `sdk@v0.14.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
 
 | Issue | Design specification | Scope |
 | --- | --- | --- |

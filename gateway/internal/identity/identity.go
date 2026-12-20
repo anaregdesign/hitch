@@ -3,6 +3,7 @@ package identity
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -27,30 +28,48 @@ var (
 )
 
 type Files struct {
-	CertFile            string
-	KeyFile             string
-	CAFile              string
-	CoordinatorCertFile string
-	CoordinatorKeyFile  string
+	CertFile       string
+	KeyFile        string
+	CAFile         string
+	SigningKeyFile string
+	Principals     []Grant
 }
 
 type Credentials struct {
-	files     Files
-	gatewayID string
-	config    sdk.Config
-	rotation  sync.Mutex
-	active    atomic.Pointer[credentialSet]
+	files      Files
+	gatewayID  string
+	config     sdk.DirectConfig
+	signingKey []byte
+	rotation   sync.Mutex
+	active     atomic.Pointer[credentialSet]
 }
 
 type credentialSet struct {
 	certificate tls.Certificate
 	roots       *x509.CertPool
-	client      *sdk.Client
+	probe       *sdk.Client
+	principals  map[peer]*principal
+	refs        atomic.Int64
+	streams     context.Context
+	drain       context.CancelFunc
+	anchors     [][]byte
 	generation  [sha256.Size]byte
 }
 
-func Load(files Files, gatewayID string, config sdk.Config) (*Credentials, error) {
-	credentials := &Credentials{files: files, gatewayID: gatewayID, config: config}
+func Load(files Files, gatewayID string, config sdk.DirectConfig) (*Credentials, error) {
+	grants, err := validateGrants(files.Principals)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
+	}
+	files.Principals = grants
+	key, err := readFile(files.SigningKeyFile)
+	if err != nil {
+		return nil, err
+	}
+	if len(key) != 32 || bytes.Equal(key, make([]byte, 32)) {
+		return nil, fmt.Errorf("%w: Gateway signing key must contain 32 random bytes", ErrInvalidCredentials)
+	}
+	credentials := &Credentials{files: files, gatewayID: gatewayID, config: config, signingKey: key}
 	active, err := credentials.loadSet()
 	if err != nil {
 		return nil, err
@@ -72,20 +91,82 @@ func (c *Credentials) loadSet() (*credentialSet, error) {
 	if err != nil {
 		return nil, err
 	}
-	coordinator, err := loadCertificate(c.files.CoordinatorCertFile, c.files.CoordinatorKeyFile, roots, "coordinator", c.gatewayID, x509.ExtKeyUsageClientAuth)
-	if err != nil {
-		return nil, err
+	streams, drain := context.WithCancel(context.Background())
+	set := &credentialSet{
+		streams: streams, drain: drain,
+		certificate: server, roots: roots, anchors: anchors,
+		principals: make(map[peer]*principal, len(c.files.Principals)),
 	}
-	config := c.config
-	config.Credentials = sdk.Credentials{Certificate: coordinator, RootCAs: roots}
-	client, err := sdk.NewClient(config)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
+	// One reference belongs to the active generation. Each in-flight
+	// request retains a reference until its handler returns.
+	set.refs.Store(1)
+	chains := make([][][]byte, 0, len(c.files.Principals))
+	for _, g := range c.files.Principals {
+		outboundRole := "coordinator"
+		if g.Role == "operator" {
+			outboundRole = "operator"
+		}
+		cert, err := loadCertificate(g.CertFile, g.KeyFile, roots, outboundRole, g.ID, x509.ExtKeyUsageClientAuth)
+		if err != nil {
+			set.retire()
+			return nil, err
+		}
+		cfg := c.config
+		cfg.Credentials = sdk.Credentials{Certificate: cert, RootCAs: roots}
+		p := &principal{keyspaces: make(map[string]bool, len(g.Keyspaces))}
+		for _, name := range g.Keyspaces {
+			p.keyspaces[name] = true
+		}
+		if g.Role == "client" {
+			p.client, err = sdk.NewDirectClient(cfg)
+			p.signingKey = c.signingKey
+			if set.probe == nil {
+				set.probe = p.client
+			}
+		} else {
+			p.admin, err = sdk.NewDirectMessagingAdmin(cfg)
+		}
+		if err != nil {
+			set.retire()
+			return nil, fmt.Errorf("%w: %v", ErrInvalidCredentials, err)
+		}
+		set.principals[peer{g.Role, g.ID}] = p
+		chains = append(chains, cert.Certificate)
 	}
-	return &credentialSet{
-		certificate: server, roots: roots, client: client,
-		generation: credentialGeneration(server.Certificate, coordinator.Certificate, anchors),
-	}, nil
+	set.generation = credentialGeneration(server.Certificate, chains, anchors)
+	return set, nil
+}
+
+func (c *Credentials) acquire() *credentialSet {
+	for {
+		set := c.active.Load()
+		if set == nil {
+			return nil
+		}
+		if n := set.refs.Load(); n > 0 && set.refs.CompareAndSwap(n, n+1) {
+			return set
+		}
+	}
+}
+
+// Stop admitting work on an old credential set. Allow bounded unary
+// requests to finish, but have subscriptions reconnect under current trust.
+func (s *credentialSet) retire() {
+	s.drain()
+	s.release()
+}
+
+func (s *credentialSet) release() {
+	if s.refs.Add(-1) == 0 {
+		for _, p := range s.principals {
+			if p.client != nil {
+				p.client.Close()
+			}
+			if p.admin != nil {
+				p.admin.Close()
+			}
+		}
+	}
 }
 
 func readFile(name string) ([]byte, error) {
@@ -174,11 +255,13 @@ func loadTrustBundle(trust []byte) (*x509.CertPool, [][]byte, error) {
 	return roots, slices.CompactFunc(anchors, bytes.Equal), nil
 }
 
-func credentialGeneration(serverChain, coordinatorChain, anchors [][]byte) [sha256.Size]byte {
+func credentialGeneration(serverChain [][]byte, chains [][][]byte, anchors [][]byte) [sha256.Size]byte {
 	digest := sha256.New()
 	digest.Write([]byte("hitch-gateway-credentials-v1\x00"))
 	hashCertificateList(digest, serverChain)
-	hashCertificateList(digest, coordinatorChain)
+	for _, chain := range chains {
+		hashCertificateList(digest, chain)
+	}
 	hashCertificateList(digest, anchors)
 	var generation [sha256.Size]byte
 	digest.Sum(generation[:0])
@@ -200,6 +283,9 @@ func (c *Credentials) Rotate(desired [sha256.Size]byte) ([sha256.Size]byte, erro
 	c.rotation.Lock()
 	defer c.rotation.Unlock()
 	active := c.active.Load()
+	if active == nil {
+		return [sha256.Size]byte{}, ErrCredentialsUnavailable
+	}
 	if active.generation == desired {
 		return active.generation, nil
 	}
@@ -208,12 +294,12 @@ func (c *Credentials) Rotate(desired [sha256.Size]byte) ([sha256.Size]byte, erro
 		return active.generation, err
 	}
 	if candidate.generation != desired {
-		candidate.client.Close()
+		candidate.retire()
 		return active.generation, ErrGenerationMismatch
 	}
 	c.active.Store(candidate)
 	// Requests that already acquired the previous client keep their transaction identity and connections.
-	active.client.CloseIdleConnections()
+	active.retire()
 	return desired, nil
 }
 
@@ -238,29 +324,36 @@ func (c *Credentials) ServerTLS() *tls.Config {
 		NextProtos:             []string{"h2", "http/1.1"},
 		SessionTicketsDisabled: true,
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-			return c.active.Load().serverTLS(), nil
+			set := c.active.Load()
+			if set == nil {
+				return nil, ErrCredentialsUnavailable
+			}
+			return set.serverTLS(), nil
 		},
 	}
 }
 
-func (c *Credentials) Client() *sdk.Client {
-	return c.active.Load().client
+func (c *Credentials) Ping(ctx context.Context) error {
+	set := c.acquire()
+	if set == nil {
+		return ErrCredentialsUnavailable
+	}
+	defer set.release()
+	return set.probe.Ping(ctx)
 }
 
 func (c *Credentials) Close() {
 	c.rotation.Lock()
 	defer c.rotation.Unlock()
-	c.Client().Close()
+	if active := c.active.Swap(nil); active != nil {
+		active.retire()
+	}
 }
 
-func IsClient(state *tls.ConnectionState) bool {
+func (c *Credentials) IsOperator(state *tls.ConnectionState) bool {
 	role, _, err := peerIdentity(state)
-	return err == nil && role == "client"
-}
-
-func IsOperator(state *tls.ConnectionState) bool {
-	role, _, err := peerIdentity(state)
-	return err == nil && role == "operator"
+	active := c.active.Load()
+	return err == nil && role == "operator" && active != nil && !active.validUntil(state).IsZero()
 }
 
 func peerIdentity(state *tls.ConnectionState) (role, id string, err error) {

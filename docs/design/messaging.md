@@ -10,8 +10,7 @@ retention pins the Raft journal.
 
 ## Source decision
 
-Use a dedicated authenticated Direct SDK coordinator for each messaging
-principal. A deployment declares immutable Topic identities, partitions,
+Use a dedicated authenticated coordinator per messaging principal, either in the trusted application or in every Gateway. A deployment declares immutable Topic identities, partitions,
 publishers, bootstrap Group membership, CDC ranges, capacity and retention before
 traffic. All voters must agree on that policy. Reject unauthorized
 combinations of principal, Keyspace, Topic and Group. Keep peer handoff
@@ -313,9 +312,9 @@ The restore mount pauses Relay, Subscribe and Ack through
 Reconcile external effects before restarting without the mount and
 reopening consumer access. Reissue subscriptions in the new incarnation.
 
-## Direct SDK examples
+## SDK examples
 
-Here `space` is the Direct SDK Keyspace handle for `shop`. Import
+Here `space` is the SDK Keyspace handle for `shop`. Import
 `github.com/anaregdesign/hitch/sdk`. In these snippets
 `save` durably stores the complete prepared protobuf request before
 dispatch. Use the publisher credential for the write.

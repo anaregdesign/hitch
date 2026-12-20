@@ -71,10 +71,17 @@ func generate() error {
 	if profile == "store-only" {
 		instances = append(instances, leaf{"coordinator", "coordinator", "kind-smoke-sdk", nil})
 	} else {
+		var signingKey [32]byte
+		if _, err := rand.Read(signingKey[:]); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "gateway-signing.key"), signingKey[:], 0600); err != nil {
+			return err
+		}
 		instances = append(instances, leaf{"client", "client", "kind-smoke-public", nil})
 		for _, id := range []string{"gateway-1", "gateway-2"} {
 			instances = append(instances, leaf{id, "gateway", id, []string{"hitch-gateway", gatewayDNS, "localhost"}},
-				leaf{id + "-coordinator", "coordinator", id, nil})
+				leaf{id + "-coordinator", "coordinator", "kind-smoke-public", nil})
 		}
 	}
 	for i, instance := range instances {

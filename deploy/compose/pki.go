@@ -101,9 +101,12 @@ func generate() error {
 		{dir: "gateway-1", role: "gateway", id: "gateway-1"},
 		{dir: "gateway-2", role: "gateway", id: "gateway-2"},
 		{dir: "coordinator", role: "coordinator", id: "test-coordinator"},
-		{dir: "coordinator-1", role: "coordinator", id: "gateway-1"},
-		{dir: "coordinator-2", role: "coordinator", id: "gateway-2"},
+		{dir: "coordinator-1", role: "coordinator", id: "test-client"},
+		{dir: "coordinator-2", role: "coordinator", id: "test-client"},
 		{dir: "client", role: "client", id: "test-client"},
+		{dir: "other-client", role: "client", id: "test-other"},
+		{dir: "other-coordinator", role: "coordinator", id: "test-other"},
+		{dir: "gateway-operator", role: "operator", id: "test-operator"},
 		{dir: "operator", role: "operator", id: "test-operator"},
 		{dir: "split-controller-1", role: "split-controller", id: "1"},
 		{dir: "split-controller-2", role: "split-controller", id: "2"},
@@ -137,6 +140,20 @@ func generate() error {
 				return err
 			}
 		}
+	}
+
+	// Both Gateways must verify tokens issued by the other. Keep the
+	// shared secret outside every application and Store credential mount.
+	var signingKey [32]byte
+	if _, err := rand.Read(signingKey[:]); err != nil {
+		return err
+	}
+	keyPath := filepath.Join(pkiDir, "gateway-signing.key")
+	if err := os.WriteFile(keyPath, signingKey[:], 0644); err != nil {
+		return err
+	}
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		return err
 	}
 
 	var incarnation [16]byte

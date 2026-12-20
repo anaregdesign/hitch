@@ -1525,6 +1525,22 @@ func (n *Node) CachePoolMetrics() tarp.CachePoolMetrics {
 
 type callerIdentityKey struct{}
 
+// Bind authorization to the verified TLS peer before routing, pinning or
+// proposing a command. Never derive the caller from a transaction or token.
+func (n *Node) permitSpace(ctx context.Context, name string, roles ...identity.Role) (identity.Identity, error) {
+	who, err := permit(ctx, roles...)
+	if err != nil {
+		return identity.Identity{}, err
+	}
+	if !mvcc.ValidKeyspace(name) {
+		return identity.Identity{}, rpcError(connect.CodeInvalidArgument, "invalid Keyspace")
+	}
+	if !n.cfg.KeyspaceGrants.Allows(who, name) {
+		return identity.Identity{}, rpcError(connect.CodePermissionDenied, "Keyspace access denied")
+	}
+	return who, nil
+}
+
 func permit(ctx context.Context, roles ...identity.Role) (identity.Identity, error) {
 	caller, ok := ctx.Value(callerIdentityKey{}).(identity.Identity)
 	if !ok || !slices.Contains(roles, caller.Role) {

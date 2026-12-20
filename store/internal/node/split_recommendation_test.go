@@ -245,7 +245,7 @@ func openSplitRecommendationFixture(t *testing.T, ctx context.Context, route *cl
 	for _, id := range peers {
 		dir := t.TempDir()
 		n := &Node{
-			cfg: config.Config{StoreID: id, DataDir: dir, Incarnation: route.Target.ClusterIncarnation}, ctx: ctx,
+			cfg: config.Config{KeyspaceGrants: testGrants("split-test"), StoreID: id, DataDir: dir, Incarnation: route.Target.ClusterIncarnation}, ctx: ctx,
 			replicas: make(map[uint64]*raftReplica), storePeers: make(map[uint64]*storePeer), splitSampler: newSplitSampler(now, splitWindowDuration),
 			snapshotStaging: filepath.Join(dir, "staging"), snapSlots: make(chan struct{}, 2), captureSlots: make(chan struct{}, 2),
 		}

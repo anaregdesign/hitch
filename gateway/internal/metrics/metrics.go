@@ -63,26 +63,48 @@ func New() *Metrics {
 	}
 }
 
-func (m *Metrics) Interceptor() connect.Interceptor {
-	return connect.UnaryInterceptorFunc(func(next connect.UnaryFunc) connect.UnaryFunc {
-		return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
-			start := time.Now()
-			response, err := next(ctx, request)
-			duration := time.Since(start)
-			method, _ := strings.CutPrefix(request.Spec().Procedure, "/hitch.kv.v1.KVService/")
-			switch method {
-			case "Get", "BatchGet", "Scan", "Apply":
-				code := outcome(err, response)
-				m.mu.Lock()
-				m.requests[labels{method, code}]++
-				h := m.duration[method]
-				h.observe(duration)
-				m.duration[method] = h
-				m.mu.Unlock()
-			}
-			return response, err
-		}
-	})
+func (m *Metrics) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
+	return func(ctx context.Context, request connect.AnyRequest) (connect.AnyResponse, error) {
+		start := time.Now()
+		response, err := next(ctx, request)
+		m.observeRPC(request.Spec().Procedure, time.Since(start), outcome(err, response))
+		return response, err
+	}
+}
+
+func (m *Metrics) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
+	return func(ctx context.Context, stream connect.StreamingHandlerConn) error {
+		start := time.Now()
+		err := next(ctx, stream)
+		m.observeRPC(stream.Spec().Procedure, time.Since(start), outcome(err, nil))
+		return err
+	}
+}
+
+func (*Metrics) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
+	return next
+}
+
+// The generated handler supplies the procedure name. Never label a metric
+// with a URL path, Keyspace, Group, caller ID or other user-controlled value.
+func (m *Metrics) observeRPC(procedure string, duration time.Duration, code string) {
+	service, method, ok := strings.Cut(strings.TrimPrefix(procedure, "/"), "/")
+	if !ok {
+		return
+	}
+	switch service {
+	case "hitch.kv.v1.KVService", "hitch.messaging.v1.MessagingService":
+	case "hitch.admin.v1.MessagingAdminService":
+		method = "Admin" + method
+	default:
+		return
+	}
+	m.mu.Lock()
+	m.requests[labels{method, code}]++
+	h := m.duration[method]
+	h.observe(duration)
+	m.duration[method] = h
+	m.mu.Unlock()
 }
 
 // Observe records SDK events across Gateway credential generations.
@@ -123,7 +145,16 @@ func (m *Metrics) Observe(event sdk.Event) {
 func outcome(err error, response connect.AnyResponse) string {
 	if err == nil {
 		if response != nil {
-			if result, ok := response.Any().(*pb.ApplyResponse); ok && result.GetConditionFailed() != nil {
+			var result *pb.ApplyResponse
+			switch msg := response.Any().(type) {
+			case *pb.ApplyResponse:
+				result = msg
+			case *pb.ApplySingleShardResponse:
+				result = msg.GetOutcome()
+			case *pb.LookupApplyResponse:
+				result = msg.GetOutcome()
+			}
+			if result.GetConditionFailed() != nil {
 				return "condition_failed"
 			}
 		}
@@ -142,6 +173,10 @@ func outcome(err error, response connect.AnyResponse) string {
 					return "unknown_commit"
 				case pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT:
 					return "transaction_conflict"
+				case pb.ErrorReason_ERROR_REASON_OPERATION_EXPIRED:
+					return "operation_expired"
+				case pb.ErrorReason_ERROR_REASON_SNAPSHOT_EXPIRED:
+					return "snapshot_expired"
 				case pb.ErrorReason_ERROR_REASON_READ_VIEW_CHANGED:
 					return "read_view_changed"
 				}

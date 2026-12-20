@@ -37,10 +37,11 @@ func TestAuthorizeOnlyVerifiedPublicClientIdentity(t *testing.T) {
 			if tc.verified {
 				state.VerifiedChains = [][]*x509.Certificate{{cert}}
 			}
-			if got := IsClient(state); got != tc.want {
+			role, _, err := peerIdentity(state)
+			if got := err == nil && role == "client"; got != tc.want {
 				t.Fatalf("IsClient = %v, want %v", got, tc.want)
 			}
-			if got := IsOperator(state); got != tc.operator {
+			if got := err == nil && role == "operator"; got != tc.operator {
 				t.Fatalf("IsOperator = %v, want %v", got, tc.operator)
 			}
 		})
@@ -48,7 +49,7 @@ func TestAuthorizeOnlyVerifiedPublicClientIdentity(t *testing.T) {
 }
 
 func TestGenerationMatchesPublicFraming(t *testing.T) {
-	generation := credentialGeneration([][]byte{{0, 1}, {2}}, [][]byte{{6}}, [][]byte{{3}, {4, 5}})
+	generation := credentialGeneration([][]byte{{0, 1}, {2}}, [][][]byte{{{6}}}, [][]byte{{3}, {4, 5}})
 	const want = "92ecc9f4ddbaffd273f7eea6a8067035ee7f0b921f5dfc2f0ceff74fab6ba5e6"
 	if got := hex.EncodeToString(generation[:]); got != want {
 		t.Fatalf("credential generation = %s, want %s", got, want)

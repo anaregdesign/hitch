@@ -9,7 +9,7 @@ For topology choices, application-level receipts and retry examples, see
 
 ## Direct SDK and optional Gateway
 
-This section specifies the RPC changes for the [direct SDK migration](specification.md#direct-go-sdk-and-optional-gateway). The SDK and the optional Gateway's `KVService` share the Keyspace, request and response limits, consistency, Scan continuation, and Apply outcome semantics in this contract. The Gateway authenticates the public client and invokes the SDK in process.
+See the [SDK architecture](specification.md#direct-go-sdk-and-optional-gateway). The SDK and the optional Gateway's `KVService` share the Keyspace, request and response limits, consistency, Scan continuation, and Apply outcome semantics in this contract. The Gateway authenticates the public client and invokes the SDK in process.
 
 Authorize a separately provisioned coordinator identity for the SDK's placement lookup, timestamp allocations, Store KV calls, and coordinator transaction procedures. Use these credentials for trusted application runtimes and for the Gateway's outbound SDK client. Authenticate ordinary client identities at the Gateway's public endpoint. Bind the coordinator ID in each transaction reference to the authenticated coordinator identity, including when a phase is retried after a route change. Keep the coordinator identity stable across credential rotation. Store-to-Store transport, recovery, and operator procedures retain their own authorization.
 
@@ -19,13 +19,10 @@ Online backup pins (`BackupAdminService`) hold each shard's MVCC `readFloor` at 
 
 ## Keyspaces, keys, and ranges
 
-The string Keyspace contract applies to `pb/v0.8.0` and service `v0.9.0` (introduced in `v0.5.0`).
-Every public request carries one `string keyspace` at field 1. The SDK validates
+A logical Get, BatchGet, Scan or Apply carries `string keyspace` at field 1. Public wrappers carry the selector in the embedded operation. The SDK validates
 the [ASCII name grammar](specification.md#keyspaces) before interpreting a token
-or looking up a route. An authorized client can select any valid name without
-registration. An SDK handle fills in an omitted request selector and rejects a
-different selector with `InvalidArgument`. Reject an absent wire name, including
-a request that uses the legacy numeric field as its selector. When the SDK inserts a bound name
+or looking up a route. Store and Gateway each check the authenticated principal against its Keyspace grants. An SDK handle fills in an omitted request selector and rejects a
+different selector with `InvalidArgument`. Reject an absent wire name. When the SDK inserts a bound name
 into an empty selector, add the field tag, the encoded length, and the name bytes
 to the message budget. A matching selector is already in the encoded size.
 
@@ -40,6 +37,31 @@ distinct Keyspaces identifies independent records even on a shared shard.
 - Public ranges are half-open within one Keyspace. An omitted start or end selects that edge of the Keyspace, and an omitted range scans the whole selected Keyspace. A present bound is a valid logical key. When both bounds are present, the start precedes the end.
 - The initial limits are 16 KiB per logical key, 512 KiB per value, 4 MiB per encoded Protobuf request or response before framing, 128 keys per batch read, and 128 checks and mutations combined per Apply. A zero scan limit selects the default of 64 records. The maximum is 128. The encoded size limit also applies when a request has fewer entries. A physical key can occupy 16,449 bytes including the name and delimiter. Storage layouts must also leave room for MVCC and framing inside their Tarp limits.
 - A record revision is an opaque, nonempty value compared for equality at a particular key in its Keyspace. Each successful put assigns a new revision to that key, including a put of identical bytes. Split, movement, and ordinary failover preserve stored revisions. Restore must prevent an old revision from matching a different state. Clients treat revisions as opaque data and must reacquire them when the recovery procedure invalidates previous revisions.
+
+## Public RPC surface
+
+Generate the KV, Messaging and admin clients from the public service files
+plus `cluster/v1/messaging_public.proto` for shared delivery and policy values.
+None requires Store routing, placement, transaction or Raft services.
+Connect clients use mTLS and binary Protobuf. Every replica must authenticate
+the same client URI and map it to the same Store principal.
+
+| RPC | Contract |
+| --- | --- |
+| `KVService.Ping` | Refresh the Catalog over the authorized Direct connection. |
+| `Get`, `BatchGet`, `Scan` | Require a bound Keyspace. A raw read uses the same binary response. |
+| `PrepareApply` | Send the original request without an ID. Persist the original with the returned opaque ID. Preparation can allocate a timestamp but cannot write user data. |
+| `Apply`, `ApplySingleShard`, `LookupApply` | Submit one decision, require 1PC, or inspect the saved decision respectively. The latter two use a nested request and return an outcome. Never manufacture IDs. |
+| `OpenSnapshot`, `ReadSnapshot`, `CloseSnapshot` | Supply Keyspace and TTL in whole milliseconds. Subtract acquisition time from the remaining budget. Return the token on each read and close. Discard partial reads on `SNAPSHOT_EXPIRED`. |
+| `MessagingService.Subscribe` | Server stream. Pin the first incarnation, drop the initial offset on reconnect and keep the generation. A frame grants no ACK. |
+| `Ack`, `Nack`, `Inspect` | ACK one to sixteen distinct completed ranges or one head range with atomic local effects. Retry only identical inputs. Nack a protected head with a reason. Inspect reads authorized live Group state. |
+| `MessagingAdminService.Inspect`, `Control` | Inspect even missing Groups. Control uses the observed incarnation and revision. Rebalance performs an independent conditional assignment per partition. |
+
+Publication is part of `Apply`. A standalone publication uses one `publish_only`
+mutation at its ordering key. Never attach internal participant publications
+to a mutation. The Gateway relays only public services. It stores no decisions,
+snapshots, subscriber positions or delivery leases. Any replica can resume a
+request carrying its original authenticated token.
 
 ## Point and batch reads
 
@@ -129,9 +151,7 @@ or call `LookupApply`. Lookup never submits a mutation. A missing reply
 remains uncertain until there is terminal evidence. The caller must not
 construct an operation ID or edit a prepared body. The digest binds the
 Keyspace, subject, incarnation, nonce, issue time, fixed mode and request.
-A two-phase attempt also binds its allocated start time. The Gateway rejects
-prepared operations and explicit publications because it shares one outbound
-identity. See [retention](design/durable-decisions.md#retry-and-retention)
+A two-phase attempt also binds its allocated start time. The SDK binds a prepared Gateway token to its coordinator identity using an HMAC-SHA256 tag. Peers share a signing key independent of TLS leaf rotation. The Direct Backend verifies the request digest and incarnation after checking the tag. Explicit publications require that exact coordinator in the Topic publisher policy. See [retention](design/durable-decisions.md#retry-and-retention)
 and [messaging](design/messaging.md).
 
 `ReadSet.ObserveRange` reads a bounded complete interval including gaps and
@@ -218,7 +238,8 @@ Flashlight can spread one issuer's write workload across independent key ranges 
 
 | Procedure | Authenticated caller role |
 | --- | --- |
-| Gateway `KVService` | Client |
+| Gateway `KVService` and `hitch.messaging.v1.MessagingService` | Client with matching Keyspace and applicable Topic and Group grants |
+| Gateway `hitch.admin.v1.MessagingAdminService` | Operator with an explicit grant for the target Keyspace |
 | `StoreKVService`, transaction `Prewrite`, and coordinator `FinishPrimary` | Coordinator |
 | `LookupShard` | Coordinator, Store, Operator |
 | `AllocateTimestamp`, `GetPrimaryStatus`, and `ResolveLocks` | Coordinator, Store |
@@ -325,7 +346,7 @@ route on the catalog and group the remaining keys under that route.
 
 Verify the claimed coordinator on every prewrite and coordinator decision, including at secondaries. A local lock or rollback marker is identified by incarnation, Keyspace, logical key and transaction start timestamp. Resolve the primary outside the state-machine executor, then propose the immutable terminal decision with the lock identity. Apply rechecks ownership and that the exact lock or marker still matches before changing state. Raft apply never waits for another shard or depends on the replica's local clock.
 
-By default, `sdk.NewClient` and Gateway enable cached primary finish routing
+By default, `sdk.NewDirectClient` and Gateway enable cached primary finish routing
 and up to eight concurrent shard prewrites per two-phase `Apply`
 (`DisableCachedPrimaryFinishRoute` / `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE=false`
 and `ParallelSecondaryPrewriteLimit=1` /
@@ -403,7 +424,7 @@ reassign ranges or reverse publication. See
 
 An operator connects over mTLS to the specific Gateway or Store and sends its target identity and the desired public credential generation. Set exactly one target (a nonzero Store ID or a nonempty Gateway ID) and a 32-byte `desired_generation`. A malformed request returns `InvalidArgument`. An authenticated caller without the operator role receives `PermissionDenied`. A target mismatch returns `FailedPrecondition` before reading the files.
 
-For a Store, hash the ASCII bytes of `hitch-credentials-v1`, a single zero byte, the certificate chain list, and the trust anchor list with SHA-256. For a Gateway, hash `hitch-gateway-credentials-v1`, a single zero byte, the server certificate chain list, the coordinator certificate chain list, and the trust anchor list with SHA-256. Encode each list as its certificate count followed by the byte length and DER bytes of each certificate. Encode counts and lengths as unsigned 32-bit big-endian integers. Use the served chain in leaf-first order. Deduplicate the configured trust anchors by DER and sort them in ascending unsigned byte order. An operator can compute this digest from public material, including for a trust-only change.
+For a Store, hash the ASCII bytes of `hitch-credentials-v1`, a single zero byte, the certificate chain list, and the trust anchor list with SHA-256. For a Gateway, hash `hitch-gateway-credentials-v1`, a single zero byte, the server certificate chain list, each outbound certificate chain list in ascending (role, ID) order, and the trust anchor list with SHA-256. Encode each list as its certificate count followed by the byte length and DER bytes of each certificate. Encode counts and lengths as unsigned 32-bit big-endian integers. Use the served chain in leaf-first order. Deduplicate the configured trust anchors by DER and sort them in ascending unsigned byte order. An operator can compute this digest from public material, including for a trust-only change.
 
 Serialize rotations per instance. If the requested generation is already active, return it immediately. Otherwise capture the configured key pairs and trust bundle, validate the captured set and compare its generation with the request. Publish the set atomically for fresh server handshakes and new work. Gateway requests already in flight can finish with the SDK instance they acquired before rotation. A peer attempting to resume a session from an older generation must complete a full handshake under the active generation. On a lost response, the operator can resend the same target and generation and verify the result with a fresh handshake. [Go TLS configuration](https://pkg.go.dev/crypto/tls#Config)
 

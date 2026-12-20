@@ -83,7 +83,7 @@ func (n *Node) ResolveLocks(ctx context.Context, req *connect.Request[cluster.Re
 		}
 		txn := entry.GetTransaction()
 		if id.Role == identity.CoordinatorRole {
-			if err := requireCoordinator(txn, id.ID); err != nil {
+			if err := n.requireCoordinator(txn, id); err != nil {
 				return nil, err
 			}
 		}

@@ -513,7 +513,7 @@ func openRecoveryTestPrimaryWith(t *testing.T, ctx context.Context, trial *appli
 	t.Cleanup(func() { _ = group.Close() })
 	campaignForMetricsTest(t, ctx, group)
 	local := &raftReplica{raft: group, shardState: db, replicaID: 1}
-	instance := &Node{ctx: ctx, cfg: config.Config{StoreID: 1, Incarnation: target.ClusterIncarnation},
+	instance := &Node{ctx: ctx, cfg: config.Config{KeyspaceGrants: testGrants("coordinator", "crashed-coordinator"), StoreID: 1, Incarnation: target.ClusterIncarnation},
 		replicas: map[uint64]*raftReplica{2: local}, privateAppliedTrial: trial}
 	return instance, local, target
 }
@@ -603,7 +603,7 @@ func TestOrphanSecondaryIntentExpiresAbsentPrimaryAndFencesLatePrewrite(t *testi
 	}
 	instance := &Node{
 		ctx: ctx,
-		cfg: config.Config{
+		cfg: config.Config{KeyspaceGrants: testGrants("coordinator", "crashed-coordinator"),
 			StoreID:                      1,
 			DataDir:                      t.TempDir(),
 			Incarnation:                  incarnation,

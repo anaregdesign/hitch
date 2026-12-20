@@ -164,7 +164,7 @@ type streamWriterKey struct{}
 // the committed assignment identifies the outstanding ranges. Network
 // progress never advances the ACK prefix or postpones its deadline.
 func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.SubscribeRequest], stream *connect.ServerStream[cluster.SubscribeResponse]) (err error) {
-	id, err := permit(ctx, identity.CoordinatorRole)
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.CoordinatorRole)
 	if err != nil {
 		return err
 	}

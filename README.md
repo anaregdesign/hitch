@@ -1,26 +1,26 @@
 # Hitch
 
-Hitch is a general-purpose ordered distributed key-value store written in Go. It combines [`Tarp`](https://github.com/anaregdesign/tarp) local MVCC storage, Multi-Raft horizontal range sharding (`Catalog` + Data `Shard` Raft groups), a direct Go [`sdk`](sdk/README.md), and an optional stateless mTLS [`gateway`](gateway/README.md). [Flashlight](https://github.com/anaregdesign/flashlight) is Hitch's first downstream integration and representative compatibility workload, using the same public byte-ordered KV contract available to any application.
+Hitch is a general-purpose ordered distributed key-value store written in Go. It combines [`Tarp`](https://github.com/anaregdesign/tarp) local MVCC storage, Multi-Raft horizontal range sharding (`Catalog` + Data `Shard` Raft groups), a unified Go [`sdk`](sdk/README.md), and an optional stateless mTLS [`gateway`](gateway/README.md). [Flashlight](https://github.com/anaregdesign/flashlight) is Hitch's first downstream integration and representative compatibility workload, using the same public byte-ordered KV contract available to any application.
 
 Start with the [quickstart](#quickstart), then use the
 [documentation guide](docs/README.md) to find the contract or runbook for your task.
 
 ## Quickstart
 
-### 1. Use the `v0.16.0` beta service and matching SDK
+### 1. Use the `v0.17.0` beta service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.13.0`, which selects `pb@v0.13.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.14.0`, which selects `pb@v0.14.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.13.0
+go get github.com/anaregdesign/hitch/sdk@v0.14.0
 ```
 
-Import only `github.com/anaregdesign/hitch/sdk` for Direct client operations.
+Import only `github.com/anaregdesign/hitch/sdk` for Direct and Gateway operations.
 The [SDK examples](sdk/README.md) use `sdk.GetRequest`, `sdk.ApplyRequest`
 and `sdk.ClusterControlRequest` directly. The independent Protobuf module
 remains available for RPC clients.
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.16.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.16.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.17.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.17.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
 This beta uses Store format 12 and logical backup format 6. It requires
 a fresh cluster. Read the [storage transition](docs/specification.md#shared-raft-journal-and-recovery)
@@ -82,28 +82,40 @@ Start with [`docs/adopting.md`](docs/adopting.md) for application patterns and c
 
 ## Key capabilities
 
-- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within `1..64`-byte ASCII string `Keyspace` namespaces (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, `16 KiB` logical key, `512 KiB` value, `4 MiB` encoded public Protobuf limit; Keyspaces are logical prefixes, not authorization boundaries).
+- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within `1..64`-byte ASCII string `Keyspace` namespaces (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, `16 KiB` logical key, `512 KiB` value, `4 MiB` encoded public Protobuf limit; explicit Keyspace grants are required).
 - **Strong consistency & conditional writes:**
   - **Linearizable reads and conditional writes.** Use a quorum read barrier for point reads and Scan pages. A cross-shard `BatchGet` certifies every revision and absence at one validation point. A 1PC `Apply` uses ordered application after durable quorum commit. The pre-proposal check is opt-in.
-  - **[Durable decisions](docs/design/durable-decisions.md).** Recover from the [segmented Journal](docs/design/journal.md) while Tarp materializes committed state asynchronously. The Direct SDK adds [explicit snapshots](docs/design/snapshot.md), recoverable operation IDs, guarded ranges and [transactional messaging](docs/design/messaging.md).
+  - **[Durable decisions](docs/design/durable-decisions.md).** Recover from the [segmented Journal](docs/design/journal.md) while Tarp materializes committed state asynchronously. Both SDK backends provide [explicit snapshots](docs/design/snapshot.md), recoverable operation IDs, guarded ranges and [transactional messaging](docs/design/messaging.md).
   - **Cross-shard Percolator `2PC` (`Snapshot Isolation`) + `ReadSet` guards:** 2-RTT concurrent Primary + Secondary `Prewrite`, coalesced `AllocateTimestamp(count, min_after_ts)` windowing (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`), `sdk.ReadSet` point and range guards eliminating cross-shard write skew without synthetic writes, sorted key latches, and Primary-pushed batched Secondary lock resolution.
   - **Ergonomic client primitives:** `ReadView` monotonic shard guards, `Scan` continuations surviving online shard splits and merges, optimistic `Keyspace.RetryCAS`, shard-partitioned `Keyspace.BatchGetKeys` and `Keyspace.ApplyMutations`, and receipt-based `ErrUnknownCommit` reconciliation.
 - **Online operations & durability:** Multi-group `StoreJournal` group-commit, online `SplitShard`, bidirectional `MergeShard`, co-located split-child local storage seek, chunked multi-GiB Raft checkpoints with `QuerySnapshotProgress` resume, learner-first `MoveReplica`, quorum-gated `active_protocol_version` cluster upgrades, joint `1 / 1 / 1` `Catalog + Data Shard` Raft leadership balancing (`/operator/topology/balance-leaders`), foreground-paced MVCC version & terminal metadata GC (`HITCH_STORE_RECLAIM_TRANSACTIONS=true`), live mTLS credential rotation, and online non-blocking cluster backup/restore with live SHA-256 verification (`hitch-cluster-backup`, `hitch-verify-restore`).
 
 ## Architecture & repository layout
 
-```text
-Direct Go SDK caller (hitch://coordinator/<id>) ───────────────────────┐
-                                                                       ▼
-Public Connect caller (hitch://client/<id>) ──► Gateway ──► Store 1..N (Catalog + Shard Raft + Tarp MVCC)
+```mermaid
+flowchart LR
+  A[Application or Flashlight] --> K[Hitch SDK · Client and Keyspace]
+  K --> D[Direct Backend]
+  K --> G[Gateway Backend]
+  G -->|mTLS| F[Stateless Gateway]
+  F -->|per-principal| S[SDK · Direct Backend]
+  D --> H[Store cluster · Catalog and shards]
+  S --> H
+  H --> T[Tarp on each Store]
 ```
+
+Use Direct in a trusted coordinator process that can reach every advertised Store.
+Choose Gateway to restrict applications to public mTLS ingress. Flashlight selects
+the constructor with `FLASHLIGHT_HITCH_MODE=direct` or `gateway`. Gateway mode
+takes `FLASHLIGHT_HITCH_ENDPOINT` and a client certificate. The application uses
+the [same Keyspace methods](sdk/README.md) in either deployment.
 
 | Directory | Module / Artifact | Description |
 | --- | --- | --- |
-| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.13.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
+| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.14.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
-| [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Optional stateless mTLS `KVService` proxy with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.13.0`) | Direct Go client library (`NewClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Stateless KV and Messaging façade with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.14.0`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |

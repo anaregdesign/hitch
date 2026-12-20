@@ -102,7 +102,7 @@ func TestPrewriteLocalConflictFastFailSkipsRaftProposalAndWakesIntentWaiters(t *
 	}
 	instance := &Node{
 		ctx: ctx,
-		cfg: config.Config{
+		cfg: config.Config{KeyspaceGrants: testGrants("coord-1", "coord-stale", "coord-inline", "coord-holder", "coord-waiter", "coord-contender"),
 			StoreID:                      1,
 			DataDir:                      t.TempDir(),
 			Incarnation:                  incarnation,

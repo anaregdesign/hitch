@@ -368,14 +368,14 @@ The listener returns `200` when the client listener has started and the
 latest authenticated catalog probe succeeded. It returns `503` during startup
 and after a failed probe. The response reports readiness only. Keep the probe
 port on the deployment network and publish the regular mTLS Gateway port to
-clients. The endpoint reads the stored readiness result, so additional
-health checks do not generate catalog traffic. Each ready-listener instance
-starts a catalog sample every two seconds with a two-second overall deadline
-and up to three seed requests. The next successful sample restores readiness.
+clients. After startup, the first probe after a two-second cache window
+checks the Catalog with a two-second budget. Concurrent probes share the
+result. A subsequent successful check restores readiness. An idle Gateway
+with no probes performs no scheduled checks.
 
 Kubernetes removes an unready Gateway from the client Service and adds it back
 when catalog access recovers. Service readiness controls endpoint selection
-for new connections. Public Connect clients can use separate Gateway origins for read failover. Keep Store endpoints for Raft transport reachable while the groups
+for new connections. Configure `GatewayConfig.AdditionalEndpoints` for read failover. Keep Store endpoints for Raft transport reachable while the groups
 form quorums.
 [Kubernetes reference](../deploy/kubernetes/README.md)
 
@@ -386,8 +386,11 @@ observation of a pending primary before proposing expiry. Election or ownership
 change starts a new wait for that leader. Once the primary reaches a terminal
 state, the Store's transaction recovery worker uses the manifest and current
 shard map to resolve secondary intents.
-Use an absence-guarded receipt in a public Apply when the caller needs to
-reconcile a lost response. [Receipt example](../sdk/README.md)
+Save the output of `PrepareApply` before dispatch. After a lost response use
+`LookupApply` as the original principal on the same cluster. A different
+Gateway can verify the handle with the shared signing key. Unknown or expired
+outcomes require reconciliation. For longer retention include a guarded
+[application receipt](../sdk/README.md#apply-outcomes) in the original Apply.
 
 ## Metrics and physical ordering
 
@@ -810,7 +813,7 @@ need measurement.
    operators, Gateways and Stores. Rotate each affected Hitch instance to the
    expanded trust bundle while it still serves its original certificate.
 2. Stage the new key pairs and bundle at the configured file paths. For a
-   Gateway, stage both the server and coordinator key pairs. Publish them as
+   Gateway, stage the server and all configured coordinator and operator key pairs. Publish them as
    one revision where the deployment supports an atomic directory switch.
    Compute the generation from the public chains and trust bundle before
    contacting the instance.

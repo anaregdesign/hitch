@@ -2,7 +2,7 @@
 
 [Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.16.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.17.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 [Durable subscriptions](design/subscriptions.md) define the Group lifecycle
 and atomic local projections. [Producer progress](design/producer-sequence.md)
 defines pipelined transfers, batched FIFO proofs and fixed producer lanes.
@@ -11,7 +11,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-This specification includes the string Keyspace contract ([#88](https://github.com/anaregdesign/hitch/issues/88)) and the `v0.6.0` online lifecycle, `MergeShard`, protocol-gating, and `2PC` acceleration contract ([#99](https://github.com/anaregdesign/hitch/issues/99)) on `pb/v0.7.0` and `sdk/v0.5.0`. The v0.16.0 beta was qualified with `sdk/v0.12.0` and `pb/v0.13.0`. The SDK-only v0.13.0 update uses that same Protobuf module. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.14.0` and `pb/v0.14.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
@@ -72,22 +72,22 @@ Flashlight owns documents, secondary indexes, and query execution. Hitch owns or
 
 ## Direct Go SDK and optional Gateway
 
-This section specifies the architecture for the [direct SDK migration](https://github.com/anaregdesign/hitch/issues/49). The Gateway-based examples and qualification records for v0.1 describe that release.
+[Hitch #160](https://github.com/anaregdesign/hitch/issues/160) defines one public Client and Keyspace. Select the backend at construction.
 
 ```text
 Direct          Application with Go SDK → Catalog and Stores
-Via Gateway     Application → Gateway with the same Go SDK → Catalog and Stores
+Via Gateway     Application → SDK Gateway Backend → Gateway → SDK Direct Backend → Catalog and Stores
 ```
 
-Make the direct Store path the standard Go SDK entry point. Configure the SDK with the Store IDs and HTTPS origins of all three catalog voters, a dedicated coordinator credential, and the Store CA roots. Bind a Keyspace to a client that is safe for concurrent use and shares its route cache and connections across calls. Discover shard replica endpoints through the catalog, verify the hostname and Store ID on each connection, and refresh routes within the operation deadline when leadership or ownership changes.
+For Direct, configure the SDK with the Store IDs and HTTPS origins of all three catalog voters, a dedicated coordinator credential, and the Store CA roots. Bind a Keyspace to a client that is safe for concurrent use and shares its route cache and connections across calls. Discover shard replica endpoints through the catalog, verify the hostname and Store ID on each connection, and refresh routes within the operation deadline when leadership or ownership changes.
 
 Make the SDK responsible for KV validation, shard routing, Scan continuation and page sizing, and 1PC and Percolator 2PC coordination. The catalog Raft group provides placement and the default timestamp oracle. [Bounded time](design/concurrent-pipeline.md) also allows local 1PC allocation. Each shard Raft group enforces ownership and persists its state. Store recovery completes work from the durable transaction decision after coordinator failure.
 
 The SDK's KV coordinator uses typed Protobuf operations and routing information without depending on Connect. The Store adapter decodes routing failures and distinguishes Store rejections from local failures. At the public SDK boundary, errors retain their Connect codes and details for applications and the Gateway.
 
-Ship the Gateway as an optional Connect endpoint for applications that need only a Gateway URL and a client credential. Run the same SDK in process. The Gateway owns public authentication, ingress deadlines and message limits, readiness, credential administration, and the metrics endpoint. The SDK supplies operation and phase observations to its host. Use the generated public Connect client for Go applications that choose this path.
+Ship the Gateway as an optional Connect endpoint for applications that need only a Gateway URL and a client credential. Run the same SDK in process. The Gateway owns public authentication, ingress deadlines and message limits, readiness, credential administration, and the metrics endpoint. The SDK supplies operation and phase observations to its host. The SDK Gateway Backend uses the generated public Connect client internally. Every Gateway resolves verified credentials to a Direct Backend. A Gateway cannot chain to another Gateway.
 
-Use `sdk/` for the direct Go client and `gateway/` for the optional adapter in the same repository. The Gateway depends on the SDK. Package and qualify a Store-only deployment with a direct SDK caller and a deployment with the Gateway adapter. Exercise the same KV semantics on both paths, including leader failover, Scan continuation, lost Apply replies, and recovery after coordinator exit. Compare direct and Gateway latency against the same Store layout and workload. See the [direct SDK RPC contract](rpc-contract.md#direct-sdk-and-optional-gateway).
+Use `sdk/` for both Go client backends and `gateway/` for the optional adapter in the same repository. The Gateway depends on the SDK. Package and qualify a Store-only deployment with a direct SDK caller and a deployment with the Gateway adapter. Exercise the same KV semantics on both paths, including leader failover, Scan continuation, lost Apply replies, and recovery after coordinator exit. Compare direct and Gateway latency against the same Store layout and workload. See the [direct SDK RPC contract](rpc-contract.md#direct-sdk-and-optional-gateway).
 
 ## RPC-first design
 
@@ -100,7 +100,7 @@ Each request selects exactly one Keyspace. Clients selecting the same name share
 records immediately. The Catalog requires no Keyspace registration. Accept 1–64
 ASCII bytes matching `^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$` and compare the bytes
 as supplied. Reject omitted or invalid names with `InvalidArgument`. Public KV
-authorization over mTLS allows a client to select every valid Keyspace name.
+authorization requires an explicit grant to the authenticated coordinator on every Store. Gateway also checks its own client grants. The effective access is the intersection.
 
 **Namespace isolation requirement.** Distinct names define disjoint record
 namespaces even when a shard serves both. Get, BatchGet and Scan return records
@@ -132,7 +132,7 @@ An SDK client binds a name with `(*Client).Keyspace(name string) (*Keyspace, err
 and returns the bound name from `(*Keyspace).Name()`. Charge the Protobuf tag,
 length and name bytes when the SDK inserts a missing selector. Reject a request
 that supplies a different name. The Gateway forwards the validated name through
-this SDK path for all four public operations. Public requests and `TxnRef` carry
+this SDK path for every data operation. Core KV requests and `TxnRef` carry
 `string keyspace` at field 1, and internal Store Scan carries it at field 2.
 A version 2 Scan continuation includes the one-byte name length and name bytes.
 A version 2 read view hashes the four-byte big-endian name length followed by the name bytes.
@@ -147,7 +147,7 @@ Validate both formats and reject obsolete tokens. See the
 | `Scan` | Each page reads one shard at one linearizable point. The continuation preserves the logical position across a split or client restart. Different pages can observe intervening writes. An optional read view guards follow-up reads within the same shard. |
 | `Apply` | Callers submit checks and mutations on logical keys. All participating keys, including check-only keys and checks on absent keys, share one atomic outcome. A failed condition identifies its index in the original request. |
 
-Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply publishes the user effects and terminal receipt atomically. The committed log can reconstruct both before local materialization finishes. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For [cross-shard Percolator 2PC](design/atomic-commit.md), the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. The Direct SDK can prepare and save a scoped operation before dispatch for subsequent lookup. Applications can extend the replay horizon with their own receipt. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
+Use 1PC when one shard owns every participating key at ordered apply. The SDK retains the attempt ID during recovery. The Store leader allocates commit timestamps and assigns a block in Raft log order when it batches proposals. Each ordered 1PC apply publishes the user effects and terminal receipt atomically. The committed log can reconstruct both before local materialization finishes. The leader may return a failed condition or no-op from a quorum-confirmed snapshot when the RPC contract permits it. For [cross-shard Percolator 2PC](design/atomic-commit.md), the trusted SDK coordinator waits for durable prewrite coverage across all participants before requesting the decision at the logical primary key. The primary verifies the coordinator identity and its own pending record. Participant coverage is a coordinator obligation. A reader encountering an intent looks up the current owner of the transaction's primary key, including after a split or replica move. Primary commit makes every write visible at its commit timestamp. If a dispatched `Apply` loses its response, the SDK resolves the original transaction when possible and reports an unknown outcome otherwise. Both SDK backends can prepare and save a scoped operation before dispatch for subsequent lookup. Applications can extend the replay horizon with their own receipt. See the [RPC contract](rpc-contract.md) for wire types, limits, replay rules and examples.
 
 ## Storage and routing
 
@@ -555,8 +555,7 @@ Kubernetes is the reference deployment. Run Gateways as a Deployment behind an e
 
 Gateways become ready after authenticated catalog discovery and after their
 client listener starts accepting connections. Kubernetes uses a dedicated HTTP
-readiness listener that reports the latest bounded catalog probe. Each probe
-uses a fresh authenticated lookup to the catalog quorum. A failed probe
+readiness listener. A probe triggers an authenticated Catalog lookup when the cached result is two seconds old. Concurrent probes share the check. There is no idle readiness loop. A failed probe
 removes the Gateway from the client Service until a later probe succeeds. The
 Gateway process and mTLS listener remain available during a temporary catalog
 failure. [Kubernetes readiness probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/#readiness-probe)
@@ -577,7 +576,7 @@ Maintain a single configuration reference at `docs/configuration.md` covering ev
 
 ## Transport and identity
 
-Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. Give each trusted SDK instance a coordinator certificate, including the outbound SDK inside each Gateway. A Store uses its instance credential for the replicas it hosts. Authenticate the sending Store in Raft transport by binding the certificate identity to the registered Store ID and checking the sending replica's Raft group membership.
+Use Connect RPC for service-to-service RPCs and mTLS to authenticate both ends. Distribute a common cluster CA certificate or trust bundle. Issue each Gateway and Store instance its own X.509 certificate and private key. Give each trusted SDK instance a coordinator certificate, including a dedicated outbound coordinator identity for each client principal on every Gateway. A Store uses its instance credential for the replicas it hosts. Authenticate the sending Store in Raft transport by binding the certificate identity to the registered Store ID and checking the sending replica's Raft group membership.
 
 Manage issuance policy by component. If a private key is exposed, isolate the affected instance or revoke its credential, then rotate that credential independently. [etcd transport security](https://etcd.io/docs/v3.6/op-guide/security/)
 
@@ -585,7 +584,7 @@ Manage issuance policy by component. If a private key is exposed, isolate the af
 
 Provide an administrative Connect RPC that lets an authorized mTLS operator activate replacement credentials on a specific Gateway or Store instance without restarting it. The deployment PKI provisions the certificate, private key, and trust bundle locally at paths configured at startup. Keep private key material local to the instance and outside RPC payloads and logs.
 
-The operator identifies the desired generation from the public certificate chains and trust bundle. A Gateway generation covers both its server and coordinator certificates. Validate the locally staged key pairs, instance identities, intended TLS usages, trust bundle and requested generation before switching credentials atomically. If validation fails, keep the active set and report its generation to the authorized operator. New Gateway requests use the active SDK client. Retrying a successful request for the active generation is idempotent.
+The operator identifies the desired generation from the public certificate chains and trust bundle. A Gateway generation covers its server and all outbound principal certificates. Validate the locally staged key pairs, instance identities, intended TLS usages, trust bundle and requested generation before switching credentials atomically. If validation fails, keep the active set and report its generation to the authorized operator. New Gateway requests use the active SDK client. Retrying a successful request for the active generation is idempotent.
 
 Existing connections retain the authentication established at their handshake. Document how to drain or reconnect them and how to stage a CA rollover with overlapping trust. Rotate instances incrementally to preserve quorum and client access. [Flashlight credential reload design](https://github.com/anaregdesign/flashlight/pull/76) · [Kubernetes Secret volumes](https://kubernetes.io/docs/concepts/configuration/secret/#using-secrets-as-files-from-a-pod)
 
@@ -622,7 +621,7 @@ Use Clean Architecture. Split the repository into subprojects with explicit resp
 
 `gateway/`, `store/`, and `sdk/` depend on the released `pb` module at their RPC boundaries. For the Direct API, expose KV messages under their generated Go names and prefix Cluster aliases with `Cluster`, including concrete oneof alternatives and enum constants ([#158](https://github.com/anaregdesign/hitch/issues/158)). The aliases retain the generated types, methods and descriptors without adding conversions or allocations. Wire bindings and internal Store requests stay in `pb`.
 
-Build the Gateway with the SDK from the same checkout. Keep external dependencies to a minimum and prefer the Go standard library where it meets the requirements. Official implementations of public protocols, including Protobuf, Connect RPC, and Prometheus tooling, are acceptable as needed. Select the Raft library during implementation design.
+Release the Gateway against the published SDK and Protobuf modules. Keep external dependencies to a minimum and prefer the Go standard library where it meets the requirements. Official implementations of public protocols, including Protobuf, Connect RPC, and Prometheus tooling, are acceptable as needed. Select the Raft library during implementation design.
 
 ## Development and releases
 

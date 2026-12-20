@@ -54,6 +54,13 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" down
 
 ## Direct SDK and optional Gateway
 
+Run `bash deploy/compose/conformance.sh` from the repository root with
+the fixture ports available. It creates a private CA, three voters and
+two Gateways. The same client tests run against Direct and Gateway.
+The suite exercises transaction conflicts, lost replies, lease expiry,
+reassignment and mTLS authorization. It stops the fixture and removes
+only its own test volumes on exit.
+
 The direct SDK uses the advertised Store origins `https://store-1:8443`, `https://store-2:8443`, and `https://store-3:8443`. Run it on the fixture network with the coordinator certificate and the fixture CA. The direct integration test exercises the Flashlight workload using three Stores.
 
 ```sh
@@ -62,7 +69,7 @@ project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture_env")
 arch=$(docker version --format '{{.Server.Arch}}')
 CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOWORK=off go -C sdk test -c -o "$test_dir/direct.test" ./integration
 docker run --rm --network "${project}_default" \
-  -v "$(dirname "$fixture_env"):/fixture:ro" -v "$test_dir/direct.test:/direct.test:ro" \
+  -v "$(dirname "$fixture_env")/coordinator:/fixture/coordinator:ro" -v "$(dirname "$fixture_env")/ca.pem:/fixture/ca.pem:ro" -v "$test_dir/direct.test:/direct.test:ro" \
   -e HITCH_COMPOSE_DIRECT_PKI_DIR=/fixture golang:1.26.11-bookworm /direct.test -test.run '^TestFlashlightDirect$' -test.v
 ```
 
@@ -73,9 +80,32 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" build gateway-1
 sh deploy/compose/hitch-compose.sh "$fixture_env" up -d --no-build gateway-1 gateway-2
 ```
 
-Configure a generated Connect client with the fixture CA and `client/cert.pem` and `client/key.pem`. The Gateway origins are `https://localhost:18451` and `https://localhost:18452`. Each Gateway uses its own outbound coordinator credential and waits for catalog discovery before accepting connections. Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover and recovery.
+Call `sdk.NewGatewayClient` with the fixture CA and `client/cert.pem` and
+`client/key.pem`. Use `https://localhost:18451` as `Endpoint` and
+`https://localhost:18452` in `AdditionalEndpoints`. The Gateway verifies the
+client certificate before selecting a matching `HITCH_GATEWAY_PRINCIPALS`
+grant. Each Gateway has its own leaf certificate for the same outbound
+coordinator ID. The Store checks `HITCH_STORE_KEYSPACE_GRANTS` independently.
+The 32-byte `gateway-signing.key` is shared only by Gateways to authorize
+resumption of prepared operations and Snapshots across restarts. Keep it
+for the lifetime of the cluster and protect it like a private key.
 
-To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the direct SDK tag's version (for example `v0.12.0` for Hitch `v0.16.0`) and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version if it differs from `v0.13.0`. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway, and `./deploy/compose/online-backup-smoke.sh` to verify online `hitch-cluster-backup`, `hitch-verify-restore`, and fresh-incarnation restore readback.
+| Credential directory | Role and scope in the fixture |
+| --- | --- |
+| `coordinator` | Direct SDK as `test-coordinator`. Includes `default` and `secondary`. |
+| `client` | Gateway SDK as `test-client`. Both Gateways present `hitch://coordinator/test-client` to Stores. |
+| `other-client`, `other-coordinator` | Gateway and Direct SDK as `test-other`. Restricted to `default` and unable to publish to `events`. |
+| `operator` | Messaging administration as `test-operator` in `default`. Gateway uses a separate operator key for this principal. |
+
+The `default` Keyspace provides Topic `events`, partition 0. Group
+`workers` permits the three data principals. Groups `direct` and `gateway`
+allow only `test-coordinator` and `test-client` respectively. The fixture
+retains at most 1.5 MiB for up to one hour. For applications mount only
+the required caller credential directory. Never mount the fixture root.
+Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover
+and recovery.
+
+To verify published artifacts, set `HITCH_RELEASE_SDK_VERSION` to the published SDK tag's version and set `HITCH_RELEASE_STORE_IMAGE` and `HITCH_RELEASE_GATEWAY_IMAGE` to their GHCR digest references. Set `HITCH_RELEASE_PB_VERSION` to the matching Protobuf module version. Run `./deploy/compose/release-smoke.sh` to verify a direct write and restart, then read the acknowledged values through the Gateway, and `./deploy/compose/online-backup-smoke.sh` to verify online `hitch-cluster-backup`, `hitch-verify-restore`, and fresh-incarnation restore readback.
 
 Run the [published-artifact gate](../../docs/release-qualification.md#published-artifact-gate)
 to qualify a published release, or run `bash deploy/compose/qualify-tier2.sh ./tier2-evidence`

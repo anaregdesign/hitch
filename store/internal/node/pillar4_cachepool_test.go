@@ -14,6 +14,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
@@ -160,6 +161,10 @@ func TestPillar4CachePoolBoundsMemoryAndReclaimsActiveDBsAcross32PlusShards(t *t
 	f := newQualificationCluster(t, "off", false, "ks32:")
 	for id := uint64(1); id <= 3; id++ {
 		f.stores[id].cfg.TarpMemoryBudgetBytes = storeBudget
+		worker := identity.Identity{Role: identity.CoordinatorRole, ID: "test-coordinator"}
+		for i := range 33 {
+			f.stores[id].cfg.KeyspaceGrants[worker][fmt.Sprintf("ks%02d", i)] = true
+		}
 		f.start(id)
 	}
 	f.balanceLeaders()

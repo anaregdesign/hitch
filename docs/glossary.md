@@ -9,7 +9,7 @@ storage, and recovery invariants, see the [specification](specification.md).
 
 | Term | Meaning |
 | --- | --- |
-| Gateway | The optional stateless Hitch process that serves the public `KVService` and invokes the Go SDK in process. |
+| Gateway | The optional stateless Hitch process that serves KV, Messaging and authorized Group control through the SDK Direct Backend. |
 | SDK | The Go client that connects directly to Hitch, resolves shard routes, and coordinates `Apply` transactions. An SDK client can cache routes and leader hints in memory. |
 | Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
 | Seed Store | A bootstrap Store whose configured endpoint gives other Stores and SDK clients access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |

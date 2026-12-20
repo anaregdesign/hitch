@@ -38,7 +38,7 @@ client=${HITCH_RELEASE_SMOKE_BINARY:-}
 if [[ -n "$client" ]]; then
     [[ "$client" == /* && -x "$client" ]] || { echo 'Expected an absolute path to the executable release probe' >&2; exit 2; }
 else
-    : "${HITCH_RELEASE_SDK_VERSION:?set the published direct SDK version}"
+    : "${HITCH_RELEASE_SDK_VERSION:?set the published SDK version}"
 fi
 docker_endpoint=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
 mkdir "$dir/docker"
@@ -75,7 +75,7 @@ fi
 linux_client=$client
 if [[ -z "$client" ]]; then
     sdk_version=$HITCH_RELEASE_SDK_VERSION
-    pb_version=${HITCH_RELEASE_PB_VERSION:-v0.13.0}
+    pb_version=${HITCH_RELEASE_PB_VERSION:?set the matching Protobuf module version}
     mkdir "$dir/module"
     cp "$root/deploy/smoke.go" "$dir/module/smoke.go"
     export GOMODCACHE="$dir/modules" GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
