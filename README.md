@@ -9,10 +9,10 @@ Start with the [quickstart](#quickstart), then use the
 
 ### 1. Use the `v0.17.0` beta service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.14.0`, which selects `pb@v0.14.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.14.2`, which selects `pb@v0.14.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.14.0
+go get github.com/anaregdesign/hitch/sdk@v0.14.2
 ```
 
 Import only `github.com/anaregdesign/hitch/sdk` for Direct and Gateway operations.
@@ -115,7 +115,7 @@ the [same Keyspace methods](sdk/README.md) in either deployment.
 | [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.14.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Stateless KV and Messaging façade with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.14.0`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.14.2`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |
