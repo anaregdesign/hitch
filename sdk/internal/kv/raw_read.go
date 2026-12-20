@@ -62,7 +62,8 @@ func (b *RawBuffer) Bytes() []byte {
 	if b == nil {
 		return nil
 	}
-	return b.buf[b.start:b.end]
+	// Limit callers to the active window even when storage is reused.
+	return b.buf[b.start:b.end:b.end]
 }
 
 // Len returns the active byte length.

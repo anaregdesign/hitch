@@ -77,6 +77,9 @@ func TestRawBufferSlicePreservesBackingCapacityAndIdempotentRelease(t *testing.T
 	if !bytes.Equal(buf.Bytes(), []byte("abc")) {
 		t.Fatalf("sliced bytes = %q, want abc", buf.Bytes())
 	}
+	if view := buf.Bytes(); cap(view) != len(view) {
+		t.Fatalf("visible capacity %d exceeds response size %d", cap(view), len(view))
+	}
 	if cap(buf.buf) != initialCap {
 		t.Fatalf("backing cap changed after Slice: got %d, want %d", cap(buf.buf), initialCap)
 	}
