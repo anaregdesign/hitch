@@ -1,12 +1,18 @@
 package node
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
+)
+
+var (
+	errPersistenceBacklog = errors.New("persistence backlog, dispatch not admitted")
+	errDiskReserve        = errors.New("disk reserve, dispatch not admitted")
 )
 
 // Sample volume headroom at most 100 ms or 64 MiB of projected work apart.
@@ -48,18 +54,18 @@ func (a *writeAdmission) finish(charge uint64) {
 	a.mu.Unlock()
 }
 
-func (a *writeAdmission) rejectBacklog(debt mvcc.PersistenceDebt) bool {
+func (a *writeAdmission) checkBacklog(debt mvcc.PersistenceDebt) error {
 	reasons := debt.Pressure()
 	if reasons == 0 {
-		return false
+		return nil
 	}
 	a.queueRejected[reasons].Add(1)
-	return true
+	return connect.NewError(connect.CodeResourceExhausted, errPersistenceBacklog)
 }
 
 func (n *Node) admitWrite(m *mvcc.Machine, size int) (func(), error) {
-	if n.admission.rejectBacklog(m.PersistenceDebt()) {
-		return nil, rpcError(connect.CodeResourceExhausted, "persistence backlog, dispatch not admitted")
+	if err := n.admission.checkBacklog(m.PersistenceDebt()); err != nil {
+		return nil, err
 	}
 	// Estimate local journal and materialized bytes plus fixed metadata.
 	// Replication and other users of this volume can still consume space.
@@ -69,7 +75,7 @@ func (n *Node) admitWrite(m *mvcc.Machine, size int) (func(), error) {
 		reserve = o.options.MinFreeBytes
 	}
 	if !n.admission.reserve(time.Now(), n.cfg.DataDir, reserve, charge, filesystemFree) {
-		return nil, rpcError(connect.CodeResourceExhausted, "disk reserve, dispatch not admitted")
+		return nil, connect.NewError(connect.CodeResourceExhausted, errDiskReserve)
 	}
 	return func() { n.admission.finish(charge) }, nil
 }

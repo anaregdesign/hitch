@@ -136,6 +136,7 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 	}
 	lookup := routes.Lookup
 	var retry bool
+	var calls StoreRPCSeries
 	var lastValidRoute *cluster.ShardRoute
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		sawTransient := false
@@ -162,7 +163,7 @@ func readReplica[R any](ctx context.Context, routes routes, position []byte,
 					continue
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				answer, err := call(withWorkloadAttempt(hop, retry), route, store)
+				answer, err := call(withWorkloadAttempt(calls.Next(hop), retry), route, store)
 				cancel()
 				if err == nil {
 					if answer == nil {

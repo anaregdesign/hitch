@@ -193,6 +193,100 @@ func TestMatrixTailAndPacedWindow(t *testing.T) {
 	runWorkloadWithCrud(t, fixture, p, state, 1, 200*time.Millisecond, 0, [8]byte{}, 0, p.offerRate, new(workloadReadbacks))
 }
 
+type matrixRetryProbe struct{}
+
+func (*matrixRetryProbe) SetTransactionRetryObserver(func(string, string)) {}
+
+func TestMatrixRetryEventCapability(t *testing.T) {
+	var current *matrixRetryProbe
+	type legacyCoordinator struct{}
+	if !workloadRetryEventsObserved("direct", current) || workloadRetryEventsObserved("gateway", current) ||
+		workloadRetryEventsObserved("direct", (*legacyCoordinator)(nil)) {
+		t.Fatal("retry counts require both Direct access and an instrumented SDK")
+	}
+}
+
+func TestMatrixOutcomeLatency(t *testing.T) {
+	samples := []workloadCall{
+		{operation: "cas", outcome: "ok", latency: time.Millisecond},
+		{operation: "cas", outcome: "condition_failed", latency: 10 * time.Millisecond},
+		{operation: "cas", outcome: "condition_failed", latency: 25 * time.Millisecond},
+		{operation: "cas", outcome: "deadline_exceeded", latency: time.Second},
+		{operation: "reject", outcome: "condition_failed", latency: 5 * time.Millisecond},
+		{operation: "get", outcome: "ok", latency: 2 * time.Millisecond},
+	}
+	stats := summarizeWorkload(samples, time.Second)
+	cas := stats["cas"]
+	failed := cas.OutcomeLatency["condition_failed"]
+	if cas.Attempted != 4 || cas.Successful != 1 || cas.Outcomes["condition_failed"] != 2 ||
+		cas.AllLatency.P99 != 1000 || cas.SuccessLatency.P99 != 1 || cas.OutcomeLatency["ok"] != cas.SuccessLatency ||
+		failed.P50 != 10 || failed.P99 != 25 || cas.OutcomeLatency["deadline_exceeded"].P99 != 1000 {
+		t.Fatalf("mixed outcomes lost: %+v", cas)
+	}
+	if r := stats["reject"]; r.SuccessLatency != nil || r.Successful != 0 || r.OutcomeLatency["condition_failed"].P99 != 5 {
+		t.Fatalf("failed check counted as an ACK: %+v", r)
+	}
+	if g := stats["get"]; len(g.OutcomeLatency) != 1 || g.OutcomeLatency["ok"].P99 != 2 {
+		t.Fatalf("unexpected Get outcomes: %+v", g)
+	}
+}
+
+func TestMatrixControlledDeletes(t *testing.T) {
+	m := matrixExample()
+	m.Mutation, m.Distribution, m.DeleteState = "delete", "sequential", "present"
+	m.Keys, m.Shards, m.ReadPercent, m.ScanPercent = 1, 1, 0, 0
+	m.Records, m.OfferRate = 67, 134
+	for _, change := range []func(*matrixSpec){
+		func(m *matrixSpec) { m.DeleteState = "unknown" },
+		func(m *matrixSpec) { m.Mutation = "put" },
+		func(m *matrixSpec) { m.Distribution = "hot" },
+		func(m *matrixSpec) { m.OfferRate = 0 },
+		func(m *matrixSpec) { m.Keys = 2 },
+		func(m *matrixSpec) { m.ReadPercent = 1 },
+	} {
+		bad := m
+		change(&bad)
+		if bad.validate() == nil {
+			t.Fatalf("accepted uncontrolled Delete shape %+v", bad)
+		}
+	}
+	if m.checkDeleteSchedule(0, m.OfferRate) == nil || m.checkDeleteSchedule(time.Second, m.OfferRate-1) == nil ||
+		m.checkDeleteSchedule(time.Second+10*time.Millisecond, m.OfferRate) == nil {
+		t.Fatal("accepted empty, changed or wrapping Delete schedule")
+	}
+	for _, state := range []string{"present", "absent"} {
+		m.DeleteState = state
+		p := testMatrixProfile(t, m)
+		space := newFakeCrudSpace()
+		for repeat := range 2 {
+			p.matrix.prepare(t, space, time.Second, m.OfferRate, [8]byte{}, repeat)
+			seen := make(map[string]bool)
+			// Exercise both bands in reverse slot order on different workers.
+			for slot := m.OfferRate - 1; slot >= 0; slot-- {
+				s := &matrixCapture{fakeCrudSpace: space}
+				w := workloadWorker{space: s, slot: int64(slot), id: (slot + repeat) % m.Workers,
+					rng: workloadSlotRNG(int(m.Seed)^(repeat+1), int64(slot))}
+				shard, index := p.matrix.target(&w)
+				key := p.matrix.key(shard, index)
+				_, exists := space.records[string(key)]
+				if seen[string(key)] || exists != (state == "present") {
+					t.Fatalf("repeat %d slot %d did not start with a distinct %s key", repeat, slot, state)
+				}
+				seen[string(key)] = true
+				w.invoke(t.Context(), p)
+				if len(w.rpcs) != 1 || w.rpcs[0].operation != "Apply" || w.operations[0].outcome != "ok" ||
+					len(s.apply.Checks) != 0 || len(s.apply.Mutations) != 1 || s.apply.Mutations[0].GetDelete() == nil ||
+					!bytes.Equal(s.apply.Mutations[0].Key, key) {
+					t.Fatalf("timed Delete changed: %+v", s.apply)
+				}
+			}
+			if len(space.records) != 0 {
+				t.Fatal("Delete missed a prepared key")
+			}
+		}
+	}
+}
+
 func TestMatrixGroupTopology(t *testing.T) {
 	spec := matrixExample()
 	other := spec

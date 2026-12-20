@@ -22,6 +22,19 @@ const (
 	EventPhase        EventKind = "phase"
 	EventRouteCache   EventKind = "route_cache"
 	EventRouteRefresh EventKind = "route_refresh"
+
+	// EventTransactionRetry counts a new Apply attempt after any backoff.
+	// Operation is its mode (1pc or 2pc). Outcome is the reason for restarting
+	// (restart_1pc, conflict or failover_rollback). A Store Apply response
+	// with outcome "retry" is advice and need not lead to another attempt.
+	EventTransactionRetry EventKind = "transaction_retry"
+
+	// EventStoreRPCRetry repeats an EventStoreRPC only for a redispatch
+	// within a routed call, including redirects and seed failover. A new
+	// transaction attempt or another shard starts a separate call.
+	// Only the coordinating Direct client can observe these retries.
+	// A Gateway client cannot observe Store traffic behind the Gateway.
+	EventStoreRPCRetry EventKind = "store_rpc_retry"
 )
 
 // Event reports a bounded operation and outcome for telemetry. Cache events use
@@ -40,7 +53,12 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 				start := time.Now()
 				response, err := next(ctx, request)
 				if operation := storeOperation(request); operation != "" {
-					observe(Event{Kind: EventStoreRPC, Operation: operation, Outcome: outcome(err, response), Duration: time.Since(start)})
+					event := Event{Kind: EventStoreRPC, Operation: operation, Outcome: outcome(err, response), Duration: time.Since(start)}
+					observe(event)
+					if kv.StoreRPCRetry(ctx) {
+						event.Kind = EventStoreRPCRetry
+						observe(event)
+					}
 				}
 				return response, err
 			}
@@ -58,6 +76,9 @@ func configureObservers(router *routing.Router, coordinator *kv.Coordinator, obs
 	if coordinator == nil {
 		return
 	}
+	coordinator.SetTransactionRetryObserver(func(mode, reason string) {
+		observe(Event{Kind: EventTransactionRetry, Operation: mode, Outcome: reason})
+	})
 	coordinator.SetApplyObserver(func(mode string, duration time.Duration, result *ApplyResponse, err error) {
 		if mode == "" {
 			return

@@ -98,6 +98,15 @@ type Config struct {
 	BuildVersion       string
 }
 
+// PeerPolicy binds replicated messaging and time settings on Store requests.
+func (c Config) PeerPolicy() string {
+	policy := hex.EncodeToString(c.Messaging.Fingerprint())
+	if d := c.ClockUncertaintyMicros; d != 0 {
+		return policy + ".clock." + strconv.FormatUint(d, 10)
+	}
+	return policy
+}
+
 func Load() (Config, error) {
 	return Parse(os.Args[1:], os.LookupEnv)
 }

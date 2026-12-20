@@ -120,6 +120,10 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 // applyOnePhase keeps the transaction identity when it refreshes the shard route.
 // A retry from this method means the transaction attempt cannot publish mutations.
 func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRoute, keys [][]byte, request *cluster.ApplyRequest, retry bool) (*pb.ApplyResponse, bool, error) {
+	if retry && h.observeTransactionRetry != nil {
+		h.observeTransactionRetry("1pc", "restart_1pc")
+	}
+	var calls StoreRPCSeries
 	ref := request.Transaction
 	checks := len(request.Request.GetChecks())
 	primaryPhysicalKey := physicalPosition(ref.Keyspace, keys[0])
@@ -154,7 +158,7 @@ func (h *Coordinator) applyOnePhase(ctx context.Context, route *cluster.ShardRou
 				continue
 			}
 			hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-			resp, err := store.Apply(withWorkloadAttempt(hop, retry), request)
+			resp, err := store.Apply(withWorkloadAttempt(calls.Next(hop), retry), request)
 			cancel()
 			if err == nil {
 				h.routes.ObserveLeaderHint(route, replica.ReplicaId)
@@ -281,6 +285,18 @@ func (h *Coordinator) applyTwoPhaseWithConflictRetry(
 				return nil, lastErr
 			}
 		}
+		// Report starts, not an intention to retry that can be stopped by
+		// the attempt cap, deadline budget or cancellation during backoff.
+		if h.observeTransactionRetry != nil {
+			switch {
+			case attempt > 0 && lastWasFailoverRollback:
+				h.observeTransactionRetry("2pc", "failover_rollback")
+			case attempt > 0:
+				h.observeTransactionRetry("2pc", "conflict")
+			case retry:
+				h.observeTransactionRetry("2pc", "restart_1pc")
+			}
+		}
 		attemptStart := time.Now()
 		var result *pb.ApplyResponse
 		var preCommitRolledBack bool
@@ -323,6 +339,7 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 ) (*pb.ApplyResponse, bool, error) {
 	lastValidRoute := initialRoute
 	useCached := initialRoute != nil
+	var statusCalls, rollbackCalls StoreRPCSeries
 	for attempt := 0; ctx.Err() == nil; {
 		sawTransient := false
 		cached := useCached
@@ -362,7 +379,7 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 					}
 				}
 				hop, cancel := context.WithTimeout(ctx, statusTimeout)
-				resp, err := store.GetPrimaryStatus(hop, &cluster.GetPrimaryStatusRequest{
+				resp, err := store.GetPrimaryStatus(statusCalls.Next(hop), &cluster.GetPrimaryStatusRequest{
 					Target: route.Target, Transaction: ref,
 				})
 				cancel()
@@ -388,7 +405,7 @@ func (h *Coordinator) resolveOnePhaseOutcome(
 				}
 				if result.GetUnknown() != nil {
 					hop, cancel = context.WithTimeout(ctx, replicaDeadline)
-					rolledBack, err := store.FinishPrimary(hop, &cluster.FinishPrimaryRequest{
+					rolledBack, err := store.FinishPrimary(rollbackCalls.Next(hop), &cluster.FinishPrimaryRequest{
 						Target: route.Target, Transaction: ref,
 						Decision: &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{
 							Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR,

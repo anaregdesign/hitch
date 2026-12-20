@@ -127,6 +127,9 @@ if [[ "$HITCH_WORKLOAD_SUITE" == matrix ]]; then
     extra_compose_args+=(-f "$results/matrix-compose.json")
 fi
 fixture=$(TMPDIR="$runtime" go run ./deploy/compose/pki.go)
+if [[ "$HITCH_WORKLOAD_SUITE" == matrix ]]; then
+    compose config --format json | go -C store run ./integration/matrixpolicy >"$results/matrix-policy.json"
+fi
 project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$fixture")
 if [[ -n "${HITCH_BENCHMARK_SUBNET:-}" ]]; then
     docker network create --driver bridge --subnet "$HITCH_BENCHMARK_SUBNET" \

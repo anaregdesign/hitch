@@ -68,6 +68,7 @@ type Coordinator struct {
 	defaultTwoPhase                bool
 	observeApply                   func(string, time.Duration, *pb.ApplyResponse, error)
 	observePhase                   func(string, time.Duration, string, error)
+	observeTransactionRetry        func(mode, reason string)
 	parallelSecondaryPrewriteLimit int
 	cachedPrimaryFinishRoute       bool
 	recentConflicts                recentConflictTracker
@@ -97,6 +98,11 @@ func (h *Coordinator) SetApplyObserver(observe func(string, time.Duration, *pb.A
 // SetPhaseObserver configures transaction timing before the handler serves requests.
 func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.Duration, outcome string, err error)) {
 	h.observePhase = observe
+}
+
+// SetTransactionRetryObserver reports when Apply starts another attempt.
+func (h *Coordinator) SetTransactionRetryObserver(observe func(mode, reason string)) {
+	h.observeTransactionRetry = observe
 }
 
 // NewSnapshotReader needs no transaction coordinator or secondary workers.

@@ -17,6 +17,7 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"github.com/anaregdesign/tarp"
 )
@@ -60,7 +61,8 @@ func (i storeInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		operation := metricOperation(request.Spec().Procedure)
 		start, finish := i.operations.startRequest(operation)
 		defer finish()
-		report, topology := request.Any().(*cluster.ReconcileStoreRequest)
+		input := request.Any()
+		report, topology := input.(*cluster.ReconcileStoreRequest)
 		if topology && report.GetCompleted() != nil {
 			completed := i.operations.beginForeground()
 			defer completed()
@@ -70,7 +72,7 @@ func (i storeInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 		if response != nil {
 			message = response.Any()
 		}
-		i.operations.recordRPC(operation, rpcOutcome(message, err), time.Since(start))
+		i.operations.recordRPC(operation, input, message, err, start)
 		if topology && err == nil && report.GetCompleted() != nil {
 			i.operations.recordTopology(report.GetCompleted().GetKind())
 		}
@@ -88,7 +90,7 @@ func (i storeInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 		start, finish := i.operations.startRequest(operation)
 		defer finish()
 		err := next(ctx, stream)
-		i.operations.recordRPC(operation, rpcOutcome(nil, err), time.Since(start))
+		i.operations.recordRPC(operation, nil, nil, err, start)
 		return err
 	}
 }
@@ -252,13 +254,66 @@ func rpcOutcome(response any, err error) string {
 	return "ok"
 }
 
-func (o *Operations) recordRPC(operation, outcome string, duration time.Duration) {
-	o.recordDuration(o.rpc, operation, outcome, duration)
+// Classify local causes before Connect serializes the error. A capacity
+// rejection at one key latch never reached the Raft proposal queue.
+var prewriteRejectionReasons = [...]struct {
+	label string
+	cause error
+}{
+	{"latch", errPrewriteLatchFull},
+	{"raft_proposal", consensus.ErrBusy},
+	{"backlog", errPersistenceBacklog},
+	{"disk", errDiskReserve},
+	{"other", nil}, // Unclassified limits, including encoded request size.
+}
+
+type prewriteRejections struct {
+	primary, secondary [len(prewriteRejectionReasons)]uint64
+}
+
+func (r *prewriteRejections) record(req *cluster.PrewriteRequest, err error) {
+	counts := &r.secondary
+	if req.GetPrimary() != nil {
+		counts = &r.primary
+	}
+	for i, reason := range prewriteRejectionReasons {
+		if reason.cause == nil || errors.Is(err, reason.cause) {
+			counts[i]++
+			return
+		}
+	}
+}
+
+func (r *prewriteRejections) write(output *bytes.Buffer) {
+	const name = "hitch_store_prewrite_rejected_total"
+	writeType(output, name, "counter")
+	for i, reason := range prewriteRejectionReasons {
+		fmt.Fprintf(output, "%s{role=\"primary\",reason=%q} %d\n", name, reason.label, r.primary[i])
+		fmt.Fprintf(output, "%s{role=\"secondary\",reason=%q} %d\n", name, reason.label, r.secondary[i])
+	}
+}
+
+func (o *Operations) recordRPC(operation string, request, response any, err error, start time.Time) {
+	outcome := rpcOutcome(response, err)
+	duration := time.Since(start)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	// Both counters must agree even when a scrape races a rejection.
+	addDuration(o.rpc, operation, outcome, duration)
+	if outcome == "resource_exhausted" {
+		if prewrite, ok := request.(*cluster.PrewriteRequest); ok {
+			o.prewriteRejected.record(prewrite, err)
+		}
+	}
 }
 
 func (o *Operations) recordDuration(series map[rpcMetricKey]*durationMetric, operation, outcome string, duration time.Duration) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	addDuration(series, operation, outcome, duration)
+}
+
+func addDuration(series map[rpcMetricKey]*durationMetric, operation, outcome string, duration time.Duration) {
 	key := rpcMetricKey{operation, outcome}
 	metric := series[key]
 	if metric == nil {
@@ -484,6 +539,7 @@ func (o *Operations) renderMetrics() []byte {
 	}
 	o.raftObserved = seen
 	writeRequestMetrics(&output, o.rpc, "hitch_store_rpc_requests_total", "hitch_store_rpc_duration_seconds", "operation")
+	o.prewriteRejected.write(&output)
 	writeRequestMetrics(&output, o.timestamp, "hitch_store_timestamp_requests_total", "hitch_store_timestamp_duration_seconds", "path")
 	writeRequestMetrics(&output, o.readBarrier, "", "hitch_store_read_barrier_duration_seconds", "operation")
 	const readFallbacks = "hitch_store_read_fallbacks_total"

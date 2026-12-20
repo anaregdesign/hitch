@@ -30,6 +30,7 @@ type matrixSpec struct {
 	ValueBytes   int    `json:"value_bytes"`
 	Distribution string `json:"distribution"`
 	Mutation     string `json:"mutation"`
+	DeleteState  string `json:"delete_state,omitempty"`
 	ReadPercent  int    `json:"read_percent"`
 	ScanPercent  int    `json:"scan_percent"`
 	OfferRate    int    `json:"offer_rate"`
@@ -131,6 +132,11 @@ func (m *matrixSpec) validate() error {
 	default:
 		return fmt.Errorf("unknown distribution %q", m.Distribution)
 	}
+	if m.DeleteState != "" && ((m.DeleteState != "present" && m.DeleteState != "absent") ||
+		m.Mutation != "delete" || m.Keys != 1 || m.Distribution != "sequential" ||
+		m.ReadPercent != 0 || m.OfferRate == 0) {
+		return fmt.Errorf("delete_state requires present or absent and a paced sequential single-key Delete-only workload")
+	}
 	switch m.Mutation {
 	case "put", "delete":
 	case "checked", "reject", "cas":
@@ -193,10 +199,14 @@ func (m *matrixSpec) key(shard, index int) []byte {
 	return key
 }
 
-// Seed in bounded chunks, outside measurement. Every window, including
-// repeats of destructive workloads, starts with the full live key set.
-func (m *matrixSpec) prepare(t *testing.T, space kvKeyspace, _ time.Duration, _ int, _ [8]byte, _ int) *crudWindowState {
+// Every window, including repeats of destructive workloads, gets a new seed.
+func (m *matrixSpec) prepare(t *testing.T, space kvKeyspace, duration time.Duration, rate int, _ [8]byte, _ int) *crudWindowState {
 	t.Helper()
+	if m.DeleteState != "" {
+		if err := m.checkDeleteSchedule(duration, rate); err != nil {
+			t.Fatal(err)
+		}
+	}
 	batchSize := min(64, (1<<20)/(m.KeyBytes+m.ValueBytes+128))
 	for shard := range m.groupCount() {
 		rng := rand.New(rand.NewPCG(uint64(m.Seed), uint64(shard)))
@@ -213,7 +223,60 @@ func (m *matrixSpec) prepare(t *testing.T, space kvKeyspace, _ time.Duration, _ 
 			}
 		}
 	}
+	if m.DeleteState != "" {
+		m.prepareDeletes(t, space, int(workloadOfferCount(int64(rate), duration)), batchSize)
+	}
 	return &crudWindowState{}
+}
+
+// A slot determines the key, independent of worker order or missed offers.
+// Wraparound would turn a later present-key Delete into a possible no-op.
+func (m *matrixSpec) checkDeleteSchedule(duration time.Duration, rate int) error {
+	offers := workloadOfferCount(int64(rate), duration)
+	if rate != m.OfferRate || offers < 1 || offers > int64(m.groupCount()*m.Records) {
+		return fmt.Errorf("delete_state requires 1..%d offers at the planned rate", m.groupCount()*m.Records)
+	}
+	return nil
+}
+
+// Apply does not report whether a Delete found a record. Establish and check
+// each scheduled key's state before the timed window, without adding checks
+// or reads to the measured request.
+func (m *matrixSpec) prepareDeletes(t *testing.T, space kvKeyspace, offers, batchSize int) {
+	t.Helper()
+	for slot := 0; slot < offers; {
+		shard, index := m.sequentialTarget(slot)
+		count := min(offers-slot, m.Records-index, batchSize)
+		keys := make([][]byte, count)
+		for i := range keys {
+			keys[i] = m.key(shard, index+i)
+		}
+		if m.DeleteState == "absent" {
+			req := &kv.ApplyRequest{}
+			for _, key := range keys {
+				req.Mutations = append(req.Mutations, crudDeleteMutation(key))
+			}
+			applyCrudSeedBatches(t, space, []*kv.ApplyRequest{req})
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+		resp, err := space.BatchGet(ctx, &kv.BatchGetRequest{Keys: keys})
+		cancel()
+		if err != nil || len(resp.GetResults()) != count {
+			t.Fatalf("verify Delete fixture at slot %d: %d of %d results, err=%v", slot, len(resp.GetResults()), count, err)
+		}
+		for i, result := range resp.Results {
+			rec := result.GetRecord()
+			if result == nil || (m.DeleteState == "present" && !m.validRecord(rec, keys[i])) ||
+				(m.DeleteState == "absent" && rec != nil) {
+				t.Fatalf("expected %s Delete key at slot %d", m.DeleteState, slot+i)
+			}
+		}
+		slot += count
+	}
+}
+
+func (m *matrixSpec) sequentialTarget(seq int) (int, int) {
+	return (seq / m.Records) % m.groupCount(), seq % m.Records
 }
 
 // Uniform and skewed traffic use a common population across workers. No lane
@@ -233,7 +296,7 @@ func (m *matrixSpec) target(w *workloadWorker) (shard, index int) {
 		if seq < 0 {
 			seq = w.attempt*m.Workers + w.id
 		}
-		return (seq / m.Records) % m.groupCount(), seq % m.Records
+		return m.sequentialTarget(seq)
 	}
 	return w.rng.IntN(m.groupCount()), w.rng.IntN(m.Records)
 }

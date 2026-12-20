@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -590,7 +589,7 @@ func (n *Node) registerStorePeer(endpoint *cluster.StoreEndpoint) error {
 		}
 		return nil
 	}
-	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT, n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint())))
+	peer := newStorePeer(n.credentials, endpoint.StoreId, origin, n.cfg.BenchmarkNetworkRTT, n.cfg.PeerPolicy())
 	n.storePeers[endpoint.StoreId] = peer
 	n.startStorePeer(peer)
 	return nil
@@ -1211,7 +1210,7 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("GET "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+leaderBalancePath, n.serveOperatorBalanceLeaders)
 	mux.HandleFunc("POST "+internalLeaderBalancePath, n.serveInternalLeaderBalance)
-	policy := n.peerPolicy(hex.EncodeToString(n.cfg.Messaging.Fingerprint()))
+	policy := n.cfg.PeerPolicy()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, err := identity.Peer(r.TLS)
 		if err != nil {
@@ -1559,7 +1558,7 @@ func proposalError(err error) error {
 		return connect.NewError(connect.CodeDeadlineExceeded, err)
 	case errors.Is(err, context.Canceled):
 		return connect.NewError(connect.CodeCanceled, err)
-	case errors.Is(err, consensus.ErrBusy):
+	case errors.Is(err, consensus.ErrBusy), errors.Is(err, errPrewriteLatchFull):
 		return connect.NewError(connect.CodeResourceExhausted, err)
 	default:
 		return connect.NewError(connect.CodeUnavailable, err)

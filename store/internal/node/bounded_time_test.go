@@ -38,7 +38,7 @@ func TestBoundedClockBoundaries(t *testing.T) {
 		return &Node{ctx: t.Context(), cfg: config.Config{StoreID: id, ClockUncertaintyMicros: 10}}
 	}
 	n := node(2048)
-	if n.peerPolicy("") == node(1).peerPolicy("x") || n.peerPolicy("") == (&Node{}).peerPolicy("") {
+	if n.cfg.PeerPolicy() != ".clock.10" || n.cfg.PeerPolicy() == (config.Config{}).PeerPolicy() {
 		t.Fatal("peer policy did not bind clock")
 	}
 	var wg sync.WaitGroup

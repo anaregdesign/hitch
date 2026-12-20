@@ -79,6 +79,7 @@ type Operations struct {
 	collectMu          sync.Mutex
 	mu                 sync.Mutex
 	rpc                map[rpcMetricKey]*durationMetric
+	prewriteRejected   prewriteRejections
 	timestamp          map[rpcMetricKey]*durationMetric
 	readBarrier        map[rpcMetricKey]*durationMetric
 	localReadFallbacks map[rpcMetricKey]uint64

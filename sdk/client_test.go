@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -291,6 +292,45 @@ func TestDirectApplyReconcilesLostResponse(t *testing.T) {
 	}
 }
 
+func TestSingleShardRetryAdviceIsNotADispatch(t *testing.T) {
+	pki := newTestPKI(t)
+	var calls atomic.Int32
+	store := &testStore{apply: func(*cluster.ApplyRequest) (*cluster.ApplyResponse, error) {
+		calls.Add(1)
+		return &cluster.ApplyResponse{Result: &cluster.ApplyResponse_Retry{Retry: new(cluster.OnePhaseRetry)}}, nil
+	}}
+	seed := pki.seed(t, 1, store.handler())
+	store.route.Store(testShard(seed))
+	var advice, restarts, repeatedRPCs int
+	client := pki.client(t, func(event sdk.Event) {
+		switch event.Kind {
+		case sdk.EventStoreRPC:
+			if event.Operation == "apply" && event.Outcome == "retry" {
+				advice++
+			}
+		case sdk.EventTransactionRetry:
+			if event.Operation != "1pc" || event.Outcome != "restart_1pc" {
+				t.Errorf("unexpected transaction retry: %+v", event)
+			}
+			restarts++
+		case sdk.EventStoreRPCRetry:
+			repeatedRPCs++
+		}
+	}, seed)
+	space, err := client.Keyspace(sdk.DefaultKeyspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The last advice exhausts the attempt limit. Each dispatched Apply
+	// started a new transaction, none was a repeat within a routed call.
+	if _, err := space.ApplySingleShard(t.Context(), applyReceipt()); err == nil {
+		t.Fatal("expected the single-shard attempt limit to stop retries")
+	}
+	if advice < 2 || advice != int(calls.Load()) || restarts != advice-1 || repeatedRPCs != 0 {
+		t.Fatalf("calls=%d advice=%d restarts=%d repeated RPCs=%d", calls.Load(), advice, restarts, repeatedRPCs)
+	}
+}
+
 func TestApplyDoesNotFollowRedirect(t *testing.T) {
 	pki := newTestPKI(t)
 	var first, redirected atomic.Int32
@@ -477,9 +517,13 @@ func TestGetUsesLeaderHintAndRefreshesStaleTarget(t *testing.T) {
 	})
 	first.route.Store(initial)
 	refreshes := 0
+	var repeated []string
 	client := pki.client(t, func(event sdk.Event) {
 		if event.Kind == sdk.EventRouteRefresh {
 			refreshes++
+		}
+		if event.Kind == sdk.EventStoreRPCRetry {
+			repeated = append(repeated, event.Operation+"/"+event.Outcome)
 		}
 	}, a, b, learner)
 	space, err := client.Keyspace(sdk.DefaultKeyspace)
@@ -501,6 +545,9 @@ func TestGetUsesLeaderHintAndRefreshesStaleTarget(t *testing.T) {
 		firstReads.Load() != 2 || secondReads.Load() != 2 || refreshes != 2 {
 		t.Fatalf("read after stale target = %v, %v (replica reads %d/%d, refreshes %d)",
 			got, err, firstReads.Load(), secondReads.Load(), refreshes)
+	}
+	if !slices.Equal(repeated, []string{"get/read_view_changed", "get/ok"}) {
+		t.Fatalf("Store RPC retries after NotLeader and stale target = %v", repeated)
 	}
 }
 
@@ -619,7 +666,12 @@ func TestCatalogFailoverChecksStoreIdentityAndRotatesCredentials(t *testing.T) {
 		delegate.ServeHTTP(w, r)
 	}))
 	store.route.Store(testShard(seed))
-	client := pki.client(t, nil, sdk.SeedStore{StoreID: 1, Origin: wrong.URL}, seed)
+	var repeated []string
+	client := pki.client(t, func(event sdk.Event) {
+		if event.Kind == sdk.EventStoreRPCRetry {
+			repeated = append(repeated, event.Operation+"/"+event.Outcome)
+		}
+	}, sdk.SeedStore{StoreID: 1, Origin: wrong.URL}, seed)
 	if err := client.Ping(t.Context()); err != nil || wrongIdentityRequests.Load() != 0 || serial.Load() == 0 {
 		t.Fatalf("Catalog failover did not enforce exact Store mTLS identity: %v (%d, %d)",
 			err, wrongIdentityRequests.Load(), serial.Load())
@@ -648,5 +700,8 @@ func TestCatalogFailoverChecksStoreIdentityAndRotatesCredentials(t *testing.T) {
 	}
 	if err := client.Ping(t.Context()); err != nil || serial.Load() != leaf.SerialNumber.Int64() {
 		t.Fatalf("Catalog request used previous certificate after rotation: %v (%d)", err, serial.Load())
+	}
+	if !slices.Equal(repeated, []string{"lookup_shard/ok"}) {
+		t.Fatalf("seed failover dispatches = %v", repeated)
 	}
 }
