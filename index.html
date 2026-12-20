@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hitch · Go SDK &amp; operations</title>
+<meta name="description" content="Choose Direct or Gateway access to a replicated, ordered key-value store. Use one Go client for atomic writes, snapshots and messaging.">
+<style>
+:root{color-scheme:light;--ink:#102e31;--green:#006958;--line:#bdd0c8}*{box-sizing:border-box}body{margin:0;background:#fafaf5;color:var(--ink);font:17px/1.55 system-ui,sans-serif}header,main,footer{width:min(1080px,90%);margin:auto}header,footer{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:22px 0}header{border-bottom:1px solid var(--line)}strong{font-size:1.32rem;letter-spacing:-.035em}a{color:var(--green);text-decoration-thickness:1px;text-underline-offset:4px}nav{display:flex;flex-wrap:wrap;gap:1.25em}nav a{text-decoration:none}a:hover{text-decoration:underline}h1,h2,h3{line-height:1.09;letter-spacing:-.04em}h1{font-size:clamp(2.5rem,6.5vw,5.8rem);max-width:16ch;margin:30px 0 20px}h2{font-size:clamp(1.7rem,4vw,2.4rem)}h3{font-size:1.45rem}p{max-width:64ch}section{padding:2.35em 0;border-bottom:1px solid var(--line)}.hero{padding-top:4em}.kicker{font:bold .8rem monospace;letter-spacing:.09em;color:var(--green)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:2rem}pre{padding:1.4em;background:#0d3033;color:#ddf5e5;overflow:auto;border-radius:6px}code{font: .92em/1.65 ui-monospace,monospace;overflow-wrap:anywhere}pre code{overflow-wrap:normal}footer{font-size:.93rem}li{margin-bottom:.8em}
+</style>
+</head>
+<body>
+<header><strong>Hitch</strong><nav aria-label="Documentation"><a href="#access">Connections</a><a href="#operations">Operations</a><a href="https://github.com/anaregdesign/hitch">GitHub ↗</a></nav></header>
+<main>
+<section class="hero">
+<div class="kicker">GO SDK / v0.14.0</div>
+<h1>One Keyspace API. Two ways to connect.</h1>
+<p>Hitch stores ordered byte keys across a replicated cluster. Use a single Go client for conditional transactions, consistent snapshots and durable messaging. Choose where to run the coordinator when you configure the deployment.</p>
+<pre><code>go get github.com/anaregdesign/hitch/sdk@v0.14.0</code></pre>
+<a href="https://github.com/anaregdesign/hitch/blob/main/sdk/README.md">Read the SDK guide →</a>
+</section>
+<section id="access">
+<h2>Choose the network path</h2>
+<div class="grid"><article><h3>Direct</h3><p>Trusted services use coordinator credentials and three seed addresses. The SDK locates leaders and reaches every advertised Store over mTLS.</p><code>Application → SDK → Stores</code></article>
+<article><h3>Gateway</h3><p>Clients need only the Gateway URL and client credentials. Any replica can verify the caller and use the Direct SDK under the mapped identity. Account for an extra network hop.</p><code>Application → SDK → Gateway → Direct SDK → Stores</code></article></div>
+<pre><code>import hitch "github.com/anaregdesign/hitch/sdk"
+
+// Choose one constructor at startup.
+client, err := hitch.NewGatewayClient(hitch.GatewayConfig{
+    Endpoint: "https://gateway.example.com", Credentials: credentials,
+})
+// Direct deployments use hitch.NewDirectClient with hitch.DirectConfig.
+if err != nil { return err }
+defer client.Close()
+space, err := client.Keyspace("orders")
+if err != nil { return err }
+result, err := space.Get(ctx, &amp;hitch.GetRequest{Key: []byte("orders/7")})</code></pre>
+<p>Deploy matching versions with explicit Keyspace grants. Separate data credentials from Group administration and keep the same identity mapping and signing key across Gateway replicas.</p>
+<nav><a href="https://github.com/anaregdesign/hitch/blob/main/docs/configuration.md">Configure mTLS</a><a href="https://github.com/anaregdesign/hitch/blob/main/gateway/README.md">Run a Gateway</a><a href="https://github.com/anaregdesign/flashlight/blob/main/docs/hitch.md">Connect Flashlight</a></nav>
+</section>
+<section id="operations"><h2>Recover after a disconnect</h2>
+<ol><li>Persist the result of <code>PrepareApply</code> before sending a recoverable write.</li><li>If the response is lost, call <code>LookupApply</code> with that exact request. An unknown or expired result cannot prove rollback. Never generate a new ID to retry an uncertain transaction.</li><li>Reconnect a subscriber with the same Group and incarnation. Commit local effects with <code>AckWithEffects</code> or deduplicate external work by event ID.</li></ol>
+<nav><a href="https://github.com/anaregdesign/hitch/blob/main/docs/rpc-contract.md">Protocol</a><a href="https://github.com/anaregdesign/hitch/blob/main/docs/operations.md">Operations</a><a href="https://github.com/anaregdesign/hitch/blob/main/deploy/README.md">Deploy</a></nav></section>
+</main><footer>Hitch · v0 beta <a href="https://github.com/anaregdesign/hitch/releases">Releases and qualification</a></footer>
+</body></html>
