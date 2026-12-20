@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +22,7 @@ import (
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 	"go.etcd.io/raft/v3/raftpb"
@@ -159,6 +161,47 @@ func (f *fixture) client(server uint64, certFolder string, localIdentity identit
 	return f.clientAt(server, fmt.Sprintf("https://localhost:%d", 18440+server), certFolder, localIdentity)
 }
 
+// A Store probe must pass the same peer policy check as live replication
+// before it can test routing, source identity or incarnation fencing.
+type fixturePeerTransport struct {
+	http.RoundTripper
+	policy string
+}
+
+func (p fixturePeerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := req.Clone(req.Context())
+	r.Header.Set("Hitch-Messaging-Policy", p.policy)
+	return p.RoundTripper.RoundTrip(r)
+}
+
+func (f *fixture) peerPolicy(id uint64) string {
+	f.t.Helper()
+	ctx, cancel := context.WithTimeout(f.t.Context(), 10*time.Second)
+	defer cancel()
+	service := fmt.Sprintf("store-%d", id)
+	// The effective Compose configuration may contain credentials. Never log it.
+	raw, err := exec.CommandContext(ctx, "sh", "../../deploy/compose/hitch-compose.sh", f.env,
+		"config", "--format", "json", service).Output()
+	if err != nil {
+		f.t.Fatalf("read %s configuration: %v", service, err)
+	}
+	var fixtureConfig struct {
+		Services map[string]struct{ Environment map[string]string }
+	}
+	if err := json.Unmarshal(raw, &fixtureConfig); err != nil {
+		f.t.Fatalf("decode %s configuration: %v", service, err)
+	}
+	env := fixtureConfig.Services[service].Environment
+	cfg, err := config.Parse(nil, func(key string) (string, bool) {
+		v, ok := env[key]
+		return v, ok
+	})
+	if err != nil || cfg.StoreID != id {
+		f.t.Fatalf("invalid configuration for %s", service)
+	}
+	return cfg.PeerPolicy()
+}
+
 func (f *fixture) clientAt(server uint64, origin string, certFolder string, localIdentity identity.Identity) endpoint {
 	f.t.Helper()
 	root := filepath.Dir(f.env)
@@ -174,6 +217,9 @@ func (f *fixture) clientAt(server uint64, origin string, certFolder string, loca
 	transport.TLSClientConfig = credentials.ClientTLS(identity.Store(server))
 	f.t.Cleanup(transport.CloseIdleConnections)
 	client := &http.Client{Transport: transport}
+	if id, ok := localIdentity.StoreID(); ok {
+		client.Transport = fixturePeerTransport{transport, f.peerPolicy(id)}
+	}
 	return endpoint{
 		placement: clusterv1connect.NewPlacementServiceClient(client, origin),
 		kv:        clusterv1connect.NewStoreKVServiceClient(client, origin),
