@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package hitch.messaging.v1;
+
+import "hitch/cluster/v1/messaging_public.proto";
+import "hitch/kv/v1/kv.proto";
+
+option go_package = "github.com/anaregdesign/hitch/pb/hitch/messaging/v1;messagingv1";
+
+// Gateway operations for an authenticated client. Publish uses KVService.Apply.
+// Each RPC is authorized as the same principal at any Gateway.
+// Gateway and Store deliberately share target-free response types.
+service MessagingService {
+  // Empty frames establish or renew a lease. Reopen using the incarnation
+  // from the first frame and no start_offset after a disconnect. A range
+  // may be delivered again until its whole token has been acknowledged.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Subscribe(SubscribeRequest) returns (stream hitch.cluster.v1.SubscribeResponse);
+  // The complete token vector is one atomic operation. Retry exactly the
+  // same vector and effects after an uncertain reply.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Ack(AckRequest) returns (hitch.cluster.v1.AckResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Nack(NackRequest) returns (hitch.cluster.v1.NackResponse);
+  // Requires permission to consume this live Group.
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Inspect(InspectRequest) returns (hitch.cluster.v1.InspectResponse);
+}
+
+message SubscribeRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  string consumer = 3;
+  // For a new Group only. Unset starts at the oldest retained offset.
+  optional uint64 start_offset = 4;
+  // Shared across outstanding ranges. 1..128 events and 1..4194304 bytes.
+  uint32 max_events = 5;
+  uint32 max_bytes = 6;
+  // Zero selects one. Maximum 16.
+  uint32 max_in_flight = 7;
+  // Managed Groups require the generation and incarnation from Inspect.
+  uint64 generation = 8;
+  bytes incarnation = 9;
+}
+
+message AckRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  string consumer = 3;
+  // One to sixteen distinct, ordered, 32-byte whole-range tokens.
+  repeated bytes tokens = 4;
+  // Requires the first outstanding range alone. Apply's checks and mutations
+  // must be local to the Topic partition. No publications or operation ID.
+  hitch.kv.v1.ApplyRequest effects = 5;
+  bytes incarnation = 6;
+}
+
+message NackRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  string consumer = 3;
+  bytes token = 4;
+  string reason = 5;
+  bytes incarnation = 6;
+}
+
+message InspectRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  // Optional pin from a previous Inspect or Subscribe.
+  bytes incarnation = 3;
+}

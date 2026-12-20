@@ -4,14 +4,32 @@ package hitch.kv.v1;
 
 option go_package = "github.com/anaregdesign/hitch/pb/hitch/kv/v1;kvv1";
 
-// KVService is the Gateway's public API for ordered byte-key storage. Each
-// request requires a valid Keyspace name. Keys and range bounds are logical
-// bytes within that Keyspace. Encoded messages are limited to 4 MiB.
+// KVService is the Gateway's public API for ordered byte-key storage. All
+// operations except Ping require a Keyspace name. Keys and range bounds
+// are logical bytes in that Keyspace. Logical requests and results are
+// limited to 4 MiB. RPC envelopes allow 1024 additional bytes for tokens
+// and nesting. Authenticate each call with the configured mTLS identity.
 service KVService {
   rpc Get(GetRequest) returns (GetResponse);
   rpc BatchGet(BatchGetRequest) returns (BatchGetResponse);
   rpc Scan(ScanRequest) returns (ScanResponse);
   rpc Apply(ApplyRequest) returns (ApplyResponse);
+  // Reserve an identity before dispatch. Persist the original request
+  // and assign the returned opaque operation_id before the first Apply.
+  rpc PrepareApply(PrepareApplyRequest) returns (PrepareApplyResponse);
+  // Submit that same prepared request. A missing receipt, timeout or
+  // expired ID cannot establish that the operation was aborted.
+  rpc LookupApply(LookupApplyRequest) returns (LookupApplyResponse);
+  // Reject a cross-shard batch before dispatch. No automatic 2PC.
+  rpc ApplySingleShard(ApplySingleShardRequest) returns (ApplySingleShardResponse);
+  // Request a lease for 1..60000 ms. Measure the returned remaining_ms
+  // conservatively from the beginning of the OpenSnapshot call.
+  rpc OpenSnapshot(OpenSnapshotRequest) returns (OpenSnapshotResponse);
+  // Use the same token, mTLS principal and Keyspace at any replica.
+  // Scan continuations are bound to the snapshot and range.
+  rpc ReadSnapshot(ReadSnapshotRequest) returns (ReadSnapshotResponse);
+  rpc CloseSnapshot(CloseSnapshotRequest) returns (CloseSnapshotResponse);
+  rpc Ping(PingRequest) returns (PingResponse);
 }
 
 // KeyRange is a half-open range ordered lexicographically by unsigned byte.
@@ -97,7 +115,9 @@ message ApplyRequest {
   repeated Mutation mutations = 3;
   // Each ordering key must be present in mutations.
   repeated Publication publications = 4;
-  // Stable logical operation identity across route changes.
+  // Omit for a one-shot write. For recoverable writes use only the exact
+  // bytes from PrepareApply and keep all other fields unchanged. Never
+  // replay an uncertain operation with a fresh ID.
   bytes operation_id = 5;
 }
 
@@ -174,4 +194,67 @@ enum ErrorReason {
   ERROR_REASON_INVALID_CURSOR = 4;
   ERROR_REASON_TRANSACTION_CONFLICT = 5;
   ERROR_REASON_OPERATION_EXPIRED = 6;
+  ERROR_REASON_SNAPSHOT_EXPIRED = 7;
 }
+
+message PrepareApplyRequest {
+  ApplyRequest request = 1;
+}
+
+message PrepareApplyResponse {
+  bytes operation_id = 1;
+}
+
+message LookupApplyRequest {
+  ApplyRequest request = 1;
+}
+
+message LookupApplyResponse {
+  ApplyResponse outcome = 1;
+}
+
+message ApplySingleShardRequest {
+  ApplyRequest request = 1;
+}
+
+message ApplySingleShardResponse {
+  ApplyResponse outcome = 1;
+}
+
+message OpenSnapshotRequest {
+  string keyspace = 1;
+  uint64 ttl_ms = 2;
+}
+
+message OpenSnapshotResponse {
+  bytes token = 1;
+  uint64 remaining_ms = 2;
+}
+
+message ReadSnapshotRequest {
+  bytes token = 1;
+  oneof operation {
+    GetRequest get = 2;
+    BatchGetRequest batch_get = 3;
+    ScanRequest scan = 4;
+  }
+}
+
+message ReadSnapshotResponse {
+  oneof result {
+    GetResponse get = 1;
+    BatchGetResponse batch_get = 2;
+    ScanResponse scan = 3;
+  }
+}
+
+message CloseSnapshotRequest {
+  string keyspace = 1;
+  bytes token = 2;
+}
+
+message CloseSnapshotResponse {}
+
+message PingRequest {}
+
+message PingResponse {}

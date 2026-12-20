@@ -80,6 +80,7 @@ const (
 	ErrorReason_ERROR_REASON_INVALID_CURSOR       ErrorReason = 4
 	ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT ErrorReason = 5
 	ErrorReason_ERROR_REASON_OPERATION_EXPIRED    ErrorReason = 6
+	ErrorReason_ERROR_REASON_SNAPSHOT_EXPIRED     ErrorReason = 7
 )
 
 // Enum value maps for ErrorReason.
@@ -92,6 +93,7 @@ var (
 		4: "ERROR_REASON_INVALID_CURSOR",
 		5: "ERROR_REASON_TRANSACTION_CONFLICT",
 		6: "ERROR_REASON_OPERATION_EXPIRED",
+		7: "ERROR_REASON_SNAPSHOT_EXPIRED",
 	}
 	ErrorReason_value = map[string]int32{
 		"ERROR_REASON_UNSPECIFIED":          0,
@@ -101,6 +103,7 @@ var (
 		"ERROR_REASON_INVALID_CURSOR":       4,
 		"ERROR_REASON_TRANSACTION_CONFLICT": 5,
 		"ERROR_REASON_OPERATION_EXPIRED":    6,
+		"ERROR_REASON_SNAPSHOT_EXPIRED":     7,
 	}
 )
 
@@ -680,7 +683,9 @@ type ApplyRequest struct {
 	Mutations []*Mutation `protobuf:"bytes,3,rep,name=mutations,proto3" json:"mutations,omitempty"`
 	// Each ordering key must be present in mutations.
 	Publications []*Publication `protobuf:"bytes,4,rep,name=publications,proto3" json:"publications,omitempty"`
-	// Stable logical operation identity across route changes.
+	// Omit for a one-shot write. For recoverable writes use only the exact
+	// bytes from PrepareApply and keep all other fields unchanged. Never
+	// replay an uncertain operation with a fresh ID.
 	OperationId   []byte `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1327,6 +1332,738 @@ func (x *ErrorDetail) GetReason() ErrorReason {
 	return ErrorReason_ERROR_REASON_UNSPECIFIED
 }
 
+type PrepareApplyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Request       *ApplyRequest          `protobuf:"bytes,1,opt,name=request,proto3" json:"request,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrepareApplyRequest) Reset() {
+	*x = PrepareApplyRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrepareApplyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrepareApplyRequest) ProtoMessage() {}
+
+func (x *PrepareApplyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrepareApplyRequest.ProtoReflect.Descriptor instead.
+func (*PrepareApplyRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *PrepareApplyRequest) GetRequest() *ApplyRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+type PrepareApplyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	OperationId   []byte                 `protobuf:"bytes,1,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrepareApplyResponse) Reset() {
+	*x = PrepareApplyResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrepareApplyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrepareApplyResponse) ProtoMessage() {}
+
+func (x *PrepareApplyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrepareApplyResponse.ProtoReflect.Descriptor instead.
+func (*PrepareApplyResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *PrepareApplyResponse) GetOperationId() []byte {
+	if x != nil {
+		return x.OperationId
+	}
+	return nil
+}
+
+type LookupApplyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Request       *ApplyRequest          `protobuf:"bytes,1,opt,name=request,proto3" json:"request,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupApplyRequest) Reset() {
+	*x = LookupApplyRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupApplyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupApplyRequest) ProtoMessage() {}
+
+func (x *LookupApplyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupApplyRequest.ProtoReflect.Descriptor instead.
+func (*LookupApplyRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *LookupApplyRequest) GetRequest() *ApplyRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+type LookupApplyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Outcome       *ApplyResponse         `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LookupApplyResponse) Reset() {
+	*x = LookupApplyResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LookupApplyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LookupApplyResponse) ProtoMessage() {}
+
+func (x *LookupApplyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LookupApplyResponse.ProtoReflect.Descriptor instead.
+func (*LookupApplyResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *LookupApplyResponse) GetOutcome() *ApplyResponse {
+	if x != nil {
+		return x.Outcome
+	}
+	return nil
+}
+
+type ApplySingleShardRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Request       *ApplyRequest          `protobuf:"bytes,1,opt,name=request,proto3" json:"request,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplySingleShardRequest) Reset() {
+	*x = ApplySingleShardRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplySingleShardRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplySingleShardRequest) ProtoMessage() {}
+
+func (x *ApplySingleShardRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplySingleShardRequest.ProtoReflect.Descriptor instead.
+func (*ApplySingleShardRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ApplySingleShardRequest) GetRequest() *ApplyRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+type ApplySingleShardResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Outcome       *ApplyResponse         `protobuf:"bytes,1,opt,name=outcome,proto3" json:"outcome,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplySingleShardResponse) Reset() {
+	*x = ApplySingleShardResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplySingleShardResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplySingleShardResponse) ProtoMessage() {}
+
+func (x *ApplySingleShardResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplySingleShardResponse.ProtoReflect.Descriptor instead.
+func (*ApplySingleShardResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ApplySingleShardResponse) GetOutcome() *ApplyResponse {
+	if x != nil {
+		return x.Outcome
+	}
+	return nil
+}
+
+type OpenSnapshotRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	TtlMs         uint64                 `protobuf:"varint,2,opt,name=ttl_ms,json=ttlMs,proto3" json:"ttl_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenSnapshotRequest) Reset() {
+	*x = OpenSnapshotRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenSnapshotRequest) ProtoMessage() {}
+
+func (x *OpenSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*OpenSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *OpenSnapshotRequest) GetKeyspace() string {
+	if x != nil {
+		return x.Keyspace
+	}
+	return ""
+}
+
+func (x *OpenSnapshotRequest) GetTtlMs() uint64 {
+	if x != nil {
+		return x.TtlMs
+	}
+	return 0
+}
+
+type OpenSnapshotResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         []byte                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	RemainingMs   uint64                 `protobuf:"varint,2,opt,name=remaining_ms,json=remainingMs,proto3" json:"remaining_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OpenSnapshotResponse) Reset() {
+	*x = OpenSnapshotResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OpenSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OpenSnapshotResponse) ProtoMessage() {}
+
+func (x *OpenSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OpenSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*OpenSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *OpenSnapshotResponse) GetToken() []byte {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+func (x *OpenSnapshotResponse) GetRemainingMs() uint64 {
+	if x != nil {
+		return x.RemainingMs
+	}
+	return 0
+}
+
+type ReadSnapshotRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Token []byte                 `protobuf:"bytes,1,opt,name=token,proto3" json:"token,omitempty"`
+	// Types that are valid to be assigned to Operation:
+	//
+	//	*ReadSnapshotRequest_Get
+	//	*ReadSnapshotRequest_BatchGet
+	//	*ReadSnapshotRequest_Scan
+	Operation     isReadSnapshotRequest_Operation `protobuf_oneof:"operation"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadSnapshotRequest) Reset() {
+	*x = ReadSnapshotRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadSnapshotRequest) ProtoMessage() {}
+
+func (x *ReadSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*ReadSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ReadSnapshotRequest) GetToken() []byte {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+func (x *ReadSnapshotRequest) GetOperation() isReadSnapshotRequest_Operation {
+	if x != nil {
+		return x.Operation
+	}
+	return nil
+}
+
+func (x *ReadSnapshotRequest) GetGet() *GetRequest {
+	if x != nil {
+		if x, ok := x.Operation.(*ReadSnapshotRequest_Get); ok {
+			return x.Get
+		}
+	}
+	return nil
+}
+
+func (x *ReadSnapshotRequest) GetBatchGet() *BatchGetRequest {
+	if x != nil {
+		if x, ok := x.Operation.(*ReadSnapshotRequest_BatchGet); ok {
+			return x.BatchGet
+		}
+	}
+	return nil
+}
+
+func (x *ReadSnapshotRequest) GetScan() *ScanRequest {
+	if x != nil {
+		if x, ok := x.Operation.(*ReadSnapshotRequest_Scan); ok {
+			return x.Scan
+		}
+	}
+	return nil
+}
+
+type isReadSnapshotRequest_Operation interface {
+	isReadSnapshotRequest_Operation()
+}
+
+type ReadSnapshotRequest_Get struct {
+	Get *GetRequest `protobuf:"bytes,2,opt,name=get,proto3,oneof"`
+}
+
+type ReadSnapshotRequest_BatchGet struct {
+	BatchGet *BatchGetRequest `protobuf:"bytes,3,opt,name=batch_get,json=batchGet,proto3,oneof"`
+}
+
+type ReadSnapshotRequest_Scan struct {
+	Scan *ScanRequest `protobuf:"bytes,4,opt,name=scan,proto3,oneof"`
+}
+
+func (*ReadSnapshotRequest_Get) isReadSnapshotRequest_Operation() {}
+
+func (*ReadSnapshotRequest_BatchGet) isReadSnapshotRequest_Operation() {}
+
+func (*ReadSnapshotRequest_Scan) isReadSnapshotRequest_Operation() {}
+
+type ReadSnapshotResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*ReadSnapshotResponse_Get
+	//	*ReadSnapshotResponse_BatchGet
+	//	*ReadSnapshotResponse_Scan
+	Result        isReadSnapshotResponse_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadSnapshotResponse) Reset() {
+	*x = ReadSnapshotResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadSnapshotResponse) ProtoMessage() {}
+
+func (x *ReadSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*ReadSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ReadSnapshotResponse) GetResult() isReadSnapshotResponse_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *ReadSnapshotResponse) GetGet() *GetResponse {
+	if x != nil {
+		if x, ok := x.Result.(*ReadSnapshotResponse_Get); ok {
+			return x.Get
+		}
+	}
+	return nil
+}
+
+func (x *ReadSnapshotResponse) GetBatchGet() *BatchGetResponse {
+	if x != nil {
+		if x, ok := x.Result.(*ReadSnapshotResponse_BatchGet); ok {
+			return x.BatchGet
+		}
+	}
+	return nil
+}
+
+func (x *ReadSnapshotResponse) GetScan() *ScanResponse {
+	if x != nil {
+		if x, ok := x.Result.(*ReadSnapshotResponse_Scan); ok {
+			return x.Scan
+		}
+	}
+	return nil
+}
+
+type isReadSnapshotResponse_Result interface {
+	isReadSnapshotResponse_Result()
+}
+
+type ReadSnapshotResponse_Get struct {
+	Get *GetResponse `protobuf:"bytes,1,opt,name=get,proto3,oneof"`
+}
+
+type ReadSnapshotResponse_BatchGet struct {
+	BatchGet *BatchGetResponse `protobuf:"bytes,2,opt,name=batch_get,json=batchGet,proto3,oneof"`
+}
+
+type ReadSnapshotResponse_Scan struct {
+	Scan *ScanResponse `protobuf:"bytes,3,opt,name=scan,proto3,oneof"`
+}
+
+func (*ReadSnapshotResponse_Get) isReadSnapshotResponse_Result() {}
+
+func (*ReadSnapshotResponse_BatchGet) isReadSnapshotResponse_Result() {}
+
+func (*ReadSnapshotResponse_Scan) isReadSnapshotResponse_Result() {}
+
+type CloseSnapshotRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Keyspace      string                 `protobuf:"bytes,1,opt,name=keyspace,proto3" json:"keyspace,omitempty"`
+	Token         []byte                 `protobuf:"bytes,2,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSnapshotRequest) Reset() {
+	*x = CloseSnapshotRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSnapshotRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSnapshotRequest) ProtoMessage() {}
+
+func (x *CloseSnapshotRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSnapshotRequest.ProtoReflect.Descriptor instead.
+func (*CloseSnapshotRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *CloseSnapshotRequest) GetKeyspace() string {
+	if x != nil {
+		return x.Keyspace
+	}
+	return ""
+}
+
+func (x *CloseSnapshotRequest) GetToken() []byte {
+	if x != nil {
+		return x.Token
+	}
+	return nil
+}
+
+type CloseSnapshotResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CloseSnapshotResponse) Reset() {
+	*x = CloseSnapshotResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CloseSnapshotResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CloseSnapshotResponse) ProtoMessage() {}
+
+func (x *CloseSnapshotResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CloseSnapshotResponse.ProtoReflect.Descriptor instead.
+func (*CloseSnapshotResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{30}
+}
+
+type PingRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PingRequest) Reset() {
+	*x = PingRequest{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PingRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PingRequest) ProtoMessage() {}
+
+func (x *PingRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PingRequest.ProtoReflect.Descriptor instead.
+func (*PingRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{31}
+}
+
+type PingResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PingResponse) Reset() {
+	*x = PingResponse{}
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PingResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PingResponse) ProtoMessage() {}
+
+func (x *PingResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_kv_v1_kv_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PingResponse.ProtoReflect.Descriptor instead.
+func (*PingResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_kv_v1_kv_proto_rawDescGZIP(), []int{32}
+}
+
 var File_hitch_kv_v1_kv_proto protoreflect.FileDescriptor
 
 const file_hitch_kv_v1_kv_proto_rawDesc = "" +
@@ -1405,11 +2142,46 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\vcheck_index\x18\x01 \x01(\rR\n" +
 	"checkIndex\"?\n" +
 	"\vErrorDetail\x120\n" +
-	"\x06reason\x18\x01 \x01(\x0e2\x18.hitch.kv.v1.ErrorReasonR\x06reason*S\n" +
+	"\x06reason\x18\x01 \x01(\x0e2\x18.hitch.kv.v1.ErrorReasonR\x06reason\"J\n" +
+	"\x13PrepareApplyRequest\x123\n" +
+	"\arequest\x18\x01 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\"9\n" +
+	"\x14PrepareApplyResponse\x12!\n" +
+	"\foperation_id\x18\x01 \x01(\fR\voperationId\"I\n" +
+	"\x12LookupApplyRequest\x123\n" +
+	"\arequest\x18\x01 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\"K\n" +
+	"\x13LookupApplyResponse\x124\n" +
+	"\aoutcome\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseR\aoutcome\"N\n" +
+	"\x17ApplySingleShardRequest\x123\n" +
+	"\arequest\x18\x01 \x01(\v2\x19.hitch.kv.v1.ApplyRequestR\arequest\"P\n" +
+	"\x18ApplySingleShardResponse\x124\n" +
+	"\aoutcome\x18\x01 \x01(\v2\x1a.hitch.kv.v1.ApplyResponseR\aoutcome\"H\n" +
+	"\x13OpenSnapshotRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x15\n" +
+	"\x06ttl_ms\x18\x02 \x01(\x04R\x05ttlMs\"O\n" +
+	"\x14OpenSnapshotResponse\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\fR\x05token\x12!\n" +
+	"\fremaining_ms\x18\x02 \x01(\x04R\vremainingMs\"\xd2\x01\n" +
+	"\x13ReadSnapshotRequest\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\fR\x05token\x12+\n" +
+	"\x03get\x18\x02 \x01(\v2\x17.hitch.kv.v1.GetRequestH\x00R\x03get\x12;\n" +
+	"\tbatch_get\x18\x03 \x01(\v2\x1c.hitch.kv.v1.BatchGetRequestH\x00R\bbatchGet\x12.\n" +
+	"\x04scan\x18\x04 \x01(\v2\x18.hitch.kv.v1.ScanRequestH\x00R\x04scanB\v\n" +
+	"\toperation\"\xbd\x01\n" +
+	"\x14ReadSnapshotResponse\x12,\n" +
+	"\x03get\x18\x01 \x01(\v2\x18.hitch.kv.v1.GetResponseH\x00R\x03get\x12<\n" +
+	"\tbatch_get\x18\x02 \x01(\v2\x1d.hitch.kv.v1.BatchGetResponseH\x00R\bbatchGet\x12/\n" +
+	"\x04scan\x18\x03 \x01(\v2\x19.hitch.kv.v1.ScanResponseH\x00R\x04scanB\b\n" +
+	"\x06result\"H\n" +
+	"\x14CloseSnapshotRequest\x12\x1a\n" +
+	"\bkeyspace\x18\x01 \x01(\tR\bkeyspace\x12\x14\n" +
+	"\x05token\x18\x02 \x01(\fR\x05token\"\x17\n" +
+	"\x15CloseSnapshotResponse\"\r\n" +
+	"\vPingRequest\"\x0e\n" +
+	"\fPingResponse*S\n" +
 	"\tExistence\x12\x19\n" +
 	"\x15EXISTENCE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10EXISTENCE_ABSENT\x10\x01\x12\x15\n" +
-	"\x11EXISTENCE_PRESENT\x10\x02*\xfa\x01\n" +
+	"\x11EXISTENCE_PRESENT\x10\x02*\x9d\x02\n" +
 	"\vErrorReason\x12\x1c\n" +
 	"\x18ERROR_REASON_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bERROR_REASON_UNKNOWN_COMMIT\x10\x01\x12\"\n" +
@@ -1417,12 +2189,20 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\x18ERROR_REASON_CROSS_SHARD\x10\x03\x12\x1f\n" +
 	"\x1bERROR_REASON_INVALID_CURSOR\x10\x04\x12%\n" +
 	"!ERROR_REASON_TRANSACTION_CONFLICT\x10\x05\x12\"\n" +
-	"\x1eERROR_REASON_OPERATION_EXPIRED\x10\x062\x8b\x02\n" +
+	"\x1eERROR_REASON_OPERATION_EXPIRED\x10\x06\x12!\n" +
+	"\x1dERROR_REASON_SNAPSHOT_EXPIRED\x10\a2\xd2\x06\n" +
 	"\tKVService\x128\n" +
 	"\x03Get\x12\x17.hitch.kv.v1.GetRequest\x1a\x18.hitch.kv.v1.GetResponse\x12G\n" +
 	"\bBatchGet\x12\x1c.hitch.kv.v1.BatchGetRequest\x1a\x1d.hitch.kv.v1.BatchGetResponse\x12;\n" +
 	"\x04Scan\x12\x18.hitch.kv.v1.ScanRequest\x1a\x19.hitch.kv.v1.ScanResponse\x12>\n" +
-	"\x05Apply\x12\x19.hitch.kv.v1.ApplyRequest\x1a\x1a.hitch.kv.v1.ApplyResponseB3Z1github.com/anaregdesign/hitch/pb/hitch/kv/v1;kvv1b\x06proto3"
+	"\x05Apply\x12\x19.hitch.kv.v1.ApplyRequest\x1a\x1a.hitch.kv.v1.ApplyResponse\x12S\n" +
+	"\fPrepareApply\x12 .hitch.kv.v1.PrepareApplyRequest\x1a!.hitch.kv.v1.PrepareApplyResponse\x12P\n" +
+	"\vLookupApply\x12\x1f.hitch.kv.v1.LookupApplyRequest\x1a .hitch.kv.v1.LookupApplyResponse\x12_\n" +
+	"\x10ApplySingleShard\x12$.hitch.kv.v1.ApplySingleShardRequest\x1a%.hitch.kv.v1.ApplySingleShardResponse\x12S\n" +
+	"\fOpenSnapshot\x12 .hitch.kv.v1.OpenSnapshotRequest\x1a!.hitch.kv.v1.OpenSnapshotResponse\x12S\n" +
+	"\fReadSnapshot\x12 .hitch.kv.v1.ReadSnapshotRequest\x1a!.hitch.kv.v1.ReadSnapshotResponse\x12V\n" +
+	"\rCloseSnapshot\x12!.hitch.kv.v1.CloseSnapshotRequest\x1a\".hitch.kv.v1.CloseSnapshotResponse\x12;\n" +
+	"\x04Ping\x12\x18.hitch.kv.v1.PingRequest\x1a\x19.hitch.kv.v1.PingResponseB3Z1github.com/anaregdesign/hitch/pb/hitch/kv/v1;kvv1b\x06proto3"
 
 var (
 	file_hitch_kv_v1_kv_proto_rawDescOnce sync.Once
@@ -1437,29 +2217,43 @@ func file_hitch_kv_v1_kv_proto_rawDescGZIP() []byte {
 }
 
 var file_hitch_kv_v1_kv_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_hitch_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_hitch_kv_v1_kv_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_hitch_kv_v1_kv_proto_goTypes = []any{
-	(Existence)(0),           // 0: hitch.kv.v1.Existence
-	(ErrorReason)(0),         // 1: hitch.kv.v1.ErrorReason
-	(*KeyRange)(nil),         // 2: hitch.kv.v1.KeyRange
-	(*Record)(nil),           // 3: hitch.kv.v1.Record
-	(*GetRequest)(nil),       // 4: hitch.kv.v1.GetRequest
-	(*GetResponse)(nil),      // 5: hitch.kv.v1.GetResponse
-	(*BatchGetRequest)(nil),  // 6: hitch.kv.v1.BatchGetRequest
-	(*BatchGetResponse)(nil), // 7: hitch.kv.v1.BatchGetResponse
-	(*BatchGetResult)(nil),   // 8: hitch.kv.v1.BatchGetResult
-	(*ScanRequest)(nil),      // 9: hitch.kv.v1.ScanRequest
-	(*ScanResponse)(nil),     // 10: hitch.kv.v1.ScanResponse
-	(*ApplyRequest)(nil),     // 11: hitch.kv.v1.ApplyRequest
-	(*Check)(nil),            // 12: hitch.kv.v1.Check
-	(*Mutation)(nil),         // 13: hitch.kv.v1.Mutation
-	(*Delete)(nil),           // 14: hitch.kv.v1.Delete
-	(*PublishOnly)(nil),      // 15: hitch.kv.v1.PublishOnly
-	(*Publication)(nil),      // 16: hitch.kv.v1.Publication
-	(*ApplyResponse)(nil),    // 17: hitch.kv.v1.ApplyResponse
-	(*Applied)(nil),          // 18: hitch.kv.v1.Applied
-	(*ConditionFailed)(nil),  // 19: hitch.kv.v1.ConditionFailed
-	(*ErrorDetail)(nil),      // 20: hitch.kv.v1.ErrorDetail
+	(Existence)(0),                   // 0: hitch.kv.v1.Existence
+	(ErrorReason)(0),                 // 1: hitch.kv.v1.ErrorReason
+	(*KeyRange)(nil),                 // 2: hitch.kv.v1.KeyRange
+	(*Record)(nil),                   // 3: hitch.kv.v1.Record
+	(*GetRequest)(nil),               // 4: hitch.kv.v1.GetRequest
+	(*GetResponse)(nil),              // 5: hitch.kv.v1.GetResponse
+	(*BatchGetRequest)(nil),          // 6: hitch.kv.v1.BatchGetRequest
+	(*BatchGetResponse)(nil),         // 7: hitch.kv.v1.BatchGetResponse
+	(*BatchGetResult)(nil),           // 8: hitch.kv.v1.BatchGetResult
+	(*ScanRequest)(nil),              // 9: hitch.kv.v1.ScanRequest
+	(*ScanResponse)(nil),             // 10: hitch.kv.v1.ScanResponse
+	(*ApplyRequest)(nil),             // 11: hitch.kv.v1.ApplyRequest
+	(*Check)(nil),                    // 12: hitch.kv.v1.Check
+	(*Mutation)(nil),                 // 13: hitch.kv.v1.Mutation
+	(*Delete)(nil),                   // 14: hitch.kv.v1.Delete
+	(*PublishOnly)(nil),              // 15: hitch.kv.v1.PublishOnly
+	(*Publication)(nil),              // 16: hitch.kv.v1.Publication
+	(*ApplyResponse)(nil),            // 17: hitch.kv.v1.ApplyResponse
+	(*Applied)(nil),                  // 18: hitch.kv.v1.Applied
+	(*ConditionFailed)(nil),          // 19: hitch.kv.v1.ConditionFailed
+	(*ErrorDetail)(nil),              // 20: hitch.kv.v1.ErrorDetail
+	(*PrepareApplyRequest)(nil),      // 21: hitch.kv.v1.PrepareApplyRequest
+	(*PrepareApplyResponse)(nil),     // 22: hitch.kv.v1.PrepareApplyResponse
+	(*LookupApplyRequest)(nil),       // 23: hitch.kv.v1.LookupApplyRequest
+	(*LookupApplyResponse)(nil),      // 24: hitch.kv.v1.LookupApplyResponse
+	(*ApplySingleShardRequest)(nil),  // 25: hitch.kv.v1.ApplySingleShardRequest
+	(*ApplySingleShardResponse)(nil), // 26: hitch.kv.v1.ApplySingleShardResponse
+	(*OpenSnapshotRequest)(nil),      // 27: hitch.kv.v1.OpenSnapshotRequest
+	(*OpenSnapshotResponse)(nil),     // 28: hitch.kv.v1.OpenSnapshotResponse
+	(*ReadSnapshotRequest)(nil),      // 29: hitch.kv.v1.ReadSnapshotRequest
+	(*ReadSnapshotResponse)(nil),     // 30: hitch.kv.v1.ReadSnapshotResponse
+	(*CloseSnapshotRequest)(nil),     // 31: hitch.kv.v1.CloseSnapshotRequest
+	(*CloseSnapshotResponse)(nil),    // 32: hitch.kv.v1.CloseSnapshotResponse
+	(*PingRequest)(nil),              // 33: hitch.kv.v1.PingRequest
+	(*PingResponse)(nil),             // 34: hitch.kv.v1.PingResponse
 }
 var file_hitch_kv_v1_kv_proto_depIdxs = []int32{
 	3,  // 0: hitch.kv.v1.GetResponse.record:type_name -> hitch.kv.v1.Record
@@ -1477,19 +2271,44 @@ var file_hitch_kv_v1_kv_proto_depIdxs = []int32{
 	18, // 12: hitch.kv.v1.ApplyResponse.applied:type_name -> hitch.kv.v1.Applied
 	19, // 13: hitch.kv.v1.ApplyResponse.condition_failed:type_name -> hitch.kv.v1.ConditionFailed
 	1,  // 14: hitch.kv.v1.ErrorDetail.reason:type_name -> hitch.kv.v1.ErrorReason
-	4,  // 15: hitch.kv.v1.KVService.Get:input_type -> hitch.kv.v1.GetRequest
-	6,  // 16: hitch.kv.v1.KVService.BatchGet:input_type -> hitch.kv.v1.BatchGetRequest
-	9,  // 17: hitch.kv.v1.KVService.Scan:input_type -> hitch.kv.v1.ScanRequest
-	11, // 18: hitch.kv.v1.KVService.Apply:input_type -> hitch.kv.v1.ApplyRequest
-	5,  // 19: hitch.kv.v1.KVService.Get:output_type -> hitch.kv.v1.GetResponse
-	7,  // 20: hitch.kv.v1.KVService.BatchGet:output_type -> hitch.kv.v1.BatchGetResponse
-	10, // 21: hitch.kv.v1.KVService.Scan:output_type -> hitch.kv.v1.ScanResponse
-	17, // 22: hitch.kv.v1.KVService.Apply:output_type -> hitch.kv.v1.ApplyResponse
-	19, // [19:23] is the sub-list for method output_type
-	15, // [15:19] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	11, // 15: hitch.kv.v1.PrepareApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
+	11, // 16: hitch.kv.v1.LookupApplyRequest.request:type_name -> hitch.kv.v1.ApplyRequest
+	17, // 17: hitch.kv.v1.LookupApplyResponse.outcome:type_name -> hitch.kv.v1.ApplyResponse
+	11, // 18: hitch.kv.v1.ApplySingleShardRequest.request:type_name -> hitch.kv.v1.ApplyRequest
+	17, // 19: hitch.kv.v1.ApplySingleShardResponse.outcome:type_name -> hitch.kv.v1.ApplyResponse
+	4,  // 20: hitch.kv.v1.ReadSnapshotRequest.get:type_name -> hitch.kv.v1.GetRequest
+	6,  // 21: hitch.kv.v1.ReadSnapshotRequest.batch_get:type_name -> hitch.kv.v1.BatchGetRequest
+	9,  // 22: hitch.kv.v1.ReadSnapshotRequest.scan:type_name -> hitch.kv.v1.ScanRequest
+	5,  // 23: hitch.kv.v1.ReadSnapshotResponse.get:type_name -> hitch.kv.v1.GetResponse
+	7,  // 24: hitch.kv.v1.ReadSnapshotResponse.batch_get:type_name -> hitch.kv.v1.BatchGetResponse
+	10, // 25: hitch.kv.v1.ReadSnapshotResponse.scan:type_name -> hitch.kv.v1.ScanResponse
+	4,  // 26: hitch.kv.v1.KVService.Get:input_type -> hitch.kv.v1.GetRequest
+	6,  // 27: hitch.kv.v1.KVService.BatchGet:input_type -> hitch.kv.v1.BatchGetRequest
+	9,  // 28: hitch.kv.v1.KVService.Scan:input_type -> hitch.kv.v1.ScanRequest
+	11, // 29: hitch.kv.v1.KVService.Apply:input_type -> hitch.kv.v1.ApplyRequest
+	21, // 30: hitch.kv.v1.KVService.PrepareApply:input_type -> hitch.kv.v1.PrepareApplyRequest
+	23, // 31: hitch.kv.v1.KVService.LookupApply:input_type -> hitch.kv.v1.LookupApplyRequest
+	25, // 32: hitch.kv.v1.KVService.ApplySingleShard:input_type -> hitch.kv.v1.ApplySingleShardRequest
+	27, // 33: hitch.kv.v1.KVService.OpenSnapshot:input_type -> hitch.kv.v1.OpenSnapshotRequest
+	29, // 34: hitch.kv.v1.KVService.ReadSnapshot:input_type -> hitch.kv.v1.ReadSnapshotRequest
+	31, // 35: hitch.kv.v1.KVService.CloseSnapshot:input_type -> hitch.kv.v1.CloseSnapshotRequest
+	33, // 36: hitch.kv.v1.KVService.Ping:input_type -> hitch.kv.v1.PingRequest
+	5,  // 37: hitch.kv.v1.KVService.Get:output_type -> hitch.kv.v1.GetResponse
+	7,  // 38: hitch.kv.v1.KVService.BatchGet:output_type -> hitch.kv.v1.BatchGetResponse
+	10, // 39: hitch.kv.v1.KVService.Scan:output_type -> hitch.kv.v1.ScanResponse
+	17, // 40: hitch.kv.v1.KVService.Apply:output_type -> hitch.kv.v1.ApplyResponse
+	22, // 41: hitch.kv.v1.KVService.PrepareApply:output_type -> hitch.kv.v1.PrepareApplyResponse
+	24, // 42: hitch.kv.v1.KVService.LookupApply:output_type -> hitch.kv.v1.LookupApplyResponse
+	26, // 43: hitch.kv.v1.KVService.ApplySingleShard:output_type -> hitch.kv.v1.ApplySingleShardResponse
+	28, // 44: hitch.kv.v1.KVService.OpenSnapshot:output_type -> hitch.kv.v1.OpenSnapshotResponse
+	30, // 45: hitch.kv.v1.KVService.ReadSnapshot:output_type -> hitch.kv.v1.ReadSnapshotResponse
+	32, // 46: hitch.kv.v1.KVService.CloseSnapshot:output_type -> hitch.kv.v1.CloseSnapshotResponse
+	34, // 47: hitch.kv.v1.KVService.Ping:output_type -> hitch.kv.v1.PingResponse
+	37, // [37:48] is the sub-list for method output_type
+	26, // [26:37] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_hitch_kv_v1_kv_proto_init() }
@@ -1511,13 +2330,23 @@ func file_hitch_kv_v1_kv_proto_init() {
 		(*ApplyResponse_Applied)(nil),
 		(*ApplyResponse_ConditionFailed)(nil),
 	}
+	file_hitch_kv_v1_kv_proto_msgTypes[27].OneofWrappers = []any{
+		(*ReadSnapshotRequest_Get)(nil),
+		(*ReadSnapshotRequest_BatchGet)(nil),
+		(*ReadSnapshotRequest_Scan)(nil),
+	}
+	file_hitch_kv_v1_kv_proto_msgTypes[28].OneofWrappers = []any{
+		(*ReadSnapshotResponse_Get)(nil),
+		(*ReadSnapshotResponse_BatchGet)(nil),
+		(*ReadSnapshotResponse_Scan)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_kv_v1_kv_proto_rawDesc), len(file_hitch_kv_v1_kv_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   19,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
