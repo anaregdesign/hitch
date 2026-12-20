@@ -44,74 +44,118 @@ func prewriteLatchKeys(req *cluster.PrewriteRequest) []string {
 	return slices.Compact(keys)
 }
 
-// acquire locks keys in strictly ascending lexicographic order so concurrent
-// multi-key Prewrite requests on the same Shard Leader never deadlock.
-func (t *keyLatchTable) acquire(ctx context.Context, sortedKeys []string) (func(), error) {
-	for i := 0; i < len(sortedKeys); i++ {
+// acquire reserves sorted, distinct keys in order. A free set takes one pass
+// under the mutex. On first contention drop the provisional prefix before
+// probing for a durable conflict, then use the usual bounded ordered wait.
+func (t *keyLatchTable) acquire(ctx context.Context, sortedKeys []string, beforeWait func() error) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	if t.held == nil {
+		t.held = make(map[string]chan struct{}, len(sortedKeys))
+	}
+	for i := 0; i < len(sortedKeys); {
 		key := sortedKeys[i]
-		for {
-			t.mu.Lock()
-			waitCh, busy := t.held[key]
-			if !busy {
-				if t.held == nil {
-					t.held = make(map[string]chan struct{}, len(sortedKeys))
-				}
-				t.held[key] = make(chan struct{})
-				t.mu.Unlock()
-				break
-			}
-			if t.waiters[key] >= maxPrewriteLatchWaitersPerKey {
-				t.mu.Unlock()
-				t.releaseSlice(sortedKeys[:i])
-				return nil, errPrewriteLatchFull
-			}
-			if t.waiters == nil {
-				t.waiters = make(map[string]int, len(sortedKeys))
-			}
-			t.waiters[key]++
+		if _, busy := t.held[key]; !busy {
+			t.held[key] = nil // Allocate a wake channel only if another request waits.
+			i++
+			continue
+		}
+		if beforeWait != nil {
+			t.releaseLocked(sortedKeys[:i])
 			t.mu.Unlock()
-			select {
-			case <-waitCh:
-				t.mu.Lock()
-				if t.waiters[key] <= 1 {
-					delete(t.waiters, key)
-				} else {
-					t.waiters[key]--
-				}
-				t.mu.Unlock()
-			case <-ctx.Done():
-				t.mu.Lock()
-				if t.waiters[key] <= 1 {
-					delete(t.waiters, key)
-				} else {
-					t.waiters[key]--
-				}
-				t.mu.Unlock()
-				t.releaseSlice(sortedKeys[:i])
-				return nil, ctx.Err()
+			if err := beforeWait(); err != nil {
+				return nil, err
 			}
+			beforeWait = nil
+			i = 0
+			t.mu.Lock()
+			continue
+		}
+		if err := t.waitLocked(ctx, key); err != nil {
+			t.releaseLocked(sortedKeys[:i])
+			t.mu.Unlock()
+			return nil, err
 		}
 	}
+	t.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			t.releaseSlice(sortedKeys)
+			t.mu.Lock()
+			t.releaseLocked(sortedKeys)
+			t.mu.Unlock()
 		})
 	}, nil
 }
 
-func (t *keyLatchTable) releaseSlice(keys []string) {
-	if len(keys) == 0 {
-		return
+// waitLocked drops the mutex while sleeping and returns with it held.
+func (t *keyLatchTable) waitLocked(ctx context.Context, key string) error {
+	if t.waiters[key] >= maxPrewriteLatchWaitersPerKey {
+		return errPrewriteLatchFull
+	}
+	if t.waiters == nil {
+		t.waiters = make(map[string]int)
+	}
+	ch := t.held[key]
+	if ch == nil {
+		ch = make(chan struct{})
+		t.held[key] = ch
+	}
+	t.waiters[key]++
+	t.mu.Unlock()
+	select {
+	case <-ch:
+	case <-ctx.Done():
 	}
 	t.mu.Lock()
+	t.waiters[key]--
+	if t.waiters[key] == 0 {
+		delete(t.waiters, key)
+	}
+	return ctx.Err()
+}
+
+func (t *keyLatchTable) releaseLocked(keys []string) {
 	for _, key := range keys {
-		if ch, ok := t.held[key]; ok {
-			delete(t.held, key)
+		if ch := t.held[key]; ch != nil {
 			close(ch)
 		}
+		delete(t.held, key)
 	}
-	t.mu.Unlock()
+}
+
+type prewriteState interface {
+	SubscribeStateChange() <-chan struct{}
+	CheckPrewriteLocal(context.Context, *cluster.PrewriteRequest) (mvcc.PrewritePrecheck, error)
+}
+
+type latchedPrewrite struct {
+	release  func()
+	changed  <-chan struct{}
+	blocking []mvcc.BlockingIntentGroup
+}
+
+// checkPrewrite retains the latches only when the caller can propose. Ordered
+// application still validates the request and determines the result.
+func (t *keyLatchTable) checkPrewrite(ctx context.Context, keys []string, state prewriteState, req *cluster.PrewriteRequest) (latchedPrewrite, error) {
+	release, err := t.acquire(ctx, keys, func() error {
+		if _, err := state.CheckPrewriteLocal(ctx, req); errors.Is(err, mvcc.ErrTxnConflict) {
+			return mvcc.ErrTxnConflict
+		}
+		return ctx.Err()
+	})
+	if err != nil {
+		return latchedPrewrite{}, err
+	}
+	changed := state.SubscribeStateChange()
+	check, err := state.CheckPrewriteLocal(ctx, req)
+	if err != nil || len(check.Blocking) != 0 {
+		release()
+		return latchedPrewrite{changed: changed, blocking: check.Blocking}, err
+	}
+	return latchedPrewrite{release: release}, nil
 }
 
 func (n *Node) executeLatchedPrewrite(
@@ -123,20 +167,8 @@ func (n *Node) executeLatchedPrewrite(
 	latchKeys := prewriteLatchKeys(req)
 	var waitDeadline time.Time
 	for {
-		if _, fastErr := current.shardState.CheckPrewriteLocal(ctx, req); errors.Is(fastErr, mvcc.ErrTxnConflict) {
-			if rErr := n.validateExactReadReplica(current, req.Target); rErr != nil {
-				return nil, rErr
-			}
-			return nil, stateError(mvcc.ErrTxnConflict, current)
-		}
-		release, err := current.prewriteLatches.acquire(ctx, latchKeys)
+		check, err := current.prewriteLatches.checkPrewrite(ctx, latchKeys, current.shardState, req)
 		if err != nil {
-			return nil, proposalError(err)
-		}
-		changed := current.shardState.SubscribeStateChange()
-		precheck, err := current.shardState.CheckPrewriteLocal(ctx, req)
-		if err != nil {
-			release()
 			if errors.Is(err, mvcc.ErrTxnConflict) {
 				if rErr := n.validateExactReadReplica(current, req.Target); rErr != nil {
 					return nil, rErr
@@ -145,9 +177,9 @@ func (n *Node) executeLatchedPrewrite(
 			}
 			return nil, stateError(err, current)
 		}
-		if len(precheck.Blocking) == 0 {
+		if len(check.blocking) == 0 {
 			result, propErr := current.raft.Propose(ctx, command)
-			release()
+			check.release()
 			if propErr != nil {
 				return nil, proposalError(propErr)
 			}
@@ -157,13 +189,11 @@ func (n *Node) executeLatchedPrewrite(
 			}
 			return resp, nil
 		}
-		release()
-
 		if err := n.validateCurrentReadReplica(current, req.Target); err != nil {
 			return nil, err
 		}
 		if (n.cfg.ResolveTerminalIntentsOnRead || n.cfg.BatchTerminalResolution) &&
-			n.tryResolvePrewriteBlockingSecondaries(ctx, current, req.Target, precheck.Blocking) {
+			n.tryResolvePrewriteBlockingSecondaries(ctx, current, req.Target, check.blocking) {
 			continue
 		}
 
@@ -194,7 +224,7 @@ func (n *Node) executeLatchedPrewrite(
 
 		timer := time.NewTimer(min(remaining, prewriteIntentWaitSlice))
 		select {
-		case <-changed:
+		case <-check.changed:
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()

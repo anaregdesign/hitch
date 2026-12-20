@@ -11,7 +11,7 @@
   "docs/design/atomic-commit.md": "942aa6dc503e65262fb6ce064afa955f0c41bd91",
   "docs/design/benchmark-verification.md": "1a470f0e4cc330565af0263b42c8b8707669961f",
   "docs/design/concurrent-pipeline.md": "bdd1160f04ee12e5fa2480a954a04e5a402b7f5b",
-  "docs/design/durable-decisions.md": "1ebbd955e20560bac4eb16d5265d9654a25a3fc5",
+  "docs/design/durable-decisions.md": "5a8190d175c93990f6901fd34b5a3941cd6f18bf",
   "docs/design/journal.md": "7d58d23e6c8d4a6468eb74848893535bea501770",
   "docs/design/messaging.md": "a3db6461b0a67d60f4e0901b62da147c2896a4c0",
   "docs/design/producer-sequence.md": "0d87246c262fb3385445ea083342bb72d995ff27",

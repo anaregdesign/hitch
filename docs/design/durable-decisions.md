@@ -73,6 +73,21 @@ outcomes stop service until reopening and revalidating P. Do not publish
 the RAM index as durable evidence. Keep recovery generation and stale worker
 writes mutually exclusive.
 
+A current Scan records the applied index after the read barrier. Wait
+through that index without holding either Machine lock. Cancellation
+interrupts the wait. Recheck the generation, target, bounds, storage status
+and pin budget before capturing the range index. A concurrent publication
+can advance the snapshot beyond the original cut. Use its own intent count
+and ReadView metadata even if a newer resolution is already visible in RAM.
+A later pending frame alone cannot extend the required prefix. Historical
+Snapshot and checkpoint fences still require their original cuts.
+
+For a Prewrite, reserve the sorted keys immediately if they are free.
+Before waiting on a busy key, release any provisional prefix and reject
+only a proven irreversible conflict. After acquiring every key, subscribe
+to state changes and inspect the applied view again. A wait can invalidate
+a previous observation. Raft apply always checks the ordered state.
+
 Start the materialization deadline at the enqueue time of the oldest
 pending frame. Wait at most six milliseconds for more work. Stop waiting
 at 16 frames, 256 KiB charged, one quarter of the entry limit, any drain barrier or any producer blocked
@@ -313,6 +328,9 @@ delayed proposals, split, merge, restore and duplicate deliveries.
 - `Hitch.Decisions.completionShadowsWork` removes a completed marker even when the base still contains it.
 
 - `Hitch.Decisions.oldestDeadline` bounds collection even if arrivals continue.
+- `Hitch.Decisions.scanAfterBarrier` shows that a later complete prefix includes the post-quorum cut.
+- `Hitch.Decisions.scanIntentMismatch` exhibits an incorrect combination of a pinned index and newer intent metadata.
+- `Hitch.Decisions.uncontendedPrewrite` checks omission of a redundant probe given irreversible conflicts.
 - `Hitch.Decisions.demandDrains` removes deliberate delay on pressure or a fence.
 - `Hitch.Decisions.chargedWithinSample` bounds cumulative reservations between volume probes.
 - `Hitch.Decisions.observationRetention` accounts for both clocks in the post-decision window.

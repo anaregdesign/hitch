@@ -163,7 +163,7 @@ func (m *Machine) PinCurrentReadWithIntents(ctx context.Context, request proto.M
 }
 
 func (m *Machine) pinCurrentRead(ctx context.Context, request proto.Message, collect bool) (*ReadPin, error) {
-	pin, err := m.captureCurrentRead(request)
+	pin, err := m.captureCurrentRead(ctx, request)
 	if pin == nil || err != nil || !pin.shardIntents {
 		return pin, err
 	}
@@ -196,13 +196,14 @@ func (m *Machine) pinCurrentRead(ctx context.Context, request proto.Message, col
 // against an intent-bearing shard snapshot.
 func (pin *ReadPin) HasUnrelatedIntents() bool { return pin.shardIntents }
 
-func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
+func (m *Machine) captureCurrentRead(ctx context.Context, request proto.Message) (*ReadPin, error) {
 	m.readMu.Lock()
 	defer m.readMu.Unlock()
 	if m.db == nil {
 		return nil, tarp.ErrClosed
 	}
 	var err error
+	through := m.state.applied
 	switch request := request.(type) {
 	case *cluster.GetRequest:
 		err = m.checkGet(request)
@@ -210,14 +211,42 @@ func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 		err = m.checkBatchGet(request)
 	case *cluster.ScanRequest:
 		err = m.checkScan(request)
+		if err == nil && m.persist != nil {
+			// Preserve immediate fallback and overload rejection. A wait
+			// reserves no pin, so both checks also apply at capture.
+			if m.readIntents && HasReadViewToken(request) {
+				return nil, nil
+			}
+			if len(m.readPins)+len(m.currentPins) >= maxReadPins {
+				return nil, ErrTooLarge
+			}
+			// A Scan needs the entire applied prefix covered by its quorum
+			// barrier. Do not block point reads, new frames or admission
+			// while the worker persists that prefix.
+			db, p := m.db, m.persist
+			m.readMu.Unlock()
+			err = p.waitThrough(ctx, through)
+			m.readMu.Lock()
+			if err != nil {
+				return nil, err
+			}
+			if m.db == nil {
+				return nil, tarp.ErrClosed
+			}
+			if m.db != db {
+				return nil, ErrStaleTarget
+			}
+			err = m.checkScan(request)
+		}
 	default:
 		return nil, ErrInvalid
 	}
 	if err != nil {
 		return nil, err
 	}
+	advanced := through != m.state.applied
 	shardIntents := m.readIntents
-	if shardIntents && HasReadViewToken(request) {
+	if !advanced && shardIntents && HasReadViewToken(request) {
 		return nil, nil
 	}
 	if len(m.readPins)+len(m.currentPins) >= maxReadPins {
@@ -255,7 +284,11 @@ func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 			observed = &captured
 		}
 	} else {
-		snapshot, err = m.persistedSnapshot()
+		// The initial Scan prefix is durable. Do not drain newer frames.
+		if err := m.persist.status(); err != nil {
+			return nil, err
+		}
+		snapshot, err = m.db.Snapshot()
 	}
 	if err != nil {
 		return nil, err
@@ -269,7 +302,46 @@ func (m *Machine) captureCurrentRead(request proto.Message) (*ReadPin, error) {
 		m.currentPins = make(map[*ReadPin]struct{})
 	}
 	m.currentPins[pin] = struct{}{}
+	if advanced {
+		// A newer frame could be queued, writing, or retired. Scope
+		// intents and the read view to the pinned range index itself.
+		ceiling := m.state.applied
+		m.readMu.Unlock()
+		err := pin.observeScanPrefix(ctx, snapshot, through, ceiling)
+		m.readMu.Lock()
+		if err == nil {
+			if pin.snapshot == nil {
+				err = ErrStaleTarget
+			} else {
+				err = m.persist.status()
+			}
+		}
+		if err != nil || (pin.shardIntents && HasReadViewToken(request)) {
+			m.readMu.Unlock()
+			err = errors.Join(err, pin.Close())
+			m.readMu.Lock()
+			return nil, err
+		}
+	}
 	return pin, nil
+}
+
+func (pin *ReadPin) observeScanPrefix(ctx context.Context, snapshot *tarp.Snapshot, through, ceiling uint64) error {
+	raw, err := snapshot.GetContext(ctx, stateKey)
+	if err != nil {
+		return err
+	}
+	observed, err := decodeState(raw)
+	if err != nil {
+		return err
+	}
+	if observed.applied < through || observed.applied > ceiling {
+		return errCorrupt
+	}
+	observed.lastOutcome = nil
+	pin.observed = &observed
+	pin.shardIntents = observed.intents != 0
+	return nil
 }
 
 func readIntentOverlap(ctx context.Context, snapshot keyGetter, request proto.Message) (bool, error) {
@@ -463,7 +535,7 @@ func (pin *ReadPin) Get(ctx context.Context, request *cluster.GetRequest) (*clus
 		return nil, err
 	}
 	input := request.Request
-	view, err := pin.pointToken(snapshot, request.Target, input.Keyspace, input.ReadView)
+	view, err := pin.viewToken(snapshot, request.Target, input.Keyspace, input.ReadView)
 	if err != nil {
 		return nil, err
 	}
@@ -480,7 +552,7 @@ func (pin *ReadPin) BatchGet(ctx context.Context, request *cluster.BatchGetReque
 		return nil, err
 	}
 	input := request.Request
-	view, err := pin.pointToken(snapshot, request.Target, input.Keyspace, input.ReadView)
+	view, err := pin.viewToken(snapshot, request.Target, input.Keyspace, input.ReadView)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +608,7 @@ func (pin *ReadPin) ScanWithWork(ctx context.Context, request *cluster.ScanReque
 	if err != nil {
 		return nil, err
 	}
-	view, err := readViewToken(snapshot, request.Target, request.Keyspace, pin.timestamp, request.ReadView)
+	view, err := pin.viewToken(snapshot, request.Target, request.Keyspace, request.ReadView)
 	if err != nil {
 		return nil, err
 	}
@@ -643,7 +715,7 @@ func (pin *ReadPin) PrimaryStatus(ctx context.Context, request *cluster.GetPrima
 	return &cluster.GetPrimaryStatusResponse{Status: record.status}, nil
 }
 
-func (pin *ReadPin) pointToken(snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace string, requested []byte) ([]byte, error) {
+func (pin *ReadPin) viewToken(snapshot *tarp.Snapshot, target *cluster.ShardTarget, keyspace string, requested []byte) ([]byte, error) {
 	if pin.observed != nil {
 		return stateViewToken(*pin.observed, target, keyspace, pin.timestamp, requested)
 	}
