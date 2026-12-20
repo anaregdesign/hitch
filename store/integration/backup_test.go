@@ -324,7 +324,9 @@ func TestRestoreIsolatedProbe(t *testing.T) {
 	}
 	key, namespace := restoreBinaryKey(), "default"
 	if mode == "extra" || mode == "undo-extra" {
-		namespace = "probe-extra"
+		// Use the fixture's maximum-length Keyspace. The coordinator
+		// has a grant for it and the source cut has no records there.
+		namespace = strings.Repeat("z", 64)
 	}
 	physical := mvcc.PhysicalPosition(namespace, key)
 	route := f.lookup(physical, 0)
