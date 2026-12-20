@@ -50,7 +50,13 @@ func TestFaultParity(t *testing.T) {
 	defer cancel()
 	f := releaseFixtureFor(t)
 	q := &parityFixture{releaseFixture: f, wire: f.startWire(), mode: mode, dir: filepath.Dir(f.env)}
-	peerTransport := newFixtureTransport(f.roots, loadCertificate(t, filepath.Join(q.dir, "store-1")))
+	// Query decisions under the transaction owner. A Store leaf alone
+	// cannot stand in for a peer with the active replication policy.
+	owner := "coordinator"
+	if mode == "gateway" {
+		owner = "coordinator-2"
+	}
+	peerTransport := newFixtureTransport(f.roots, loadCertificate(t, filepath.Join(q.dir, owner)))
 	t.Cleanup(peerTransport.CloseIdleConnections)
 	q.peer = &http.Client{Transport: peerTransport}
 	f.resolve = q.resolveFault
@@ -291,12 +297,12 @@ func (q *parityFixture) resolveFault(ctx context.Context, t *testing.T, write re
 	t.Helper()
 	events := q.wire.forKey(write.key)
 	logDispatches(t, write, events)
-	forwarded := make(map[uint64]*cluster.TxnRef)
+	forwarded := make(map[attemptKey]*cluster.TxnRef)
 	for _, event := range events {
 		if event.Forwarded && event.Outcome != "route_rejected" && event.Outcome != "no_connection" &&
 			(strings.Contains(event.Procedure, "Prewrite") || event.Procedure == clusterv1connect.StoreKVServiceApplyProcedure ||
 				strings.Contains(event.Procedure, "FinishPrimary")) {
-			forwarded[event.Start] = event.ref
+			forwarded[event.identity()] = event.ref
 		}
 	}
 	committed := ""
@@ -438,7 +444,7 @@ func (q *parityFixture) coordinatorExit(t *testing.T, ctx context.Context) {
 			events := q.wire.forKey(write.key)
 			logDispatches(t, write, events)
 			for _, event := range events {
-				if event.Start != captured.Start || strings.HasSuffix(event.Procedure, "/rollback") ||
+				if event.identity() != captured.identity() || strings.HasSuffix(event.Procedure, "/rollback") ||
 					(phase.final == "rolled_back" && strings.HasSuffix(event.Procedure, "/commit")) {
 					t.Fatalf("coordinator continued or was replayed after its fault: %+v", event)
 				}
