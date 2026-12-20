@@ -99,6 +99,11 @@ func (h *Coordinator) SetPhaseObserver(observe func(phase string, duration time.
 	h.observePhase = observe
 }
 
+// NewSnapshotReader needs no transaction coordinator or secondary workers.
+func NewSnapshotReader(router routes) *Coordinator {
+	return &Coordinator{routes: router, pushClosed: true}
+}
+
 func New(router routes, coordinatorID string) *Coordinator {
 	pushCtx, pushCancel := context.WithCancel(context.Background())
 	coordinator := &Coordinator{

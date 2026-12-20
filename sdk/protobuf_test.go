@@ -4,14 +4,15 @@ import (
 	"context"
 	"testing"
 
+	admin "github.com/anaregdesign/hitch/pb/hitch/admin/v1"
+
 	"github.com/anaregdesign/hitch/pb/contract"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
 	"github.com/anaregdesign/hitch/sdk"
 )
 
-// Existing clients can keep exact method signatures, including callbacks,
-// instantiated generic results and both uses of the KV read API.
+// The public aliases preserve wire type identity for callbacks and bulk results.
 type reader interface {
 	Get(context.Context, *kv.GetRequest) (*kv.GetResponse, error)
 	BatchGet(context.Context, *kv.BatchGetRequest) (*kv.BatchGetResponse, error)
@@ -29,7 +30,7 @@ var (
 		Nack(context.Context, sdk.Subscription, []byte, string) (*cluster.NackResponse, error)
 	} = (*sdk.Keyspace)(nil)
 	_ interface {
-		Control(context.Context, *cluster.ControlRequest) (*cluster.ControlResponse, error)
+		Control(context.Context, *admin.ControlRequest) (*cluster.ControlResponse, error)
 		Inspect(context.Context, *cluster.TopicPartition, string) (*cluster.InspectResponse, error)
 	} = (*sdk.MessagingAdmin)(nil)
 	_ []*cluster.TopicEvent = sdk.Delivery{}.Events

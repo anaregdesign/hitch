@@ -30,7 +30,10 @@ func (g *responseDropGateway) Apply(ctx context.Context, req *connect.Request[kv
 	if g.commit {
 		g.forwards.Add(1)
 		reply, err := g.upstream.Apply(ctx, connect.NewRequest(req.Msg))
-		if err != nil || reply.Msg.GetApplied() == nil {
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		if reply.Msg.GetApplied() == nil {
 			return nil, connect.NewError(connect.CodeInternal, errors.New("upstream failed to commit the response-drop fixture"))
 		}
 	}
@@ -44,7 +47,9 @@ func TestReleaseReconcilesLostApplyReceipts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	healthy := fixture.keyspace()
-	waitGet(t, ctx, healthy, []byte{0x10})
+	// The proxy always forwards to the first replica. After a failover,
+	// the pool can pass a read while that specific process is still restarting.
+	waitGet(t, ctx, fixture.keyspace(fixture.origins[0]), []byte{0x10})
 	serverCertificate := loadCertificate(t, filepath.Join(filepath.Dir(fixture.env), "gateway-1"))
 	upstream := rawClient(t, fixture.roots, fixture.client, fixture.origins[0])
 	for _, protocol := range []struct {

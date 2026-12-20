@@ -358,11 +358,11 @@ func newWorkloadFixture(t *testing.T, dir string) *workloadFixture {
 		for i, origin := range f.origins {
 			seeds = append(seeds, sdk.SeedStore{StoreID: uint64(i + 1), Origin: origin})
 		}
-		cfg := sdk.Config{SeedStores: seeds, Credentials: sdk.Credentials{
+		cfg := sdk.DirectConfig{SeedStores: seeds, Credentials: sdk.Credentials{
 			Certificate: loadCertificate(t, filepath.Join(dir, "coordinator")), RootCAs: roots,
 		}, Observe: f.observer.record}
 		f.newDirect = func() (kvKeyspace, func(), error) {
-			client, err := sdk.NewClient(cfg)
+			client, err := sdk.NewDirectClient(cfg)
 			if err != nil {
 				return nil, nil, err
 			}

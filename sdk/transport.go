@@ -23,7 +23,7 @@ type storeCredentials struct {
 func prepareCredentials(cfg Credentials, role string) (*storeCredentials, error) {
 	cert := cfg.Certificate
 	if len(cert.Certificate) == 0 || cert.PrivateKey == nil || cfg.RootCAs == nil {
-		return nil, errors.New(role + " certificate, private key, and Store trust roots are required")
+		return nil, errors.New(role + " certificate, private key, and trust roots are required")
 	}
 	chain := make([][]byte, len(cert.Certificate))
 	for i, der := range cert.Certificate {
@@ -76,7 +76,10 @@ func (c *storeCredentials) storeClient(storeID uint64, _ string) (*http.Client, 
 			return nil
 		},
 	}
-	transport := &http.Transport{
+	return &http.Client{Transport: storeTransport{newTransport(tlsConfig)}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+}
+func newTransport(tlsConfig *tls.Config) *http.Transport {
+	return &http.Transport{
 		TLSClientConfig:     tlsConfig,
 		ForceAttemptHTTP2:   true,
 		ReadBufferSize:      64 << 10,
@@ -91,7 +94,7 @@ func (c *storeCredentials) storeClient(storeID uint64, _ string) (*http.Client, 
 			MaxReceiveBufferPerStream:     1 << 20,
 		},
 	}
-	return &http.Client{Transport: storeTransport{transport}}, nil
+
 }
 
 type storeTransport struct{ *http.Transport }

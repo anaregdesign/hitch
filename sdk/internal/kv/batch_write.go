@@ -3,9 +3,7 @@ package kv
 import (
 	"bytes"
 	"context"
-
 	"slices"
-	"sync"
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -13,8 +11,6 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
-
-const maxConcurrentBatchApplies = 8
 
 // MutationBatch records the outcome of one single-shard 1PC mutation batch.
 type MutationBatch struct {
@@ -98,25 +94,10 @@ func (h *Coordinator) ApplySingleShard(ctx context.Context, input *pb.ApplyReque
 // into bounded (<= 128 operations and <= 4 MiB) single-shard 1PC batches, and
 // executes them without triggering cross-shard 2PC.
 func (h *Coordinator) ApplyMutations(ctx context.Context, keyspace string, mutations []*pb.Mutation) ([]MutationBatch, error) {
-	if !ValidKeyspace(keyspace) {
-		return nil, status(CodeInvalidArgument, "a valid Keyspace name is required")
+	sorted, err := SortedMutations(keyspace, mutations)
+	if err != nil {
+		return nil, err
 	}
-	if len(mutations) == 0 {
-		return nil, status(CodeInvalidArgument, "ApplyMutations requires at least one mutation")
-	}
-	seen := make(map[string]bool, len(mutations))
-	sorted := make([]*pb.Mutation, len(mutations))
-	for i, mutation := range mutations {
-		key := mutation.GetKey()
-		if !validKey(key) || seen[string(key)] || !validMutation(mutation) || mutation.GetPublishOnly() != nil || len(mutation.Publications) != 0 {
-			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply mutation")
-		}
-		seen[string(key)] = true
-		sorted[i] = proto.CloneOf(mutation)
-	}
-	slices.SortFunc(sorted, func(a, b *pb.Mutation) int {
-		return bytes.Compare(a.Key, b.Key)
-	})
 	batches, err := h.partitionMutations(ctx, keyspace, sorted, false)
 	if err != nil {
 		return nil, err
@@ -125,23 +106,14 @@ func (h *Coordinator) ApplyMutations(ctx context.Context, keyspace string, mutat
 		return h.executePartitionedBatch(ctx, keyspace, batches[0], 0), nil
 	}
 	slots := make([][]MutationBatch, len(batches))
-	sem := make(chan struct{}, min(len(batches), maxConcurrentBatchApplies))
-	var wg sync.WaitGroup
-	for i, batch := range batches {
-		wg.Add(1)
-		go func(index int, items []*pb.Mutation) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				slots[index] = []MutationBatch{{Mutations: items, Err: unavailable(ctx)}}
-				return
-			}
-			slots[index] = h.executePartitionedBatch(ctx, keyspace, items, 0)
-		}(i, batch)
-	}
-	wg.Wait()
+	Parallel(len(batches), func(index int) {
+		items := batches[index]
+		if ctx.Err() != nil {
+			slots[index] = []MutationBatch{{Mutations: items, Err: unavailable(ctx)}}
+			return
+		}
+		slots[index] = h.executePartitionedBatch(ctx, keyspace, items, 0)
+	})
 	var out []MutationBatch
 	for _, group := range slots {
 		out = append(out, group...)
@@ -228,4 +200,28 @@ func (h *Coordinator) resolvePartitionRoute(ctx context.Context, physicalKey []b
 		}
 	}
 	return nil, unavailable(ctx)
+}
+
+// SortedMutations validates the entire input before dispatching any batch.
+func SortedMutations(keyspace string, mutations []*pb.Mutation) ([]*pb.Mutation, error) {
+	if !ValidKeyspace(keyspace) {
+		return nil, status(CodeInvalidArgument, "a valid Keyspace name is required")
+	}
+	if len(mutations) == 0 {
+		return nil, status(CodeInvalidArgument, "ApplyMutations requires at least one mutation")
+	}
+	seen := make(map[string]bool, len(mutations))
+	sorted := make([]*pb.Mutation, len(mutations))
+	for i, mutation := range mutations {
+		key := mutation.GetKey()
+		if !validKey(key) || seen[string(key)] || !validMutation(mutation) || mutation.GetPublishOnly() != nil || len(mutation.Publications) != 0 {
+			return nil, status(CodeInvalidArgument, "invalid or duplicate Apply mutation")
+		}
+		seen[string(key)] = true
+		sorted[i] = proto.CloneOf(mutation)
+	}
+	slices.SortFunc(sorted, func(a, b *pb.Mutation) int {
+		return bytes.Compare(a.Key, b.Key)
+	})
+	return sorted, nil
 }

@@ -190,7 +190,7 @@ func newTierFixture(ctx context.Context, t *testing.T, logs string, trace, fourt
 	f.coord = f.http(t, "coordinator")
 	f.peer = f.http(t, "store-1")
 	f.coordinators = map[string]*http.Client{
-		"test-coordinator": f.coord, "gateway-1": f.http(t, "coordinator-1"), "gateway-2": f.http(t, "coordinator-2"),
+		"test-coordinator": f.coord, "test-client": f.http(t, "coordinator-1"),
 	}
 	incarnation := make([]byte, 16)
 	if _, err := rand.Read(incarnation); err != nil {
@@ -200,7 +200,7 @@ func newTierFixture(ctx context.Context, t *testing.T, logs string, trace, fourt
 	for _, role := range []string{"operator", "coordinator", "coordinator-1", "coordinator-2", "store-1", "store-2", "store-3", "store-4"} {
 		cert := loadCertificate(t, filepath.Join(pki, role))
 		transport := newFixtureTransport(f.roots, cert)
-		peers[cert.Leaf.URIs[0].String()] = transport
+		peers[string(cert.Leaf.Raw)] = transport
 		t.Cleanup(transport.CloseIdleConnections)
 	}
 	last := uint64(3)
@@ -223,6 +223,7 @@ func newTierFixture(ctx context.Context, t *testing.T, logs string, trace, fourt
 		p.env = append(f.tlsEnv(p.name),
 			fmt.Sprintf("HITCH_STORE_ID=%d", id), "HITCH_STORE_DATA_DIR="+path, "HITCH_STORE_LISTEN_ADDR=127.0.0.1:0",
 			"HITCH_STORE_SEEDS="+f.wire.seedEnv(), "HITCH_STORE_TRAFFIC_SPLIT_MODE=off",
+			"HITCH_STORE_KEYSPACE_GRANTS=coordinator/test-client=default,coordinator/test-coordinator=default",
 			"HITCH_STORE_RECLAIM_TRANSACTIONS="+strconv.FormatBool(reclaim))
 		if id <= 3 {
 			p.env = append(p.env, "HITCH_STORE_BOOTSTRAP=true", "HITCH_CLUSTER_INCARNATION="+hex.EncodeToString(incarnation))
@@ -239,8 +240,8 @@ func newTierFixture(ctx context.Context, t *testing.T, logs string, trace, fourt
 		coordinator := filepath.Join(pki, fmt.Sprintf("coordinator-%d", index+1))
 		p := &tierProcess{binary: os.Getenv("HITCH_TIER2_GATEWAY"), name: name, logDir: logs, env: append(f.tlsEnv(name),
 			"HITCH_GATEWAY_ID="+name, "HITCH_GATEWAY_LISTEN_ADDR=127.0.0.1:0", "HITCH_STORE_SEEDS="+f.wire.seedEnv(),
-			"HITCH_COORDINATOR_TLS_CERT_FILE="+filepath.Join(coordinator, "cert.pem"),
-			"HITCH_COORDINATOR_TLS_KEY_FILE="+filepath.Join(coordinator, "key.pem"))}
+			"HITCH_GATEWAY_SIGNING_KEY_FILE="+filepath.Join(pki, "gateway-signing.key"),
+			qualificationPrincipal(t, coordinator))}
 		f.gateways[index] = p
 		f.origins = append(f.origins, tierGatewayOrigin(t, p))
 		f.start(t, ctx, p)
@@ -302,7 +303,7 @@ func (f *tierFixture) bridge(t *testing.T, id uint64, p *tierProcess, peers map[
 	}
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		uris := r.TLS.PeerCertificates[0].URIs
-		if len(uris) != 1 || peers[uris[0].String()] == nil {
+		if len(uris) != 1 || peers[string(r.TLS.PeerCertificates[0].Raw)] == nil {
 			http.Error(w, "fixture identity required", http.StatusForbidden)
 			return
 		}
@@ -328,7 +329,7 @@ func (f *tierFixture) bridge(t *testing.T, id uint64, p *tierProcess, peers map[
 				fault.delayed.Add(1)
 			}
 		}
-		ctx := context.WithValue(r.Context(), fixturePeerKey{}, wirePeer{caller, peers[caller]})
+		ctx := context.WithValue(r.Context(), fixturePeerKey{}, wirePeer{caller: caller, transport: peers[string(r.TLS.PeerCertificates[0].Raw)], serial: r.TLS.PeerCertificates[0].SerialNumber.String()})
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	}))
 	server.EnableHTTP2 = true

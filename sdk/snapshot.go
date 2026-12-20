@@ -25,7 +25,7 @@ var ErrSnapshotExpired = routing.ErrSnapshotExpired
 // concurrently. A read never renews the lease or moves to a newer cut.
 type Snapshot struct {
 	space     *Keyspace
-	lease     *cluster.SnapshotLease
+	reader    snapshotReader
 	deadline  time.Time
 	cursorKey [32]byte
 	closed    atomic.Bool
@@ -38,43 +38,61 @@ func (k *Keyspace) OpenSnapshot(ctx context.Context, ttl time.Duration) (*Snapsh
 	if k == nil || k.client == nil || ttl < time.Millisecond || ttl > time.Minute || ttl%time.Millisecond != 0 {
 		return nil, invalidRequest("a Keyspace and whole-millisecond Snapshot TTL in [1 ms, 60 s] are required")
 	}
-	ctx, cancel := context.WithTimeout(ctx, k.client.operationTimeout)
-	defer cancel()
-	r := k.client.router
-	route, err := r.Refresh(ctx, append([]byte(k.name), 0))
-	if err != nil {
-		return nil, publicError(err)
-	}
-	request := &cluster.OpenSnapshotRequest{ClusterIncarnation: route.Target.ClusterIncarnation, SnapshotId: make([]byte, 16), Keyspace: k.name, TtlMs: uint64(ttl.Milliseconds())}
-	if _, err := rand.Read(request.SnapshotId); err != nil {
-		return nil, err
-	}
-	var key [32]byte
-	if _, err := rand.Read(key[:]); err != nil {
-		return nil, err
-	}
-	// Start before the first transport attempt. Retries, network latency and
-	// queues consume the budget, even if a Catalog leader changes.
 	start := time.Now()
-	acquire, stop := context.WithTimeout(ctx, ttl)
+	acquire, stop := context.WithTimeout(ctx, min(ttl, k.client.operationTimeout))
 	defer stop()
-	reply, err := r.OpenSnapshot(acquire, request)
+	reader, remaining, err := k.client.backend.openSnapshot(acquire, k.name, ttl)
 	if err != nil {
 		if time.Since(start) >= ttl {
 			return nil, ErrSnapshotExpired
 		}
 		return nil, publicError(err)
 	}
-	l := reply.GetLease()
-	if l.GetReadTs() == 0 || !bytes.Equal(l.ClusterIncarnation, request.ClusterIncarnation) || !bytes.Equal(l.SnapshotId, request.SnapshotId) || l.Keyspace != k.name || l.ExpiresUnixMs == 0 || reply.RemainingMs > request.TtlMs {
-		return nil, publicError(connect.NewError(connect.CodeInternal, errors.New("invalid snapshot lease")))
-	}
-	until := start.Add(time.Duration(reply.RemainingMs) * time.Millisecond)
-	if !time.Now().Before(until) {
+	until := start.Add(remaining)
+	if remaining > ttl || !time.Now().Before(until) {
+		reader.Close()
 		return nil, ErrSnapshotExpired
 	}
-	reader := &Client{router: r, coordinator: r.SnapshotReader(l), operationTimeout: k.client.operationTimeout}
-	return &Snapshot{space: &Keyspace{name: k.name, client: reader}, lease: l, deadline: until, cursorKey: key}, nil
+	snap := &Snapshot{space: k, reader: reader, deadline: until}
+	rand.Read(snap.cursorKey[:])
+	return snap, nil
+}
+
+type snapshotReader interface {
+	Get(context.Context, *GetRequest) (*GetResponse, error)
+	SnapshotBatchGet(context.Context, *BatchGetRequest) (*BatchGetResponse, error)
+	Scan(context.Context, *ScanRequest) (*ScanResponse, error)
+	release(context.Context) error
+	Close()
+}
+
+type directSnapshot struct {
+	*kv.Coordinator
+	router *routing.Router
+	lease  *cluster.SnapshotLease
+}
+
+func (s *directSnapshot) release(ctx context.Context) error {
+	return s.router.CloseSnapshot(ctx, s.lease)
+}
+
+func (b *directBackend) openSnapshot(ctx context.Context, name string, ttl time.Duration) (snapshotReader, time.Duration, error) {
+	r := b.router
+	route, err := r.Refresh(ctx, append([]byte(name), 0))
+	if err != nil {
+		return nil, 0, err
+	}
+	request := &cluster.OpenSnapshotRequest{ClusterIncarnation: route.Target.ClusterIncarnation, SnapshotId: make([]byte, 16), Keyspace: name, TtlMs: uint64(ttl.Milliseconds())}
+	rand.Read(request.SnapshotId)
+	reply, err := r.OpenSnapshot(ctx, request)
+	if err != nil {
+		return nil, 0, err
+	}
+	l := reply.GetLease()
+	if l.GetReadTs() == 0 || !bytes.Equal(l.ClusterIncarnation, request.ClusterIncarnation) || !bytes.Equal(l.SnapshotId, request.SnapshotId) || l.Keyspace != name || l.ExpiresUnixMs == 0 || reply.RemainingMs > request.TtlMs {
+		return nil, 0, connect.NewError(connect.CodeInternal, errors.New("invalid snapshot lease"))
+	}
+	return &directSnapshot{r.SnapshotReader(l), r, l}, time.Duration(reply.RemainingMs) * time.Millisecond, nil
 }
 
 // Close prevents further use immediately, including when the release RPC
@@ -84,11 +102,11 @@ func (s *Snapshot) Close(ctx context.Context) error {
 		return nil
 	}
 	if !s.closed.Swap(true) {
-		s.space.client.coordinator.Close()
+		s.reader.Close()
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.space.client.operationTimeout)
 	defer cancel()
-	if err := s.space.client.router.CloseSnapshot(ctx, s.lease); err != nil {
+	if err := s.reader.release(ctx); err != nil {
 		return publicError(err)
 	}
 	return nil
@@ -103,20 +121,25 @@ type snapshotRequest interface {
 	GetReadView() []byte
 }
 
-func snapshotRead[Req snapshotRequest, Resp any](ctx context.Context, s *Snapshot, q Req, bind func(Req, string) Req, read func(*kv.Coordinator, context.Context, Req) (*Resp, error)) (*Resp, error) {
+func snapshotRead[Req snapshotRequest, Resp any](ctx context.Context, s *Snapshot, q Req, bind func(Req, string) Req, read func(snapshotReader, context.Context, Req) (*Resp, error)) (*Resp, error) {
 	if s.expired() {
 		return nil, ErrSnapshotExpired
 	}
 	if len(q.GetReadView()) != 0 {
 		return nil, invalidRequest("Snapshot reads cannot carry a ReadView")
 	}
-	ctx, cancel := context.WithDeadline(ctx, s.deadline)
+	ctx, cancel := context.WithTimeout(ctx, min(time.Until(s.deadline), s.space.client.operationTimeout))
 	defer cancel()
-	out, err := executeShallow(ctx, s.space, q, bind, read)
+	q, err := boundRequest(s.space, q, bind)
+	if err != nil {
+		return nil, err
+	}
+	out, err := read(s.reader, ctx, q)
+	err = normalizeError(err)
 	if errors.Is(err, ErrSnapshotExpired) && !s.closed.Swap(true) {
 		// Once the Catalog has refused this cut, a later clock change must
 		// never revive the handle.
-		s.space.client.coordinator.Close()
+		s.reader.Close()
 	}
 	if s.expired() {
 		return nil, ErrSnapshotExpired
@@ -129,12 +152,12 @@ func snapshotRead[Req snapshotRequest, Resp any](ctx context.Context, s *Snapsho
 
 // Get reads one record as of the snapshot, including a possible absence.
 func (s *Snapshot) Get(ctx context.Context, q *GetRequest) (*GetResponse, error) {
-	return snapshotRead(ctx, s, q, bindGetRequest, (*kv.Coordinator).Get)
+	return snapshotRead(ctx, s, q, bindGetRequest, snapshotReader.Get)
 }
 
 // BatchGet preserves input order, duplicates and absences across shards.
 func (s *Snapshot) BatchGet(ctx context.Context, q *BatchGetRequest) (*BatchGetResponse, error) {
-	return snapshotRead(ctx, s, q, bindBatchGetRequest, (*kv.Coordinator).SnapshotBatchGet)
+	return snapshotRead(ctx, s, q, bindBatchGetRequest, snapshotReader.SnapshotBatchGet)
 }
 
 // Scan reads one page. A continuation belongs only to this handle and range.
@@ -153,7 +176,7 @@ func (s *Snapshot) Scan(ctx context.Context, q *ScanRequest) (*ScanResponse, err
 		q = bindScanRequest(q, q.Keyspace)
 		q.PageToken = token[1+sha256.Size:]
 	}
-	out, err := snapshotRead(ctx, s, q, bindScanRequest, (*kv.Coordinator).Scan)
+	out, err := snapshotRead(ctx, s, q, bindScanRequest, snapshotReader.Scan)
 	if err != nil {
 		return nil, err
 	}

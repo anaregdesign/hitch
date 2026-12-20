@@ -104,8 +104,11 @@ func (q *parityFixture) publicResponseLoss(t *testing.T, ctx context.Context, wr
 		t.Fatalf("Apply replayed or uncertainty lost: %v; received %d forwarded %d", err, proxy.calls.Load(), proxy.forwards.Load())
 	}
 	t.Logf("public operation=%s received=%d forwarded=%d outcome=unknown", write.value, proxy.calls.Load(), proxy.forwards.Load())
+	// Both coordinators carry the same principal. Distinguish the two
+	// Gateway processes by the verified test leaf serial instead.
+	first := loadCertificate(t, filepath.Join(q.dir, "coordinator-1")).Leaf.SerialNumber.String()
 	for _, event := range q.wire.forKey(write.key) {
-		if event.ref.CoordinatorId != "gateway-1" {
+		if event.ref.CoordinatorId != "test-client" || event.Serial != first {
 			t.Fatalf("public Apply replayed against a second Gateway: %+v", event)
 		}
 	}
@@ -316,7 +319,7 @@ func (q *parityFixture) rolesAndFence(t *testing.T, ctx context.Context) {
 		t.Fatalf("coordinator gained online backup administration: %v", err)
 	}
 	status := clusterv1connect.NewTransactionServiceClient(httpClient, backendOrigin(store))
-	ref := &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "gateway-2"}
+	ref := &cluster.TxnRef{Keyspace: sdk.DefaultKeyspace, PrimaryKey: key, StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation, CoordinatorId: "test-client"}
 	if _, err := status.GetPrimaryStatus(ctx, connect.NewRequest(&cluster.GetPrimaryStatusRequest{Target: route.Target, Transaction: ref})); connect.CodeOf(err) != connect.CodePermissionDenied {
 		t.Fatalf("coordinator could query another identity's transaction: %v", err)
 	}

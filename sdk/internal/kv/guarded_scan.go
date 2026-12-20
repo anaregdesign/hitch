@@ -11,7 +11,7 @@ import (
 // GuardedScan returns a complete bounded scan with a guard for every visited
 // shard, including empty intervals. It is speculative until Apply validates
 // all guards. Never return a partial list when a page cannot be certified.
-func (h *Coordinator) GuardedScan(ctx context.Context, space string, bounds *pb.KeyRange) ([]*pb.Record, []*pb.Check, error) {
+func GuardedScan(ctx context.Context, space string, bounds *pb.KeyRange, scan func(context.Context, *pb.ScanRequest) (*pb.ScanResponse, error)) ([]*pb.Record, []*pb.Check, error) {
 	start, end, err := physicalRangeBounds(space, bounds)
 	if err != nil {
 		return nil, nil, err
@@ -26,7 +26,7 @@ func (h *Coordinator) GuardedScan(ctx context.Context, space string, bounds *pb.
 		if err != nil {
 			return nil, nil, err
 		}
-		page, err := h.Scan(ctx, req)
+		page, err := scan(ctx, req)
 		if err != nil {
 			return nil, nil, err
 		}

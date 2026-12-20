@@ -28,6 +28,7 @@ type storeDispatch struct {
 	Store     uint64 `json:"store"`
 	Procedure string `json:"procedure"`
 	Caller    string `json:"caller"`
+	Serial    string `json:"serial"`
 	Start     uint64 `json:"start_ts"`
 	Forwarded bool   `json:"forwarded"`
 	Outcome   string `json:"outcome,omitempty"`
@@ -65,7 +66,7 @@ func (f *releaseFixture) startWire() *qualificationWire {
 	for _, file := range []string{"coordinator", "coordinator-1", "coordinator-2"} {
 		cert := loadCertificate(t, filepath.Join(dir, file))
 		transport := newFixtureTransport(f.roots, cert)
-		clients[cert.Leaf.URIs[0].String()] = transport
+		clients[string(cert.Leaf.Raw)] = transport
 		t.Cleanup(transport.CloseIdleConnections)
 	}
 	for id := uint64(1); id <= 4; id++ {
@@ -77,12 +78,12 @@ func (f *releaseFixture) startWire() *qualificationWire {
 		attachWire(wire, mux, id, func() string { return backendOrigin(id) })
 		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			uri := r.TLS.PeerCertificates[0].URIs
-			if len(uri) != 1 || clients[uri[0].String()] == nil {
+			if len(uri) != 1 || clients[string(r.TLS.PeerCertificates[0].Raw)] == nil {
 				http.Error(w, "qualification bridge requires a fixture coordinator", http.StatusForbidden)
 				return
 			}
 			caller := uri[0].String()
-			ctx := context.WithValue(r.Context(), fixturePeerKey{}, wirePeer{caller, clients[caller]})
+			ctx := context.WithValue(r.Context(), fixturePeerKey{}, wirePeer{caller: caller, transport: clients[string(r.TLS.PeerCertificates[0].Raw)], serial: r.TLS.PeerCertificates[0].SerialNumber.String()})
 			mux.ServeHTTP(w, r.WithContext(ctx))
 		}))
 		server.EnableHTTP2 = true
@@ -174,6 +175,7 @@ func (t fixtureRelayTransport) RoundTrip(req *http.Request) (*http.Response, err
 
 type wirePeer struct {
 	caller    string
+	serial    string
 	transport *http.Transport
 }
 
@@ -191,7 +193,8 @@ func traceRPC[Req, Resp any](ctx context.Context, wire *qualificationWire, id ui
 	if ref == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, errors.New("missing fixture transaction reference"))
 	}
-	dispatch := &storeDispatch{Store: id, Procedure: procedure, Caller: ctx.Value(fixturePeerKey{}).(wirePeer).caller,
+	peer := ctx.Value(fixturePeerKey{}).(wirePeer)
+	dispatch := &storeDispatch{Store: id, Procedure: procedure, Caller: peer.caller, Serial: peer.serial,
 		Start: ref.StartTs, ref: proto.CloneOf(ref)}
 	wire.mu.Lock()
 	cut := wire.cut

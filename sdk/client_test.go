@@ -195,7 +195,7 @@ func (p *testPKI) client(t *testing.T, observe func(sdk.Event), seeds ...sdk.See
 	for len(seeds) < 3 {
 		seeds = append(seeds, p.seed(t, uint64(len(seeds)+1), (&testStore{}).handler()))
 	}
-	client, err := sdk.NewClient(sdk.Config{
+	client, err := sdk.NewDirectClient(sdk.DirectConfig{
 		SeedStores: seeds, Credentials: p.credentials(t, "sdk-test"),
 		OperationTimeout: 2 * time.Second, Observe: observe,
 	})

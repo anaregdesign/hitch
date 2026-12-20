@@ -31,7 +31,7 @@ func TestFlashlightDirect(t *testing.T) {
 	if dir == "" {
 		t.Skip("set HITCH_COMPOSE_DIRECT_PKI_DIR and run this test on the three-Store fixture network")
 	}
-	client, err := sdk.NewClient(sdk.Config{
+	client, err := sdk.NewDirectClient(sdk.DirectConfig{
 		SeedStores: []sdk.SeedStore{
 			{StoreID: 1, Origin: "https://store-1:8443"},
 			{StoreID: 2, Origin: "https://store-2:8443"},
