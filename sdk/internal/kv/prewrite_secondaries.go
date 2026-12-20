@@ -478,6 +478,7 @@ func (h *Coordinator) flushShardResolveBatch(ctx context.Context, route *cluster
 		Entries: entries,
 	}
 	staleRoute := false
+	var calls StoreRPCSeries
 	for _, replica := range candidateReplicas(route) {
 		store, err := h.routes.Replica(replica)
 		if err != nil {
@@ -488,7 +489,7 @@ func (h *Coordinator) flushShardResolveBatch(ctx context.Context, route *cluster
 			return
 		}
 		hop, cancel := context.WithTimeout(ctx, asyncResolveHopTimeout)
-		_, err = resolver.ResolveLocks(hop, req)
+		_, err = resolver.ResolveLocks(calls.Next(hop), req)
 		cancel()
 		if err == nil {
 			h.routes.ObserveLeaderHint(route, replica.ReplicaId)
@@ -554,6 +555,7 @@ func (h *Coordinator) resolveBatchBestEffort(ctx context.Context, ref *cluster.T
 		position := physicalPosition(ref.Keyspace, keys[0])
 		resolved := false
 		var count int
+		var calls StoreRPCSeries
 		for refresh := 0; refresh < 2 && ctx.Err() == nil; refresh++ {
 			route := hint
 			hint = nil
@@ -589,7 +591,7 @@ func (h *Coordinator) resolveBatchBestEffort(ctx context.Context, ref *cluster.T
 					return
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				_, err = resolver.ResolveLocks(hop, req)
+				_, err = resolver.ResolveLocks(calls.Next(hop), req)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/store/internal/consensus"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
 )
 
@@ -18,6 +17,8 @@ const (
 	prewriteInlineResolveTimeout    = 250 * time.Millisecond
 	maxPrewriteLatchWaitersPerKey   = 8
 )
+
+var errPrewriteLatchFull = errors.New("prewrite key latch waiter limit reached")
 
 type keyLatchTable struct {
 	mu      sync.Mutex
@@ -62,7 +63,7 @@ func (t *keyLatchTable) acquire(ctx context.Context, sortedKeys []string) (func(
 			if t.waiters[key] >= maxPrewriteLatchWaitersPerKey {
 				t.mu.Unlock()
 				t.releaseSlice(sortedKeys[:i])
-				return nil, consensus.ErrBusy
+				return nil, errPrewriteLatchFull
 			}
 			if t.waiters == nil {
 				t.waiters = make(map[string]int, len(sortedKeys))

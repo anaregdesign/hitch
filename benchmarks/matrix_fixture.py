@@ -19,16 +19,17 @@ def bootstrap(rows):
                          for i in range(1, 4)}}
 
 
-def request(pki, store, transfer=None):
+def request(pki, store, transfer=None, *, policy=None):
     role = f'store-{store}' if transfer else 'operator'
     endpoint = '/internal/topology/leader-balance' if transfer else '/operator/topology/balance-leaders'
     args = ['curl', '--noproxy', '*', '--silent', '--show-error', '--fail', '--max-time', '3',
             '--cacert', str(pki / 'ca.pem'), '--cert', str(pki / role / 'cert.pem'),
             '--key', str(pki / role / 'key.pem')]
     if transfer:
-        uncertainty = os.environ.get('HITCH_MATRIX_CLOCK_UNCERTAINTY_US')
-        if uncertainty:
-            args.extend(['-H', f'Hitch-Messaging-Policy: .clock.{int(uncertainty)}'])
+        if policy is None:
+            raise ValueError('missing effective Store policy')
+        if policy:
+            args.extend(['-H', f'Hitch-Messaging-Policy: {policy}'])
         args.extend(['-H', 'Content-Type: application/json', '-d', json.dumps(transfer)])
     result = subprocess.run([*args, f'https://localhost:{18440 + store}{endpoint}'],
                             text=True, capture_output=True, check=False)
@@ -38,6 +39,10 @@ def request(pki, store, transfer=None):
 def place(pki, results, placement, rows):
     # Only bootstrap voters on the disposable local fixture. Never register
     # an external host or change placement membership to force a match.
+    policy = json.loads((results / 'matrix-policy.json').read_text())['peer_policy']
+    uncertainty = os.environ.get('HITCH_MATRIX_CLOCK_UNCERTAINTY_US')
+    if uncertainty and not policy.endswith(f'.clock.{int(uncertainty)}'):
+        raise ValueError('clock override differs from effective Store policy')
     desired = dict(enumerate(map(int, placement.split(',')), 1))
     if len(desired) != (rows[0].get('groups') or 2) + 1 or set(desired.values()) - {1, 2, 3}:
         raise ValueError('specify one voter (1..3) for Catalog and each data group')
@@ -58,7 +63,7 @@ def place(pki, results, placement, rows):
                 if store not in (1, 2, 3) or target == store:
                     continue
                 reply = request(pki, store, dict(action='transfer', group_id=group,
-                                                 target_store_id=target, require_quiet=False))
+                                                 target_store_id=target, require_quiet=False), policy=policy)
                 events.append(dict(group=group, source=store, target=target, result=reply))
         time.sleep(0.2)
     raise ValueError(f'could not obtain {desired}, last placement {current}')

@@ -709,6 +709,36 @@ func TestCachedPrimaryFinishUnavailableIsUnknownWithinDeadline(t *testing.T) {
 	})
 }
 
+func TestPrewriteRPCSeriesOnRetriedTransaction(t *testing.T) {
+	route := makeRoute(2, nil, nil)
+	route.Replicas = append(route.Replicas, &cluster.ShardReplica{ReplicaId: 2}, &cluster.ShardReplica{ReplicaId: 3})
+	ref := &cluster.TxnRef{Keyspace: "default", PrimaryKey: []byte("a"), StartTs: 1, ClusterIncarnation: route.Target.ClusterIncarnation}
+	var repeated []bool
+	probe := &finishRouteProbe{replica: func(replica *cluster.ShardReplica) (Replica, error) {
+		if replica.ReplicaId == 1 {
+			return nil, io.ErrUnexpectedEOF // Setup failed before dispatch.
+		}
+		return secondaryTestStore{send: func(ctx context.Context, _ *cluster.PrewriteRequest) (*cluster.PrewriteResponse, error) {
+			if retry, ok := WorkloadAttempt(ctx); !ok || !retry {
+				t.Error("lost advisory transaction retry attribution")
+			}
+			repeated = append(repeated, StoreRPCRetry(ctx))
+			if replica.ReplicaId == 2 {
+				return nil, finishRoutingError(cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER, nil)
+			}
+			return prepared(2), nil
+		}}, nil
+	}}
+	h := New(probe, "coordinator")
+	defer h.Close()
+	keys := [][]byte{ref.PrimaryKey}
+	result, err := h.prewriteShard(t.Context(), ref, transactionKeys(secondaryApply("a"), keys),
+		&cluster.PrimaryPrewrite{ParticipantKeys: keys}, true, route)
+	if err != nil || result.dispatched != 2 || !slices.Equal(repeated, []bool{false, true}) {
+		t.Fatalf("prewrite = %+v, %v, repeated dispatches = %v", result, err, repeated)
+	}
+}
+
 func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes(t *testing.T) {
 	const keyspace = "ks-22"
 	midpoint := physicalPosition(keyspace, []byte("m"))
@@ -718,6 +748,17 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 		Reason:       pb.ErrorReason_ERROR_REASON_TRANSACTION_CONFLICT,
 		StoreReplied: true,
 		Cause:        io.ErrUnexpectedEOF,
+	}
+	checkRetries := func(t *testing.T, h *Coordinator, want ...string) {
+		var got []string
+		h.SetTransactionRetryObserver(func(mode, reason string) {
+			got = append(got, mode+"/"+reason)
+		})
+		t.Cleanup(func() {
+			if !slices.Equal(got, want) {
+				t.Errorf("transaction retries = %v, want %v", got, want)
+			}
+		})
 	}
 
 	t.Run("unconditional_conflict_converges_to_applied", func(t *testing.T) {
@@ -741,6 +782,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 			return committed(req.GetCommit().GetCommitTs()), nil
 		}
 		h := transactionHandler(router)
+		checkRetries(t, h, "2pc/conflict", "2pc/conflict")
 		h.SetParallelSecondaryPrewriteLimit(8)
 		h.SetCachedPrimaryFinishRoute(true)
 		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
@@ -779,6 +821,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 			return rolledBack(), nil
 		}
 		h := transactionHandler(router)
+		checkRetries(t, h, "2pc/conflict")
 		h.SetParallelSecondaryPrewriteLimit(8)
 		reply, err := h.Apply(t.Context(), &pb.ApplyRequest{
 			Keyspace: keyspace,
@@ -803,6 +846,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 			return rolledBack(), nil
 		}
 		h := transactionHandler(router)
+		checkRetries(t, h)
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Millisecond)
 		defer cancel()
 		_, err := h.Apply(ctx, &pb.ApplyRequest{
@@ -891,6 +935,7 @@ func TestTwoPhaseApplyRetriesRolledBackConflictAndPreservesDeterministicOutcomes
 			return committed(req.GetCommit().GetCommitTs()), nil
 		}
 		h := transactionHandler(router)
+		checkRetries(t, h, "2pc/failover_rollback")
 		h.SetParallelSecondaryPrewriteLimit(8)
 		h.SetCachedPrimaryFinishRoute(true)
 		req := &pb.ApplyRequest{

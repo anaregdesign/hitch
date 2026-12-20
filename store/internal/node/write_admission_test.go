@@ -16,7 +16,7 @@ import (
 func TestBacklogRejectionMetrics(t *testing.T) {
 	n := &Node{ctx: t.Context(), cfg: config.Config{DataDir: t.TempDir()}}
 	ops := n.StartMaintenance(MaintenanceOptions{Interval: -1})
-	if n.admission.rejectBacklog(mvcc.PersistenceDebt{Frames: 32}) {
+	if err := n.admission.checkBacklog(mvcc.PersistenceDebt{Frames: 32}); err != nil {
 		t.Fatal("maintenance pressure rejected a foreground write")
 	}
 	for _, d := range []mvcc.PersistenceDebt{
@@ -25,7 +25,7 @@ func TestBacklogRejectionMetrics(t *testing.T) {
 		{Frames: 48, Entries: 49151},
 		{Failed: true, Frames: 64, Bytes: 32 << 20, Entries: 65535, Oldest: time.Second},
 	} {
-		if !n.admission.rejectBacklog(d) {
+		if err := n.admission.checkBacklog(d); !errors.Is(err, errPersistenceBacklog) {
 			t.Fatalf("failed to reject %+v", d)
 		}
 	}
@@ -54,7 +54,7 @@ func TestConcurrentBacklogMetricsSumToTotal(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range 10000 {
-			a.rejectBacklog(mvcc.PersistenceDebt{Frames: 48, Failed: i%2 == 0})
+			_ = a.checkBacklog(mvcc.PersistenceDebt{Frames: 48, Failed: i%2 == 0})
 		}
 	})
 	for i := range 10 {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,13 +32,6 @@ type boundedTime struct {
 	// or by a Raft callback. Retain the high end even on an uncertain write.
 	mu                sync.Mutex
 	term, next, upper uint64
-}
-
-func (n *Node) peerPolicy(policy string) string {
-	if d := n.cfg.ClockUncertaintyMicros; d != 0 {
-		return policy + ".clock." + strconv.FormatUint(d, 10)
-	}
-	return policy
 }
 
 func timeBucket(now int64, bound, floor, previous uint64) (uint64, error) {

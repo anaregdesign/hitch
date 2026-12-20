@@ -115,13 +115,21 @@ local accounting mechanism, with no protection against deliberate tampering.
 | `holdout` | Fresh samples of nonstandard sizes, concurrency, distributions, transaction shapes and read/write mixes. Its declared domain covers one or two shards. |
 
 The optional placement override uses local bootstrap voters and mTLS.
-Leave it unset when testing natural leader placement. For an experimental
-clock policy, set `HITCH_MATRIX_CLOCK_UNCERTAINTY_US` to the same value as
-the separately configured Stores so that transfer requests identify the
-policy. This option configures only the transfer client. With custom
-messaging policies provision and verify placement independently.
+Leave it unset when testing natural leader placement. The fixture parses
+each voter's effective Compose environment with the Store configuration
+parser. It saves the common messaging and clock fingerprint and precheck
+setting in `matrix-policy.json`. Transfers send that fingerprint. If set,
+`HITCH_MATRIX_CLOCK_UNCERTAINTY_US` asserts the configured clock bound.
+Inconsistent policies stop the run before placement.
 
 ### Matrix inputs and evidence
+
+To isolate actual deletes from no-ops, set `delete_state` to `present` or
+`absent` on a paced sequential single-key Delete-only row. Schedule at
+most `records × groups` offers. The driver verifies every scheduled key
+before timing and uses each slot once, including after skipped offers.
+Other Delete rows have uncontrolled initial presence at each operation.
+
 
 Each JSON array contains 1–256 uniquely named rows. Use the complete
 generated rows as templates. The driver rejects unsupported bounds. Keep
@@ -148,7 +156,11 @@ status. It reports successful operations/s separately from write ACKs/s.
 Review `operation_tails` for every mixed workload. A `clear` result refers
 only to one eligible p99 comparison. A dropped offer, unmatched inputs or
 absent successful responses cannot clear a comparison. Report failed
-conditions with their all-attempt distribution. Under open-loop pacing the
+conditions with their own distribution. Review `condition_failed_tails`
+and `operation_delivery` independently. The latter compares successes per
+attempt, successes per offer, attempts per offer and skipped counts even
+when successful p99 is unchanged. Historical captures without outcome
+latency cannot clear the failed-condition check. Under open-loop pacing the
 driver skips expired/busy slots and records those counts separately.
 When comparing conditional requests, record each Store's effective
 `HITCH_STORE_CHECK_BEFORE_PROPOSE` setting. Include both satisfied and
@@ -156,6 +168,14 @@ unsatisfied checks and distinguish actual deletes from absent keys.
 Use [fixed-setting controls](../docs/design/benchmark-verification.md#choosing-when-to-check-a-condition)
 on the same revision when defaults differ across revisions.
 Counters cover the surrounding scrapes and can include maintenance.
+`prewrite_rejections` splits primary and secondary RPC rejections by
+latch, Raft proposal, backlog, disk and other limits. Global admission
+counters overlap these RPCs. Legacy captures can have unattributed refusals.
+Direct SDK `transaction_retries` count restarted attempts after backoff.
+`store_rpc_retries` count repeated dispatches within a routed call.
+`retry_advice` counts Store requests to restart, even when the client
+stops. A null retry count means the client could not observe it, including
+Gateway clients and older SDK captures.
 Missing event series provide no proof of exposure. Record hardware, clock,
 media, dataset, source hashes, binary flags and response correctness
 independently. This tool does not establish causal attribution, statistical

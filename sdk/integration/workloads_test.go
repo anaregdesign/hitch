@@ -741,39 +741,41 @@ type workloadTiming struct {
 
 type workloadResult struct {
 	workloadTiming
-	EndedUnixMS      int64                     `json:"ended_unix_ms"`
-	ElapsedMS        float64                   `json:"elapsed_ms"`
-	LimitedWorkers   int                       `json:"limited_workers"`
-	Offered          int64                     `json:"offered"`
-	Attempted        int                       `json:"attempted"`
-	AttemptedPerSec  float64                   `json:"attempted_per_sec"`
-	SkippedBusy      int64                     `json:"skipped_busy"`
-	SkippedLate      int64                     `json:"skipped_late"`
-	SuccessLatency   *workloadQuantile         `json:"successful_latency_ms,omitempty"`
-	AllLatency       *workloadQuantile         `json:"all_latency_ms,omitempty"`
-	Operations       map[string]*workloadStats `json:"operations"`
-	RPC              map[string]*workloadStats `json:"rpc"`
-	SDK              map[string]*workloadStats `json:"sdk_events,omitempty"`
-	Slices           []scaleoutSliceSummary    `json:"slices,omitempty"`
-	ScheduledLatency *workloadQuantile         `json:"scheduled_latency_ms,omitempty"`
+	RetryEventsObserved bool                      `json:"sdk_retry_events_observed,omitempty"`
+	EndedUnixMS         int64                     `json:"ended_unix_ms"`
+	ElapsedMS           float64                   `json:"elapsed_ms"`
+	LimitedWorkers      int                       `json:"limited_workers"`
+	Offered             int64                     `json:"offered"`
+	Attempted           int                       `json:"attempted"`
+	AttemptedPerSec     float64                   `json:"attempted_per_sec"`
+	SkippedBusy         int64                     `json:"skipped_busy"`
+	SkippedLate         int64                     `json:"skipped_late"`
+	SuccessLatency      *workloadQuantile         `json:"successful_latency_ms,omitempty"`
+	AllLatency          *workloadQuantile         `json:"all_latency_ms,omitempty"`
+	Operations          map[string]*workloadStats `json:"operations"`
+	RPC                 map[string]*workloadStats `json:"rpc"`
+	SDK                 map[string]*workloadStats `json:"sdk_events,omitempty"`
+	Slices              []scaleoutSliceSummary    `json:"slices,omitempty"`
+	ScheduledLatency    *workloadQuantile         `json:"scheduled_latency_ms,omitempty"`
 }
 
 type workloadStats struct {
-	Offered         int               `json:"offered"`
-	OfferedPerSec   float64           `json:"offered_per_sec"`
-	Attempted       int               `json:"attempted"`
-	Successful      int               `json:"successful"`
-	Outcomes        map[string]int    `json:"outcomes"`
-	Receipts        map[string]int    `json:"receipt_observations,omitempty"`
-	Records         int               `json:"records"`
-	ValueBytes      int               `json:"logical_value_bytes"`
-	AttemptedPerSec float64           `json:"attempted_per_sec"`
-	SuccessPerSec   float64           `json:"successful_per_sec"`
-	SuccessLatency  *workloadQuantile `json:"successful_latency_ms,omitempty"`
-	AllLatency      *workloadQuantile `json:"all_latency_ms,omitempty"`
+	Offered         int                          `json:"offered"`
+	OfferedPerSec   float64                      `json:"offered_per_sec"`
+	Attempted       int                          `json:"attempted"`
+	Successful      int                          `json:"successful"`
+	Outcomes        map[string]int               `json:"outcomes"`
+	Receipts        map[string]int               `json:"receipt_observations,omitempty"`
+	Records         int                          `json:"records"`
+	ValueBytes      int                          `json:"logical_value_bytes"`
+	AttemptedPerSec float64                      `json:"attempted_per_sec"`
+	SuccessPerSec   float64                      `json:"successful_per_sec"`
+	SuccessLatency  *workloadQuantile            `json:"successful_latency_ms,omitempty"`
+	AllLatency      *workloadQuantile            `json:"all_latency_ms,omitempty"`
+	OutcomeLatency  map[string]*workloadQuantile `json:"outcome_latency_ms,omitempty"`
 	// Kept only while calculating exact nearest-rank quantiles for this window.
 	latencies    []time.Duration
-	successTimes []time.Duration
+	outcomeTimes map[string][]time.Duration
 }
 
 type workloadQuantile struct {
@@ -790,17 +792,17 @@ func summarizeWorkload(samples []workloadCall, elapsed time.Duration) map[string
 	for _, sample := range samples {
 		stat := stats[sample.operation]
 		if stat == nil {
-			stat = &workloadStats{Outcomes: make(map[string]int)}
+			stat = &workloadStats{Outcomes: make(map[string]int), outcomeTimes: make(map[string][]time.Duration)}
 			stats[sample.operation] = stat
 		}
 		stat.Attempted++
 		stat.Outcomes[sample.outcome]++
 		stat.latencies = append(stat.latencies, sample.latency)
+		stat.outcomeTimes[sample.outcome] = append(stat.outcomeTimes[sample.outcome], sample.latency)
 		if sample.outcome == "ok" {
 			stat.Successful++
 			stat.Records += sample.records
 			stat.ValueBytes += sample.bytes
-			stat.successTimes = append(stat.successTimes, sample.latency)
 		}
 		if sample.receipt != "" {
 			if stat.Receipts == nil {
@@ -813,8 +815,16 @@ func summarizeWorkload(samples []workloadCall, elapsed time.Duration) map[string
 		stat.AttemptedPerSec = float64(stat.Attempted) / elapsed.Seconds()
 		stat.SuccessPerSec = float64(stat.Successful) / elapsed.Seconds()
 		stat.AllLatency = workloadQuantiles(stat.latencies)
-		stat.SuccessLatency = workloadQuantiles(stat.successTimes)
-		stat.latencies, stat.successTimes = nil, nil
+		stat.OutcomeLatency = make(map[string]*workloadQuantile, len(stat.outcomeTimes))
+		for outcome, times := range stat.outcomeTimes {
+			if len(times) == stat.Attempted {
+				stat.OutcomeLatency[outcome] = stat.AllLatency
+			} else {
+				stat.OutcomeLatency[outcome] = workloadQuantiles(times)
+			}
+		}
+		stat.SuccessLatency = stat.OutcomeLatency["ok"]
+		stat.latencies, stat.outcomeTimes = nil, nil
 	}
 	return stats
 }
@@ -965,7 +975,7 @@ func runWorkloadWithState(t *testing.T, fixture *workloadFixture, profile worklo
 		SkippedBusy:     offers.busy, SkippedLate: skippedLate,
 		SuccessLatency: workloadQuantiles(successLatencies), AllLatency: workloadQuantiles(allLatencies),
 		Operations: summarizeWorkload(operations, duration), RPC: summarizeWorkload(rpcs, duration),
-		SDK: summarizeWorkload(sdkCalls, duration)}
+		SDK: summarizeWorkload(sdkCalls, duration), RetryEventsObserved: fixture.path == "direct"}
 	if scheduled != nil {
 		// Slots handed to at most one worker. Keep missed slots out of
 		// quantiles and visible in skipped_busy / skipped_late.

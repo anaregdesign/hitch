@@ -133,3 +133,89 @@ class EvidenceTest(unittest.TestCase):
                        dict(matrix=dict(row, seed=99))]:
             with self.assertRaises(ValueError):
                 report.summarize(dict(data, workload=dict(w, **change)), row, 1)
+
+    @staticmethod
+    def write_window(row, ok, failed=0, failed_ms=1):
+        mode = f"{row['shards']}pc"
+        op = f"matrix_{row['mutation']}_{mode}"
+        planned = row['offer_rate']
+        counts = {name: n for name, n in [('ok', ok), ('condition_failed', failed)] if n}
+        good = dict(p50=1, p95=1, p99=1, p999=1, max=1, mean=1)
+        bad = dict.fromkeys(good, failed_ms)
+        stat = dict(offered=planned, attempted=ok + failed, successful=ok, outcomes=counts,
+                    outcome_latency_ms={}, all_latency_ms=bad if failed else good)
+        w = dict(suite='matrix', profile=row['name'], matrix=row, path='direct', workers=row['workers'],
+                 mix_percent=[dict(operation=op, percent=100)], repetition=1,
+                 started_unix_ms=501, requested_duration_ms=1000, elapsed_ms=1001, attempted=ok + failed,
+                 offered=planned, skipped_late=planned - ok - failed, skipped_busy=0, limited_workers=0,
+                 all_latency_ms=stat['all_latency_ms'], scheduled_latency_ms=stat['all_latency_ms'],
+                 offer_rate=planned, operations={op: stat}, sdk_events={'apply/' + mode: dict(outcomes=counts)})
+        if ok:
+            w['successful_latency_ms'] = stat['successful_latency_ms'] = stat['outcome_latency_ms']['ok'] = good
+        if failed:
+            stat['outcome_latency_ms']['condition_failed'] = bad
+        return dict(workload=w, counters=[], gauges=[], commit_path_counts={mode: counts})
+
+    def test_cas_success_tail_does_not_hide_rejections(self):
+        row = matrix.case('cas', 1, 1, 'cas', offer_rate=1000)
+        op = 'matrix_cas_1pc'
+        left = report.summarize(self.write_window(row, 990, 10), row, 1)
+        right = report.summarize(self.write_window(row, 10, 990, 100), row, 1)
+        right['started_unix_ms'] += 2000
+        with patch.object(report, 'read_arm', side_effect=[({}, [left]), ({}, [right])]):
+            comparison = report.compare([row], [(Path('a'), Path('b'))], 1, 1)
+        window = comparison['pairs'][0]['windows'][0]
+        self.assertEqual(window['tail_check'], 'clear')
+        self.assertEqual(window['operation_tails'][op], 'clear')
+        self.assertEqual(window['condition_failed_tails'][op], 'investigate')
+        delivery = window['operation_delivery'][op]
+        self.assertEqual(delivery['baseline']['success_per_attempt'], .99)
+        self.assertEqual(delivery['candidate']['success_per_offer'], .01)
+        self.assertEqual(delivery['changes'], dict(success_per_attempt='lower', success_per_offer='lower',
+                                                    attempt_per_offer='same', skipped='same'))
+        summary = comparison['summary'][0]
+        self.assertEqual(summary['condition_failed_tails'][op], {'investigate': 1})
+        self.assertEqual(summary['operation_delivery'][op]['success_per_attempt'], {'lower': 1})
+
+    def test_rejection_latency_requires_outcome_evidence(self):
+        row = matrix.case('reject', mutation='reject', offer_rate=10)
+        op = 'matrix_reject_2pc'
+        data = self.write_window(row, 0, 10)
+        sample = report.summarize(data, row, 1)
+        self.assertEqual(report.operation_tails(sample, sample), {op: 'unmatched'})
+        self.assertEqual(report.operation_tails(sample, sample, 'condition_failed'), {op: 'clear'})
+        old = self.write_window(row, 0, 10)
+        del old['workload']['operations'][op]['outcome_latency_ms']
+        historical = report.summarize(old, row, 1)
+        self.assertEqual(report.operation_tails(sample, historical, 'condition_failed'), {op: 'unmatched'})
+        for invalid in [{}, {'condition_failed': dict(p50=1, p95=1, p99=0.5, p999=1, max=1)}]:
+            data['workload']['operations'][op]['outcome_latency_ms'] = invalid
+            with self.assertRaises(ValueError):
+                report.summarize(data, row, 1)
+
+    def test_delivery_accounts_for_skipped_work_and_zero_attempts(self):
+        op = 'matrix_put_1pc'
+        def window(attempts, rate=100):
+            return dict(planned_rate=rate, operations={op: dict(offered=100, attempted=attempts, successful=attempts)})
+
+        fewer = report.operation_delivery(window(100), window(50))[op]
+        self.assertEqual(fewer['changes'], dict(success_per_attempt='same', success_per_offer='lower',
+                                                 attempt_per_offer='lower', skipped='higher'))
+        skipped = report.operation_delivery(window(100), window(0))[op]
+        self.assertIsNone(skipped['candidate']['success_per_attempt'])
+        self.assertEqual(skipped['candidate']['success_per_offer'], 0)
+        self.assertEqual(skipped['candidate']['skipped'], 100)
+        self.assertEqual(skipped['changes']['success_per_attempt'], 'unmatched')
+        closed = report.operation_delivery(window(100, 0), window(50, 0))[op]
+        self.assertEqual(set(closed['changes'].values()), {'unmatched'})
+
+    def test_delete_controls_cannot_wrap_or_share_keys(self):
+        row = matrix.case('delete', 1, 1, 'delete', distribution='sequential', records=5, offer_rate=10,
+                          delete_state='present')
+        for state in ('present', 'absent'):
+            control = dict(row, delete_state=state)
+            self.assertEqual(report.summarize(self.write_window(control, 10), control, 1)['write_acks'], 10)
+        for bad in [dict(row, records=4), dict(row, distribution='hot'), dict(row, keys=2),
+                    dict(row, delete_state='unknown')]:
+            with self.assertRaisesRegex(ValueError, 'Delete schedule'):
+                report.summarize(self.write_window(bad, 10), bad, 1)

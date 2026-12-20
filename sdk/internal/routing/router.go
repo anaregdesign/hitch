@@ -578,6 +578,7 @@ func (r *Router) callSeed(ctx context.Context, operation string, invoke func(con
 		}()
 	}
 	var attempted []error
+	var calls kv.StoreRPCSeries
 	count := len(r.seedStores)
 	start := int(r.preferredSeedStore.Load()) % count
 	preferredUnreachable := false
@@ -595,7 +596,7 @@ func (r *Router) callSeed(ctx context.Context, operation string, invoke func(con
 				timeout = min(timeout, time.Until(deadline)/time.Duration(count-offset))
 			}
 			attempt, cancel := context.WithTimeout(ctx, timeout)
-			err = invoke(attempt, client)
+			err = invoke(calls.Next(attempt), client)
 			cancel()
 		}
 		switch {

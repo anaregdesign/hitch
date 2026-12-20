@@ -320,7 +320,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 	if deadline, ok := ctx.Deadline(); ok {
 		initialBudget = time.Until(deadline)
 	}
-	var dispatched int
+	var calls StoreRPCSeries
 	var lastValidRoute *cluster.ShardRoute
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		sawTransient := false
@@ -328,7 +328,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 		lookup = h.routes.Refresh
 		if err != nil {
 			if effectFreeApplyError(err) {
-				return prewriteResult{retried: retry, dispatched: dispatched}, err
+				return prewriteResult{retried: retry, dispatched: calls.dispatched}, err
 			}
 			sawTransient = true
 			if lastValidRoute != nil {
@@ -347,21 +347,20 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 				if err != nil {
 					continue
 				}
-				dispatched++
 				hopTimeout := replicaDeadline
 				if attempt == 0 && initialBudget > 0 && initialBudget <= 2*time.Second {
 					hopTimeout = min(replicaDeadline, max(550*time.Millisecond, initialBudget/2))
 				}
 				hop, cancel := context.WithTimeout(ctx, hopTimeout)
-				response, err := store.Prewrite(withWorkloadAttempt(hop, retry), request)
+				response, err := store.Prewrite(withWorkloadAttempt(calls.Next(hop), retry), request)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
 					if minCommit := response.GetPrepared().GetMinCommitTs(); minCommit > ref.StartTs {
-						return prewriteResult{count: count, minCommitTimestamp: minCommit, retried: retry, dispatched: dispatched}, nil
+						return prewriteResult{count: count, minCommitTimestamp: minCommit, retried: retry, dispatched: calls.dispatched}, nil
 					}
 					if condition := response.GetConditionFailed(); condition != nil && reportedCheck(set, condition.CheckIndex) {
-						return prewriteResult{condition: condition, dispatched: dispatched}, nil
+						return prewriteResult{condition: condition, dispatched: calls.dispatched}, nil
 					}
 					retry = true
 					break
@@ -375,7 +374,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 					break
 				}
 				if effectFreeApplyError(err) {
-					return prewriteResult{retried: retry, dispatched: dispatched}, err
+					return prewriteResult{retried: retry, dispatched: calls.dispatched}, err
 				}
 				// Repeating the same logical prewrite is safe after an
 				// ambiguous attempt. A new route may split the write set.
@@ -391,7 +390,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 			break
 		}
 	}
-	return prewriteResult{retried: retry, dispatched: dispatched}, unavailable(ctx)
+	return prewriteResult{retried: retry, dispatched: calls.dispatched}, unavailable(ctx)
 }
 
 func validTransactionRoute(route *cluster.ShardRoute, physicalKey []byte, ref *cluster.TxnRef) bool {
@@ -600,6 +599,7 @@ func phasePrimaryOutcome(result *cluster.PrimaryStatus) string {
 func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, useCached bool, invoke func(
 	context.Context, Replica, *cluster.ShardTarget,
 ) (*cluster.PrimaryStatus, error)) *cluster.PrimaryStatus {
+	var calls StoreRPCSeries
 	physicalKey := physicalPosition(ref.Keyspace, ref.PrimaryKey)
 	var initialBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
@@ -631,7 +631,7 @@ func (h *Coordinator) contactPrimary(ctx context.Context, ref *cluster.TxnRef, u
 					continue
 				}
 				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				result, err := invoke(hop, store, route.Target)
+				result, err := invoke(calls.Next(hop), store, route.Target)
 				cancel()
 				if err == nil {
 					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
