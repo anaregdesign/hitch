@@ -58,6 +58,7 @@ type subscriptionWaiter struct {
 	epoch, next, issued uint64
 	lease               int64
 	watchAppend         bool
+	replay              messaging.ReplayWatch
 }
 
 func (m *messageSignals) init() {
@@ -98,10 +99,10 @@ func signal(ch chan struct{}) {
 // Arm before proposing the assignment so that publishing it does not wake
 // this stream. Failed proposals close the stream. Never clear an earlier
 // signal: a publication may have raced the read or a previous Send.
-func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition, issued uint64, watchAppend bool) {
+func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition, issued uint64, watchAppend bool, replay messaging.ReplayWatch) {
 	m.mu.Lock()
 	w.epoch, w.next, w.lease = g.Epoch, g.Next, g.LeaseUntilMillis
-	w.issued, w.watchAppend = issued, watchAppend
+	w.issued, w.watchAppend, w.replay = issued, watchAppend, replay
 	m.mu.Unlock()
 }
 
@@ -116,7 +117,7 @@ func (w *subscriptionWaiter) needsCheck(s *cluster.TopicPartitionState, g *clust
 		return true
 	}
 	oldest := s.Next - uint64(len(s.History))
-	return oldest > w.next || (w.watchAppend && s.Next > w.issued)
+	return oldest > w.next || w.replay.NeedsCheck(s.NowMillis, s.Next) || (w.watchAppend && s.Next > w.issued)
 }
 
 func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
@@ -232,7 +233,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 					more = t.Matches(t.PolicyFor(g, g.Group), next) && proto.Size(next) <= int(credit)
 				}
 			}
-			n.messages.arm(w, g, issued, room && issued == s.Next)
+			n.messages.arm(w, g, issued, room && issued == s.Next, t.WatchReplay(s, g))
 			return nil
 		})
 		done()

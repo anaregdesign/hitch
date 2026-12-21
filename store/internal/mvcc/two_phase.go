@@ -285,16 +285,12 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			return nil, err
 		}
 	}
-	minimum := max(next.readFence, txn.StartTs)
+	floor := max(next.readFence, txn.StartTs)
 	if m.policy != nil {
 		// A prior standalone Publish or source retirement can advance a
 		// private queue without changing the latest public version.
-		minimum = max(minimum, next.lastCommit)
+		floor = max(floor, next.lastCommit)
 	}
-	if minimum == math.MaxUint64 {
-		return nil, ErrTxnConflict
-	}
-	minimum++
 	var responseMinimum uint64
 	var guarded bool
 	observed := *next
@@ -323,7 +319,9 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 			responseMinimum = max(responseMinimum, decidedMinimum)
 			continue
 		}
-		if next.rangeGuard || txn.StartTs <= next.phaseFloor || existing != nil && existing.status.GetCommitted() != nil {
+		// Replays above use the persisted minimum even if the fence has since
+		// reached the last timestamp. Only a new intent needs a successor.
+		if floor == math.MaxUint64 || next.rangeGuard || txn.StartTs <= next.phaseFloor || existing != nil && existing.status.GetCommitted() != nil {
 			return nil, ErrTxnConflict
 		}
 		current, err := checkCurrent(ctx, snapshot, txn, []byte(key))
@@ -347,6 +345,7 @@ func (m *Machine) applyPrewriteWithView(batch txnWrites, next *state, snapshot m
 		if err := m.enqueue(batch, next, snapshot, txn, op.mutation, nil, current, 0, nil, &work); err != nil {
 			return nil, err
 		}
+		minimum := floor + 1
 		err = storeIntent(batch, []byte(key), intentRecord{txn: txn, hash: hash, minimum: minimum, mutation: op.mutation})
 		if err != nil {
 			return nil, err

@@ -1027,18 +1027,50 @@ inductive IngressError where
   | overflow
   deriving DecidableEq
 
-noncomputable def coordinatorApply {response : Type} (execute : Request → response)
-    (request : Request) (encodedSize : Nat) : Except IngressError response := by
-  classical
-  exact if !decide (validMessageSize encodedSize) then .error .overflow
-    else if !decide request.validOperations then .error .malformed
-    else .ok (execute request)
+instance (w : Write) : Decidable w.validValue := by
+  unfold Write.validValue
+  cases w.mutation <;> simp only [validValue] <;> infer_instance
 
-noncomputable def gatewayApply {response : Type} (execute : Request → response)
+instance (r : Request) : Decidable r.validOperations := by
+  unfold Request.validOperations validKey
+  infer_instance
+
+/-- After checking the selector, the coordinator checks the logical message
+    and operation count before individual fields (including Put values). -/
+def coordinatorApply {response : Type} (execute : Request → response)
+    (request : Request) (encodedSize : Nat) : Except IngressError response :=
+  if encodedSize > 4194304 ∨ request.keys.length > 128 then .error .overflow
+  else if request.validOperations then .ok (execute request) else .error .malformed
+
+/-- Both ingress paths use the decoded, canonical logical size here. -/
+def gatewayApply {response : Type} (execute : Request → response)
     (authenticated ingressAvailable : Bool) (request : Request) (encodedSize : Nat) :
     Except IngressError response :=
   if authenticated && ingressAvailable then coordinatorApply execute request encodedSize
   else .error .unauthorized
+
+/-- The transport cap applies to the whole envelope. For a verified prepared
+    Apply, the ID grows from 64 to 96 bytes with the same one-byte length.
+    Invalid tags are rejected before entering this authenticated path. -/
+def gatewayEnvelope {response : Type} (execute : Request → response)
+    (request : Request) (size : Nat) (tagged : Bool) : Except IngressError response :=
+  if size > 4194304 + 1024 then .error .overflow
+  else if tagged && size < 96 then .error .malformed
+  else gatewayApply execute true true request (if tagged then size - 32 else size)
+
+theorem prepared_gateway_budget {response : Type} (execute : Request → response)
+    (request : Request) (logical : Nat) (hasID : 64 ≤ logical) :
+    gatewayEnvelope execute request (logical + 32) true = coordinatorApply execute request logical := by
+  by_cases cap : logical + 32 > 4194304 + 1024
+  · have excess : logical > 4194304 := by omega
+    simp [gatewayEnvelope, coordinatorApply, cap, excess]
+  · have len : ¬logical + 32 < 96 := by omega
+    simp [gatewayEnvelope, gatewayApply, cap, len]
+
+theorem apply_count_overflow {response : Type} (execute : Request → response)
+    (r : Request) (size : Nat) (many : 128 < r.keys.length) :
+    coordinatorApply execute r size = .error .overflow := by
+  simp [coordinatorApply, many]
 
 theorem sdk_gateway_share_kv_semantics {response : Type} (execute : Request → response)
     (request : Request) (encodedSize : Nat) :
@@ -1048,19 +1080,19 @@ theorem oversized_apply_rejected_at_both_entry_points {response : Type} (execute
     (request : Request) (encodedSize : Nat) (excess : 4194304 < encodedSize) :
     coordinatorApply execute request encodedSize = .error .overflow ∧
       gatewayApply execute true true request encodedSize = .error .overflow := by
-  classical
-  simp [gatewayApply, coordinatorApply, validMessageSize, Nat.not_le.mpr excess]
+  simp [gatewayApply, coordinatorApply, excess]
 
 theorem admitted_apply_satisfies_contract {response : Type} (execute : Request → response)
     (request : Request) (encodedSize : Nat) (reply : response)
     (admitted : coordinatorApply execute request encodedSize = .ok reply) :
     request.valid encodedSize := by
-  classical
-  by_cases fits : validMessageSize encodedSize
-  · by_cases valid : request.validOperations
-    · exact ⟨fits, valid⟩
-    · simp [coordinatorApply, fits, valid] at admitted
-  · simp [coordinatorApply, fits] at admitted
+  unfold coordinatorApply at admitted
+  split at admitted
+  · contradiction
+  next fits =>
+    split at admitted
+    next valid => exact ⟨Nat.le_of_not_lt (not_or.mp fits).1, valid⟩
+    · contradiction
 
 structure PreparedKey where
   key : Key
@@ -1086,15 +1118,57 @@ structure TwoPhaseState where
   prepared : List PreparedKey
   decision : Option Terminal
 
+/-- A Messaging policy protects private source progress even when the public
+    key version is unchanged. Without a policy only the read fence applies. -/
+def effectivePrewriteFence (readFence : Nat) (sourceFence : Option Nat) : Nat :=
+  match sourceFence with
+  | none => readFence
+  | some lastCommit => max readFence lastCommit
+
+@[simp] theorem no_source_fence (readFence : Nat) :
+    effectivePrewriteFence readFence none = readFence := rfl
+
 def TwoPhaseState.prewrite (s : TwoPhaseState) (db : Database) (key : Key)
-    (latestKeyVersion readFence : Nat) (occupiedByOther onPrimaryShard : Bool) : TwoPhaseState :=
+    (latestKeyVersion readFence : Nat) (occupiedByOther onPrimaryShard : Bool)
+    (sourceFence : Option Nat := none) : TwoPhaseState :=
   if s.decision.isSome || s.attempt.space ≠ s.request.space || !(s.request.keys.contains key) ||
       (s.prepared.any fun item => item.key == key) || occupiedByOther ||
-      s.start < latestKeyVersion || 18446744073709551615 ≤ max s.start readFence then
+      s.start < latestKeyVersion || 18446744073709551615 ≤ max s.start (effectivePrewriteFence readFence sourceFence) then
     s
   else if (s.request.checks.filter fun check => check.key == key).all (checksKey s.request db) then
-    {s with prepared := ⟨key, max s.start readFence + 1, onPrimaryShard⟩ :: s.prepared}
+    {s with prepared := ⟨key, max s.start (effectivePrewriteFence readFence sourceFence) + 1, onPrimaryShard⟩ :: s.prepared}
   else s
+
+theorem prewrite_preserves_existing_bound (s : TwoPhaseState) (db : Database)
+    (key : Key) (latest readFence : Nat) (occupied primary : Bool) (source : Option Nat)
+    (prepared : (s.prepared.any fun item => item.key == key) = true) :
+    s.prewrite db key latest readFence occupied primary source = s := by
+  simp [TwoPhaseState.prewrite, prepared]
+
+theorem prewrite_exhaustion (s : TwoPhaseState) (db : Database)
+    (key : Key) (latest readFence : Nat) (occupied primary : Bool) (source : Option Nat)
+    (full : 18446744073709551615 ≤ max s.start (effectivePrewriteFence readFence source)) :
+    s.prewrite db key latest readFence occupied primary source = s := by
+  simp [TwoPhaseState.prewrite, full]
+
+theorem new_prewrite_bound (s : TwoPhaseState) (db : Database)
+    (key : Key) (latest readFence : Nat) (occupied primary : Bool) (source : Option Nat)
+    (item : PreparedKey) (fresh : item ∉ s.prepared)
+    (added : item ∈ (s.prewrite db key latest readFence occupied primary source).prepared) :
+    item.lowerBound = max s.start (effectivePrewriteFence readFence source) + 1 ∧
+    item.lowerBound ≤ 18446744073709551615 ∧
+    s.start < item.lowerBound ∧ readFence < item.lowerBound ∧
+    ∀ ts ∈ source, ts < item.lowerBound := by
+  unfold TwoPhaseState.prewrite at added
+  split at added
+  · contradiction
+  next valid =>
+    split at added
+    · rcases List.mem_cons.mp added with rfl | old
+      · simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at valid
+        cases source <;> simp [effectivePrewriteFence] at * <;> omega
+      · contradiction
+    · contradiction
 
 def TwoPhaseState.ready (s : TwoPhaseState) (timestamp : Nat) : Bool :=
   s.start < timestamp &&
@@ -1168,16 +1242,16 @@ theorem primary_cannot_verify_remote_prepare (s : TwoPhaseState) (remoteKey : Ke
     coverage, localReady, pending]
 
 theorem phase_prewrite_reserves_check_only_key (s : TwoPhaseState) (db : Database)
-    (check : Check) (readFence latest : Nat) (onPrimaryShard : Bool)
+    (check : Check) (readFence latest : Nat) (onPrimaryShard : Bool) (source : Option Nat)
     (checkIncluded : check ∈ s.request.checks) (pending : s.decision = none)
     (spaceBound : s.attempt.space = s.request.space)
-    (validBound : max s.start readFence < 18446744073709551615)
+    (validBound : max s.start (effectivePrewriteFence readFence source) < 18446744073709551615)
     (newKey : (s.prepared.any fun item => item.key == check.key) = false)
     (unchanged : latest ≤ s.start)
     (passing : ∀ guard ∈ s.request.checks, guard.key = check.key →
       checksKey s.request db guard = true) :
-    ⟨check.key, max s.start readFence + 1, onPrimaryShard⟩ ∈
-      (s.prewrite db check.key latest readFence false onPrimaryShard).prepared := by
+    ⟨check.key, max s.start (effectivePrewriteFence readFence source) + 1, onPrimaryShard⟩ ∈
+      (s.prewrite db check.key latest readFence false onPrimaryShard source).prepared := by
   have applies : check.key ∈ s.request.keys := by
     simp [Request.keys, List.mem_map.mpr ⟨check, checkIncluded, rfl⟩]
   have allChecks : ((s.request.checks.filter fun guard => guard.key == check.key).all
@@ -1442,25 +1516,49 @@ def scanContains (bounds : ScanBounds) (key : Key) : Prop :=
 def positionKey : ScanPosition → Key
   | .afterRecord k | .atBoundary k => k
 
-noncomputable def checkScanToken (incarnation : Nat) (space : Keyspace) (bounds : ScanBounds)
-    (token : ScanToken) : Option ScanPosition := by
-  classical
-  exact (resumeScan incarnation space bounds token).filter fun pos =>
-    decide (scanBoundsValid bounds ∧ scanContains bounds (positionKey pos))
+/-- Exclusive positions name records. Inclusive shard boundaries may be
+    the bare prefix, but must still fit the logical key byte budget. -/
+def validScanPosition : ScanPosition → Bool
+  | .afterRecord key => by
+    letI : Decidable (validKey key) := by unfold validKey; infer_instance
+    exact decide (validKey key)
+  | .atBoundary key => decide (key.length ≤ 16384)
+
+instance (b : ScanBounds) : Decidable (scanBoundsValid b) := by
+  obtain ⟨lo, hi⟩ := b
+  cases lo <;> cases hi <;> simp [scanBoundsValid, validKey, ByteLex] <;> infer_instance
+
+instance (b : ScanBounds) (key : Key) : Decidable (scanContains b key) := by
+  obtain ⟨lo, hi⟩ := b
+  cases lo <;> cases hi <;> simp [scanContains, ByteLex] <;> infer_instance
+
+def checkScanToken (incarnation : Nat) (space : Keyspace) (bounds : ScanBounds)
+    (token : ScanToken) : Option ScanPosition :=
+  (resumeScan incarnation space bounds token).filter fun pos =>
+    validScanPosition pos && decide (scanBoundsValid bounds ∧ scanContains bounds (positionKey pos))
 
 theorem validated_scan_position_stays_in_range (incarnation : Nat) (space : Keyspace)
     (bounds : ScanBounds) (token : ScanToken) (pos : ScanPosition)
     (valid : checkScanToken incarnation space bounds token = some pos) :
     scanContains bounds (positionKey pos) := by
-  classical
-  unfold checkScanToken at valid
-  cases resumed : resumeScan incarnation space bounds token with
-  | none => simp [resumed, Option.filter] at valid
-  | some found =>
-    by_cases contained : scanBoundsValid bounds ∧ scanContains bounds (positionKey found)
-    · have same : found = pos := by simpa [resumed, Option.filter, contained] using valid
-      simpa [same] using contained.2
-    · simp [resumed, Option.filter, contained] at valid
+  simp only [checkScanToken, Option.filter_eq_some_iff, Bool.and_eq_true, decide_eq_true_eq] at valid
+  exact valid.2.2.2
+
+theorem validated_scan_record_requires_key (incarnation : Nat) (space : Keyspace)
+    (bounds : ScanBounds) (token : ScanToken) (key : Key)
+    (valid : checkScanToken incarnation space bounds token = some (.afterRecord key)) :
+    validKey key := by
+  simp only [checkScanToken, Option.filter_eq_some_iff, Bool.and_eq_true, validScanPosition,
+    decide_eq_true_eq] at valid
+  exact valid.2.1
+
+theorem unbounded_scan_position_exact (incarnation : Nat) (space : Keyspace) (pos : ScanPosition) :
+    checkScanToken incarnation space ⟨none,none⟩ ⟨incarnation,space,⟨none,none⟩,pos⟩ = some pos ↔
+      match pos with
+      | .afterRecord key => validKey key
+      | .atBoundary key => key.length ≤ 16384 := by
+  cases pos <;> simp [checkScanToken, Option.filter_eq_some_iff, resumeScan, validScanPosition,
+    scanBoundsValid, scanContains]
 
 inductive ReadPath where
   | snapshot
@@ -1550,11 +1648,13 @@ structure PrepareInput where
   key : Key
   newestVersion : Nat
   readFence : Nat
+  sourceFence : Option Nat := none
 
 def TwoPhaseState.prewriteGroup (s : TwoPhaseState) (db : Database) (input : List PrepareInput)
     (lockedByAnother : Key → Bool) (primaryShard : Bool) : Option TwoPhaseState :=
   let tentative := input.foldl (fun state entry =>
-    state.prewrite db entry.key entry.newestVersion entry.readFence (lockedByAnother entry.key) primaryShard) s
+    state.prewrite db entry.key entry.newestVersion entry.readFence (lockedByAnother entry.key)
+      primaryShard entry.sourceFence) s
   if input.all (fun entry => tentative.prepared.any (fun item => item.key == entry.key)) then
     some tentative
   else none
@@ -1678,14 +1778,7 @@ theorem prewrite_rejects_snapshot_older_than_committed_version
       fun item => item.key == key) = false := by
   have unchanged :
       s.prewrite db key latestKeyVersion readFence occupiedByOther onPrimaryShard = s := by
-    unfold TwoPhaseState.prewrite
-    have condTrue : (s.decision.isSome || decide (s.attempt.space ≠ s.request.space) ||
-        !s.request.keys.contains key || (s.prepared.any fun item => item.key == key) ||
-        occupiedByOther || decide (s.start < latestKeyVersion) ||
-        decide (18446744073709551615 ≤ max s.start readFence)) = true := by
-      simp [staleSnapshot]
-    rw [condTrue]
-    rfl
+    simp [TwoPhaseState.prewrite, staleSnapshot]
   rw [unchanged]
   exact freshOnKey
 

@@ -48,7 +48,7 @@ a per-handle secret. Changing handles, bounds or Keyspace invalidates it.
 
 `Snapshot.Get` preserves absence. `Snapshot.BatchGet` accepts up to 128
 keys and preserves order, duplicates and missing results across shards.
-The 4 MiB public request and reply limits still apply. Explicit reads reject
+The 4 MiB logical request and reply limits still apply. Explicit reads reject
 ordinary ReadView input and emit no ReadView. The handle has no mutation
 or renewal method. No operator privileges or Gateway route are required.
 

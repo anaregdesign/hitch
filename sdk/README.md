@@ -306,7 +306,7 @@ a common read point or group atomicity.
 - `space.BatchGetKeys(ctx, keys)` deduplicates and sorts keys, then returns one result per input in original order. Direct uses cached shard boundaries. Gateway sends bounded batches and splits oversized responses. Independent batches can observe different read points. Use one `BatchGet` or a Snapshot when a consistent cut is required.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
-- Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. Range reads include gaps and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.
+- Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. An omitted lower bound starts at the smallest record key (`00`). Range guards include gaps where records could be inserted and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.
 - `space.ApplyMutations(ctx, mutations)` validates unconditional writes, then runs independent 1PC batches of up to 128 mutations with at most eight workers. Direct groups by route. Gateway splits only after a definitive cross-shard rejection. Check each batch result before retrying. An uncertain batch must be reconciled as a unit.
 
 ## Verification
@@ -315,8 +315,11 @@ a common read point or group atomicity.
 - `Hitch.KV.bound_sdk_selector_cannot_cross_namespace` Rejects a request whose selector differs from its Keyspace handle.
 - `Hitch.KV.batch_read_one_applied_prefix` Models one per-shard read point for a BatchGet and preserves key order.
 - `Hitch.KV.scan_token_cannot_cross_context` Binds a continuation to the exact incarnation, Keyspace and range.
+- `Hitch.KV.unbounded_scan_position_exact` Limits a continuation to 16 KiB of logical key bytes and permits an empty suffix only for an inclusive boundary.
 - `Hitch.KV.ambiguous_apply_only_retries_after_durable_no_effect` Requires verified durable no-effect evidence before retrying an ambiguous dispatch as a fresh attempt.
 - `Hitch.KV.absent_guard_prevents_replay` Models how an absence guard protects a retained receipt.
+- `Hitch.KeyspaceConfig.guardedStartPreservesKeys` Preserves all valid keys when choosing the first range guard.
+- `Hitch.KeyspaceConfig.guardedStartIsRoutable` Ensures the first guard lies in the requested range and can route to its shard.
 - `Hitch.KV.read_set_prevents_cross_shard_write_skew` Proves point-key `ReadSet` guards prevent cross-shard write skew without synthetic mutations.
 - `Hitch.Documentation.Client.cas_never_exceeds_its_submission_budget` Bounds RetryCAS submissions, including the first attempt.
 - `Hitch.Documentation.Client.cas_second_submission_requires_a_failed_condition` Requires a definite failed condition before another submission.

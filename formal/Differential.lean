@@ -1,0 +1,107 @@
+import Lean
+import Hitch.KeyspaceConfig
+import Hitch.Streaming
+import Hitch.Operations.OnlineBackup
+
+/-! Emit executable model predictions and their inputs together. The Go tests
+    consume these cases using the same checkout's SDK and Store packages. -/
+
+open Lean Hitch.KV Hitch.KeyspaceConfig Hitch.Operations.OnlineBackup
+open Hitch.Topology (mergeVotersAligned)
+
+private def app : Keyspace := ⟨[97,112,112], by decide⟩
+
+private def selectors : List Json := Id.run do
+  let ascii := (List.range 128).map fun i => String.singleton (Char.ofNat i)
+  let limits := [63,64,65].map fun n => String.ofList (List.replicate n 'a')
+  let names := ascii ++ ascii.map ("a" ++ ·) ++ limits ++ ["","é","あ","aa-1","a.b","a/b","_a"]
+  let suffixes := ["", "00", "01", "fF", "0", "FG", "00:01"]
+  let splits := ["app", "a.b", "!", "あ"].flatMap fun s => suffixes.map (s ++ ":" ++ ·)
+  let order := ["app:00,app:01", "app:00,app:00", "app:01,app:00"]
+  return (names ++ splits ++ order).map fun value =>
+    let b := utf8Bytes value
+    Json.mkObj [("input",toJson value),("name",toJson (selectKeyspace b).isSome),
+      ("split",toJson (parseBootstrapSplits (some b)).isSome)]
+
+private def positions : List Json :=
+  [false,true].flatMap fun exclusive => [0,1,16383,16384,16385].map fun n =>
+    let key := List.replicate n (0 : Hitch.KV.Byte)
+    let p := if exclusive then ScanPosition.afterRecord key else .atBoundary key
+    let result := checkScanToken 1 app ⟨none,none⟩ ⟨1,app,⟨none,none⟩,p⟩
+    Json.mkObj [("exclusive",toJson exclusive),("length",toJson n),("ok",toJson result.isSome)]
+
+private def ranges : List Json := Id.run do
+  let mut rows := []
+  for cut in ([0,1,2,127,255] : List Hitch.KV.Byte) do
+    for start in ([none, some 0, some 1] : List (Option Hitch.KV.Byte)) do
+      for stop in ([none, some 0, some 1, some 2] : List (Option Hitch.KV.Byte)) do
+        let b : ScanBounds := ⟨start.map (fun x => [x]), stop.map (fun x => [x])⟩
+        if scanBoundsValid b then
+          let anchors := match guardedStart b with
+            | none => []
+            | some first => if first < [cut] ∧ scanContains b [cut] then [first, [cut]] else [first]
+          rows := Json.mkObj [("start",toJson (start.map Fin.val)),("stop",toJson (stop.map Fin.val)),
+            ("cut",toJson cut.val), ("anchors",toJson (anchors.flatten.map Fin.val))] :: rows
+  return rows.reverse
+
+private def budgets : List Json := Id.run do
+  let mut rows := []
+  for (count,size) in [(0,0),(1,0),(1,524287),(1,524288),(1,524289),(127,0),(128,0),(129,0)] do
+    let writes := (List.range count).map fun i =>
+      Write.mk [Fin.ofNat 256 i] (.put (List.replicate size 0))
+    let req : Hitch.KV.Request := ⟨app,[],writes⟩
+    -- These shapes all encode below 4 MiB. Wire limits are exercised separately.
+    let code := match coordinatorApply (fun _ => ()) req (size + 4096) with
+      | .ok _ => "ok"
+      | .error .overflow => "resource_exhausted"
+      | .error .malformed => "invalid_argument"
+      | .error .unauthorized => "unauthorized"
+    rows := Json.mkObj [("count",toJson count),("size",toJson size),("code",toJson code)] :: rows
+  return rows.reverse
+
+private def watches : List Json := Id.run do
+  let mut rows := []
+  for age in [0,25,1000] do
+    for now in [100,114,115,116,1089,1090] do
+      for tail in [9,10] do
+        for narrow in [false,true] do
+          let wake := Hitch.Messaging.Stream.replayRecheck 90 age 9 now tail narrow
+          rows := Json.mkObj [("age",toJson age),("now",toJson now),("tail",toJson tail),
+            ("narrow",toJson narrow),("wake",toJson wake)] :: rows
+  return rows.reverse
+
+private def pins (high : Nat) : Json := Id.run do
+  let mut catalog : BackupCatalog := ⟨high,[]⟩
+  let mut steps := []
+  for (id,now,ttl) in [("aaaaaaaaaaaaaaaa",1000,5000),("bbbbbbbbbbbbbbbb",1001,5000),
+      ("aaaaaaaaaaaaaaaa",1002,7000),("aaaaaaaaaaaaaaaa",5999,5000),("aaaaaaaaaaaaaaaa",6000,5000)] do
+    let out := beginOnlineBackup catalog id now ttl
+    let pin := out.map Prod.snd
+    if let some (next,_) := out then catalog := next
+    steps := Json.mkObj [("id",toJson id),("now",toJson now),("ttl",toJson ttl),
+      ("cut",toJson (pin.map BackupPin.backupTs)),("expiry",toJson (pin.map BackupPin.expiresAt)),
+      ("high",toJson catalog.highWater)] :: steps
+  return Json.mkObj [("initial",toJson high),("steps",toJson steps.reverse)]
+
+private def frames : List Json :=
+  [0,109,110].flatMap fun f => [[],[99],[0,255]].map fun v =>
+    let frame := Hitch.Operations.Backup.digestRecordFrame f (physical app [98]) v
+    Json.mkObj [("family",toJson f.val),("value",toJson (v.map Fin.val)),
+      ("frame",toJson (frame.map Fin.val))]
+
+private def placements : List Json := Id.run do
+  let mut rows := []
+  let left : Hitch.Topology.Voter → Nat := fun | .first => 1 | .second => 2 | .third => 3
+  for a in [1:5] do
+    for b in [1:5] do
+      for c in [1:5] do
+        if a != b && b != c && a != c then
+          let ok := mergeVotersAligned left (fun | .first => a | .second => b | .third => c)
+          rows := Json.mkObj [("stores",toJson [a,b,c]),("ok",toJson ok)] :: rows
+  return rows.reverse
+
+def main : IO Unit := do
+  IO.println (Json.mkObj [("selectors",toJson selectors),("positions",toJson positions),
+    ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
+    ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),
+    ("frames",toJson frames),("placements",toJson placements)]).compress

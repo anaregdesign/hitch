@@ -75,7 +75,7 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 		if !m.register(w) {
 			t.Fatal("subscription rejected")
 		}
-		m.arm(w, g, state.Next, len(g.Ranges) == 0)
+		m.arm(w, g, state.Next, len(g.Ranges) == 0, messaging.ReplayWatch{})
 		return w
 	}
 	held, idle := subscribe(workers), subscribe(audit)
@@ -96,22 +96,22 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 	check("own assignment", false, false)
 	audit.LeaseUntilMillis++
 	check("sibling stream renewed its assignment", false, true)
-	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0, messaging.ReplayWatch{})
 	check("own renewal", false, false)
 	state.Next++
 	state.History = append(state.History, &cluster.TopicEvent{Offset: 1})
 	check("append", false, true)
 	audit.Ranges = []*cluster.DeliveryRange{{End: 2}}
-	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0, messaging.ReplayWatch{})
 	check("both ranges outstanding", false, false)
 	audit.Next, audit.Ranges = 2, nil
 	check("tail ACK with no backlog", false, true)
-	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0)
+	m.arm(idle, audit, state.Next, len(audit.Ranges) == 0, messaging.ReplayWatch{})
 	workers.Next, workers.Ranges = 1, nil
 	state.History = state.History[1:]
 	check("ACK with backlog", true, false)
 	workers.Ranges = []*cluster.DeliveryRange{{End: 2}}
-	m.arm(held, workers, 2, false)
+	m.arm(held, workers, 2, false, messaging.ReplayWatch{})
 	state.History = nil
 	check("timed or byte expiry of held range", true, false)
 	state.History = []*cluster.TopicEvent{{Offset: 1}}
@@ -122,6 +122,69 @@ func TestMessagingSignalsOnlyWakeAffectedGroups(t *testing.T) {
 	check("reassignment", true, false)
 	state.Groups = state.Groups[1:]
 	check("missing assignment", true, false)
+}
+
+func TestMessagingSignalsWakeReplayGapBehindProtectedPin(t *testing.T) {
+	policy, err := messaging.Parse(`[{"keyspace":"shop","id":"orders","partitions":1,"publishers":["merchant"],"groups":{"billing":["bank"],"archive":["archive"]},"protected_groups":["archive"],"retention_bytes":16384,"retention_millis":1000}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topic := policy.Topic("shop", "orders")
+	part := topic.Route([]byte("a"))
+	s, err := topic.OpenPartition(part, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(key string, ts uint64) {
+		t.Helper()
+		e := &cluster.TopicEvent{EventId: messaging.Digest([]byte(key)), TransactionId: messaging.Digest([]byte(key)),
+			Publication: &kv.Publication{TopicId: "orders", Key: []byte(key), Payload: []byte("item")}, CommitTs: ts}
+		if _, err := topic.Transfer(s, []*cluster.SourcePrefix{{Key: []byte(key), Generation: ts, Events: []*cluster.TopicEvent{e}}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("a", 42)
+	sub := &cluster.SubscribeRequest{Topic: part, Target: &cluster.ShardTarget{ClusterIncarnation: []byte("inc")},
+		Group: "billing", Consumer: "one", MaxEvents: 1, MaxBytes: 4096, MaxInFlight: 1}
+	out, err := topic.Subscribe(s, sub, "bank", 0)
+	if err != nil || len(out.Events) != 1 {
+		t.Fatalf("subscribe: %v %v", out, err)
+	}
+	var m messageSignals
+	m.init()
+	w := &subscriptionWaiter{topic: part, group: sub.Group, wake: make(chan struct{}, 1)}
+	if !m.register(w) {
+		t.Fatal("subscription rejected")
+	}
+	g := messaging.FindGroup(s, sub.Group)
+	issued, count, credit, err := messaging.DeliveryCredits(g, sub)
+	if err != nil || count != 0 || credit != 0 {
+		t.Fatalf("expected a full window, got %d events, %d bytes, %v", count, credit, err)
+	}
+	m.arm(w, g, issued, false, topic.WatchReplay(s, g))
+	// MVCC notifications supply the retained length only. The unread event
+	// stays pinned at offset zero, invisible to billing after its own TTL.
+	notify := func() {
+		m.applied(&cluster.TopicPartitionState{Topic: part, NowMillis: s.NowMillis, Next: s.Next,
+			History: make([]*cluster.TopicEvent, len(s.History)), Groups: s.Groups})
+	}
+	s.NowMillis = 1000
+	publish("b", 43)
+	notify()
+	if len(w.wake) != 0 {
+		t.Fatal("rechecked a full, unexpired window")
+	}
+	s.NowMillis = 1001
+	topic.Trim(s)
+	publish("c", 44)
+	notify()
+	expired, err := topic.Subscribe(s, sub, "bank", issued)
+	if err != nil || !expired.OffsetExpired || expired.OldestOffset != 1 || uint64(len(s.History)) != s.Next {
+		t.Fatalf("expected a replay gap behind a physical pin: %v %v", expired, err)
+	}
+	if len(w.wake) != 1 {
+		t.Fatal("missed the replay gap at the exact TTL")
+	}
 }
 
 func TestMessagingSignalsKeepRacingPublicationLatched(t *testing.T) {
@@ -144,7 +207,7 @@ func TestMessagingSignalsKeepRacingPublicationLatched(t *testing.T) {
 			m.applied(state)
 			close(done)
 		}()
-		m.arm(w, g, 0, true)
+		m.arm(w, g, 0, true, messaging.ReplayWatch{})
 		<-done
 		if len(w.wake) != 1 {
 			t.Fatal("lost a concurrent append while arming")

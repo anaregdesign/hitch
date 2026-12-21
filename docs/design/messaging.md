@@ -20,11 +20,12 @@ applications grants them the same authority. Expose no internal feed.
 A Publication specifies the immutable destination, logical ordering key
 and payload. Apply binds each Publication to a mutation on that key.
 Standalone Publish uses the same ordering key with no user value change.
-Use the public 4 MiB request limit including publications, at most 128
-checks and mutations combined, 128 explicit publications, 16 KiB per key
-and 512 KiB per payload. Reject malformed, oversized and unauthorized
-requests before dispatch or durable mutation. Never split an atomic
-request. There is no Topic counter in the source transaction.
+The 4 MiB logical request limit includes publications and, for prepared
+requests, the standard 64-byte operation ID. For a prepared Apply through Gateway, exclude only its
+verified 32-byte tag. Allow at most 128 checks and mutations combined,
+128 explicit publications, 16 KiB per key and 512 KiB per payload. Reject
+malformed, oversized and unauthorized requests before dispatch or durable
+mutation. Never split an atomic request. There is no Topic counter in the source transaction.
 
 Assign each event a deterministic identity from the original cluster
 incarnation, authenticated operation identity, Keyspace and ordinal.
@@ -130,6 +131,14 @@ gap, or new work it can issue within its credits. An unrelated Group ACK
 alone must not force a recheck. Waiters keep hints and no event payloads.
 Never clear a latched signal. A failed proposal closes the attempt.
 
+A protected pin can keep the physical floor behind a Replay Group's
+readable floor. When arming a waiter with outstanding work, sample the
+acceptance time at its cursor and the effective Group TTL. On an applied
+change at or beyond that expiry, recheck even a full delivery window.
+For a narrower Group byte limit, also recheck on any append since the
+sample. The notice carries no Event data. The quorum read determines
+whether to return `OffsetExpired` ([#174](https://github.com/anaregdesign/hitch/issues/174)).
+
 Verify source heads concurrently outside the partition writer gate.
 Under that gate recheck replica, target, term, collection watermark and
 individual receipts against fresh state. Preserve intervening ACKs,
@@ -183,6 +192,11 @@ end. The first event in a frame identifies its start. `NextOffset`
 reports the durable cursor and can precede that start. A heartbeat
 consumes no credit. The oldest outstanding deadline governs expiry.
 New work and reconnects cannot extend an existing deadline.
+If an ACK leaves ranges outstanding, the first remaining range supplies
+the lease deadline. An ACK that drains the window preserves the lease
+deadline in effect just before that ACK. Until renewal or a new issue,
+a retry of the last successful vector is fenced at or after that deadline
+([#176](https://github.com/anaregdesign/hitch/issues/176)).
 
 ACK only durably processed whole ranges. `AckCompleted` submits a
 nonempty vector of distinct tokens in one RPC. Validate the whole
@@ -343,9 +357,10 @@ produces no events. For a standalone message use
 after an uncertain reply. An expired or unknown result does not authorize
 a fresh operation. BulkApply runs independent Apply requests, so
 each publication belongs to its own request. There is no ordering
-between those requests. Explicit publication through ApplyMutations
-and the Gateway is unsupported. Registered CDC follows the underlying committed
-mutations regardless of the write entry point.
+between those requests. Direct and Gateway both support Publication with
+`Apply` and standalone `PreparePublish` followed by `Publish`. The
+`ApplyMutations` helper cannot attach explicit publications. Registered
+CDC follows committed mutations regardless of the write entry point.
 
 Use the `bank` credential for this consumer. Persist each Event ID
 atomically with its downstream effect in `processOnce`. A CDC event
@@ -470,6 +485,8 @@ never appear as metric labels.
 - `Hitch.Messaging.Progress.issue_bounded` and `Hitch.Messaging.Progress.old_deadline_pins_window` keep new ranges within credits and prior deadlines.
 - `Hitch.Messaging.Progress.prefix_only` and `Hitch.Messaging.Progress.ack_preserves_credit` keep gaps charged until the contiguous prefix completes.
 - `Hitch.Messaging.Progress.ack_atomic` and `Hitch.Messaging.Progress.lost_reply` constrain vector completion and exact retry.
+- `Hitch.Messaging.Progress.drained_retry` fixes the exact retry cutoff for an empty window before its next transition.
+- `Hitch.Messaging.Progress.staggered_ack_deadlines` distinguishes a partial ACK from a vector that drains two ranges.
 - `Hitch.Messaging.Progress.same_assignment_retry` fixes outstanding ranges within the assignment.
 - `Hitch.Messaging.Progress.stale_token` and `Hitch.Messaging.Progress.overdue_ack` reject stale assignments and expired windows.
 
@@ -503,7 +520,9 @@ never appear as metric labels.
 - `Hitch.Messaging.Stream.seen_or_woken` covers concurrent signals between registration and the authoritative read.
 - `Hitch.Messaging.Stream.bounded_recheck` bounds the scheduled delays for idle, progressing and blocked work.
 - `Hitch.Messaging.Stream.wake_rechecks_now` makes a latched change eligible for immediate recheck independent of the lease timer.
-- `Hitch.Messaging.Stream.quiet_publication` shows which changes cannot affect a waiting Group.
+- `Hitch.Messaging.Stream.quiet_publication` covers the physical retention floor and changes to a waiting Group.
+- `Hitch.Messaging.Stream.quiet_replay_visible` checks the additional time and byte limits at a replay cursor, assuming an immutable suffix between appends.
+- `Hitch.Messaging.Stream.mixed_retention_wakes` covers expiry behind a protected pin with no delivery credit.
 - `Hitch.Messaging.Stream.no_intervening_append` checks the stricter unchanged-tail case. Producer verification also permits independent appends when the watermark is at most the sampled tail and the head was absent at both checks.
 - `Hitch.Messaging.Stream.relay_preserves_ack` preserves the latest Group cursor and requires the fresh revision when completing a handoff.
 - `Hitch.Messaging.Stream.optimistic_resume_skips` loses an unacknowledged event by resuming after the locally delivered range.

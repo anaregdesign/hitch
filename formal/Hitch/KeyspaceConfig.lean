@@ -9,7 +9,7 @@ set_option autoImplicit false
 namespace Hitch.KeyspaceConfig
 
 open Hitch.KV (Byte Key PhysicalKey Keyspace selectKeyspace physical splitPhysicalPosition
-  minPhysicalPosition keyspaceEnd)
+  minPhysicalPosition keyspaceEnd ScanBounds ByteLex validKey scanBoundsValid scanContains)
 open Hitch.Topology (Position Range)
 
 private def hexNibble (byte : Byte) : Option (Fin 16) :=
@@ -200,6 +200,59 @@ theorem scanEndChecksNamespace (selected actual : Keyspace) (key : Key) (fits : 
     simp [Hitch.KV.split_physical_position_roundtrip actual key fits,
       Hitch.KV.keyspace_end_is_not_physical_position] at decoded
   simp [validScanEnd, notSentinel, Hitch.KV.split_physical_position_roundtrip actual key fits, eq_comm]
+
+/-- Anchor a guarded scan at a record key, even when the range starts at the
+    bare namespace prefix. An exclusive end of 00 leaves no key to guard. -/
+def guardedStart (bounds : ScanBounds) : Option Key :=
+  match bounds.start with
+  | some start => some start
+  | none => if bounds.stop = some [0] then none else some [0]
+
+private theorem firstRecordKey (key : Key) (valid : validKey key) :
+    ([0] = key ∨ ByteLex [0] key) ∧ ¬ ByteLex key [0] := by
+  cases key with
+  | nil => simp [validKey] at valid
+  | cons head tail =>
+    constructor
+    · by_cases zero : head = 0
+      · subst head
+        cases tail with
+        | nil => exact .inl rfl
+        | cons => exact .inr (.cons .nil)
+      · exact .inr (.rel (Nat.pos_of_ne_zero (fun h => zero (Fin.ext h))))
+    · intro earlier
+      cases earlier with
+      | rel h => exact Nat.not_lt_zero _ h
+      | cons h => cases h
+
+theorem guardedStartPreservesKeys (bounds : ScanBounds) (key : Key) (valid : validKey key) :
+    scanContains bounds key ↔ ∃ start, guardedStart bounds = some start ∧
+      scanContains { bounds with start := some start } key := by
+  obtain ⟨minimum, noEarlier⟩ := firstRecordKey key valid
+  cases h : bounds.start with
+  | some start => simp [guardedStart, h, scanContains]
+  | none =>
+    by_cases empty : bounds.stop = some [0]
+    · simp [guardedStart, h, empty, scanContains, noEarlier]
+    · simp [guardedStart, h, empty, scanContains, minimum]
+
+theorem guardedStartIsRoutable (bounds : ScanBounds) (valid : scanBoundsValid bounds)
+    (start : Key) (found : guardedStart bounds = some start) :
+    validKey start ∧ scanContains bounds start := by
+  cases h : bounds.start with
+  | some lower =>
+    simp [guardedStart, h] at found
+    subst lower
+    exact ⟨valid.1 start h, by simp [h], fun stop ending => valid.2.2 start stop h ending⟩
+  | none =>
+    by_cases empty : bounds.stop = some [0]
+    · simp [guardedStart, h, empty] at found
+    simp [guardedStart, h, empty] at found
+    subst start
+    refine ⟨by simp [validKey], by simp [h], ?_⟩
+    intro stop ending
+    exact (firstRecordKey stop (valid.2.1 stop ending)).1.resolve_left
+      (fun eq => empty (eq ▸ ending))
 
 theorem unsetBootstrapSplitsUseDefault :
     parseBootstrapSplits none = some [utf8Bytes "default" ++ [0, 128]] := by decide

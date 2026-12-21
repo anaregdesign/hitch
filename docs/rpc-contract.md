@@ -35,7 +35,8 @@ distinct Keyspaces identifies independent records even on a shared shard.
 
 - Keys are nonempty byte sequences ordered by unsigned bytewise comparison. Values are arbitrary bytes, including an empty value.
 - Public ranges are half-open within one Keyspace. An omitted start or end selects that edge of the Keyspace, and an omitted range scans the whole selected Keyspace. A present bound is a valid logical key. When both bounds are present, the start precedes the end.
-- The initial limits are 16 KiB per logical key, 512 KiB per value, 4 MiB per encoded Protobuf request or response before framing, 128 keys per batch read, and 128 checks and mutations combined per Apply. A zero scan limit selects the default of 64 records. The maximum is 128. The encoded size limit also applies when a request has fewer entries. A physical key can occupy 16,449 bytes including the name and delimiter. Storage layouts must also leave room for MVCC and framing inside their Tarp limits.
+- The initial limits are 16 KiB per logical key, 512 KiB per value, 4 MiB per encoded logical Protobuf request or response before framing, 128 keys per batch read, and 128 checks and mutations combined per Apply. A zero scan limit selects the default of 64 records. The maximum is 128. The encoded size limit also applies when a request has fewer entries. A physical key can occupy 16,449 bytes including the name and delimiter. Storage layouts must also leave room for MVCC and framing inside their Tarp limits.
+- The SDK checks the encoded logical Apply after binding its Keyspace. A prepared request includes its 64-byte operation ID. Gateway transport permits up to 4 MiB + 1,024 bytes for RPC envelopes. On a prepared Apply the Gateway verifies and removes a 32-byte tag from the 96-byte ID before the same logical check. Both lengths use a single Protobuf length byte. A canonical prepared Apply at the logical limit thus occupies 4,194,336 bytes on this path. The transport allowance cannot be spent on additional mutations or values. The SDK checks this limit before sending Apply or ApplySingleShard, even with an explicit Keyspace. A local size rejection is definitive. A transport error after dispatch can still leave the result unknown.
 - A record revision is an opaque, nonempty value compared for equality at a particular key in its Keyspace. Each successful put assigns a new revision to that key, including a put of identical bytes. Split, movement, and ordinary failover preserve stored revisions. Restore must prevent an old revision from matching a different state. Clients treat revisions as opaque data and must reacquire them when the recovery procedure invalidates previous revisions.
 
 ## Public RPC surface
@@ -91,7 +92,7 @@ A scan that crosses several shards uses separate pages and therefore separate re
 
 A scan continuation binds the Keyspace name, original logical range and cluster incarnation. A response returns it as `next_page_token` and the next request supplies it as `page_token`. It resumes strictly after the last fully consumed candidate when a page stops within a shard, or inclusively at the end of the exhausted shard when that boundary falls inside the original range. This distinction preserves a record whose key equals the split boundary. Any SDK instance in that incarnation can resume the scan after a split or restart. Malformed continuations, Keyspace or range mismatches, and pre-restore continuations receive `ERROR_REASON_INVALID_CURSOR`. A continuation gives no authority to access data. Clients treat the continuation as opaque. Writes between pages can change what a later page observes. Scan examines intents as well as committed versions, including intents on keys with no committed value.
 
-Encode the version 2 Scan continuation with the one-byte Keyspace length, name bytes, and digest of the canonical logical bounds. Reject version 1 tokens. Its position is either an exclusive record key or an inclusive shard boundary in the same Keyspace. Validate the position against the original bounds before routing. Bound the decoding size of scan continuations and read views. The continuation remains usable across SDK or Gateway replacement and TLS credential rotation in the same incarnation.
+Encode the version 2 Scan continuation with the one-byte Keyspace length, name bytes, and digest of the canonical logical bounds. Reject version 1 tokens. An exclusive position must identify a record key of 1 to 16,384 logical bytes. An inclusive shard boundary in the same Keyspace may use the bare Keyspace prefix and permits up to 16,384 logical bytes. Validate the position against the original bounds before routing. Bound the decoding size of scan continuations and read views. The continuation remains usable across SDK or Gateway replacement and TLS credential rotation in the same incarnation.
 
 A Store returning `has_more` includes the last consumed physical position.
 Stop after 1,024 candidates or 4 MiB plus one lookahead. Even an empty
@@ -156,6 +157,10 @@ and [messaging](design/messaging.md).
 
 `ReadSet.ObserveRange` reads a bounded complete interval including gaps and
 attaches a shard read view to one routing key per observed generation.
+Route an omitted lower bound from the smallest nonempty key, `00`.
+With that bound omitted, an exclusive end of `00` contains no possible record.
+Still check access, but attach no guard. Keep the guard for every empty
+interval that could accept an insertion.
 Validate the guard at ordered apply before effects. In 2PC accept a new guard
 only on an intent-free shard, then prevent competing writes and splits until
 its last local intent resolves. Exact prewrite replays are idempotent.
@@ -178,7 +183,7 @@ A route cache hit may avoid a lookup. It cannot change the authority of a prewri
 
 1. Allocate a transaction start timestamp and choose a logical primary key from the transaction's keys. The SDK sends one prewrite for the primary and the other participating keys in its current shard. The Store records the complete list of keys and the authenticated coordinator identity with that prewrite so recovery can track outstanding work.
 2. Prewrite each remaining participating shard. The SDK may overlap these prewrites with the primary request, and may wait for the primary shard first under contention. Through its Raft group, persist the checked-key locks and any provisional values along with the applied index. A successful prewrite prepares all its submitted keys. Retry by logical key after refreshing placement. Repeating a prepared key with the same condition, original index and mutation preserves its original intent and timestamp bound. Reject conflicting reuses of the same identity. On a failed check or conflict, confirm rollback at the primary before returning a definite failure or removing secondary intents.
-3. Wait for durable prewrite acknowledgements covering every distinct logical key in the manifest. The SDK keeps that coverage across regrouping. Allocate a commit timestamp in the same incarnation only after those acknowledgements, then require it to exceed the start timestamp and satisfy every returned minimum. The minimum returned by a prewrite is the successor of the greater of the start timestamp and that participant's applied read fence. The SDK verifies its allocation against the returned minimum before sending the commit request. The primary admits commit only for the recorded coordinator and a matching pending 2PC record. Persist the decision and the primary's own effects in one Raft apply. That is the commit point. Apply can return success before secondary cleanup.
+3. Wait for durable prewrite acknowledgements covering every distinct logical key in the manifest. The SDK keeps that coverage across regrouping. Allocate a commit timestamp in the same incarnation only after those acknowledgements, then require it to exceed the start timestamp and satisfy every returned minimum. For each new intent take the maximum of the start timestamp and the participant's applied read fence. When a Messaging policy is active, include the participant's last commit timestamp in this maximum to order private source changes even when the public key has not changed. The minimum is the successor of this maximum. If there is no successor, reject the new intent. Exact replays keep their saved minimum even at exhaustion. Return the maximum of the participating keys' minima. The SDK verifies its allocation against the returned minimum before sending the commit request. The primary admits commit only for the recorded coordinator and a matching pending 2PC record. Persist the decision and the primary's own effects in one Raft apply. That is the commit point. Apply can return success before secondary cleanup.
 4. Resolve secondary intents according to the primary decision. Route the primary status lookup using the current shard map, including after a shard split or replica move. On commit, give each put the shared revision and release every guard. On rollback, fence delayed prewrites at all participant keys, including keys that had yet to prepare. The transaction recovery worker on the Store serving the primary shard enumerates the persisted manifest and retries unresolved work with bounded backoff after coordinator loss. Keep primary decisions and per-key fences in v0.1 unless a durable reclamation watermark rejects every older phase and all affected intents have been resolved.
 
 For saved 2PC operations, the first durable rollback records at most one of
@@ -207,8 +212,8 @@ A definitive internal routing rejection proves only that the rejected dispatch h
 | --- | --- |
 | Successful read with absent record | The key was absent at the read point. |
 | `ApplyResponse.condition_failed` | A listed precondition failed. The response identifies a failed check by its zero-based request index. The request publishes no mutations. |
-| `InvalidArgument` | A malformed request, invalid range or field. An invalid scan continuation includes `ERROR_REASON_INVALID_CURSOR`. |
-| `ResourceExhausted` | The request or result exceeds a size or count budget. |
+| `InvalidArgument` | A malformed request, invalid range or field, including an empty Apply or an invalid Put value over 512 KiB. An invalid scan continuation includes `ERROR_REASON_INVALID_CURSOR`. |
+| `ResourceExhausted` | The request or result exceeds an encoded size or count budget. For a valid Keyspace, Apply checks logical size and the combined 128-operation cap before individual keys and values. Publication payloads also have their own 512 KiB budget. |
 | `FailedPrecondition` with cross-shard detail | `ApplySingleShard` spans several current shards. |
 | `FailedPrecondition` with operation-expired detail | Replay admission is closed and no result remains. The original decision cannot be inferred. |
 | `Aborted` with transaction-conflict detail | The transaction aborted without publishing user mutations due to a concurrent write or lock. |
@@ -397,7 +402,15 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 
 Stores report `StoreCapabilities` (`min_protocol_version`, `max_protocol_version`, `min_storage_format`, `max_storage_format`, `build_version`) on `ReconcileStore`, receiving `active_protocol_version` and `min_active_backup_ts`. `TopologyAdminService.GetClusterProtocol` inspects cluster protocol state and `UpgradeClusterProtocol` advances `active_protocol_version` monotonically only when every registered voter and active shard supports the target version. `BackupAdminService` (`BeginOnlineBackup`, `RenewOnlineBackup`, `ReleaseOnlineBackup`, `GetOnlineBackup`) manages lease-bounded `BackupPin` safe points and `StoreBackupService.ExportBackupRange` streams clipped `[shard_start, shard_end)` records and digests at `backup_ts`.
 
-Renewal and release require the exact nonzero `expected_backup_ts` from Begin. Mismatched active cuts return `FailedPrecondition`. If the pin is gone, renewal fails and release succeeds idempotently.
+Begin with an active, format-6-compatible backup ID returns its original
+cut and expiry even if the caller supplies a different valid TTL. Only
+renewal can extend the lease. A fresh or expired ID needs a new cut above
+the high-water mark. The Catalog rejects a new cut or a legacy pin above
+`MaxUint64 - 2` with `OutOfRange` to leave a usable successor after restore.
+With bounded clocks, exhaustion of the clock horizon before the Catalog
+command returns `ResourceExhausted`, including on a retry.
+
+Begin and renewal require a positive TTL of at most 24 hours. Renewal and release require the exact nonzero `expected_backup_ts` from Begin. Mismatched active cuts return `FailedPrecondition`. If the pin is gone, renewal fails and release succeeds idempotently.
 
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 
@@ -454,6 +467,13 @@ The Go module pins both generators. Regeneration must reproduce the committed ge
 - `Hitch.Documentation.Client.timestamp_allocation_admits_only_coordinators_and_stores` Defines the modeled role check for timestamp allocation.
 - `Hitch.Documentation.Client.timestamp_allocation_uses_wire_count_default` Checks the returned count for a successful reservation, with wire zero defaulting to one.
 - `Hitch.KV.allocation_strictly_above_floor` Keeps every timestamp in an allocated block above the high-water mark and requested floor.
+- `Hitch.KV.prepared_gateway_budget` relates verified, tagged Apply sizes to the logical coordinator check.
+- `Hitch.KV.apply_count_overflow` classifies an excessive operation count as a budget error.
+- `Hitch.KV.new_prewrite_bound` includes the optional Messaging source fence on new intents.
+- `Hitch.KV.prewrite_preserves_existing_bound` and `Hitch.KV.prewrite_exhaustion` cover replays and exhaustion.
+- `Hitch.KV.validated_scan_record_requires_key` excludes empty and oversized exclusive positions.
+- `Hitch.KeyspaceConfig.guardedStartPreservesKeys` covers normalized lower bounds.
+- `Hitch.Operations.OnlineBackup.active_backup_retry_preserves_cut` checks the active backup ID path.
 - `Hitch.KV.admitted_apply_satisfies_contract` Checks the modeled operation and message budgets for admitted Apply.
 - `Hitch.KV.batch_read_one_applied_prefix` Preserves ordered BatchGet results from one applied shard prefix.
 - `Hitch.KV.v2_scan_cursor_requires_exact_scope` Requires the decoded version 2 cursor name and the token scope to match the request Keyspace.

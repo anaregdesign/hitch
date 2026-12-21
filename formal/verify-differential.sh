@@ -1,0 +1,25 @@
+#!/bin/sh
+# Use this checkout for both sides, even when standalone CI sets GOWORK=off.
+set -eu
+cd "$(dirname "$0")"
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+export HITCH_LEAN_CASES="$dir/cases.json"
+lake env lean -DwarningAsError=true --run Differential.lean > "$HITCH_LEAN_CASES" || {
+  cat "$HITCH_LEAN_CASES" >&2
+  exit 1
+}
+cd ..
+export GOWORK="$PWD/go.work"
+go test -count=1 -tags leandiff -v -run '^TestLean(SDK|Store|Catalog)$' \
+    ./sdk/internal/kv ./store/internal/config ./store/internal/catalog > "$dir/results" 2>&1 || {
+  cat "$dir/results" >&2
+  exit 1
+}
+cat "$dir/results"
+for suite in SDK Store Catalog; do
+  grep -q "^--- PASS: TestLean$suite " "$dir/results" || {
+    echo "Missing differential suite: $suite" >&2
+    exit 1
+  }
+done

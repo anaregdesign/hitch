@@ -82,7 +82,7 @@ Start with [`docs/adopting.md`](docs/adopting.md) for application patterns and c
 
 ## Key capabilities
 
-- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within `1..64`-byte ASCII string `Keyspace` namespaces (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, `16 KiB` logical key, `512 KiB` value, `4 MiB` encoded public Protobuf limit; explicit Keyspace grants are required).
+- **Ordered namespaces & bounded payloads:** Unsigned byte-ordered keys within `1..64`-byte ASCII string `Keyspace` namespaces (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, `16 KiB` logical key, `512 KiB` value, `4 MiB` [logical Protobuf limit](docs/rpc-contract.md#keyspaces-keys-and-ranges), explicit Keyspace grants are required).
 - **Strong consistency & conditional writes:**
   - **Linearizable reads and conditional writes.** Use a quorum read barrier for point reads and Scan pages. A cross-shard `BatchGet` certifies every revision and absence at one validation point. A 1PC `Apply` uses ordered application after durable quorum commit. The pre-proposal check is opt-in.
   - **[Durable decisions](docs/design/durable-decisions.md).** Recover from the [segmented Journal](docs/design/journal.md) while Tarp materializes committed state asynchronously. Both SDK backends provide [explicit snapshots](docs/design/snapshot.md), recoverable operation IDs, guarded ranges and [transactional messaging](docs/design/messaging.md).

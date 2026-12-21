@@ -69,6 +69,19 @@ func TestGatewayCompose(t *testing.T) {
 	if err != nil || len(maxPage.GetRecords()) != 1 || string(maxPage.Records[0].Value) != "separate namespace" || len(maxPage.NextPageToken) != 0 {
 		t.Fatalf("max Keyspace page = %v, %v", maxPage, err)
 	}
+	// The empty left page can still receive a record at 00. Validate that
+	// its guard fences a write on the right shard after such an insertion.
+	rs := sdk.NewReadSet()
+	rows, err := rs.ObserveRange(ctx, left, nil)
+	if err != nil || len(rows) != 1 || rs.Len() != 2 {
+		t.Fatalf("guarded scan across empty first shard = %v, %v, %v", rows, rs.Checks(), err)
+	}
+	put(t, ctx, fresh, []byte{0}, []byte("insert"))
+	rejected, err := left.Apply(ctx, rs.ApplyRequest(sdk.PutMutation(boundaryKey, []byte("forbidden"))))
+	if err != nil || rejected.GetConditionFailed() == nil {
+		t.Fatalf("insertion into guarded gap was not detected: %v, %v", rejected, err)
+	}
+
 	put(t, ctx, left, boundaryKey, []byte("changed"))
 	if _, err := left.Get(ctx, &kv.GetRequest{Key: boundaryKey, ReadView: empty.ReadView}); connect.CodeOf(err) != connect.CodeAborted {
 		t.Fatalf("stale read view = %v", err)

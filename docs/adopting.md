@@ -34,7 +34,9 @@ list. Authorize users within that namespace at the application layer.
 | `Apply` | One atomic set of checked mutations in one Keyspace. Co-located keys use 1PC; a boundary between them makes the SDK use 2PC. Use `sdk.ReadSet.ApplyRequest` to guard observed point keys across `1PC` and `2PC` and prevent cross-shard write skew without synthetic writes. A split or merge can change the protocol or cost without weakening atomicity. Neither protocol locks an entire scan predicate. |
 
 Budget **16 KiB per logical key**, **512 KiB per value**, and **4 MiB per
-encoded Protobuf request or response before framing**. `BatchGet` accepts up to
+encoded logical Protobuf request or response before framing**. A prepared
+Apply includes the 64-byte operation ID in this budget. The Gateway adds
+a 32-byte authentication tag outside the logical budget. `BatchGet` accepts up to
 128 keys, `Apply` up to 128 checks plus mutations combined, and `Scan` up to 128
 records (64 by default). A scan can return fewer than the requested entries to
 fit the response. A large batch can exceed the encoded cap even below the entry

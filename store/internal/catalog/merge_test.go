@@ -43,6 +43,30 @@ func completeSplit(t *testing.T, f *testCatalog, id byte, target *cluster.ShardT
 	return left, right
 }
 
+func voterRoute(ids ...uint64) *cluster.ShardRoute {
+	r := new(cluster.ShardRoute)
+	for _, id := range ids {
+		r.Replicas = append(r.Replicas, &cluster.ShardReplica{Store: &cluster.StoreEndpoint{StoreId: id}})
+	}
+	return r
+}
+
+func TestMergeVoterStoreOrder(t *testing.T) {
+	left := voterRoute(1, 2, 3)
+	for _, ids := range [][]uint64{
+		{1, 2, 3}, {1, 3, 2}, {2, 1, 3}, {2, 3, 1}, {3, 1, 2}, {3, 2, 1},
+	} {
+		if !sameVoterStores(left, voterRoute(ids...)) {
+			t.Errorf("reordered voter stores rejected: %v", ids)
+		}
+	}
+	learner := voterRoute(3, 1, 2)
+	learner.Replicas[0].Learner = true
+	if sameVoterStores(left, voterRoute(3, 1, 4)) || sameVoterStores(left, learner) {
+		t.Error("accepted a mismatched voter set")
+	}
+}
+
 func TestMergeShardLifecyclePhasePruningAndReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "catalog")
 	bootstrapID := []byte("three provisioned seed Stores")

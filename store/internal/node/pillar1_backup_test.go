@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -720,5 +722,56 @@ func TestPillar1OnlineBackupLeaseExpiryReclaimsMVCCReadFloor(t *testing.T) {
 	}
 	if connect.CodeOf(streamErr) != connect.CodeFailedPrecondition {
 		t.Fatalf("ExportBackupRange at expired backupTs < readFloor = %v, want CodeFailedPrecondition", streamErr)
+	}
+}
+
+// Start one cut below the last restorable timestamp. Exercise both sides
+// of the boundary on the same restored cluster, without touching the output.
+func TestOnlineBackupTimestampExhaustion(t *testing.T) {
+	ensureTestPKI(t)
+	source := t.TempDir()
+	writeOnlineCut(t, source, 2, 8)
+	cut, err := backup.Load(t.Context(), source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut.Manifest.Timestamp = math.MaxUint64 - 3
+	data, err := json.Marshal(cut.Manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "manifest.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	f := newQualificationCluster(t, "off", false, "")
+	for _, p := range f.stores[1:4] {
+		p.cfg.RestoreBackupDir = source
+		f.start(p.ID)
+	}
+	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
+	defer cancel()
+	cfg := backup.OnlineConfig{
+		Seeds: pillar1Seeds(f), Credentials: f.operator,
+		Incarnation: f.leader(catalogGroupID).node.cfg.Incarnation,
+		Destination: filepath.Join(t.TempDir(), "last"), CutID: "last",
+	}
+	if _, err := backup.CaptureOnline(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := backup.Load(ctx, cfg.Destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Manifest.Timestamp != math.MaxUint64-2 {
+		t.Fatalf("last loadable cut = %d", loaded.Manifest.Timestamp)
+	}
+
+	cfg.CutID, cfg.Destination = "exhausted", filepath.Join(t.TempDir(), "exhausted")
+	if _, err := backup.CaptureOnline(ctx, cfg); connect.CodeOf(err) != connect.CodeOutOfRange || ctx.Err() != nil {
+		t.Fatalf("expected terminal timestamp exhaustion, got %v", err)
+	}
+	if _, err := os.Stat(cfg.Destination); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("exhausted capture left destination: %v", err)
 	}
 }

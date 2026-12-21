@@ -433,3 +433,71 @@ func TestApplySingleShardAndPartitionedMutationsAvoidTwoPhase(t *testing.T) {
 		t.Fatalf("mid-split ApplyMutations = len(%d), committed=%d, err=%v", len(splitResults), committedAfterSplit, err)
 	}
 }
+
+func TestGuardedScanAtFirstLogicalKey(t *testing.T) {
+	for _, split := range []byte{0, 1} {
+		boundary := physicalPosition("app", []byte{split})
+		h := &Coordinator{routes: testRouter{
+			shardRoutes: []*cluster.ShardRoute{makeRoute(2, nil, boundary), makeRoute(3, boundary, nil)},
+			store: scanStore{scan: func(q *cluster.ScanRequest) *cluster.ScanResponse {
+				return &cluster.ScanResponse{ReadView: bytes.Repeat([]byte{byte(q.Target.ShardId)}, 32)}
+			}},
+		}}
+		// Each empty shard that can hold a record needs a distinct, routable guard.
+		want := []*pb.Check{{Key: []byte{split}, ReadView: bytes.Repeat([]byte{3}, 32)}}
+		if split != 0 {
+			want = append([]*pb.Check{{Key: []byte{0}, ReadView: bytes.Repeat([]byte{2}, 32)}}, want...)
+		}
+		for _, bounds := range []*pb.KeyRange{nil, {}, {Start: []byte{0}}} {
+			rows, guards, err := GuardedScan(t.Context(), "app", bounds, h.Scan)
+			if err != nil || len(rows) != 0 || len(guards) != len(want) {
+				t.Fatalf("split %02x, bounds %v: records %v, guards %v, error %v", split, bounds, rows, guards, err)
+			}
+			for i, check := range guards {
+				if !proto.Equal(check, want[i]) {
+					t.Fatalf("split %02x, guard %d = %v, want %v", split, i, check, want[i])
+				}
+			}
+		}
+	}
+}
+
+func TestGuardedScanBeforeFirstKey(t *testing.T) {
+	bounds := &pb.KeyRange{End: []byte{0}}
+	scan := func(context.Context, *pb.ScanRequest) (*pb.ScanResponse, error) {
+		return &pb.ScanResponse{ReadView: make([]byte, 32)}, nil
+	}
+	rows, guards, err := GuardedScan(t.Context(), "app", bounds, scan)
+	if err != nil || len(rows) != 0 || len(guards) != 0 || bounds.Start != nil {
+		t.Fatalf("uninhabitable interval: %v %v %v %v", bounds, rows, guards, err)
+	}
+	denied := errors.New("denied")
+	_, _, err = GuardedScan(t.Context(), "app", bounds, func(context.Context, *pb.ScanRequest) (*pb.ScanResponse, error) {
+		return nil, denied
+	})
+	if !errors.Is(err, denied) {
+		t.Fatalf("missing access check: %v", err)
+	}
+	for _, bad := range []*pb.KeyRange{{Start: []byte{}}, {Start: []byte{0}, End: []byte{0}}} {
+		if _, _, err := GuardedScan(t.Context(), "app", bad, scan); err == nil {
+			t.Fatalf("accepted invalid explicit range %v", bad)
+		}
+	}
+}
+
+func TestScanCursorPositionLengths(t *testing.T) {
+	start, end := physicalPosition("app", nil), keyspaceEnd("app")
+	for _, exclusive := range []bool{false, true} {
+		for _, n := range []int{0, 1, maxKeyBytes, maxKeyBytes + 1} {
+			cursor := scanCursor{incarnation: []byte{1}, position: physicalPosition("app", make([]byte, n)), exclusive: exclusive}
+			got, err := parseScanCursor(encodeScanCursor(cursor, "app", start, end), "app", start, end)
+			if n > maxKeyBytes || (exclusive && n == 0) {
+				if f := failureOf(err); f == nil || f.Reason != pb.ErrorReason_ERROR_REASON_INVALID_CURSOR {
+					t.Fatalf("exclusive %t, length %d: want invalid cursor, got %v", exclusive, n, err)
+				}
+			} else if err != nil || got.exclusive != exclusive || !bytes.Equal(got.position, cursor.position) {
+				t.Fatalf("exclusive %t, length %d: failed to round trip: %v", exclusive, n, err)
+			}
+		}
+	}
+}

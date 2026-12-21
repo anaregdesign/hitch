@@ -80,7 +80,7 @@ unblocked while the cut exports at its pinned `backup_ts`.
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Operator mTLS client credentials and Store trust roots. |
 | `HITCH_CLUSTER_INCARNATION` | Unset (discovered) | Optional 32-hex-digit effective cluster incarnation guard; when set, `BeginOnlineBackup` fails if the live cluster incarnation differs. |
 | `HITCH_BACKUP_ID` | Random 16 bytes | Optional 32-hex-digit caller idempotency token for `BeginOnlineBackup`. |
-| `HITCH_BACKUP_LEASE_TTL` | `5m` | Optional positive Go duration for the `BackupPin` lease TTL (automatically renewed in the background while shard ranges stream, and released on exit). |
+| `HITCH_BACKUP_LEASE_TTL` | `1m` | Optional positive Go duration for the `BackupPin` lease TTL, raised to at least `500ms` and limited to 24 hours at millisecond precision (automatically renewed in the background while shard ranges stream, and released on exit). |
 
 ## Live restore verifier
 

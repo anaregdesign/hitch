@@ -337,8 +337,16 @@ def live (g : Window) (now : Nat) :=
 def descriptor (l : Log) (g : Window) (n expiry : Nat) : Descriptor :=
   ⟨g.sent + n, n, cost ((l.rows.drop g.sent).take n), expiry, false⟩
 
+-- A new range cannot extend the oldest outstanding deadline. On the
+-- first issue an idle assignment adopts that range's fixed deadline.
+def firstDeadline (ranges : List Descriptor) (fallback : Nat) : Nat :=
+  match ranges with
+  | [] => fallback
+  | first :: _ => first.deadline
+
 def extend (l : Log) (g : Window) (n expiry : Nat) : Window :=
-  {g with ranges := g.ranges ++ [descriptor l g n expiry], lease := max g.lease expiry}
+  {g with ranges := g.ranges ++ [descriptor l g n expiry],
+          lease := firstDeadline g.ranges expiry}
 
 def CanIssue (l : Log) (g : Window) (n now expiry events bytes : Nat) : Prop :=
   live g now ∧ now < expiry ∧ 0 < n ∧ l.low ≤ g.next ∧ g.sent + n ≤ l.tail ∧
@@ -389,7 +397,8 @@ def marks (ids : List Nat) (xs : List Descriptor) :=
 def advance (g : Window) (ids : List Nat) : Window :=
   let closed := g.ranges.takeWhile (completed ids)
   let rest := g.ranges.dropWhile (completed ids)
-  {g with next := g.next + units closed, ranges := marks ids rest, last := some ids}
+  {g with next := g.next + units closed, ranges := marks ids rest,
+          lease := firstDeadline rest g.lease, last := some ids}
 
 def authorized (g : Window) (r : Request) (now : Nat) : Prop :=
   r.scope = g.scope ∧ r.epoch = g.epoch ∧ live g now
@@ -490,6 +499,21 @@ theorem lost_reply {g t : Window} {r : Request} {now again : Nat}
     (commit : acknowledge g r now = some t) (current : authorized t r again) :
     acknowledge t r again = some t := by
   simp [acknowledge, current, (ack_atomic commit).2.2]
+
+-- Until a new issue, idle renewal or reassignment, an ACK that drains
+-- the window leaves the old lease in force, including its exact boundary.
+theorem drained_retry {g t : Window} {r : Request} {now : Nat}
+    (commit : acknowledge g r now = some t) (empty : t.ranges = []) (again : Nat) :
+    t.lease = g.lease ∧
+    acknowledge t r again = if again < g.lease then some t else none := by
+  obtain ⟨⟨scope, epoch, _⟩, result, last⟩ := ack_atomic commit
+  have same : r.scope = t.scope ∧ r.epoch = t.epoch ∧ t.lease = g.lease := by
+    rcases result with ⟨_, rfl⟩ | ⟨_, rfl⟩
+    · exact ⟨scope, epoch, rfl⟩
+    · simp [advance, marks] at empty
+      exact ⟨scope, epoch, by simp [advance, empty, firstDeadline]⟩
+  exact ⟨same.2.2, by simp [acknowledge, authorized, live, same.1, same.2.1,
+    same.2.2, empty, last]⟩
 
 def reconnect (g : Window) := g.ranges.filter fun x => !x.done
 
@@ -804,6 +828,16 @@ theorem hole_at_eleven :
     acknowledge t r 5 = some t ∧ acknowledge t ⟨9, 1, [12, 18]⟩ 5 = none ∧
     ((acknowledge t ⟨9, 1, [12]⟩ 5).map Window.next = some 13) ∧
     (fence t 9 60).next = 11 ∧ acknowledge t r 30 = none := by decide
+
+theorem staggered_ack_deadlines :
+    let log : Log := ⟨[pair], 0⟩
+    let first := extend log ⟨1, 1, 0, 30001, [], none⟩ 1 30001
+    let both := extend log first 1 40001
+    let r : Request := ⟨1, 1, [1, 2]⟩
+    let empty := advance both r.tokens
+    both.lease = 30001 ∧ (advance both [1]).lease = 40001 ∧
+      acknowledge both r 20001 = some empty ∧ empty.next = 2 ∧ empty.ranges = [] ∧
+      acknowledge empty r 30000 = some empty ∧ acknowledge empty r 30001 = none := by decide
 
 -- Applying the ACK before assignment cannot reconstruct the durable
 -- cursor. This distinguishes ordered replay from an unordered key merge.

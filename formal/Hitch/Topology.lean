@@ -999,10 +999,30 @@ structure MergeShardMeta where
   pendingRecoveryWork : Nat
   voters : Voter → StoreId
 
+def voterStores (placement : Voter → StoreId) : List StoreId :=
+  [placement .first, placement .second, placement .third]
+
+/-- MoveReplica can reorder the replica slice. Match by Store identity. -/
 def mergeVotersAligned (left right : Voter → StoreId) : Bool :=
-  decide (left .first = right .first ∧
-    left .second = right .second ∧
-    left .third = right .third)
+  decide ((voterStores left).Perm (voterStores right))
+
+private theorem mem_voter_stores (placement : Voter → StoreId) (store : StoreId) :
+    store ∈ voterStores placement ↔ ∃ v, placement v = store := by
+  simp only [voterStores, List.mem_cons, List.not_mem_nil, or_false]
+  constructor
+  · rintro (rfl | rfl | rfl)
+    · exact ⟨.first, rfl⟩
+    · exact ⟨.second, rfl⟩
+    · exact ⟨.third, rfl⟩
+  · rintro ⟨v, rfl⟩
+    cases v <;> simp
+
+theorem merge_voters_aligned_iff_same_stores (left right : Voter → StoreId)
+    (leftValid : (voterStores left).Nodup) (rightValid : (voterStores right).Nodup) :
+    mergeVotersAligned left right = true ↔
+      ∀ store, (∃ v, left v = store) ↔ ∃ w, right w = store := by
+  simp only [mergeVotersAligned, decide_eq_true_eq,
+    List.perm_ext_iff_of_nodup leftValid rightValid, mem_voter_stores]
 
 structure MergeFenceEvidence where
   adjacentRanges : Bool
