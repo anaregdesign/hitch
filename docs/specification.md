@@ -2,7 +2,7 @@
 
 [Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs the v0.18.0 beta. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs v0.19.0. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 [Durable subscriptions](design/subscriptions.md) define the Group lifecycle
 and atomic local projections. [Producer progress](design/producer-sequence.md)
 defines pipelined transfers, batched FIFO proofs and fixed producer lanes.
@@ -11,7 +11,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.15.0` and `pb/v0.14.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.15.1` and `pb/v0.14.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
@@ -343,7 +343,7 @@ suffix for the ordered families. A bare Keyspace boundary uses just its framed
 prefix after the family byte. These bounds put earlier records on the parent
 side and every version of the boundary key on the child side.
 
-Use one storage admission policy across replicas. Budget the canonical command, the complete encoded Raft transport envelope, Tarp's per-record limit, and the whole atomic batch including the applied marker. Keep the Raft entry size below the transport ceiling with space for its wrappers, and split outgoing Raft message batches by encoded size. Bound protocol metadata such as the incarnation, coordinator ID and token lengths. Strip unknown fields when constructing canonical commands for the state machine. A primary manifest can exceed 2 MiB including framing, so configure an explicit `MaxRecordBytes` ceiling decoupled from cache capacity (`Tarp v0.26.0`). Share clean value slices and flushed read-only B+tree pages across local databases through a single node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`), keeping unflushed dirty B+tree pages strictly DB-local, and stage snapshots and split/merge generations in a single ascending pass via `tarp.CreateSorted`. Verify the largest admitted request before enabling service. [Tarp storage reference](https://github.com/anaregdesign/tarp/blob/v0.26.0/README.md)
+Use one storage admission policy across replicas. Budget the canonical command, the complete encoded Raft transport envelope, Tarp's per-record limit, and the whole atomic batch including the applied marker. Keep the Raft entry size below the transport ceiling with space for its wrappers, and split outgoing Raft message batches by encoded size. Bound protocol metadata such as the incarnation, coordinator ID and token lengths. Strip unknown fields when constructing canonical commands for the state machine. A primary manifest can exceed 2 MiB including framing, so configure an explicit `MaxRecordBytes` ceiling decoupled from cache capacity (`Tarp v0.26.1`). Share clean value slices and flushed read-only B+tree pages across local databases through a single node-wide `tarp.CachePool` (`HITCH_STORE_TARP_MEMORY_BUDGET_BYTES`), keeping unflushed dirty B+tree pages strictly DB-local, and stage snapshots and split/merge generations in a single ascending pass via `tarp.CreateSorted`. Verify the largest admitted request before enabling service. [Tarp storage reference](https://github.com/anaregdesign/tarp/blob/v0.26.1/README.md)
 
 File or reuse an Issue in the [Tarp repository](https://github.com/anaregdesign/tarp/issues) for defects, performance bottlenecks, and missing capabilities attributable to the storage engine. Link the upstream Issue from the relevant Hitch Issue. Include the affected Tarp version and the required behavior or performance target. Add a minimal reproducer or benchmark evidence, with relevant settings, when available.
 
