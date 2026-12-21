@@ -56,6 +56,7 @@ the same client URI and map it to the same Store principal.
 | `OpenSnapshot`, `ReadSnapshot`, `CloseSnapshot` | Supply Keyspace and TTL in whole milliseconds. Subtract acquisition time from the remaining budget. Return the token on each read and close. Discard partial reads on `SNAPSHOT_EXPIRED`. |
 | `AssignmentService.ReleaseAssignment` | Revoke the authenticated Consumer's live assignment at the specified generation, incarnation and epoch. Leave the durable ACK prefix unchanged. |
 | `MessagingService.Subscribe` | Server stream. Pin the first incarnation, drop the initial offset on reconnect and keep the generation. A frame grants no ACK. |
+| `SubscriptionSetService.SubscribeMany` | Bidirectional gRPC over HTTP/2. Open one set of assignments, receive deliveries by index, return credit using the index and frame ID, and ACK each assignment independently. |
 | `Ack`, `Nack`, `Inspect` | ACK one to sixteen distinct completed ranges or one head range with atomic local effects. Retry only identical inputs. Nack a protected head with a reason. Inspect reads authorized live Group state. |
 | `MessagingAdminService.Inspect`, `Control` | Inspect even missing Groups. Control uses the observed incarnation and revision. Rebalance performs an independent conditional assignment per partition. |
 
@@ -152,6 +153,15 @@ anchor. See [graceful handoff](design/assignment-release.md) for the optional
 opening epoch check and waiting behavior, and
 [durable subscriptions](design/subscriptions.md) for request fields,
 response semantics, boundaries and examples.
+
+For [SubscribeMany](design/subscribe-many.md), open a bidirectional
+SubscriptionSetService stream. The Gateway authenticates a client and
+checks access to each requested Keyspace. Its Direct SDK and any other
+Direct coordinator route one physical stream to each destination Store.
+The Store checks the coordinator grant and Group policy for each member.
+Supply the generation and cluster incarnation for every member. Use
+the aggregate event, byte and frame limits for backpressure. Credit,
+Resume and Refresh commands do not move any durable cursor.
 
 | Connect code | Meaning and response |
 | --- | --- |

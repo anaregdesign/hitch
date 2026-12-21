@@ -1,9 +1,9 @@
 connectrpc.com/connect v1.21.1 h1:h2kacdlzXpZU2OQFSv98xkjYXNUSr/ptxmGVbS/+CRM=
 connectrpc.com/connect v1.21.1/go.mod h1:fhMcVJ5w6r/yTYhnkEbW6+sIF7OZ5Ay7KYgmfebh2ek=
-github.com/anaregdesign/hitch/pb v0.15.0 h1:1TasumWCSNR6X/DXetbv6H5LqQjAnpPuilbY7ISulJ0=
-github.com/anaregdesign/hitch/pb v0.15.0/go.mod h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=
-github.com/anaregdesign/hitch/sdk v0.16.0 h1:pLL94BUnE+hUgjNMW/X5PIhDWppCKUf6QXjAU7t2cVw=
-github.com/anaregdesign/hitch/sdk v0.16.0/go.mod h1:opS2dHx2ZOxqar92MjPVEjPGsDwo+ObTi/Zc9VBLQ2k=
+github.com/anaregdesign/hitch/pb v0.16.0 h1:hS1DoRLwKuiSUIDhZxs2HlDdLf7D7IbEFzgIhRLmuKw=
+github.com/anaregdesign/hitch/pb v0.16.0/go.mod h1:jWRoTGclqRVhKSSPHyC8U7AGAilw/7ywOIfnaIjT+Rc=
+github.com/anaregdesign/hitch/sdk v0.17.0 h1:85Gr1ObNE8StMQXdUar5GqaGeb2H37Tmt5XnGk/HV3A=
+github.com/anaregdesign/hitch/sdk v0.17.0/go.mod h1:bWflagyNra8UdmBxNNInmCBoCqXr26nA49yQUGbv3j4=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=

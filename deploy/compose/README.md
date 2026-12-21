@@ -102,6 +102,13 @@ The `default` Keyspace provides Topic `events`, partition 0. Group
 allow only `test-coordinator` and `test-client` respectively. The fixture
 retains at most 1.5 MiB for up to one hour. For applications mount only
 the required caller credential directory. Never mount the fixture root.
+The `SubscribeMany` conformance test also uses two partitions of
+`default/many-MODE` (Group `main`) and one of `secondary/peer-MODE` (Group
+`extra`). Each mode, `direct` or `gateway`, has its own Topics with retention
+until ACK. The test holds one delivery, parks and resumes another member,
+and compares the unacknowledged event after disconnect and conditional
+assignment release. Use a fresh project for each run.
+
 Use `stop gateway-1` and `start gateway-1` with the same fixture to test failover
 and recovery.
 

@@ -7,12 +7,12 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.21.0` service and matching SDK
+### 1. Use the `v0.22.0` service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.16.0`, which selects `pb@v0.15.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.17.0`, which selects `pb@v0.16.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.16.0
+go get github.com/anaregdesign/hitch/sdk@v0.17.0
 ```
 
 Import only `github.com/anaregdesign/hitch/sdk` for Direct and Gateway operations.
@@ -20,7 +20,7 @@ The [SDK examples](sdk/README.md) use `sdk.GetRequest`, `sdk.ApplyRequest`
 and `sdk.ClusterControlRequest` directly. The independent Protobuf module
 remains available for RPC clients.
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.21.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.21.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.22.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.22.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
 This release uses Store format 12 and logical backup format 6. It requires
 a fresh cluster. Read the [storage transition](docs/specification.md#shared-raft-journal-and-recovery)
@@ -50,6 +50,13 @@ a short delivery. This can increase ACK traffic during bursts. See the
 and [stream recovery](docs/design/messaging.md)
 for the retention requirements and the [SDK](sdk/README.md#subscribe-to-a-topic)
 for the client lifecycle.
+
+Use [SubscribeMany](docs/design/subscribe-many.md) to receive Messages
+from multiple Topic partitions or Groups through one logical stream.
+Set aggregate limits for frames, events and bytes. Return flow credit
+when done with each frame. ACK processed events per assignment.
+A slow member can park and resume without holding the other members'
+credit. The SDK routes one physical stream per destination Store.
 
 Use fresh volumes. Drain the old deployment and migrate application
 data before cutover. Earlier backup formats cannot be imported. See the
@@ -112,10 +119,10 @@ the [same Keyspace methods](sdk/README.md) in either deployment.
 
 | Directory | Module / Artifact | Description |
 | --- | --- | --- |
-| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.15.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
+| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.16.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Stateless KV and Messaging façade with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.16.0`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.17.0`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`, `SubscribeMany`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |

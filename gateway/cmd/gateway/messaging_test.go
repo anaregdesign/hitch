@@ -269,3 +269,51 @@ func TestMessagingConformance(t *testing.T) {
 		}
 	})
 }
+
+func TestSubscriptionSetUsesStreamingCredentials(t *testing.T) {
+	f := newGatewayFixture(t, nil)
+	path := messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		if r.ProtoMajor != 2 {
+			t.Error("expected HTTP/2")
+		}
+		end, ok := ctx.Deadline()
+		if !ok || time.Until(end) < time.Second {
+			t.Error("subscription received a unary deadline")
+		}
+		if _, err := identity.Client(ctx, "default"); err != nil {
+			t.Error(err)
+		}
+		if _, err := identity.Client(ctx, "denied"); connect.CodeOf(err) != connect.CodePermissionDenied {
+			t.Error("unexpected grant", err)
+		}
+		f.creds.Close()
+		select {
+		case <-ctx.Done():
+			if !errors.Is(context.Cause(ctx), sdk.ErrUnavailable) {
+				t.Error("unexpected retirement", context.Cause(ctx))
+			}
+		case <-time.After(time.Second):
+			t.Error("subscription outlived credentials")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	gw := f.serve(t, requirePrincipal(f.creds, "client", handler, time.Millisecond))
+	for _, tc := range []struct {
+		cert tls.Certificate
+		ok   bool
+	}{{f.operator.Certificate, false}, {f.client.Certificate, true}} {
+		tr := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{tc.cert}, RootCAs: f.client.RootCAs}}
+		t.Cleanup(tr.CloseIdleConnections)
+		client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
+		res, err := client.Post(gw.URL+path, "application/proto", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if (res.StatusCode == http.StatusNoContent) != tc.ok {
+			t.Fatalf("unexpected response: %d", res.StatusCode)
+		}
+	}
+}

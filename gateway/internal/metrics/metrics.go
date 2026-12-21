@@ -93,7 +93,8 @@ func (m *Metrics) observeRPC(procedure string, duration time.Duration, code stri
 		return
 	}
 	switch service {
-	case "hitch.kv.v1.KVService", "hitch.messaging.v1.MessagingService", "hitch.messaging.v1.AssignmentService":
+	case "hitch.kv.v1.KVService", "hitch.messaging.v1.MessagingService", "hitch.messaging.v1.AssignmentService",
+		"hitch.messaging.v1.SubscriptionSetService":
 	case "hitch.admin.v1.MessagingAdminService":
 		method = "Admin" + method
 	default:

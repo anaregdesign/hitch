@@ -29,4 +29,4 @@ docker run --rm --network "${project}_default" --read-only --cap-drop ALL \
     --security-opt no-new-privileges "${mounts[@]}" \
     -e HITCH_BACKEND_PKI=/fixture -e HITCH_COMPOSE_DIRECT_PKI_DIR=/fixture \
     --entrypoint /fixture/runner "hitch-store-dev:$project" \
-    -test.run '^Test(BackendConformance|FlashlightDirect)$' -test.v -test.timeout=4m
+    -test.run '^Test(BackendConformance|SubscribeManyConformance|FlashlightDirect)$' -test.v -test.timeout=4m

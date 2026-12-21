@@ -46,13 +46,14 @@ func TestSDKEventsAreExposedWithGatewayMetricLabels(t *testing.T) {
 func TestRPCSeriesSeparateClientAndAdmin(t *testing.T) {
 	m := New()
 	for procedure, method := range map[string]string{
-		"/hitch.kv.v1.KVService/ReadSnapshot":                     "ReadSnapshot",
-		"/hitch.kv.v1.KVService/LookupApply":                      "LookupApply",
-		"/hitch.messaging.v1.AssignmentService/ReleaseAssignment": "ReleaseAssignment",
-		"/hitch.messaging.v1.MessagingService/Subscribe":          "Subscribe",
-		"/hitch.messaging.v1.MessagingService/Inspect":            "Inspect",
-		"/hitch.admin.v1.MessagingAdminService/Inspect":           "AdminInspect",
-		"/hitch.admin.v1.MessagingAdminService/Control":           "AdminControl",
+		"/hitch.kv.v1.KVService/ReadSnapshot":                      "ReadSnapshot",
+		"/hitch.kv.v1.KVService/LookupApply":                       "LookupApply",
+		"/hitch.messaging.v1.AssignmentService/ReleaseAssignment":  "ReleaseAssignment",
+		"/hitch.messaging.v1.SubscriptionSetService/SubscribeMany": "SubscribeMany",
+		"/hitch.messaging.v1.MessagingService/Subscribe":           "Subscribe",
+		"/hitch.messaging.v1.MessagingService/Inspect":             "Inspect",
+		"/hitch.admin.v1.MessagingAdminService/Inspect":            "AdminInspect",
+		"/hitch.admin.v1.MessagingAdminService/Control":            "AdminControl",
 	} {
 		m.observeRPC(procedure, time.Second, "ok")
 		if m.requests[labels{method, "ok"}] != 1 || m.duration[method].count != 1 {

@@ -68,6 +68,8 @@ func run(ctx context.Context) error {
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayMessagingHandler(identity.Client, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	path, service = sdk.NewGatewaySubscriptionSetHandler(identity.Client, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayAssignmentHandler(identity.Client, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayAdminHandler(identity.Admin, opts...)
@@ -116,7 +118,10 @@ func run(ctx context.Context) error {
 func requirePrincipal(credentials *identity.Credentials, role string, next http.Handler, timeout time.Duration) http.Handler {
 	errorWriter := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		stream := r.URL.Path == messagingv1connect.MessagingServiceSubscribeProcedure
+		// The SDK bounds the opening read and each downstream write.
+		// Both subscriptions remain pinned to this credential generation.
+		stream := r.URL.Path == messagingv1connect.MessagingServiceSubscribeProcedure ||
+			r.URL.Path == messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure
 		ctx, release, err := credentials.Authenticate(r.Context(), r.TLS, role, stream)
 		if err != nil {
 			_ = errorWriter.Write(w, r, err)
