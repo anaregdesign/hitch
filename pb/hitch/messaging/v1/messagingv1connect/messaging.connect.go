@@ -24,6 +24,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// MessagingServiceName is the fully-qualified name of the MessagingService service.
 	MessagingServiceName = "hitch.messaging.v1.MessagingService"
+	// AssignmentServiceName is the fully-qualified name of the AssignmentService service.
+	AssignmentServiceName = "hitch.messaging.v1.AssignmentService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -44,6 +46,9 @@ const (
 	// MessagingServiceInspectProcedure is the fully-qualified name of the MessagingService's Inspect
 	// RPC.
 	MessagingServiceInspectProcedure = "/hitch.messaging.v1.MessagingService/Inspect"
+	// AssignmentServiceReleaseAssignmentProcedure is the fully-qualified name of the
+	// AssignmentService's ReleaseAssignment RPC.
+	AssignmentServiceReleaseAssignmentProcedure = "/hitch.messaging.v1.AssignmentService/ReleaseAssignment"
 )
 
 // MessagingServiceClient is a client for the hitch.messaging.v1.MessagingService service.
@@ -212,4 +217,77 @@ func (UnimplementedMessagingServiceHandler) Nack(context.Context, *connect.Reque
 
 func (UnimplementedMessagingServiceHandler) Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v11.InspectResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.MessagingService.Inspect is not implemented"))
+}
+
+// AssignmentServiceClient is a client for the hitch.messaging.v1.AssignmentService service.
+type AssignmentServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignment(context.Context, *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v11.ReleaseAssignmentResponse], error)
+}
+
+// NewAssignmentServiceClient constructs a client for the hitch.messaging.v1.AssignmentService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewAssignmentServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) AssignmentServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	assignmentServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentService").Methods()
+	return &assignmentServiceClient{
+		releaseAssignment: connect.NewClient[v1.ReleaseAssignmentRequest, v11.ReleaseAssignmentResponse](
+			httpClient,
+			baseURL+AssignmentServiceReleaseAssignmentProcedure,
+			connect.WithSchema(assignmentServiceMethods.ByName("ReleaseAssignment")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// assignmentServiceClient implements AssignmentServiceClient.
+type assignmentServiceClient struct {
+	releaseAssignment *connect.Client[v1.ReleaseAssignmentRequest, v11.ReleaseAssignmentResponse]
+}
+
+// ReleaseAssignment calls hitch.messaging.v1.AssignmentService.ReleaseAssignment.
+func (c *assignmentServiceClient) ReleaseAssignment(ctx context.Context, req *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v11.ReleaseAssignmentResponse], error) {
+	return c.releaseAssignment.CallUnary(ctx, req)
+}
+
+// AssignmentServiceHandler is an implementation of the hitch.messaging.v1.AssignmentService
+// service.
+type AssignmentServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignment(context.Context, *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v11.ReleaseAssignmentResponse], error)
+}
+
+// NewAssignmentServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewAssignmentServiceHandler(svc AssignmentServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	assignmentServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentService").Methods()
+	assignmentServiceReleaseAssignmentHandler := connect.NewUnaryHandler(
+		AssignmentServiceReleaseAssignmentProcedure,
+		svc.ReleaseAssignment,
+		connect.WithSchema(assignmentServiceMethods.ByName("ReleaseAssignment")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.messaging.v1.AssignmentService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case AssignmentServiceReleaseAssignmentProcedure:
+			assignmentServiceReleaseAssignmentHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedAssignmentServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAssignmentServiceHandler struct{}
+
+func (UnimplementedAssignmentServiceHandler) ReleaseAssignment(context.Context, *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v11.ReleaseAssignmentResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.AssignmentService.ReleaseAssignment is not implemented"))
 }

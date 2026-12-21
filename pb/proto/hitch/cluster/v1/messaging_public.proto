@@ -39,7 +39,11 @@ message SubscribeResponse {
   uint32 outstanding_bytes = 7;
   // Every Gateway frame pins the incarnation for subsequent reconnects.
   bytes incarnation = 8;
+  // Positive on readiness, heartbeat and delivery. Zero on offset expiry.
+  uint64 assignment_epoch = 9;
 }
+
+message ReleaseAssignmentResponse {}
 
 message AckResponse {
   uint64 next_offset = 1;

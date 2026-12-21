@@ -311,9 +311,11 @@ type SubscribeResponse struct {
 	EndOffset        uint64 `protobuf:"varint,6,opt,name=end_offset,json=endOffset,proto3" json:"end_offset,omitempty"`
 	OutstandingBytes uint32 `protobuf:"varint,7,opt,name=outstanding_bytes,json=outstandingBytes,proto3" json:"outstanding_bytes,omitempty"`
 	// Every Gateway frame pins the incarnation for subsequent reconnects.
-	Incarnation   []byte `protobuf:"bytes,8,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Incarnation []byte `protobuf:"bytes,8,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	// Positive on readiness, heartbeat and delivery. Zero on offset expiry.
+	AssignmentEpoch uint64 `protobuf:"varint,9,opt,name=assignment_epoch,json=assignmentEpoch,proto3" json:"assignment_epoch,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *SubscribeResponse) Reset() {
@@ -402,6 +404,49 @@ func (x *SubscribeResponse) GetIncarnation() []byte {
 	return nil
 }
 
+func (x *SubscribeResponse) GetAssignmentEpoch() uint64 {
+	if x != nil {
+		return x.AssignmentEpoch
+	}
+	return 0
+}
+
+type ReleaseAssignmentResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseAssignmentResponse) Reset() {
+	*x = ReleaseAssignmentResponse{}
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseAssignmentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseAssignmentResponse) ProtoMessage() {}
+
+func (x *ReleaseAssignmentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseAssignmentResponse.ProtoReflect.Descriptor instead.
+func (*ReleaseAssignmentResponse) Descriptor() ([]byte, []int) {
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{3}
+}
+
 type AckResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NextOffset    uint64                 `protobuf:"varint,1,opt,name=next_offset,json=nextOffset,proto3" json:"next_offset,omitempty"`
@@ -411,7 +456,7 @@ type AckResponse struct {
 
 func (x *AckResponse) Reset() {
 	*x = AckResponse{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[3]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -423,7 +468,7 @@ func (x *AckResponse) String() string {
 func (*AckResponse) ProtoMessage() {}
 
 func (x *AckResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[3]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -436,7 +481,7 @@ func (x *AckResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AckResponse.ProtoReflect.Descriptor instead.
 func (*AckResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{3}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *AckResponse) GetNextOffset() uint64 {
@@ -465,7 +510,7 @@ type SubscriptionPolicy struct {
 
 func (x *SubscriptionPolicy) Reset() {
 	*x = SubscriptionPolicy{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[4]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -477,7 +522,7 @@ func (x *SubscriptionPolicy) String() string {
 func (*SubscriptionPolicy) ProtoMessage() {}
 
 func (x *SubscriptionPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[4]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -490,7 +535,7 @@ func (x *SubscriptionPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SubscriptionPolicy.ProtoReflect.Descriptor instead.
 func (*SubscriptionPolicy) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{4}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *SubscriptionPolicy) GetPrincipals() []string {
@@ -554,7 +599,7 @@ type Assignment struct {
 
 func (x *Assignment) Reset() {
 	*x = Assignment{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[5]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -566,7 +611,7 @@ func (x *Assignment) String() string {
 func (*Assignment) ProtoMessage() {}
 
 func (x *Assignment) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[5]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -579,7 +624,7 @@ func (x *Assignment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Assignment.ProtoReflect.Descriptor instead.
 func (*Assignment) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{5}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Assignment) GetRevision() uint64 {
@@ -620,7 +665,7 @@ type ControlAudit struct {
 
 func (x *ControlAudit) Reset() {
 	*x = ControlAudit{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[6]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -632,7 +677,7 @@ func (x *ControlAudit) String() string {
 func (*ControlAudit) ProtoMessage() {}
 
 func (x *ControlAudit) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[6]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -645,7 +690,7 @@ func (x *ControlAudit) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlAudit.ProtoReflect.Descriptor instead.
 func (*ControlAudit) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{6}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ControlAudit) GetActor() string {
@@ -721,7 +766,7 @@ type ControlResponse struct {
 
 func (x *ControlResponse) Reset() {
 	*x = ControlResponse{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[7]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -733,7 +778,7 @@ func (x *ControlResponse) String() string {
 func (*ControlResponse) ProtoMessage() {}
 
 func (x *ControlResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[7]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -746,7 +791,7 @@ func (x *ControlResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControlResponse.ProtoReflect.Descriptor instead.
 func (*ControlResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{7}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ControlResponse) GetRevision() uint64 {
@@ -797,7 +842,7 @@ type InspectResponse struct {
 
 func (x *InspectResponse) Reset() {
 	*x = InspectResponse{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[8]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -809,7 +854,7 @@ func (x *InspectResponse) String() string {
 func (*InspectResponse) ProtoMessage() {}
 
 func (x *InspectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[8]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -822,7 +867,7 @@ func (x *InspectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InspectResponse.ProtoReflect.Descriptor instead.
 func (*InspectResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{8}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *InspectResponse) GetIncarnation() []byte {
@@ -1018,7 +1063,7 @@ type NackResponse struct {
 
 func (x *NackResponse) Reset() {
 	*x = NackResponse{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[9]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1030,7 +1075,7 @@ func (x *NackResponse) String() string {
 func (*NackResponse) ProtoMessage() {}
 
 func (x *NackResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[9]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1043,7 +1088,7 @@ func (x *NackResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NackResponse.ProtoReflect.Descriptor instead.
 func (*NackResponse) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{9}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *NackResponse) GetNextOffset() uint64 {
@@ -1080,7 +1125,7 @@ type DeadLetter struct {
 
 func (x *DeadLetter) Reset() {
 	*x = DeadLetter{}
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[10]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1092,7 +1137,7 @@ func (x *DeadLetter) String() string {
 func (*DeadLetter) ProtoMessage() {}
 
 func (x *DeadLetter) ProtoReflect() protoreflect.Message {
-	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[10]
+	mi := &file_hitch_cluster_v1_messaging_public_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1105,7 +1150,7 @@ func (x *DeadLetter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeadLetter.ProtoReflect.Descriptor instead.
 func (*DeadLetter) Descriptor() ([]byte, []int) {
-	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{10}
+	return file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DeadLetter) GetOffset() uint64 {
@@ -1161,7 +1206,7 @@ const file_hitch_cluster_v1_messaging_public_proto_rawDesc = "" +
 	"\x06change\x18\x05 \x01(\v2\x15.hitch.kv.v1.MutationR\x06change\x12\x16\n" +
 	"\x06offset\x18\x06 \x01(\x04R\x06offset\x120\n" +
 	"\x14accepted_unix_millis\x18\a \x01(\x03R\x12acceptedUnixMillis\x12,\n" +
-	"\x12source_unix_millis\x18\b \x01(\x04R\x10sourceUnixMillis\"\xc1\x02\n" +
+	"\x12source_unix_millis\x18\b \x01(\x04R\x10sourceUnixMillis\"\xec\x02\n" +
 	"\x11SubscribeResponse\x124\n" +
 	"\x06events\x18\x01 \x03(\v2\x1c.hitch.cluster.v1.TopicEventR\x06events\x12\x1b\n" +
 	"\tack_token\x18\x02 \x01(\fR\backToken\x12\x1f\n" +
@@ -1172,7 +1217,9 @@ const file_hitch_cluster_v1_messaging_public_proto_rawDesc = "" +
 	"\n" +
 	"end_offset\x18\x06 \x01(\x04R\tendOffset\x12+\n" +
 	"\x11outstanding_bytes\x18\a \x01(\rR\x10outstandingBytes\x12 \n" +
-	"\vincarnation\x18\b \x01(\fR\vincarnation\".\n" +
+	"\vincarnation\x18\b \x01(\fR\vincarnation\x12)\n" +
+	"\x10assignment_epoch\x18\t \x01(\x04R\x0fassignmentEpoch\"\x1b\n" +
+	"\x19ReleaseAssignmentResponse\".\n" +
 	"\vAckResponse\x12\x1f\n" +
 	"\vnext_offset\x18\x01 \x01(\x04R\n" +
 	"nextOffset\"\x87\x02\n" +
@@ -1288,35 +1335,36 @@ func file_hitch_cluster_v1_messaging_public_proto_rawDescGZIP() []byte {
 }
 
 var file_hitch_cluster_v1_messaging_public_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_hitch_cluster_v1_messaging_public_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_hitch_cluster_v1_messaging_public_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_hitch_cluster_v1_messaging_public_proto_goTypes = []any{
-	(EventKind)(0),             // 0: hitch.cluster.v1.EventKind
-	(ControlAction)(0),         // 1: hitch.cluster.v1.ControlAction
-	(*TopicPartition)(nil),     // 2: hitch.cluster.v1.TopicPartition
-	(*TopicEvent)(nil),         // 3: hitch.cluster.v1.TopicEvent
-	(*SubscribeResponse)(nil),  // 4: hitch.cluster.v1.SubscribeResponse
-	(*AckResponse)(nil),        // 5: hitch.cluster.v1.AckResponse
-	(*SubscriptionPolicy)(nil), // 6: hitch.cluster.v1.SubscriptionPolicy
-	(*Assignment)(nil),         // 7: hitch.cluster.v1.Assignment
-	(*ControlAudit)(nil),       // 8: hitch.cluster.v1.ControlAudit
-	(*ControlResponse)(nil),    // 9: hitch.cluster.v1.ControlResponse
-	(*InspectResponse)(nil),    // 10: hitch.cluster.v1.InspectResponse
-	(*NackResponse)(nil),       // 11: hitch.cluster.v1.NackResponse
-	(*DeadLetter)(nil),         // 12: hitch.cluster.v1.DeadLetter
-	(*v1.Publication)(nil),     // 13: hitch.kv.v1.Publication
-	(*v1.Mutation)(nil),        // 14: hitch.kv.v1.Mutation
+	(EventKind)(0),                    // 0: hitch.cluster.v1.EventKind
+	(ControlAction)(0),                // 1: hitch.cluster.v1.ControlAction
+	(*TopicPartition)(nil),            // 2: hitch.cluster.v1.TopicPartition
+	(*TopicEvent)(nil),                // 3: hitch.cluster.v1.TopicEvent
+	(*SubscribeResponse)(nil),         // 4: hitch.cluster.v1.SubscribeResponse
+	(*ReleaseAssignmentResponse)(nil), // 5: hitch.cluster.v1.ReleaseAssignmentResponse
+	(*AckResponse)(nil),               // 6: hitch.cluster.v1.AckResponse
+	(*SubscriptionPolicy)(nil),        // 7: hitch.cluster.v1.SubscriptionPolicy
+	(*Assignment)(nil),                // 8: hitch.cluster.v1.Assignment
+	(*ControlAudit)(nil),              // 9: hitch.cluster.v1.ControlAudit
+	(*ControlResponse)(nil),           // 10: hitch.cluster.v1.ControlResponse
+	(*InspectResponse)(nil),           // 11: hitch.cluster.v1.InspectResponse
+	(*NackResponse)(nil),              // 12: hitch.cluster.v1.NackResponse
+	(*DeadLetter)(nil),                // 13: hitch.cluster.v1.DeadLetter
+	(*v1.Publication)(nil),            // 14: hitch.kv.v1.Publication
+	(*v1.Mutation)(nil),               // 15: hitch.kv.v1.Mutation
 }
 var file_hitch_cluster_v1_messaging_public_proto_depIdxs = []int32{
-	13, // 0: hitch.cluster.v1.TopicEvent.publication:type_name -> hitch.kv.v1.Publication
-	14, // 1: hitch.cluster.v1.TopicEvent.change:type_name -> hitch.kv.v1.Mutation
+	14, // 0: hitch.cluster.v1.TopicEvent.publication:type_name -> hitch.kv.v1.Publication
+	15, // 1: hitch.cluster.v1.TopicEvent.change:type_name -> hitch.kv.v1.Mutation
 	3,  // 2: hitch.cluster.v1.SubscribeResponse.events:type_name -> hitch.cluster.v1.TopicEvent
 	0,  // 3: hitch.cluster.v1.SubscriptionPolicy.kind:type_name -> hitch.cluster.v1.EventKind
 	1,  // 4: hitch.cluster.v1.ControlAudit.action:type_name -> hitch.cluster.v1.ControlAction
-	6,  // 5: hitch.cluster.v1.InspectResponse.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
-	7,  // 6: hitch.cluster.v1.InspectResponse.assignment:type_name -> hitch.cluster.v1.Assignment
-	8,  // 7: hitch.cluster.v1.InspectResponse.audit:type_name -> hitch.cluster.v1.ControlAudit
+	7,  // 5: hitch.cluster.v1.InspectResponse.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
+	8,  // 6: hitch.cluster.v1.InspectResponse.assignment:type_name -> hitch.cluster.v1.Assignment
+	9,  // 7: hitch.cluster.v1.InspectResponse.audit:type_name -> hitch.cluster.v1.ControlAudit
 	3,  // 8: hitch.cluster.v1.InspectResponse.dead_letter:type_name -> hitch.cluster.v1.TopicEvent
-	12, // 9: hitch.cluster.v1.InspectResponse.dead_letter_info:type_name -> hitch.cluster.v1.DeadLetter
+	13, // 9: hitch.cluster.v1.InspectResponse.dead_letter_info:type_name -> hitch.cluster.v1.DeadLetter
 	10, // [10:10] is the sub-list for method output_type
 	10, // [10:10] is the sub-list for method input_type
 	10, // [10:10] is the sub-list for extension type_name
@@ -1335,7 +1383,7 @@ func file_hitch_cluster_v1_messaging_public_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_cluster_v1_messaging_public_proto_rawDesc), len(file_hitch_cluster_v1_messaging_public_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   11,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

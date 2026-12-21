@@ -27,6 +27,22 @@ service MessagingService {
   rpc Inspect(InspectRequest) returns (hitch.cluster.v1.InspectResponse);
 }
 
+// Release requires a live lease owned by the authenticated caller.
+// It does not acknowledge any outstanding range or change Group policy.
+service AssignmentService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ReleaseAssignment(ReleaseAssignmentRequest) returns (hitch.cluster.v1.ReleaseAssignmentResponse);
+}
+
+message ReleaseAssignmentRequest {
+  hitch.cluster.v1.TopicPartition topic = 1;
+  string group = 2;
+  string consumer = 3;
+  uint64 generation = 4;
+  bytes incarnation = 5;
+  uint64 epoch = 6;
+}
+
 message SubscribeRequest {
   hitch.cluster.v1.TopicPartition topic = 1;
   string group = 2;
@@ -41,6 +57,8 @@ message SubscribeRequest {
   // Managed Groups require the generation and incarnation from Inspect.
   uint64 generation = 8;
   bytes incarnation = 9;
+  // Wait at open for a competing live owner to release or expire.
+  bool wait_for_assignment = 10;
 }
 
 message AckRequest {
