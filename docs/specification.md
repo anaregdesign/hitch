@@ -2,7 +2,7 @@
 
 [Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs v0.19.0. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs v0.20.0. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md) and [messaging](design/messaging.md) contracts.
 [Durable subscriptions](design/subscriptions.md) define the Group lifecycle
 and atomic local projections. [Producer progress](design/producer-sequence.md)
 defines pipelined transfers, batched FIFO proofs and fixed producer lanes.
@@ -11,7 +11,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.15.1` and `pb/v0.14.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.15.2` and `pb/v0.14.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
