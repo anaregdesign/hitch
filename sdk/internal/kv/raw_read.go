@@ -259,7 +259,7 @@ func (h *Coordinator) GetRaw(ctx context.Context, input *pb.GetRequest) (*RawBuf
 
 func (h *Coordinator) BatchGetRaw(ctx context.Context, input *pb.BatchGetRequest) (*RawBuffer, error) {
 	buf, err := h.batchGetShardRaw(ctx, input)
-	if f := failureOf(err); f == nil || f.Reason != pb.ErrorReason_ERROR_REASON_CROSS_SHARD {
+	if !needsBatchValidation(ctx, err) {
 		return buf, err
 	}
 	result, err := h.consistentBatch(ctx, input)

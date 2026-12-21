@@ -41,7 +41,9 @@ The primary's Raft group orders `FinishPrimary` against rollback and expiry.
 A commit needs the matching pending record. It installs the primary effect
 and terminal decision atomically. The first authorized terminal decision
 wins. A successful Apply may return once the commit is durable and applied
-at the primary. Other owners resolve their intents to that same timestamp.
+at the primary. Every secondary key uses the same decision, including
+keys in the primary key's prewrite batch. For example, with groups
+`[A, B]` and `[C]`, finishing A leaves B and C to resolve.
 
 | Event | Required behavior |
 |---|---|
@@ -55,8 +57,13 @@ at the primary. Other owners resolve their intents to that same timestamp.
 
 For two groups, a successful attempt without retries requires two data
 prewrites and one primary decision. Overlapping the prewrites takes two
-sequential data quorum rounds through ACK. This count excludes Catalog,
-subsequent resolution and maintenance. Compare end-to-end latency with
+sequential data quorum rounds through the durable decision. The SDK then
+waits for [secondary resolution (#190)](../rpc-contract.md#percolator-two-phase-commit)
+within one shared budget of 200 ms. With less than 400 ms left it waits
+at most half the remaining time, capped at 50 ms. Committed pushes can
+continue in the background. A healthy push avoids an immediate conflict
+on an unchanged revision. An interrupted push can still leave an intent
+until recovery. Compare end-to-end latency with
 timestamp RPCs, data quorum events, failures and time to drain intents.
 See the [RPC contract](../rpc-contract.md#percolator-two-phase-commit)
 for retry, identity, expiry and lookup rules.
@@ -74,6 +81,8 @@ validated requests and ordered durable commands. It establishes safety
 under those assumptions and leaves delivery and timing to runtime tests.
 
 - `Hitch.AtomicCommit.initial_consistent` checks the empty attempt.
+- `Hitch.Batch.primary_batch_witness` shows the resolution targets for commit and rollback.
+- `Hitch.Batch.recovery_after_partial_delivery` and `Hitch.Batch.complete_recovery` account for any subset already resolved when recovery visits the full manifest.
 - `Hitch.AtomicCommit.preserve` checks the decision and retirement invariants at each durable step.
 - `Hitch.AtomicCommit.reachable` extends the invariants to arbitrary finite traces.
 - `Hitch.AtomicCommit.primary_required` requires a local primary prewrite for commit.

@@ -65,6 +65,9 @@ func (h *Coordinator) Apply(ctx context.Context, input *pb.ApplyRequest) (respon
 				// even across a split, merge or concurrent retry.
 				decision := h.primaryStatus(ctx, ref)
 				if terminalPrimaryDecision(decision) {
+					// An earlier coordinator may have stopped after FinishPrimary.
+					// The checked operation ID binds this exact participant set.
+					h.resolveSecondaries(ctx, ref, decision, []prewriteBatch{{keys: transactionKeys(input, keys)[1:]}})
 					return twoPhaseResult(input, ref, decision, nil, nil)
 				}
 				if decision.GetUnknown().GetExpired() {

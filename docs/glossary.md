@@ -11,6 +11,7 @@ storage, and recovery invariants, see the [specification](specification.md).
 | --- | --- |
 | Gateway | The optional stateless Hitch process that serves KV, Messaging and authorized Group control through the SDK Direct Backend. |
 | SDK | The Go client that connects directly to Hitch, resolves shard routes, and coordinates `Apply` transactions. An SDK client can cache routes and leader hints in memory. |
+| Direct | The SDK backend that uses coordinator credentials to route requests to Stores. Both trusted applications and the Gateway can use it. See [Direct SDK and optional Gateway](rpc-contract.md#direct-sdk-and-optional-gateway). |
 | Store | A Hitch process that hosts local Raft replicas, persists their state through Tarp, and serves internal RPCs. Each Store has a Store ID and an authenticated HTTPS endpoint. |
 | Seed Store | A bootstrap Store whose configured endpoint gives other Stores and SDK clients access to the cluster. Each of the three seed Stores hosts a voting replica of the catalog Raft group. |
 | Keyspace | The public logical namespace selected by a `1..64`-byte ASCII name (`^[0-9A-Za-z][0-9A-Za-z._/-]{0,63}$`, such as `"default"`). A Keyspace can span shards, and a shard can cover multiple Keyspaces. |
@@ -62,6 +63,7 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 | --- | --- |
 | Coordinator | The SDK runtime that drives a transaction attempt in a trusted application or the Gateway. Its authenticated coordinator ID is recorded with the transaction. |
 | Primary key | The transaction's selected logical key that anchors its durable decision. Use *primary shard* for the shard currently owning that key and *leader of the primary shard's Raft group* when referring to its leader replica. |
+| Secondary key | Any participant key other than the primary key, including a check-only key in the primary key's prewrite batch. See [#190](rpc-contract.md#percolator-two-phase-commit). |
 | Participating shard | A shard that currently owns at least one key checked or mutated by the transaction. Each such key is a *participant key*. |
 | One-phase commit (1PC) | The transaction path that applies checks and mutations in one Raft command on the shard owning all participant keys. |
 | Two-phase commit (2PC) | The Percolator transaction path that prewrites each participating shard and then durably records the decision at the primary key. |
@@ -79,6 +81,9 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 | Read view | The opaque token for the state observed in one Keyspace and shard. It binds the range epoch, cluster incarnation, and mutation generation. Supply it to guard a follow-up read. |
 | Scan continuation | The opaque token for resuming a scan at a physical position within its original logical range, Keyspace, and cluster incarnation. The public fields are `page_token` and `next_page_token`. Use *cursor* for the internal representation of that position. |
 | Record revision | An opaque value for an individual record, compared for equality by a check. All puts committed in one `Apply` share a revision. |
+| Guard-only validation | An `Apply` with one revision or absence check per distinct logical key and no mutations. Its successful checks certify one read point for a cross-shard `BatchGet`. See [#190](rpc-contract.md#point-and-batch-reads). |
+| Independent reads | The `BatchGetKeys` contract. Distinct keys may have different read points. All positions for one logical key share an observation, including absence. See [#191](rpc-contract.md#point-and-batch-reads). |
+| Single-shard hint | The optional `Hitch-Single-Shard` request header set to `1` by the Gateway client for independent reads. It lets the SDK reject a cross-shard batch before validation. See [#191](rpc-contract.md#point-and-batch-reads). |
 
 ## Storage and recovery
 
@@ -96,6 +101,8 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 
 - `Hitch.KV.split_namespace_roundtrip` proves that the modeled physical framing recovers the exact Keyspace and suffix.
 - `Hitch.KV.successful_apply_has_one_revision` covers the meaning of a shared revision for puts in one Apply.
+- `Hitch.Batch.secondary_coverage` identifies secondary keys across all prewrite batches.
+- `Hitch.Batch.validate_iff` distinguishes guard-only validation from independent reads.
 - `Hitch.Topology.split_boundary_goes_to_child` covers ownership of the split point in half-open physical order.
 
 Use the Protobuf contract, implementation, and runtime suites to check deployed

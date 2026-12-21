@@ -105,12 +105,19 @@ func (s kvService) GetRaw(ctx context.Context, req *connect.Request[kv.GetReques
 	return forward(ctx, s, req.Msg.GetKeyspace(), req.Msg, (*Keyspace).GetRaw)
 }
 
+func batchContext(ctx context.Context, req *connect.Request[kv.BatchGetRequest]) context.Context {
+	if req.Header().Get(singleShardBatchHeader) == "1" && len(req.Msg.GetReadView()) == 0 {
+		return internal.WithSingleShardBatch(ctx)
+	}
+	return ctx
+}
+
 func (s kvService) BatchGet(ctx context.Context, req *connect.Request[kv.BatchGetRequest]) (*connect.Response[kv.BatchGetResponse], error) {
-	return forward(ctx, s, req.Msg.GetKeyspace(), req.Msg, (*Keyspace).BatchGet)
+	return forward(batchContext(ctx, req), s, req.Msg.GetKeyspace(), req.Msg, (*Keyspace).BatchGet)
 }
 
 func (s kvService) BatchGetRaw(ctx context.Context, req *connect.Request[kv.BatchGetRequest]) (*connect.Response[RawResponse], error) {
-	return forward(ctx, s, req.Msg.GetKeyspace(), req.Msg, (*Keyspace).BatchGetRaw)
+	return forward(batchContext(ctx, req), s, req.Msg.GetKeyspace(), req.Msg, (*Keyspace).BatchGetRaw)
 }
 
 func (s kvService) Scan(ctx context.Context, req *connect.Request[kv.ScanRequest]) (*connect.Response[kv.ScanResponse], error) {

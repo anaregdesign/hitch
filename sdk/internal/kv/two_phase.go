@@ -39,6 +39,7 @@ type prewriteResult struct {
 	condition          *pb.ConditionFailed
 	retried            bool
 	dispatched         int
+	rejected           bool // the only dispatch was definitively rejected by the Store
 }
 
 func (h *Coordinator) coordinateTwoPhaseApply(ctx context.Context, input *pb.ApplyRequest, retry bool) (*pb.ApplyResponse, error) {
@@ -105,13 +106,18 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		if wave.primaryFastRejected && len(input.OperationId) == 0 {
 			return nil, false, err
 		}
-		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, wave.condition, err, wave.cleanupSecondaries, electionWait)
+		if len(input.OperationId) != 0 {
+			// Even a rejected retry may race an earlier dispatch of this
+			// saved operation. Resolve the full set using the winning status.
+			wave.secondaries = []prewriteBatch{{keys: remainingKeys[1:]}}
+		}
+		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, wave.condition, err, wave.secondaries, electionWait)
 		canRetryFailover := rolledBack && rbErr != nil && wave.condition == nil && !effectFreeApplyError(err)
 		return resp, canRetryFailover, rbErr
 	}
 	commitTimestamp, err := h.allocateCommitTimestamp(ctx, ref, wave.minCommitTimestamp)
 	if err != nil {
-		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, err, wave.preparedSecondaries, electionWait)
+		resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, err, wave.secondaries, electionWait)
 		canRetryFailover := rolledBack && rbErr != nil && !effectFreeApplyError(err)
 		return resp, canRetryFailover, rbErr
 	}
@@ -131,17 +137,13 @@ func (h *Coordinator) coordinateTwoPhaseAttempt(ctx context.Context, input *pb.A
 		}
 	}
 	if terminalPrimaryDecision(decision) {
-		if decision.GetCommitted().GetCommitTs() > ref.StartTs {
-			h.enqueueCommittedSecondaries(ref, decision, wave.preparedSecondaries)
-		} else if decision.GetRolledBack() != nil && len(wave.preparedSecondaries) != 0 {
-			h.resolveRolledBackSecondaries(ctx, ref, decision, wave.preparedSecondaries)
-		}
+		h.resolveSecondaries(ctx, ref, decision, wave.secondaries)
 		resp, err := twoPhaseResult(input, ref, decision, nil, nil)
 		return resp, decision.GetRolledBack() != nil && err != nil, err
 	}
 	// The primary shard orders rollback against any delayed commit and returns
 	// the resulting terminal decision.
-	resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, wave.preparedSecondaries, electionWait)
+	resp, rolledBack, rbErr := h.requestTwoPhaseRollbackWithBudget(ctx, input, ref, nil, nil, wave.secondaries, electionWait)
 	return resp, rolledBack && rbErr != nil, rbErr
 }
 
@@ -374,7 +376,7 @@ func (h *Coordinator) prewriteShard(ctx context.Context, ref *cluster.TxnRef, re
 					break
 				}
 				if effectFreeApplyError(err) {
-					return prewriteResult{retried: retry, dispatched: calls.dispatched}, err
+					return prewriteResult{retried: retry, dispatched: calls.dispatched, rejected: calls.dispatched == 1}, err
 				}
 				// Repeating the same logical prewrite is safe after an
 				// ambiguous attempt. A new route may split the write set.
@@ -488,11 +490,7 @@ func (h *Coordinator) requestTwoPhaseRollbackWithBudget(ctx context.Context, inp
 		}
 	}
 	rolledBack := decision.GetRolledBack() != nil
-	if rolledBack && len(cleanupSecondaries) != 0 {
-		h.resolveRolledBackSecondaries(ctx, ref, decision, cleanupSecondaries)
-	} else if decision.GetCommitted().GetCommitTs() > ref.StartTs && len(cleanupSecondaries) != 0 {
-		h.enqueueCommittedSecondaries(ref, decision, cleanupSecondaries)
-	}
+	h.resolveSecondaries(ctx, ref, decision, cleanupSecondaries)
 	resp, err := twoPhaseResult(input, ref, decision, condition, failure)
 	return resp, rolledBack, err
 }

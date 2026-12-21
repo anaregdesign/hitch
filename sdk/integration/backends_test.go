@@ -85,6 +85,10 @@ func TestBackendConformance(t *testing.T) {
 			if _, err := unauthorized.Get(ctx, &sdk.GetRequest{Key: left}); !errors.Is(err, sdk.ErrPermissionDenied) {
 				t.Fatalf("unauthorized read: %v", err)
 			}
+			if _, err := unauthorized.BatchGetKeys(ctx, [][]byte{left, right}); !errors.Is(err, sdk.ErrPermissionDenied) {
+				t.Fatalf("unauthorized independent read: %v", err)
+			}
+			exerciseBatchGuards(t, ctx, space, peer, tag)
 			for _, keys := range [][][]byte{{left}, {left, right}} {
 				q := &sdk.ApplyRequest{}
 				for _, k := range keys {
@@ -161,6 +165,48 @@ func TestBackendConformance(t *testing.T) {
 				exerciseGroup(t, ctx, space, peer, stranger, admin, principal, tag)
 			})
 		})
+	}
+}
+
+// Exercise the first guarded write from a different client. A point read of
+// the target between BatchGet and Apply could mask a leftover intent.
+func exerciseBatchGuards(t *testing.T, ctx context.Context, reader, writer *sdk.Keyspace, tag string) {
+	t.Helper()
+	key := func(prefix byte) []byte { return append([]byte{prefix}, tag...) }
+	a, b, c, d := key(1), key(2), key(0x81), key(0x82)
+	for _, k := range [][]byte{a, b, c, d} {
+		put(t, ctx, writer, k, []byte("initial"))
+	}
+	for _, keys := range [][][]byte{{a, b, c}, {a, c, b, d}} {
+		for _, independent := range []bool{false, true} {
+			var rows []*sdk.BatchGetResult
+			var err error
+			if independent {
+				rows, err = reader.BatchGetKeys(ctx, keys)
+			} else {
+				var batch *sdk.BatchGetResponse
+				batch, err = reader.BatchGet(ctx, &sdk.BatchGetRequest{Keys: keys})
+				rows = batch.GetResults()
+			}
+			if err != nil || len(rows) != len(keys) {
+				t.Fatalf("batch read failed: %v, %d rows", err, len(rows))
+			}
+			for i, k := range keys {
+				if !bytes.Equal(k, b) && !bytes.Equal(k, c) {
+					continue
+				}
+				guard := &sdk.ApplyRequest{
+					Checks:    []*sdk.Check{sdk.CheckRevision(k, rows[i].GetRecord().GetRevision())},
+					Mutations: []*sdk.Mutation{sdk.PutMutation(k, []byte("updated"))},
+				}
+				if out, err := writer.Apply(ctx, guard); err != nil || out.GetApplied() == nil {
+					t.Fatalf("first Apply after %d keys (independent=%t) on %x: %v, %v", len(keys), independent, k, out, err)
+				}
+				if out, err := writer.Apply(ctx, guard); err != nil || out.GetConditionFailed() == nil {
+					t.Fatalf("stale revision on %x: %v, %v", k, out, err)
+				}
+			}
+		}
 	}
 }
 

@@ -53,28 +53,24 @@ func (h *Coordinator) BatchGetKeys(ctx context.Context, keyspace string, keys []
 			return nil, err
 		}
 	} else {
-		workCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		batchErrs := make([]error, len(batches))
+		// The first failure cancels the other workers. A lower-index
+		// sibling reporting that cancellation must not hide the cause.
+		workCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
 		Parallel(len(batches), func(index int) {
 			if workCtx.Err() != nil {
 				return
 			}
 			if err := h.executePartitionedKeyBatch(workCtx, keyspace, batches[index], uniqueRecords, 0); err != nil {
-				batchErrs[index] = err
-				cancel()
+				cancel(err)
 			}
 		})
-		for _, batchErr := range batchErrs {
-			if batchErr != nil {
-				if ctx.Err() != nil && failureOf(batchErr) == nil {
-					return nil, unavailable(ctx)
-				}
-				return nil, batchErr
-			}
-		}
+		cause := context.Cause(workCtx)
 		if ctx.Err() != nil {
 			return nil, unavailable(ctx)
+		}
+		if cause != nil {
+			return nil, cause
 		}
 	}
 

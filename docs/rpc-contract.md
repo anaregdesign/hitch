@@ -74,6 +74,29 @@ a changed set within the deadline. The validation point certifies the entire
 result. Fail the whole call if the encoded budget is exceeded. Retain a
 shard-local read view only on the single-shard path.
 
+For [independent reads (#191)](https://github.com/anaregdesign/hitch/issues/191),
+the SDK deduplicates and sorts the keys before dispatch. Direct partitions by
+shard route. The Gateway client sends `BatchGet` with the optional
+`Hitch-Single-Shard` header set to `1`. After authorization the Direct SDK
+rejects a cross-shard chunk with `FailedPrecondition` and
+`ERROR_REASON_CROSS_SHARD` before guard-only validation. It returns no route.
+The single-shard hint has no effect on requests carrying a read view. Every successful
+`BatchGet` still certifies one read point. Older Gateways can ignore the hint
+and incur the original validation cost.
+
+The Gateway client bisects a rejected chunk on that specific rejection or
+`ResourceExhausted`. It keeps both halves within the original worker and
+deadline. Stop at one key and propagate any remaining error without partial
+results. Both backends limit each batch to 128 keys and 4 MiB per logical
+message, with up to eight workers per call. Restore input order, including
+misses, and clone repeated records. `BatchGetKeys` permits different read
+points across these batches.
+
+When a failed Direct batch cancels sibling workers, preserve the error
+that stopped the read. For example, if the caller is still waiting and
+the Store denies a Keyspace grant, report `PermissionDenied` even if a
+worker handling an earlier key observes cancellation.
+
 For a current point read, the serving Store uses a Raft read barrier to obtain a quorum-confirmed Raft read index and wait for ordered application through that index. It verifies the local replica, validates the target and ownership of every requested key, and captures an immutable MVCC read snapshot under the state-machine lock. For an unguarded read, only unresolved intents on requested keys prevent reading from this snapshot. A read supplied with a read view requires the entire shard to be free of unresolved intents. The read linearizes at the snapshot's applied Raft prefix, which includes the confirmed read index. Return the latest materialized version of each key in that snapshot, treating a delete as absence. This path needs no catalog timestamp allocation and leaves the durable read fence unchanged. A concurrent write can still commit after the chosen prefix.
 
 When unresolved intents require a timestamped read, use a fresh read timestamp `r` and order a read fence through Raft. The applied command checks target and ownership and raises the shard's durable read fence to at least `r`. The Store opens the MVCC read snapshot at that applied point and releases the state-machine lock before looking up primary status. A later ordered 1PC command with a proposed commit timestamp at or below `r` must leave user state unchanged. The Store can propose the same attempt with a fresh timestamp. The resulting read returns the newest committed version at or below `r`.
@@ -185,6 +208,14 @@ A route cache hit may avoid a lookup. It cannot change the authority of a prewri
 2. Prewrite each remaining participating shard. The SDK may overlap these prewrites with the primary request, and may wait for the primary shard first under contention. Through its Raft group, persist the checked-key locks and any provisional values along with the applied index. A successful prewrite prepares all its submitted keys. Retry by logical key after refreshing placement. Repeating a prepared key with the same condition, original index and mutation preserves its original intent and timestamp bound. Reject conflicting reuses of the same identity. On a failed check or conflict, confirm rollback at the primary before returning a definite failure or removing secondary intents.
 3. Wait for durable prewrite acknowledgements covering every distinct logical key in the manifest. The SDK keeps that coverage across regrouping. Allocate a commit timestamp in the same incarnation only after those acknowledgements, then require it to exceed the start timestamp and satisfy every returned minimum. For each new intent take the maximum of the start timestamp and the participant's applied read fence. When a Messaging policy is active, include the participant's last commit timestamp in this maximum to order private source changes even when the public key has not changed. The minimum is the successor of this maximum. If there is no successor, reject the new intent. Exact replays keep their saved minimum even at exhaustion. Return the maximum of the participating keys' minima. The SDK verifies its allocation against the returned minimum before sending the commit request. The primary admits commit only for the recorded coordinator and a matching pending 2PC record. Persist the decision and the primary's own effects in one Raft apply. That is the commit point. Apply can return success before secondary cleanup.
 4. Resolve secondary intents according to the primary decision. Route the primary status lookup using the current shard map, including after a shard split or replica move. On commit, give each put the shared revision and release every guard. On rollback, fence delayed prewrites at all participant keys, including keys that had yet to prepare. The transaction recovery worker on the Store serving the primary shard enumerates the persisted manifest and retries unresolved work with bounded backoff after coordinator loss. Keep primary decisions and per-key fences in v0.1 unless a durable reclamation watermark rejects every older phase and all affected intents have been resolved.
+
+For [#190](https://github.com/anaregdesign/hitch/issues/190), `FinishPrimary`
+resolves only the primary key. If A and B prepare together and C prepares
+elsewhere, the SDK must include both B and C in lock resolution, even for
+guard-only validation. After a primary decision, allow one bounded wait for
+resolution across all participating shards. A timeout leaves the decision
+unchanged and the Store responsible for recovery. Replaying the exact saved
+`Apply` can resume resolution. `LookupApply` remains read-only.
 
 For saved 2PC operations, the first durable rollback records at most one of
 the failed check index and a transaction conflict. Only the coordinator can
@@ -363,7 +394,7 @@ fresh-route retry. An ambiguous decision still uses authoritative routing for
 before `FinishPrimary` commits or rolls back, and aged orphan secondary intents
 whose primary never prepared expire deterministically after the primary lease.
 
-`TransactionService.GetTerminalPrimaryStatus` and batch-capable `TransactionService.ResolveLocks` (`repeated ResolveLocksEntry`) are part of the canonical `pb/v0.8.0` wire contract. After `FinishPrimary` commits or rolls back, the authenticated coordinator pushes `pushed_primary_status` inside batched `ResolveLocks` entries per secondary shard so secondary locks resolve in one RPC and one Raft batch without pulling back from the Primary shard; each secondary validates incarnation, `start_ts`, and `commit_ts` bounds before materializing, and falls back to `GetTerminalPrimaryStatus` when `pushed_primary_status` is omitted (such as Store-driven crash recovery). A missing terminal record does not prove rollback. Only an exact durable outcome permits resolution; pending and protected Read View reads retain their normal fence behavior. Store startup enables shared journaling on new Stores, terminal resolution on reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default.
+`TransactionService.GetTerminalPrimaryStatus` and batch-capable `TransactionService.ResolveLocks` (`repeated ResolveLocksEntry`) are part of the canonical `pb/v0.8.0` wire contract. After `FinishPrimary` commits or rolls back, the authenticated coordinator sends `pushed_primary_status` in batched `ResolveLocks` entries to each owner of secondary keys, including the primary shard when applicable. Each owner validates the incarnation and the `start_ts` and `commit_ts` bounds before materializing. When the status is omitted, as in Store recovery, the owner uses `GetTerminalPrimaryStatus`. A missing terminal record does not prove rollback. Only an exact durable outcome permits resolution. Pending reads and reads with a read view retain their usual fences. Store startup enables shared journaling on new Stores, terminal resolution on reads (`HITCH_STORE_RESOLVE_TERMINAL_INTENTS_ON_READ=true`), batch terminal resolution (`HITCH_STORE_BATCH_TERMINAL_RESOLUTION=true`), and Catalog timestamp windows (`HITCH_STORE_CATALOG_TIMESTAMP_WINDOW=8192`) by default.
 
 With opt-in transaction retirement, a replicated allocator seal prevents an
 old start from creating new work once the shard has drained. An unknown
@@ -461,6 +492,10 @@ The Go module pins both generators. Regeneration must reproduce the committed ge
 ## Verification
 
 - `Hitch.AtomicCommit.replay_rollback_reason` preserves the winning rollback reason throughout the retention window.
+- `Hitch.Batch.secondary_coverage` and `Hitch.Batch.unknown_no_push` cover the resolution targets once the primary decision is known and the absence of a push without it.
+- `Hitch.KV.missing_primary_keeps_intent` and `Hitch.KV.resolved_secondary_stays_resolved` cover a missing primary and a duplicate resolution.
+- `Hitch.Batch.validate_iff`, `Hitch.Batch.independent_split` and `Hitch.Batch.view_preserved` cover cross-shard dispatch with and without a read view.
+- `Hitch.Decisions.consistentBatch` relates successful validation of every distinct key to one read point.
 - `Hitch.CapacityBoundaries.fresh_learner_proposal_iff` checks freshness and membership before addition.
 - `Hitch.CapacityBoundaries.promotion_does_not_require_tail` distinguishes the committed learner-addition index from the latest log tail.
 - `Hitch.Documentation.Client.public_client_admitted_only_to_gateway_kv` Limits client credentials to the modeled public KV procedure group.

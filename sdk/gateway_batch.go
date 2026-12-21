@@ -6,14 +6,19 @@ import (
 	"errors"
 	"slices"
 
+	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
-// The Gateway never exposes routes. Use bounded batches of sorted keys,
-// bisecting on a definitive size rejection. Deduplicate before dispatch so
-// a duplicate cannot observe two different revisions.
+// A successful BatchGet still has one read point. An older Gateway can
+// ignore this hint and validate the entire chunk without changing the result
+// contract. Neither side sends routes to the caller.
+const singleShardBatchHeader = "Hitch-Single-Shard"
+
+// Use bounded batches of sorted keys, bisecting on a shard or size rejection.
+// Deduplicate before dispatch so duplicates observe the same revision.
 func (b *gatewayBackend) BatchGetKeys(ctx context.Context, name string, keys [][]byte) ([]*BatchGetResult, error) {
 	if len(keys) == 0 {
 		return nil, invalidRequest("expected at least one key")
@@ -61,17 +66,24 @@ func (b *gatewayBackend) BatchGetKeys(ctx context.Context, name string, keys [][
 }
 
 func (b *gatewayBackend) batchKeys(ctx context.Context, name string, keys [][]byte) (*BatchGetResponse, error) {
-	r, err := b.BatchGet(ctx, &BatchGetRequest{Keyspace: name, Keys: keys})
-	if err == nil {
-		if len(r.Results) != len(keys) {
-			return nil, errors.New("incomplete batch response")
-		}
-		return r, nil
-	}
-	if len(keys) < 2 || !errors.Is(publicError(err), ErrResourceExhausted) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	mid := len(keys) / 2
+	request := connect.NewRequest(&BatchGetRequest{Keyspace: name, Keys: keys})
+	request.Header().Set(singleShardBatchHeader, "1")
+	reply, err := b.service.BatchGet(ctx, request)
+	if err == nil {
+		if len(reply.Msg.Results) != len(keys) {
+			return nil, errors.New("incomplete batch response")
+		}
+		return reply.Msg, nil
+	}
+	failure := publicError(err)
+	crossShard := failure.Code == connect.CodeFailedPrecondition && errors.Is(failure, ErrCrossShard)
+	if len(keys) < 2 || (!crossShard && !errors.Is(failure, ErrResourceExhausted)) {
+		return nil, err
+	}
+	mid := (len(keys) + 1) / 2
 	a, err := b.batchKeys(ctx, name, keys[:mid])
 	if err != nil {
 		return nil, err
