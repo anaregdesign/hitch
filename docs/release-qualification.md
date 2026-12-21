@@ -225,6 +225,17 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.19.0 record](../.github/qualification/releases/v0.19.0.json)
+pins Store and Gateway from [the service revision](https://github.com/anaregdesign/hitch/commit/f68ab474b01278d47ff495839e7ab4eb98cbf99c),
+SDK v0.15.1 and PB v0.14.0. Store uses Tarp v0.26.1.
+[Source CI](https://github.com/anaregdesign/hitch/actions/runs/50733920352)
+and all five local Tier 2 gates passed. See
+[#187](https://github.com/anaregdesign/hitch/issues/187) for the exact test scope
+and the published-artifact checks. Use fresh volumes and a new cluster
+incarnation. Store format 12 and logical backup format 6 remain in use.
+The independent-host campaign in [#119](https://github.com/anaregdesign/hitch/issues/119)
+remains open.
+
 The [v0.18.0 beta record](../.github/qualification/releases/v0.18.0.json)
 pins both images from [the service commit](https://github.com/anaregdesign/hitch/commit/fa9ff2eda7c61aee3daf9d523bfdfea1203d4097),
 SDK v0.15.0 and PB v0.14.0. The [main CI run](https://github.com/anaregdesign/hitch/actions/runs/50614043745)
@@ -376,11 +387,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.18.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.19.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.18.0`. It runs only when dispatched or called; it cannot
+with `release: v0.19.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
