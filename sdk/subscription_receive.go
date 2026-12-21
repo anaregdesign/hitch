@@ -126,9 +126,10 @@ func (s *SubscriptionSet) accept(r *setRoute, entries []memberState, f *cluster.
 			r.used.MaxInFlight++
 			m.cost = SubscriptionLimits{n, d.OutstandingBytes, 1}
 			m.held, m.sequence = f.FrameId, f.FrameId
+			// Update the pin alone. A waiting member must still be able to
+			// await handoff after reconnect and an explicit Refresh.
 			epoch := d.AssignmentEpoch
 			m.Subscription.ExpectedAssignmentEpoch = &epoch
-			m.Subscription.WaitForAssignment = false
 			frame.give = s.credit(index, f.FrameId)
 		}
 	}

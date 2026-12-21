@@ -86,6 +86,10 @@ func TestSetReconnectWithHeldFrame(t *testing.T) {
 		if len(open.GetSubscriptions()) != 2 {
 			return invalidSet()
 		}
+		if !open.Subscriptions[0].WaitForAssignment || open.Subscriptions[1].WaitForAssignment {
+			t.Errorf("wait policy changed after %d opens", opens.Load())
+			return invalidSet()
+		}
 		switch opens.Add(1) {
 		case 1:
 			if err := stream.Send(&cluster.SubscribeManyResponse{Index: 0, FrameId: 1, Delivery: &Delivery{AssignmentEpoch: 9, Incarnation: []byte("initial"), OutstandingBytes: size, Events: []*cluster.TopicEvent{event}}}); err != nil {
@@ -149,7 +153,9 @@ func TestSetReconnectWithHeldFrame(t *testing.T) {
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	set, err := client.SubscribeMany(ctx, testMembers(2), SubscriptionLimits{4, 256, 2})
+	members := testMembers(2)
+	members[0].Subscription.WaitForAssignment = true
+	set, err := client.SubscribeMany(ctx, members, SubscriptionLimits{4, 256, 2})
 	if err != nil {
 		t.Fatal(err)
 	}
