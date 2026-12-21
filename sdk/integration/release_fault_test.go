@@ -233,18 +233,18 @@ func (w receiptWrite) request() *kv.ApplyRequest {
 func (w receiptWrite) verify(ctx context.Context, space kvKeyspace, expectedRevision []byte) (string, error) {
 	b, err := space.Get(ctx, &kv.GetRequest{Key: w.receipt})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read receipt: %w", err)
 	}
 	a, err := space.Get(ctx, &kv.GetRequest{Key: w.key})
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read business: %w", err)
 	}
 	if b.Record == nil && a.Record != nil {
 		// Different reads have different read points. Check the receipt after
 		// observing the business value before calling this a partial commit.
 		b, err = space.Get(ctx, &kv.GetRequest{Key: w.receipt})
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("read receipt after business: %w", err)
 		}
 	}
 	if a.Record == nil && b.Record == nil && len(expectedRevision) == 0 {
@@ -289,7 +289,7 @@ func classifyOutcome(response *kv.ApplyResponse, err error) string {
 	}
 }
 
-func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected string, fault func() error) {
+func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected string, fault func() error) []releaseEvent {
 	t := f.t
 	t.Helper()
 	space := f.keyspace()
@@ -410,9 +410,22 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 	if _, err := baseline.verify(ctx, space, reply.GetApplied().Revision); err != nil {
 		t.Fatalf("%s lost the pre-fault acknowledged write: %v", scenario, err)
 	}
+	if scenario == "minority" {
+		f.logRecovery(ctx, affected, "before recheck")
+	}
 	for i := range history {
 		event := &history[i]
-		event.Reconciled = waitReceipt(t, ctx, space, event.write, event.revision)
+		started := time.Now()
+		verdict, err := probeReceipt(ctx, space, event.write, event.revision)
+		if err != nil {
+			t.Errorf("%s sequence=%d original=%s initial=%q budget=5s elapsed=%s: %v",
+				scenario, event.Sequence, event.Outcome, event.Reconciled, time.Since(started), err)
+			if scenario == "minority" {
+				f.logRecovery(ctx, affected, "failed recheck")
+			}
+			continue
+		}
+		event.Reconciled = verdict
 		if event.Reconciled == "receipt confirmed" && (event.Outcome == "condition_failed" || event.Outcome == "conflict") {
 			t.Errorf("sequence %d returned a definite %s but committed a receipt", event.Sequence, event.Outcome)
 		}
@@ -420,26 +433,73 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 			event.Reconciled = f.resolve(ctx, t, event.write, event.Reconciled)
 		}
 	}
+	return history
 }
 
 func waitReceipt(t *testing.T, ctx context.Context, space kvKeyspace, write receiptWrite, revision []byte) string {
 	t.Helper()
+	result, err := probeReceipt(ctx, space, write, revision)
+	if err != nil {
+		t.Fatalf("verify %s: %v", write.value, err)
+	}
+	return result
+}
+
+func probeReceipt(ctx context.Context, space kvKeyspace, write receiptWrite, revision []byte) (string, error) {
 	deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var err error
 	for deadline.Err() == nil {
 		var verdict string
 		verdict, err = write.verify(deadline, space, revision)
-		if err == nil {
-			return verdict
+		if err == nil || errors.Is(err, errReceiptInvariant) {
+			return verdict, err
 		}
-		if errors.Is(err, errReceiptInvariant) {
-			t.Fatal(err)
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-deadline.Done():
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("lost an acknowledged write or observed a partial transaction: %v", err)
-	return ""
+	return "", fmt.Errorf("could not observe receipt (%v): %w", err, deadline.Err())
+}
+
+// Sample only the connected Stores. An unobservable read is not evidence
+// of a missing write. Keep the initial outcome and check the exact same
+// business and receipt keys again after rejoin, without resubmitting Apply.
+func (f *releaseFixture) logRecovery(ctx context.Context, disconnected, phase string) {
+	client := f.operatorHTTP()
+	defer client.CloseIdleConnections()
+	for id := uint64(1); id <= 3; id++ {
+		if fmt.Sprintf("store-%d", id) == disconnected {
+			continue
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, f.storeOrigin(id)+"/metrics", nil)
+		if err != nil {
+			f.t.Log(err)
+			continue
+		}
+		resp, err := client.Do(request)
+		if err != nil {
+			f.t.Log(err)
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			f.t.Logf("Store %d metrics %s: %v", id, resp.Status, err)
+			continue
+		}
+		var signals []string
+		for _, line := range strings.Split(string(data), "\n") {
+			if strings.HasPrefix(line, "hitch_store_raft_local_leaders ") ||
+				strings.HasPrefix(line, "hitch_store_raft_elections_observed_total ") ||
+				strings.HasPrefix(line, "hitch_store_unresolved_intents ") ||
+				strings.HasPrefix(line, "hitch_store_recovery_") {
+				signals = append(signals, strings.TrimPrefix(line, "hitch_store_"))
+			}
+		}
+		f.t.Logf("%s Store %d: %s", phase, id, strings.Join(signals, ", "))
+	}
 }
 
 func TestReleaseFaultHistories(t *testing.T) {
@@ -473,7 +533,7 @@ func TestReleaseFaultHistories(t *testing.T) {
 				}
 			}
 		})
-		f.exerciseFault(ctx, "minority", service, func() error {
+		events := f.exerciseFault(ctx, "minority", service, func() error {
 			_, err := f.command(ctx, "docker", "network", "disconnect", network, container)
 			disconnected.Store(err == nil)
 			return err
@@ -485,6 +545,20 @@ func TestReleaseFaultHistories(t *testing.T) {
 		disconnected.Store(false)
 		f.waitReplicasCaughtUp(ctx)
 		t.Logf("minority Store %s caught up %d ms after rejoin began", service, time.Since(rejoining).Milliseconds())
+		f.logRecovery(ctx, "", "after rejoin")
+		direct := qualificationDirect(t, filepath.Dir(f.env), f.startWire().seeds(), sdk.DefaultKeyspace)
+		for _, event := range events {
+			for _, path := range []struct {
+				name  string
+				space kvKeyspace
+			}{{"Gateway", space}, {"Direct", direct}} {
+				verdict, err := probeReceipt(ctx, path.space, event.write, event.revision)
+				t.Logf("after rejoin %s sequence=%d original=%s result=%q err=%v", path.name, event.Sequence, event.Outcome, verdict, err)
+				if err != nil || (verdict == "receipt confirmed" && (event.Outcome == "condition_failed" || event.Outcome == "conflict")) {
+					t.Errorf("after rejoin %s sequence=%d original=%s verification=%q err=%v", path.name, event.Sequence, event.Outcome, verdict, err)
+				}
+			}
+		}
 	})
 	t.Run("one Store process stops", func(t *testing.T) {
 		f := *fixture
