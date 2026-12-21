@@ -850,15 +850,23 @@ need measurement.
    and `HITCH_BACKUP_CUT_ID`. The coordinator calls
    `BackupAdminService.BeginOnlineBackup` to pin `backup_ts` strictly above
    `Catalog`'s high-water mark with a bounded TTL (`HITCH_BACKUP_LEASE_TTL`,
-   default `5m`), renews the lease automatically while streaming, and releases
+   default `1m`), renews the lease automatically while streaming, and releases
    it via `ReleaseOnlineBackup` on completion. Pass the original nonzero
    `backup_ts` as `expected_backup_ts` on every renewal and release.
    If the Begin response is lost, repeat the request with the same ID. An
-   active ID returns the original cut and expiration. Only Renew extends a
-   live pin. After expiry, Begin allocates a fresh cut, so restart the export.
-   Format 6 requires `1 <= backup_ts <= MaxUint64 - 2`. A fresh Begin that
-   would exceed this limit fails with `OutOfRange`. The next timestamp
-   must remain available after restore and `MaxUint64` signals exhaustion.
+   active, restorable pin returns the original cut and expiration. Only Renew
+   extends a live pin. Schedule renewal using the remaining lease even if
+   the requested TTL is longer. After expiry, Begin allocates a fresh cut,
+   so restart the export. Format 6 requires `1 <= backup_ts <= MaxUint64 - 2`.
+   The Catalog rejects a higher new cut or legacy pin with `OutOfRange`.
+   The next timestamp must remain available after restore and `MaxUint64`
+   signals exhaustion. The earlier bounded-clock reservation can instead
+   fail with `ResourceExhausted` at the clock horizon.
+   Before upgrading across the introduction of the Catalog Begin
+   `require_successor` flag, finish ongoing backups and suspend new Begin
+   calls until all Catalog voters are upgraded. Old voters ignore the flag
+   and can disagree at the upper timestamp boundary. Previously committed
+   commands without the flag retain their original replay semantics.
    The Catalog checks both the ID and cut. A stale owner receives
    `FailedPrecondition` if another cut now owns the ID. A repeated release
    with no active pin succeeds. Export checks the active incarnation,

@@ -169,7 +169,7 @@ def renewOnlineBackup (catalog : BackupCatalog) (id : String) (expected now ttl 
   match active.pins.find? (fun pin => pin.id == id) with
   | none => none
   | some pin =>
-    if pin.backupTs = expected ∧ 0 < expected ∧ 0 < ttl then
+    if pin.backupTs = expected ∧ 0 < expected ∧ validBackupLease now ttl then
       some { active with pins := active.pins.map fun p =>
         if p = pin then { p with expiresAt := max p.expiresAt (now + ttl) } else p }
     else none
@@ -178,11 +178,23 @@ def completeOnlineBackup (catalog : BackupCatalog) (id : String) (expected now :
     Option BackupCatalog :=
   let active := reclaimExpiredPins catalog now
   match active.pins.find? (fun pin => pin.id == id) with
-  | none => if 0 < expected then some active else none
+  | none => if 0 < expected ∧ 0 < now then some active else none
   | some pin =>
-    if pin.backupTs = expected ∧ 0 < expected then
+    if pin.backupTs = expected ∧ 0 < expected ∧ 0 < now then
       some { active with pins := active.pins.filter fun p => p != pin }
     else none
+
+theorem renewal_requires_valid_lease (catalog next : BackupCatalog)
+    (id : String) (expected now ttl : Nat)
+    (renewed : renewOnlineBackup catalog id expected now ttl = some next) :
+    validBackupLease now ttl := by
+  simp only [renewOnlineBackup] at renewed
+  split at renewed
+  · contradiction
+  · split at renewed
+    · rename_i valid
+      exact valid.2.2
+    · contradiction
 
 /-- Once an ID has been allocated a fresh cut, a delayed request from
     any earlier cut cannot renew or release the replacement, even after

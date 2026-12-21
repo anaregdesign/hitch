@@ -42,6 +42,9 @@ type backupState struct {
 }
 
 type backupCommandInput struct {
+	// Older committed Begin entries could allocate MaxUint64-1. Replay
+	// them verbatim even though that cut cannot be used for a new backup.
+	RequireSuccessor   bool                         `json:"require_successor,omitempty"`
 	Owner              string                       `json:"owner,omitempty"`
 	ReaderRequest      *cluster.OpenSnapshotRequest `json:"reader_request,omitempty"`
 	ReaderLease        *cluster.SnapshotLease       `json:"reader_lease,omitempty"`
@@ -266,7 +269,7 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 		}
 		if existing != nil {
 			// A legacy pin at MaxUint64-1 cannot seed a format-6 restore.
-			if existing.BackupTs > MaxBackupTimestamp {
+			if input.RequireSuccessor && existing.BackupTs > MaxBackupTimestamp {
 				logicErr = ErrExhausted
 				break
 			}
@@ -282,7 +285,11 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 			logicErr = ErrBusy
 			break
 		}
-		if highWater >= MaxBackupTimestamp {
+		limit := uint64(math.MaxUint64 - 1)
+		if input.RequireSuccessor {
+			limit = MaxBackupTimestamp
+		}
+		if highWater >= limit {
 			logicErr = ErrExhausted
 			break
 		}
@@ -373,6 +380,7 @@ func BeginOnlineBackupCommand(req *cluster.BeginOnlineBackupRequest, nowUnixMs u
 	}
 	return makeBackupCommand(backupCommandInput{
 		Kind:               backupKindBegin,
+		RequireSuccessor:   true,
 		NowUnixMs:          nowUnixMs,
 		ClusterIncarnation: req.ClusterIncarnation,
 		BackupID:           req.BackupId,

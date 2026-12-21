@@ -267,3 +267,39 @@ func TestBeginOnlineBackupAtLastRestorableCut(t *testing.T) {
 		t.Fatalf("reserved successor = %d, %v", ts, err)
 	}
 }
+
+func TestReplayLegacyBeginAtExhaustion(t *testing.T) {
+	f := openTestCatalog(t)
+	if err := f.machine.BootstrapTimestamp(math.MaxUint64 - 2); err != nil {
+		t.Fatal(err)
+	}
+	id := bytes.Repeat([]byte{0x88}, BackupIDBytes)
+	// Replaying the old command must still install its original hold,
+	// including when an older replica has already persisted the result.
+	legacy, err := makeBackupCommand(backupCommandInput{
+		Kind: backupKindBegin, ClusterIncarnation: testIncarnation,
+		BackupID: id, NowUnixMs: 1000, TTLMs: 5000,
+	})
+	if err != nil || bytes.Contains(legacy, []byte("require_successor")) {
+		t.Fatalf("invalid legacy command: %q, %v", legacy, err)
+	}
+	const cut = math.MaxUint64 - 1
+	for range 2 {
+		resp, err := DecodeBeginOnlineBackup(f.apply(legacy))
+		if err != nil || resp.GetPin().GetBackupTs() != cut {
+			t.Fatalf("legacy replay = %v, %v", resp, err)
+		}
+	}
+	retry, err := BeginOnlineBackupCommand(&cluster.BeginOnlineBackupRequest{
+		ClusterIncarnation: testIncarnation, BackupId: id, TtlMs: 5000,
+	}, 1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := DecodeBeginOnlineBackup(f.apply(retry)); !errors.Is(err, ErrExhausted) || resp.GetPin() != nil {
+		t.Fatalf("returned unrestorable legacy pin = %v, %v", resp, err)
+	}
+	if f.machine.TimestampHighWater() != cut || f.machine.MinActiveBackupTs(1002) != cut {
+		t.Fatal("retry modified legacy allocation")
+	}
+}

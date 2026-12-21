@@ -34,7 +34,6 @@ import (
 const (
 	DefaultLeaseTTL     = 60 * time.Second
 	minLeaseTTL         = 500 * time.Millisecond
-	minRenewInterval    = 150 * time.Millisecond
 	catalogRPCTimeout   = 5 * time.Second
 	maxOnlineRangeCount = 65536
 )
@@ -220,6 +219,34 @@ func callCatalogLeader[T any](ctx context.Context, pool *onlinePool, invoke func
 	return zero, errors.Join(last, context.Cause(ctx))
 }
 
+// A retried Begin returns the original pin without extending it. Schedule
+// each renewal from the smaller of the requested TTL and the confirmed
+// remaining lease, even when only a few milliseconds remain.
+func maintainOnlineLease(ctx context.Context, stop <-chan struct{}, ttlMs, remainingMs uint64, renew func() (uint64, error)) error {
+	interval := func() time.Duration {
+		return time.Duration(min(ttlMs, remainingMs)) * time.Millisecond / 3
+	}
+	timer := time.NewTimer(interval())
+	defer timer.Stop()
+	for {
+		select {
+		case <-stop:
+			return nil
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-timer.C:
+		}
+		start := time.Now()
+		remaining, err := renew()
+		if err != nil {
+			return err
+		}
+		remainingMs = remaining
+		// The Catalog starts the lease before replying to Renew.
+		timer.Reset(interval() - time.Since(start))
+	}
+}
+
 // CaptureOnline coordinates a cluster-wide consistent non-blocking backup at an
 // allocated backup_ts, streaming ranges dynamically across splits and merges
 // while holding MVCC readFloor via a leased Catalog OnlineBackupPin.
@@ -347,7 +374,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 		return nil, catalog.ErrExhausted
 	}
 
-	renew := func() error {
+	renew := func() (uint64, error) {
 		resp, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
 			r, err := c.backupAdmin.RenewOnlineBackup(hop, connect.NewRequest(&cluster.RenewOnlineBackupRequest{
 				ClusterIncarnation: incarnation,
@@ -361,34 +388,21 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 			return r.Msg, nil
 		})
 		if err != nil {
-			return err
+			return 0, err
 		}
 		current := resp.GetPin()
 		if current.GetBackupTs() != pin.BackupTs || current.GetLeaseRemainingMs() == 0 ||
 			!bytes.Equal(current.GetClusterIncarnation(), incarnation) || !bytes.Equal(current.GetBackupId(), backupID) {
-			return errors.New("catalog did not confirm the original online backup pin")
+			return 0, errors.New("catalog did not confirm the original online backup pin")
 		}
-		return nil
+		return current.GetLeaseRemainingMs(), nil
 	}
 
-	renewInterval := max(leaseTTL/3, minRenewInterval)
 	renewWG.Add(1)
 	go func() {
 		defer renewWG.Done()
-		ticker := time.NewTicker(renewInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-renewStop:
-				return
-			case <-exportCtx.Done():
-				return
-			case <-ticker.C:
-			}
-			if renewErr := renew(); renewErr != nil && exportCtx.Err() == nil {
-				cancelExport(fmt.Errorf("renew online backup lease: %w", renewErr))
-				return
-			}
+		if err := maintainOnlineLease(exportCtx, renewStop, ttlMs, pin.GetLeaseRemainingMs(), renew); err != nil {
+			cancelExport(fmt.Errorf("renew online backup lease: %w", err))
 		}
 	}()
 
@@ -481,7 +495,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 	// Join periodic renewals before the final confirmation so that a late
 	// rejection cannot race manifest publication. The ID alone is reusable.
 	stopRenew()
-	if err := renew(); err != nil {
+	if _, err := renew(); err != nil {
 		return nil, fmt.Errorf("confirm active backup lease before manifest publication: %w", err)
 	}
 	if err := writeAtomic(filepath.Join(cfg.Destination, manifestName), append(body, '\n')); err != nil {

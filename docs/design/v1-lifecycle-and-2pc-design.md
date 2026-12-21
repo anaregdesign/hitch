@@ -43,7 +43,8 @@ cluster-wide point-in-time consistent backup cut while `1PC`, `2PC`,
 1. **`BeginOnlineBackup(id, ttl)`** accepts a 16-byte ID in the current incarnation,
    a positive lease of at most 24 hours, and a positive Catalog time whose sum
    with the lease fits in `uint64`. Reclaim expired pins before looking up the
-   ID. For a still-active ID, return the existing cut and expiration, even if
+   ID. Reject a legacy pin above `MaxUint64 - 2`. For a still-active valid
+   ID, return the existing cut and expiration, even if
    the caller supplied a different valid TTL. For a new or expired ID, require
    fewer than 64 active pins and `highWater + 1 <= MaxUint64 - 2`. Allocate
    `backup_ts = highWater + 1`, advance `highWater` to that cut and persist
@@ -533,7 +534,8 @@ should proceed in small, independently testable increments:
 
 - `Hitch.CapacityBoundaries.cycles_possible` constructs arbitrarily many reversals under the minimum valid hysteresis ratio.
 - `Hitch.Operations.OnlineBackup.begin_online_backup_allocates_above_high_water` proves a fresh pin advances the high-water mark and retains all live pins.
-- `Hitch.Operations.OnlineBackup.active_backup_retry_preserves_cut` proves a valid retry returns the original pin without advancing the high-water mark.
+- `Hitch.Operations.OnlineBackup.active_backup_retry_preserves_cut` proves the replicated Begin step returns the original valid pin and preserves its input high-water mark on retry. Bounded-clock reservation before this step can advance the high-water mark independently.
+- `Hitch.Operations.OnlineBackup.renewal_requires_valid_lease` checks the positive time, TTL and overflow bounds on successful renewal.
 - `Hitch.Operations.OnlineBackup.begin_online_backup_cut_is_loadable` checks the format-6 timestamp rule for every successful Begin.
 - `Hitch.Topology.merge_voters_aligned_iff_same_stores` matches distinct voters by Store ID regardless of replica order.
 - `Hitch.Operations.OnlineBackup.active_backup_pin_holds_mvcc_read_floor` proves that clamping a shard's MVCC `readFloor` against active `BackupPin` leases prevents history compaction above any active `backup_ts`.

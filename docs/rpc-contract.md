@@ -402,13 +402,15 @@ Each registered Store polls `ReconcileStore` on the catalog endpoints. The catal
 
 Stores report `StoreCapabilities` (`min_protocol_version`, `max_protocol_version`, `min_storage_format`, `max_storage_format`, `build_version`) on `ReconcileStore`, receiving `active_protocol_version` and `min_active_backup_ts`. `TopologyAdminService.GetClusterProtocol` inspects cluster protocol state and `UpgradeClusterProtocol` advances `active_protocol_version` monotonically only when every registered voter and active shard supports the target version. `BackupAdminService` (`BeginOnlineBackup`, `RenewOnlineBackup`, `ReleaseOnlineBackup`, `GetOnlineBackup`) manages lease-bounded `BackupPin` safe points and `StoreBackupService.ExportBackupRange` streams clipped `[shard_start, shard_end)` records and digests at `backup_ts`.
 
-Begin with an active backup ID returns its original cut and expiry even if
-the caller supplies a different valid TTL. Only renewal can extend the lease.
-A fresh or expired ID needs a new cut above the high-water mark. Return
-`OutOfRange` if that cut would exceed `MaxUint64 - 2`. This leaves a usable
-successor for a restored cluster.
+Begin with an active, format-6-compatible backup ID returns its original
+cut and expiry even if the caller supplies a different valid TTL. Only
+renewal can extend the lease. A fresh or expired ID needs a new cut above
+the high-water mark. The Catalog rejects a new cut or a legacy pin above
+`MaxUint64 - 2` with `OutOfRange` to leave a usable successor after restore.
+With bounded clocks, exhaustion of the clock horizon before the Catalog
+command returns `ResourceExhausted`, including on a retry.
 
-Renewal and release require the exact nonzero `expected_backup_ts` from Begin. Mismatched active cuts return `FailedPrecondition`. If the pin is gone, renewal fails and release succeeds idempotently.
+Begin and renewal require a positive TTL of at most 24 hours. Renewal and release require the exact nonzero `expected_backup_ts` from Begin. Mismatched active cuts return `FailedPrecondition`. If the pin is gone, renewal fails and release succeeds idempotently.
 
 The parent split fence precedes child service. Retain the split seed's frozen state through parent replay and parent Raft snapshots until all still-assigned child voters have bootstrapped. Hold parent range and membership changes that would remove access to this seed. A missed voter can replay its bootstrap assignment even after publication and recover its split seed through the parent quorum without needing a child leader. Pin the frozen state before exporting it, then scan only its interval while the active parent can apply unrelated commands. A cancelled export releases its local Tarp snapshot. A later attempt can reproduce the same bytes for the same split checkpoint. A child with a quorum can relocate a missing voter through the ordinary replica move path and retire that assignment. Raft snapshot transfer stays within one Raft group.
 
