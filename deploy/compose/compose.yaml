@@ -23,6 +23,8 @@ x-gateway: &gateway
   build:
     context: ../..
     dockerfile: gateway/Dockerfile
+    args:
+      SDK_SOURCE: checkout
   image: hitch-gateway-dev:${COMPOSE_PROJECT_NAME:?generate the fixture environment with pki.go}
   profiles: ["gateway"]
   depends_on:

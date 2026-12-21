@@ -3,6 +3,7 @@ import Hitch.Benchmark
 import Hitch.ConcurrentPipeline
 import Hitch.Replication
 import Hitch.AtomicCommit
+import Hitch.Batch
 import Hitch.CapacityBoundaries
 import Hitch.Decisions
 import Hitch.Snapshot

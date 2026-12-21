@@ -485,3 +485,77 @@ func TestSecondaryFirstPrewritePreservesSnapshotIsolation(t *testing.T) {
 		t.Fatalf("expected fresh read to observe committed wave value, got %v", fresh)
 	}
 }
+
+// Lose the coordinator after FinishPrimary. A secondary held by the same
+// shard must survive restart in the manifest and accept delayed pushes even
+// after recovery and a subsequent guarded write.
+func TestRecoveryOfPrimaryBatchSecondary(t *testing.T) {
+	for _, mode := range []string{"guards", "mutations", "rollback"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			m := openTestMachine(t, dir)
+			a, b := []byte("a"), []byte("b")
+			applyTestPut(t, m, 1, "default", b, []byte("original"), 1)
+			txn := transaction(m, "default", a, 10)
+			revision := func(ts uint64) *kv.Check {
+				return &kv.Check{Key: b, Condition: &kv.Check_Revision{Revision: Revision(txn.ClusterIncarnation, ts)}}
+			}
+			set := &cluster.TxnWriteSet{Checks: []*cluster.IndexedCheck{
+				{RequestIndex: 0, Check: revision(2)},
+				{RequestIndex: 1, Check: &kv.Check{Key: a, Condition: &kv.Check_Existence{Existence: kv.Existence_EXISTENCE_ABSENT}}},
+			}}
+			if mode != "guards" {
+				set.Mutations = []*kv.Mutation{put(b, []byte("prepared"))}
+			}
+			prepareTest(t, m, 2, txn, [][]byte{a, b}, set)
+			write := func(at, observed uint64) (*kv.ApplyResponse, error) {
+				t.Helper()
+				request := singlePut(m, "default", b, []byte("updated"), at)
+				request.Request.Checks = []*kv.Check{revision(observed)}
+				command, err := ApplyCommand(request, at)
+				requireNoError(t, err)
+				result, err := m.Apply(m.Applied()+1, command)
+				requireNoError(t, err)
+				reply, err := DecodeApply(result)
+				return reply.GetResponse(), err
+			}
+			if _, err := write(11, 2); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("competing write crossed a pending intent: %v", err)
+			}
+			finish := &cluster.FinishPrimaryRequest{Target: m.Target(), Transaction: txn,
+				Decision: &cluster.FinishPrimaryRequest_Commit{Commit: &cluster.CommitPrimary{CommitTs: 20}}}
+			if mode == "rollback" {
+				finish.Decision = &cluster.FinishPrimaryRequest_Rollback{Rollback: &cluster.RollbackPrimary{Mode: cluster.RollbackMode_ROLLBACK_MODE_COORDINATOR}}
+			}
+			terminal := finishTest(t, m, m.Applied()+1, finish, false)
+			requireNoError(t, m.Close())
+			m = openTestMachine(t, dir)
+			work, err := m.FindRecoveryWork(t.Context(), m.Target(), txn)
+			requireNoError(t, err)
+			if work == nil || !proto.Equal(work.Status, terminal) || len(work.Keys) != 1 || !bytes.Equal(work.Keys[0], b) || m.AppliedIntents() != 1 {
+				t.Fatalf("lost same-shard secondary after reopen: %v, intents=%d", work, m.AppliedIntents())
+			}
+			request := SingleResolveRequest(m.Target(), txn, work.Keys)
+			resolve, err := ResolveCommand(request, work.Status)
+			requireNoError(t, err)
+			applyTopologyTest(t, m, m.Applied()+1, resolve)
+			complete, err := RecoveryCompleteCommand(m.Target(), txn)
+			requireNoError(t, err)
+			applyTopologyTest(t, m, m.Applied()+1, complete)
+			observed := uint64(2)
+			if mode == "mutations" {
+				observed = 20
+			}
+			if got, err := write(30, observed); err != nil || got.GetApplied() == nil {
+				t.Fatalf("first guarded write after recovery: %v, %v", got, err)
+			}
+			applyTopologyTest(t, m, m.Applied()+1, resolve)
+			if got, err := write(31, observed); err != nil || got.GetConditionFailed() == nil {
+				t.Fatalf("duplicate resolution invalidated a newer write: %v, %v", got, err)
+			}
+			if got, err := write(32, 30); err != nil || got.GetApplied() == nil {
+				t.Fatalf("expected revision 30 after delayed resolution: %v, %v", got, err)
+			}
+		})
+	}
+}

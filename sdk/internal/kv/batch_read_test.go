@@ -24,6 +24,27 @@ func (s batchGetFixtureStore) BatchGet(ctx context.Context, req *cluster.BatchGe
 	return s.batchGet(ctx, req)
 }
 
+func TestBatchGetKeysPreservesCauseOfSiblingCancellation(t *testing.T) {
+	// The first batch by key order returns only because the second one failed.
+	entered := make(chan struct{})
+	denial := status(CodePermissionDenied, "no grant")
+	store := batchGetFixtureStore{batchGet: func(ctx context.Context, req *cluster.BatchGetRequest) (*cluster.BatchGetResponse, error) {
+		if req.Target.ShardId == 2 {
+			close(entered)
+			<-ctx.Done()
+			return nil, unavailable(ctx)
+		}
+		<-entered
+		return nil, denial
+	}}
+	h := New(testRouter{shardRoutes: secondaryTestRoutes("m"), store: store}, "coordinator")
+	defer h.Close()
+	rows, err := h.BatchGetKeys(t.Context(), "default", [][]byte{{'z'}, {'a'}})
+	if rows != nil || !errors.Is(err, denial) {
+		t.Fatalf("denial masked by sibling cancellation: %v, %v", rows, err)
+	}
+}
+
 func TestBatchGetKeysMultiShardConcurrencyDuplicatesAndMidSplitRepartition(t *testing.T) {
 	split1 := physicalPosition("a", []byte{80})
 	split2 := physicalPosition("a", []byte{160})

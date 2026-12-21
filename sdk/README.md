@@ -303,7 +303,7 @@ eight independent calls concurrently. Each result keeps the original input
 position and its own response or error. Do not assume execution order,
 a common read point or group atomicity.
 
-- `space.BatchGetKeys(ctx, keys)` deduplicates and sorts keys, then returns one result per input in original order. Direct uses cached shard boundaries. Gateway sends bounded batches and splits oversized responses. Independent batches can observe different read points. Use one `BatchGet` or a Snapshot when a consistent cut is required.
+- `space.BatchGetKeys(ctx, keys)` deduplicates and sorts keys, then returns one result per input in original order. Direct uses cached shard boundaries. The Gateway client splits batches on a shard or size rejection. With a [matching Gateway](../docs/rpc-contract.md#point-and-batch-reads) this avoids a validation transaction across shards. Older Gateways can still validate an entire batch. Independent batches can observe different read points. Use one `BatchGet` or a Snapshot when a consistent cut is required.
 - `space.ApplySingleShard(ctx, request)` executes a conditional mutation batch (`1..128` checks and mutations) atomically on one shard via `1PC`, returning `sdk.ErrCrossShard` (`FailedPrecondition`) if the keys span more than one current shard.
 - `space.RetryCAS(ctx, opts, build)` runs an opt-in optimistic compare-and-swap loop with bounded attempts and jittered exponential backoff while keeping `Apply` and `ApplySingleShard` single-attempt. Returning `(nil, nil)` from `build` stops cleanly without submitting a write; exhausting `MaxAttempts` returns the last `ConditionFailed` response with `sdk.ErrCASMaxAttemptsExceeded`.
 - Use `rs := sdk.NewReadSet()`, call `rs.ObserveGet` or `rs.ObserveRange(ctx, space, bounds)`, then submit `space.Apply(ctx, rs.ApplyRequest(mutations...))`. An omitted lower bound starts at the smallest record key (`00`). Range guards include gaps where records could be inserted and may conflict with an unrelated change in a covered shard. Treat observations as speculative until validation succeeds.
@@ -314,6 +314,7 @@ a common read point or group atomicity.
 - `Hitch.Documentation.Client.direct_store_kv_requires_authenticated_coordinator` Models the SDK credential required for Store KV operations.
 - `Hitch.KV.bound_sdk_selector_cannot_cross_namespace` Rejects a request whose selector differs from its Keyspace handle.
 - `Hitch.KV.batch_read_one_applied_prefix` Models one per-shard read point for a BatchGet and preserves key order.
+- `Hitch.Batch.split_progress` bounds each retry by a strictly smaller chunk and preserves the order of the two halves.
 - `Hitch.KV.scan_token_cannot_cross_context` Binds a continuation to the exact incarnation, Keyspace and range.
 - `Hitch.KV.unbounded_scan_position_exact` Limits a continuation to 16 KiB of logical key bytes and permits an empty suffix only for an inclusive boundary.
 - `Hitch.KV.ambiguous_apply_only_retries_after_durable_no_effect` Requires verified durable no-effect evidence before retrying an ambiguous dispatch as a fresh attempt.

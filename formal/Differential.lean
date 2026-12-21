@@ -1,5 +1,6 @@
 import Lean
 import Hitch.KeyspaceConfig
+import Hitch.Batch
 import Hitch.Streaming
 import Hitch.Operations.OnlineBackup
 
@@ -100,8 +101,31 @@ private def placements : List Json := Id.run do
           rows := Json.mkObj [("stores",toJson [a,b,c]),("ok",toJson ok)] :: rows
   return rows.reverse
 
+/-- All nonempty sequences of at most four keys from a,b | c,d. Key d
+    is absent. Resolution order between shards is unconstrained. -/
+private def batches : List Json := Id.run do
+  let alphabet : List Hitch.KV.Byte := [97,98,99,100]
+  let mut inputs := [[]]
+  let mut rows := []
+  for _ in [:4] do
+    inputs := inputs.flatMap fun xs => alphabet.map fun k => k :: xs
+    for keys in inputs do
+      let participants := alphabet.filter (· ∈ keys)
+      let left := (participants.filter (· < 99)).map (fun k => [k])
+      let right := (participants.filter (· ≥ 99)).map (fun k => [k])
+      let cross := !left.isEmpty && !right.isEmpty
+      let validate := decide (Hitch.Batch.dispatch cross false false = .validate)
+      let split := decide (Hitch.Batch.dispatch cross true false = .split)
+      let decision := if validate then some (Terminal.committed 20) else none
+      let targets := Hitch.Batch.targets decision left [right]
+      rows := Json.mkObj [("keys", toJson (keys.map Fin.val)),
+        ("results", toJson (keys.map fun k => if k = 100 then 0 else k.val)),
+        ("split", toJson split), ("validate", toJson validate),
+        ("targets", toJson (targets.flatten.map Fin.val))] :: rows
+  return rows.reverse
+
 def main : IO Unit := do
   IO.println (Json.mkObj [("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),
-    ("frames",toJson frames),("placements",toJson placements)]).compress
+    ("frames",toJson frames),("placements",toJson placements),("batches",toJson batches)]).compress

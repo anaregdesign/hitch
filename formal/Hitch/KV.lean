@@ -2039,8 +2039,11 @@ def resolveSecondaryPull (shardIncarnation : Nat) (state : SecondaryKeyState)
           applyTerminalResolution state.prior intent decision
         else
           state
-      | .missing => applyTerminalResolution state.prior intent (.rolledBack .unspecified)
-      | .pending | .unreachable => state
+      | .missing | .pending | .unreachable => state
+
+theorem missing_primary_keeps_intent (incarnation : Nat) (s : SecondaryKeyState) :
+    resolveSecondaryPull incarnation s (fun _ _ => .missing) = s := by
+  cases h : s.intent <;> simp [resolveSecondaryPull, h]
 
 def resolveSecondaryPushOrPull (shardIncarnation : Nat) (state : SecondaryKeyState)
     (pushed : Option PushedPrimaryProof)
@@ -2055,6 +2058,13 @@ def resolveSecondaryPushOrPull (shardIncarnation : Nat) (state : SecondaryKeySta
         applyTerminalResolution state.prior intent proof.decision
       else
         state
+
+theorem resolved_secondary_stays_resolved (incarnation : Nat) (prior : Option Record)
+    (intent : SecondaryIntent) (decision : Terminal) (pushed : Option PushedPrimaryProof)
+    (lookup : Attempt → Nat → PrimaryStatus) :
+    let done := applyTerminalResolution prior intent decision
+    resolveSecondaryPushOrPull incarnation done pushed lookup = done := by
+  cases decision <;> cases pushed <;> rfl
 
 theorem invalid_pushed_primary_status_rejected (shardIncarnation : Nat)
     (state : SecondaryKeyState) (intent : SecondaryIntent)

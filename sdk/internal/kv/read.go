@@ -30,9 +30,23 @@ func (h *Coordinator) Get(ctx context.Context, input *pb.GetRequest) (*pb.GetRes
 		})
 }
 
+type singleShardBatchKey struct{}
+
+// WithSingleShardBatch conveys the Gateway SDK's per-request transport hint.
+// The caller can split a rejected chunk without learning the Store routes.
+func WithSingleShardBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, singleShardBatchKey{}, true)
+}
+
+func needsBatchValidation(ctx context.Context, err error) bool {
+	f := failureOf(err)
+	return f != nil && f.Reason == pb.ErrorReason_ERROR_REASON_CROSS_SHARD &&
+		ctx.Value(singleShardBatchKey{}) != true
+}
+
 func (h *Coordinator) BatchGet(ctx context.Context, input *pb.BatchGetRequest) (*pb.BatchGetResponse, error) {
 	result, err := h.batchGetShard(ctx, input)
-	if f := failureOf(err); f == nil || f.Reason != pb.ErrorReason_ERROR_REASON_CROSS_SHARD {
+	if !needsBatchValidation(ctx, err) {
 		return result, err
 	}
 	return h.consistentBatch(ctx, input)

@@ -9,6 +9,7 @@ import (
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	pb "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -26,15 +27,30 @@ type prewriteBatch struct {
 type prewriteWaveResult struct {
 	minCommitTimestamp  uint64
 	condition           *pb.ConditionFailed
-	primaryPrepared     bool
-	cleanupSecondaries  []prewriteBatch
-	preparedSecondaries []prewriteBatch
+	secondaries         []prewriteBatch
 	primaryFastRejected bool
+}
+
+// FinishPrimary resolves one logical key, even when its Prewrite prepared a
+// whole shard. Retain the rest of every dispatched batch across route changes.
+func (w *prewriteWaveResult) addSecondaries(batch prewriteBatch) {
+	if batch.manifest != nil {
+		batch.keys = batch.keys[1:]
+		batch.manifest = nil
+	}
+	if len(batch.keys) != 0 {
+		w.secondaries = append(w.secondaries, batch)
+	}
+}
+
+type queuedResolve struct {
+	*cluster.ResolveLocksEntry
+	done chan struct{}
 }
 
 type shardResolveQueue struct {
 	route   *cluster.ShardRoute
-	entries []*cluster.ResolveLocksEntry
+	entries []queuedResolve
 	running bool
 }
 
@@ -63,85 +79,42 @@ func (h *Coordinator) prewriteWaveMode(
 	primaryFirst bool,
 ) (prewriteWaveResult, error) {
 	limit := h.parallelSecondaryPrewriteLimit
-	if limit <= 1 {
-		primaryResult, err := h.prewriteShard(ctx, ref, keys, manifest, retry, nil)
-		if err != nil || primaryResult.condition != nil {
-			return prewriteWaveResult{
-				condition:           primaryResult.condition,
-				primaryFastRejected: primaryFirst && err != nil && effectFreeApplyError(err) && primaryResult.dispatched == 1,
-			}, err
-		}
-		remaining := keys[primaryResult.count:]
-		if len(remaining) == 0 {
-			return prewriteWaveResult{minCommitTimestamp: primaryResult.minCommitTimestamp, primaryPrepared: true}, nil
-		}
-		secondaryBatch := prewriteBatch{keys: remaining}
-		secondaryResult, err := h.prewriteSubset(ctx, ref, secondaryBatch, primaryResult.retried)
-		if err != nil || secondaryResult.condition != nil {
-			return prewriteWaveResult{
-				condition:          secondaryResult.condition,
-				primaryPrepared:    true,
-				cleanupSecondaries: []prewriteBatch{secondaryBatch},
-			}, err
-		}
-		return prewriteWaveResult{
-			minCommitTimestamp:  max(primaryResult.minCommitTimestamp, secondaryResult.minCommitTimestamp),
-			primaryPrepared:     true,
-			preparedSecondaries: []prewriteBatch{secondaryBatch},
-		}, nil
-	}
-
-	if primaryFirst {
-		primaryResult, err := h.prewriteShard(ctx, ref, keys, manifest, retry, primaryRoute)
-		if err != nil || primaryResult.condition != nil {
-			return prewriteWaveResult{
-				condition:           primaryResult.condition,
-				primaryFastRejected: err != nil && effectFreeApplyError(err) && primaryResult.dispatched == 1,
-			}, err
-		}
-		remaining := keys[primaryResult.count:]
-		if len(remaining) == 0 {
-			return prewriteWaveResult{minCommitTimestamp: primaryResult.minCommitTimestamp, primaryPrepared: true}, nil
-		}
-		var secBatches []prewriteBatch
-		for rem := remaining; len(rem) != 0; {
-			batch := h.nextPrewriteBatch(ctx, ref, rem, nil)
-			secBatches = append(secBatches, batch)
-			rem = rem[len(batch.keys):]
-		}
-		secWave, err := h.executePrewriteBatches(ctx, ref, secBatches, limit, primaryResult.retried, true)
-		secWave.primaryPrepared = true
-		if err != nil || secWave.condition != nil {
-			return secWave, err
-		}
-		return prewriteWaveResult{
-			minCommitTimestamp:  max(primaryResult.minCommitTimestamp, secWave.minCommitTimestamp),
-			primaryPrepared:     true,
-			preparedSecondaries: secBatches,
-		}, nil
-	}
-
 	first := h.nextPrewriteBatch(ctx, ref, keys, primaryRoute)
 	first.manifest = manifest
-	if len(first.keys) == len(keys) {
+	remaining := keys[len(first.keys):]
+	var wave prewriteWaveResult
+	var batches []prewriteBatch
+	if limit <= 1 || primaryFirst || len(remaining) == 0 {
 		result, err := h.prewriteSubset(ctx, ref, first, retry)
-		return prewriteWaveResult{
-			minCommitTimestamp: result.minCommitTimestamp,
-			condition:          result.condition,
-			primaryPrepared:    err == nil && result.condition == nil,
-		}, err
+		// Only a single definitive rejection excludes an earlier dispatch
+		// that prepared part of this batch before a split or lost reply.
+		if !result.rejected {
+			wave.addSecondaries(first)
+		}
+		wave.minCommitTimestamp = result.minCommitTimestamp
+		wave.condition = result.condition
+		wave.primaryFastRejected = primaryFirst && result.rejected
+		if err != nil || wave.condition != nil || len(remaining) == 0 {
+			return wave, err
+		}
+		retry = result.retried
+		if limit <= 1 {
+			batch := prewriteBatch{keys: remaining}
+			wave.addSecondaries(batch)
+			result, err := h.prewriteSubset(ctx, ref, batch, retry)
+			wave.minCommitTimestamp = max(wave.minCommitTimestamp, result.minCommitTimestamp)
+			wave.condition = result.condition
+			return wave, err
+		}
+	} else {
+		batches = append(batches, first)
 	}
-	batches := []prewriteBatch{first}
-	for remaining := keys[len(first.keys):]; len(remaining) != 0; {
+	for len(remaining) != 0 {
 		batch := h.nextPrewriteBatch(ctx, ref, remaining, nil)
 		batches = append(batches, batch)
 		remaining = remaining[len(batch.keys):]
 	}
-	wave, err := h.executePrewriteBatches(ctx, ref, batches, limit, retry, false)
-	if err == nil && wave.condition == nil {
-		wave.preparedSecondaries = batches[1:]
-	}
-	return wave, err
+	return h.executePrewriteBatches(ctx, ref, batches, limit, retry, wave)
 }
 
 func (h *Coordinator) executePrewriteBatches(
@@ -150,7 +123,7 @@ func (h *Coordinator) executePrewriteBatches(
 	batches []prewriteBatch,
 	limit int,
 	retry bool,
-	primaryAlreadyPrepared bool,
+	wave prewriteWaveResult,
 ) (prewriteWaveResult, error) {
 	type outcome struct {
 		result     prewriteResult
@@ -193,25 +166,18 @@ launch:
 	}
 	workers.Wait()
 
-	primaryPrepared := primaryAlreadyPrepared || (outcomes[0].completed && outcomes[0].err == nil && outcomes[0].result.condition == nil)
-	var cleanupSecondaries []prewriteBatch
-	startIdx := 1
-	if primaryAlreadyPrepared {
-		startIdx = 0
-	}
-	for i := startIdx; i < len(batches); i++ {
+	for i := range batches {
 		if !outcomes[i].dispatched {
 			continue
 		}
-		if outcomes[i].completed && outcomes[i].err != nil && effectFreeApplyError(outcomes[i].err) && outcomes[i].result.dispatched == 1 {
+		if outcomes[i].completed && outcomes[i].result.rejected {
 			continue
 		}
-		cleanupSecondaries = append(cleanupSecondaries, batches[i])
+		wave.addSecondaries(batches[i])
 	}
 
 	// All dispatched requests must return before the caller may commit or roll back.
 	// Prefer a definite public outcome, with the batch order breaking ties.
-	var minCommitTimestamp uint64
 	var firstError, definiteError error
 	allPrepared := true
 	for _, item := range outcomes {
@@ -220,11 +186,8 @@ launch:
 			continue
 		}
 		if item.result.condition != nil {
-			return prewriteWaveResult{
-				condition:          item.result.condition,
-				primaryPrepared:    primaryPrepared,
-				cleanupSecondaries: cleanupSecondaries,
-			}, nil
+			wave.condition = item.result.condition
+			return wave, nil
 		}
 		if item.err != nil {
 			allPrepared = false
@@ -236,18 +199,18 @@ launch:
 			}
 			continue
 		}
-		minCommitTimestamp = max(minCommitTimestamp, item.result.minCommitTimestamp)
+		wave.minCommitTimestamp = max(wave.minCommitTimestamp, item.result.minCommitTimestamp)
 	}
 	if definiteError != nil {
-		return prewriteWaveResult{primaryPrepared: primaryPrepared, cleanupSecondaries: cleanupSecondaries}, definiteError
+		return wave, definiteError
 	}
 	if firstError != nil {
-		return prewriteWaveResult{primaryPrepared: primaryPrepared, cleanupSecondaries: cleanupSecondaries}, firstError
+		return wave, firstError
 	}
 	if ctx.Err() != nil || !allPrepared {
-		return prewriteWaveResult{primaryPrepared: primaryPrepared, cleanupSecondaries: cleanupSecondaries}, unavailable(ctx)
+		return wave, unavailable(ctx)
 	}
-	return prewriteWaveResult{minCommitTimestamp: minCommitTimestamp, primaryPrepared: true}, nil
+	return wave, nil
 }
 
 func (h *Coordinator) nextPrewriteBatch(
@@ -288,6 +251,7 @@ func (h *Coordinator) prewriteSubset(ctx context.Context, ref *cluster.TxnRef, b
 		combined.retried = combined.retried || result.retried
 		if err != nil || result.condition != nil {
 			result.dispatched = combined.dispatched
+			result.rejected = result.rejected && combined.dispatched == 1
 			result.retried = combined.retried
 			return result, err
 		}
@@ -302,80 +266,61 @@ func extractLogicalKeys(items []transactionKey) [][]byte {
 	keys := make([][]byte, 0, len(items))
 	for _, item := range items {
 		if len(item.logical) != 0 {
-			keys = append(keys, item.logical)
+			keys = append(keys, bytes.Clone(item.logical))
 		}
 	}
 	return keys
 }
 
-func routeCoversKeys(route *cluster.ShardRoute, ref *cluster.TxnRef, keys [][]byte) bool {
-	if len(keys) == 0 || !validTransactionRoute(route, physicalPosition(ref.Keyspace, keys[0]), ref) {
-		return false
-	}
-	return contains(route.Range, physicalPosition(ref.Keyspace, keys[len(keys)-1]))
-}
-
-func (h *Coordinator) enqueueCommittedSecondaries(ref *cluster.TxnRef, decision *cluster.PrimaryStatus, batches []prewriteBatch) {
-	if len(batches) == 0 || decision.GetCommitted().GetCommitTs() <= ref.GetStartTs() {
+// A terminal result is authoritative regardless of cleanup. Give a healthy
+// push time to finish before an immediate 1PC sees the old intent. Share one
+// budget across all shards and leave time to deliver the decision. On timeout
+// the queue can finish independently and the Store can recover the manifest.
+func (h *Coordinator) resolveSecondaries(ctx context.Context, ref *cluster.TxnRef, decision *cluster.PrimaryStatus, batches []prewriteBatch) {
+	if len(batches) == 0 || (decision.GetRolledBack() == nil && decision.GetCommitted().GetCommitTs() <= ref.StartTs) {
 		return
 	}
+	budget := 200 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem < 400*time.Millisecond {
+			budget = min(50*time.Millisecond, rem/2)
+		}
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if decision.GetRolledBack() != nil {
+		h.resolveRolledBackSecondaries(cleanCtx, ref, decision, batches)
+		return
+	}
+
+	// A push can outlive Apply. Detach the identity and logical keys from
+	// caller-owned request buffers before handing them to a worker.
+	ref = proto.CloneOf(ref)
+	pending := make([]<-chan struct{}, 0, len(batches))
 	for _, batch := range batches {
-		keys := extractLogicalKeys(batch.keys)
-		if len(keys) == 0 {
-			continue
-		}
-		if routeCoversKeys(batch.route, ref, keys) {
-			h.enqueueShardResolve(batch.route, &cluster.ResolveLocksEntry{
+		for len(batch.keys) > 0 {
+			part := h.nextPrewriteBatch(cleanCtx, ref, batch.keys, batch.route)
+			if part.route == nil {
+				break
+			}
+			done := h.enqueueShardResolve(part.route, &cluster.ResolveLocksEntry{
 				Transaction:         ref,
-				Keys:                keys,
+				Keys:                extractLogicalKeys(part.keys),
 				PushedPrimaryStatus: decision,
 			})
-			continue
+			if done != nil {
+				pending = append(pending, done)
+			}
+			batch.keys, batch.route = batch.keys[len(part.keys):], nil
 		}
-		h.enqueueUnplannedResolve(ref, decision, keys, batch.route)
 	}
-}
-
-func (h *Coordinator) enqueueUnplannedResolve(ref *cluster.TxnRef, decision *cluster.PrimaryStatus, keys [][]byte, hint *cluster.ShardRoute) {
-	h.pushMu.Lock()
-	if h.pushClosed || h.pushCtx == nil {
-		h.pushMu.Unlock()
-		return
-	}
-	ctx := h.pushCtx
-	h.pushWG.Add(1)
-	h.pushMu.Unlock()
-
-	go func() {
-		defer h.pushWG.Done()
-		resolveCtx, cancel := context.WithTimeout(ctx, asyncResolveHopTimeout)
-		defer cancel()
-		for len(keys) != 0 && resolveCtx.Err() == nil {
-			position := physicalPosition(ref.Keyspace, keys[0])
-			route := hint
-			hint = nil
-			var err error
-			if route == nil || !validTransactionRoute(route, position, ref) {
-				route, err = h.routes.Lookup(resolveCtx, position)
-			}
-			if err != nil || !validTransactionRoute(route, position, ref) {
-				route, err = h.routes.Refresh(resolveCtx, position)
-			}
-			if err != nil || !validTransactionRoute(route, position, ref) {
-				return
-			}
-			count := 1
-			for count < len(keys) && contains(route.Range, physicalPosition(ref.Keyspace, keys[count])) {
-				count++
-			}
-			h.enqueueShardResolve(route, &cluster.ResolveLocksEntry{
-				Transaction:         ref,
-				Keys:                keys[:count:count],
-				PushedPrimaryStatus: decision,
-			})
-			keys = keys[count:]
+	for _, done := range pending {
+		select {
+		case <-done:
+		case <-cleanCtx.Done():
+			return
 		}
-	}()
+	}
 }
 
 func newerRouteTarget(candidate, existing *cluster.ShardRoute) bool {
@@ -389,15 +334,15 @@ func newerRouteTarget(candidate, existing *cluster.ShardRoute) bool {
 	return ct.GetMembershipVersion() >= et.GetMembershipVersion()
 }
 
-func (h *Coordinator) enqueueShardResolve(route *cluster.ShardRoute, entry *cluster.ResolveLocksEntry) {
+func (h *Coordinator) enqueueShardResolve(route *cluster.ShardRoute, entry *cluster.ResolveLocksEntry) <-chan struct{} {
 	shardID := route.GetTarget().GetShardId()
 	if shardID == 0 || entry == nil {
-		return
+		return nil
 	}
 	h.pushMu.Lock()
+	defer h.pushMu.Unlock()
 	if h.pushClosed || h.pushQueues == nil || h.pushCtx == nil {
-		h.pushMu.Unlock()
-		return
+		return nil
 	}
 	q := h.pushQueues[shardID]
 	if q == nil {
@@ -407,20 +352,16 @@ func (h *Coordinator) enqueueShardResolve(route *cluster.ShardRoute, entry *clus
 		q.route = route
 	}
 	if len(q.entries) >= maxQueuedResolveEntries {
-		h.pushMu.Unlock()
-		return
+		return nil
 	}
-	q.entries = append(q.entries, entry)
-	if q.running {
-		h.pushMu.Unlock()
-		return
+	done := make(chan struct{})
+	q.entries = append(q.entries, queuedResolve{entry, done})
+	if !q.running {
+		q.running = true
+		h.pushWG.Add(1)
+		go h.runShardResolveQueue(h.pushCtx, shardID, q)
 	}
-	q.running = true
-	h.pushWG.Add(1)
-	ctx := h.pushCtx
-	h.pushMu.Unlock()
-
-	go h.runShardResolveQueue(ctx, shardID, q)
+	return done
 }
 
 func (h *Coordinator) runShardResolveQueue(ctx context.Context, shardID uint64, q *shardResolveQueue) {
@@ -433,6 +374,9 @@ func (h *Coordinator) runShardResolveQueue(ctx context.Context, shardID uint64, 
 	for {
 		h.pushMu.Lock()
 		if ctx.Err() != nil || len(q.entries) == 0 {
+			for _, pending := range q.entries {
+				close(pending.done)
+			}
 			q.entries = nil
 			q.running = false
 			delete(h.pushQueues, shardID)
@@ -458,52 +402,67 @@ func (h *Coordinator) runShardResolveQueue(ctx context.Context, shardID uint64, 
 			totalKeys += keys
 			n++
 		}
+		pending := q.entries[:n:n]
 		batch := make([]*cluster.ResolveLocksEntry, n)
-		copy(batch, q.entries[:n])
-		clear(q.entries[:n])
+		for i, item := range pending {
+			batch[i] = item.ResolveLocksEntry
+		}
 		q.entries = q.entries[n:]
 		route := q.route
 		h.pushMu.Unlock()
 
 		h.flushShardResolveBatch(ctx, route, batch)
+		for _, item := range pending {
+			close(item.done)
+		}
+		clear(pending)
 	}
 }
 
-func (h *Coordinator) flushShardResolveBatch(ctx context.Context, route *cluster.ShardRoute, entries []*cluster.ResolveLocksEntry) {
-	if ctx.Err() != nil || route == nil || len(entries) == 0 {
-		return
-	}
-	req := &cluster.ResolveLocksRequest{
-		Target:  route.Target,
-		Entries: entries,
-	}
-	staleRoute := false
-	var calls StoreRPCSeries
+// A queued route can retain a stale leader even after a successful Prewrite
+// through another replica. An exact terminal push is safe to repeat after a
+// transport failure. Regroup keys only after a routing rejection.
+func (h *Coordinator) pushResolution(ctx context.Context, route *cluster.ShardRoute, req *cluster.ResolveLocksRequest, calls *StoreRPCSeries) (resolved, staleRoute bool) {
 	for _, replica := range candidateReplicas(route) {
+		if ctx.Err() != nil {
+			break
+		}
 		store, err := h.routes.Replica(replica)
 		if err != nil {
 			continue
 		}
 		resolver, ok := store.(lockResolver)
 		if !ok {
-			return
+			return false, false
 		}
 		hop, cancel := context.WithTimeout(ctx, asyncResolveHopTimeout)
 		_, err = resolver.ResolveLocks(calls.Next(hop), req)
 		cancel()
 		if err == nil {
 			h.routes.ObserveLeaderHint(route, replica.ReplicaId)
-			return
+			return true, false
 		}
 		if rejection := routeFailure(err); rejection != nil {
 			h.routes.ObserveRouteHint(rejection.RouteHint)
 			if rejection.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
 				continue
 			}
-			staleRoute = true
+			return false, true
 		}
-		break
+		if f := failureOf(err); f != nil && f.Code != CodeUnavailable && f.Code != CodeDeadlineExceeded {
+			break
+		}
 	}
+	return false, false
+}
+
+func (h *Coordinator) flushShardResolveBatch(ctx context.Context, route *cluster.ShardRoute, entries []*cluster.ResolveLocksEntry) {
+	if ctx.Err() != nil || route == nil || len(entries) == 0 {
+		return
+	}
+	req := &cluster.ResolveLocksRequest{Target: route.Target, Entries: entries}
+	var calls StoreRPCSeries
+	_, staleRoute := h.pushResolution(ctx, route, req, &calls)
 	if !staleRoute || ctx.Err() != nil {
 		return
 	}
@@ -517,21 +476,11 @@ func (h *Coordinator) flushShardResolveBatch(ctx context.Context, route *cluster
 	}
 }
 
-func (h *Coordinator) resolveRolledBackSecondaries(ctx context.Context, ref *cluster.TxnRef, decision *cluster.PrimaryStatus, batches []prewriteBatch) {
-	if ctx.Err() != nil {
-		return
-	}
-	budget := 200 * time.Millisecond
-	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem < 400*time.Millisecond {
-			budget = min(50*time.Millisecond, max(time.Millisecond, rem/2))
-		}
-	}
-	cleanCtx, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
+func (h *Coordinator) resolveRolledBackSecondaries(cleanCtx context.Context, ref *cluster.TxnRef, decision *cluster.PrimaryStatus, batches []prewriteBatch) {
 	var workers sync.WaitGroup
 	limit := max(1, min(h.parallelSecondaryPrewriteLimit, len(batches)))
 	slots := make(chan struct{}, limit)
+launch:
 	for _, batch := range batches {
 		participantKeys := extractLogicalKeys(batch.keys)
 		if len(participantKeys) == 0 {
@@ -540,7 +489,7 @@ func (h *Coordinator) resolveRolledBackSecondaries(ctx context.Context, ref *clu
 		select {
 		case slots <- struct{}{}:
 		case <-cleanCtx.Done():
-			break
+			break launch
 		}
 		workers.Go(func() {
 			defer func() { <-slots }()
@@ -580,33 +529,8 @@ func (h *Coordinator) resolveBatchBestEffort(ctx context.Context, ref *cluster.T
 					PushedPrimaryStatus: pushed,
 				}},
 			}
-			staleRoute := false
-			for _, replica := range candidateReplicas(route) {
-				store, err := h.routes.Replica(replica)
-				if err != nil {
-					continue
-				}
-				resolver, ok := store.(lockResolver)
-				if !ok {
-					return
-				}
-				hop, cancel := context.WithTimeout(ctx, replicaDeadline)
-				_, err = resolver.ResolveLocks(calls.Next(hop), req)
-				cancel()
-				if err == nil {
-					h.routes.ObserveLeaderHint(route, replica.ReplicaId)
-					resolved = true
-					break
-				}
-				if rejection := routeFailure(err); rejection != nil {
-					h.routes.ObserveRouteHint(rejection.RouteHint)
-					if rejection.Reason == cluster.RoutingFailureReason_ROUTING_FAILURE_REASON_NOT_LEADER {
-						continue
-					}
-					staleRoute = true
-				}
-				break
-			}
+			var staleRoute bool
+			resolved, staleRoute = h.pushResolution(ctx, route, req, &calls)
 			if resolved || !staleRoute {
 				break
 			}
