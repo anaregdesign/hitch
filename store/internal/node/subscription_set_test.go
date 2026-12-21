@@ -125,7 +125,7 @@ func TestSubscriptionSetParkReleaseAndRefresh(t *testing.T) {
 	c := f.client(leader, f.writer)
 	sets := clusterv1connect.NewSubscriptionSetServiceClient(c, leader.origin)
 	releases := clusterv1connect.NewAssignmentServiceClient(c, leader.origin)
-	one := &cluster.SubscribeRequest{Target: target, Topic: &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}, Group: "one", Consumer: "reader", MaxEvents: 1, MaxBytes: 1024}
+	one := &cluster.SubscribeRequest{Target: target, Topic: &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}, Group: "one", Consumer: "reader", WaitForAssignment: true, MaxEvents: 1, MaxBytes: 1024}
 	two := proto.CloneOf(one)
 	two.Group = "two"
 	open := &cluster.SubscribeManyOpen{Subscriptions: []*cluster.SubscribeRequest{one, two}, MaxEvents: 1, MaxBytes: 1024, MaxInFlight: 1, InitiallyParked: []uint32{1}}
@@ -187,8 +187,41 @@ func TestSubscriptionSetParkReleaseAndRefresh(t *testing.T) {
 	if r := frame(0, 0); r.Code != uint32(connect.CodeAborted) || r.Delivery != nil {
 		t.Fatalf("stale resume: %v", r)
 	}
-	send(refreshMember(0, epoch+1))
-	if r := frame(0, 2); r.Delivery.GetAssignmentEpoch() != epoch+2 {
+	// Refresh the fenced member while a peer holds the lease. The opening
+	// wait policy still applies. No repeated ABORTED or extra Refresh is
+	// needed, and the other member can reuse our only unit of credit.
+	peer := proto.CloneOf(one)
+	peer.Consumer = "peer"
+	other, err := clusterv1connect.NewMessagingServiceClient(c, leader.origin).Subscribe(ctx, connect.NewRequest(peer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if !other.Receive() || other.Msg().AssignmentEpoch != epoch+2 {
+		t.Fatalf("peer acquisition: %v", other.Err())
+	}
+	held := other.Msg().AssignmentEpoch
+	send(refreshMember(0, held))
+	f.wait("refreshed member waiting for the peer", func() bool {
+		m := &leader.node.messages
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for w := range m.byPartition[partitionOf(one.Topic)] {
+			if w.notices != nil && w.index == 0 && w.standby && w.epoch == held {
+				return true
+			}
+		}
+		return false
+	})
+	send(resumeMember(1))
+	frame(1, 2)
+	send(returnCredit(1, 2, true))
+	if _, err := releases.ReleaseAssignment(ctx, connect.NewRequest(&cluster.ReleaseAssignmentRequest{
+		Target: target, Topic: peer.Topic, Group: peer.Group, Consumer: peer.Consumer, Epoch: held,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if r := frame(0, 2); r.Delivery.GetAssignmentEpoch() != held+2 {
 		t.Fatalf("refresh: %v", r)
 	}
 	send(returnCredit(0, 1, false))
