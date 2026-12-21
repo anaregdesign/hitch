@@ -55,10 +55,10 @@ type subscriptionWaiter struct {
 
 	// Only hints for deciding when to recheck under quorum. Protected by
 	// messageSignals.mu. Zero epoch means the first read is still pending.
-	epoch, next, issued uint64
-	lease               int64
-	watchAppend         bool
-	replay              messaging.ReplayWatch
+	epoch, next, issued  uint64
+	lease                int64
+	watchAppend, standby bool
+	replay               messaging.ReplayWatch
 }
 
 func (m *messageSignals) init() {
@@ -101,14 +101,29 @@ func signal(ch chan struct{}) {
 // signal: a publication may have raced the read or a previous Send.
 func (m *messageSignals) arm(w *subscriptionWaiter, g *cluster.GroupPosition, issued uint64, watchAppend bool, replay messaging.ReplayWatch) {
 	m.mu.Lock()
+	w.standby = false
 	w.epoch, w.next, w.lease = g.Epoch, g.Next, g.LeaseUntilMillis
 	w.issued, w.watchAppend, w.replay = issued, watchAppend, replay
 	m.mu.Unlock()
 }
 
+// A standby has no delivery credit or renewal rights. Ignore appends and
+// ACKs that leave the observed lease intact. Preserve a concurrent wake.
+func (m *messageSignals) armStandby(w *subscriptionWaiter, g *cluster.GroupPosition) {
+	m.mu.Lock()
+	w.standby, w.epoch, w.lease = true, g.Epoch, g.LeaseUntilMillis
+	m.mu.Unlock()
+}
+
 func (w *subscriptionWaiter) needsCheck(s *cluster.TopicPartitionState, g *cluster.GroupPosition) bool {
-	if w.epoch == 0 || g == nil || g.Epoch != w.epoch || g.Next != w.next ||
+	if w.epoch == 0 || g == nil || g.Epoch != w.epoch ||
 		g.LeaseUntilMillis != w.lease || s.NowMillis >= w.lease {
+		return true
+	}
+	if w.standby {
+		return false
+	}
+	if g.Next != w.next {
 		return true
 	}
 	// A second connection for the same assignment can issue another
@@ -199,7 +214,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		check, done := context.WithTimeout(ctx, transactionRPCBudget)
 		var out *cluster.SubscribeResponse
 		var confirmedEpoch, frameEnd uint64
-		var confirmedLease int64
+		var confirmedLease, heldUntil int64
 		var outstanding, more bool
 		err = n.partition(check, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
 			n.messages.checks.Add(1)
@@ -212,6 +227,15 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 			}
 			var e error
 			out, e = t.Subscribe(s, in, id.ID, sent)
+			if e == messaging.ErrHeld && epoch == 0 {
+				g := messaging.FindGroup(s, in.Group)
+				heldUntil = g.LeaseUntilMillis
+				n.messages.armStandby(w, g)
+				// The opening pin has been checked. An admitted waiter can now
+				// observe the release and any intervening competing acquisitions.
+				in.ExpectedAssignmentEpoch = nil
+				return nil
+			}
 			if e != nil || out.OffsetExpired {
 				return e
 			}
@@ -243,6 +267,13 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if heldUntil != 0 {
+			// No gate or snapshot survives the check. A wake is only a hint.
+			if err := w.waitUntil(ctx, heldUntil, false); err != nil {
+				return err
+			}
+			continue
+		}
 		if !out.OffsetExpired && time.Now().UnixMilli() >= confirmedLease {
 			return rpcError(connect.CodeDeadlineExceeded, "subscription lease expired")
 		}
@@ -268,6 +299,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 			}
 		}
 		in.StartOffset = nil
+		in.ExpectedAssignmentEpoch = nil
 		epoch, lease = confirmedEpoch, confirmedLease
 		if more {
 			continue
@@ -285,6 +317,10 @@ func (w *subscriptionWaiter) wait(ctx context.Context, lease int64, outstanding 
 	if !outstanding {
 		wakeAt -= messaging.AssignmentMillis / 2
 	}
+	return w.waitUntil(ctx, wakeAt, outstanding)
+}
+
+func (w *subscriptionWaiter) waitUntil(ctx context.Context, wakeAt int64, outstanding bool) error {
 	timer := time.NewTimer(time.Until(time.UnixMilli(wakeAt)))
 	defer timer.Stop()
 	select {

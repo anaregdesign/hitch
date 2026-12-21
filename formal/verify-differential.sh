@@ -11,13 +11,13 @@ lake env lean -DwarningAsError=true --run Differential.lean > "$HITCH_LEAN_CASES
 }
 cd ..
 export GOWORK="$PWD/go.work"
-go test -count=1 -tags leandiff -v -run '^TestLean(SDK|Store|Catalog)$' \
-    ./sdk/internal/kv ./store/internal/config ./store/internal/catalog > "$dir/results" 2>&1 || {
+go test -count=1 -tags leandiff -v -run '^TestLean(SDK|Store|Catalog|Handoff)$' \
+    ./sdk/internal/kv ./store/internal/config ./store/internal/catalog ./store/internal/messaging > "$dir/results" 2>&1 || {
   cat "$dir/results" >&2
   exit 1
 }
 cat "$dir/results"
-for suite in SDK Store Catalog; do
+for suite in SDK Store Catalog Handoff; do
   grep -q "^--- PASS: TestLean$suite " "$dir/results" || {
     echo "Missing differential suite: $suite" >&2
     exit 1

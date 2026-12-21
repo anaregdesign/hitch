@@ -21,6 +21,7 @@ func (b *gatewayBackend) openSubscription(attempt context.Context, s *Subscripti
 	err := s.handshake(attempt, func(ctx context.Context) (*deliveryStream, error) {
 		return b.messages.Subscribe(ctx, connect.NewRequest(&messaging.SubscribeRequest{
 			Topic: s.space.topic(s.sub), Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation,
+			WaitForAssignment: s.sub.WaitForAssignment, ExpectedAssignmentEpoch: s.sub.ExpectedAssignmentEpoch,
 			Incarnation: s.sub.ClusterIncarnation, StartOffset: s.start,
 			MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
 		}))
@@ -76,4 +77,9 @@ func (b operatorGateway) inspect(ctx context.Context, in *messaging.InspectReque
 
 func (b operatorGateway) control(ctx context.Context, in *ClusterControlRequest) (*ClusterControlResponse, error) {
 	return unary(ctx, in, b.admin.Control)
+}
+
+func (b *gatewayBackend) releaseAssignment(ctx context.Context, in *messaging.ReleaseAssignmentRequest) error {
+	_, err := b.assignments.ReleaseAssignment(ctx, connect.NewRequest(in))
+	return err
 }

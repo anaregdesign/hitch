@@ -2,6 +2,7 @@ import Lean
 import Hitch.KeyspaceConfig
 import Hitch.Batch
 import Hitch.Streaming
+import Hitch.Handoff
 import Hitch.Operations.OnlineBackup
 
 /-! Emit executable model predictions and their inputs together. The Go tests
@@ -124,8 +125,34 @@ private def batches : List Json := Id.run do
         ("targets", toJson (targets.flatten.map Fin.val))] :: rows
   return rows.reverse
 
+private def handoffs : List Json := Id.run do
+  let mut rows := []
+  let owner : Hitch.Handoff.Evidence := ⟨1, 1, 0, 1, 1⟩
+  for drained in [false, true] do
+    let before : Hitch.Handoff.State := ⟨some owner, 1, 30030,
+      if drained then 4 else 0, if drained then [] else [1], if drained then some 1 else none⟩
+    for now in [30029, 30030, 30031] do
+      for principal in [1, 2, 3] do
+        for consumer in [1, 2] do
+          for generation in [0, 1] do
+            for incarnation in [1, 2] do
+              for epoch in [0, 1, 2] do
+                let evidence := { owner with principal, consumer, generation, incarnation, epoch }
+                let result := Hitch.Handoff.release before evidence now (principal != 3)
+                let after := result.getD before
+                rows := Json.mkObj [("drained", toJson drained), ("now", toJson now),
+                  ("principal", toJson principal), ("consumer", toJson consumer),
+                  ("generation", toJson generation), ("incarnation", toJson incarnation),
+                  ("epoch", toJson epoch), ("accepted", toJson result.isSome),
+                  ("next", toJson after.next), ("finalEpoch", toJson after.epoch),
+                  ("deadline", toJson after.deadline), ("owned", toJson after.owner.isSome),
+                  ("tokens", toJson after.tokens.length), ("receipt", toJson after.receipt.isSome),
+                  ("pin", toJson (Hitch.Handoff.pinMatches (some 1) after)),
+                  ("available", toJson (Hitch.Handoff.available after now))] :: rows
+  return rows
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("selectors",toJson selectors),("positions",toJson positions),
+  IO.println (Json.mkObj [("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),
     ("frames",toJson frames),("placements",toJson placements),("batches",toJson batches)]).compress

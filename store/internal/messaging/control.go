@@ -345,3 +345,26 @@ func (t *Topic) CheckPositions(s *cluster.TopicPartitionState, oldest uint64) er
 	}
 	return nil
 }
+
+// ReleaseAssignment relinquishes one observed lease. Validate on the same
+// image as revoke so a late retry cannot revoke a successor's assignment.
+func (t *Topic) ReleaseAssignment(s *cluster.TopicPartitionState, in *cluster.ReleaseAssignmentRequest, principal string) error {
+	inc := in.Target.GetClusterIncarnation()
+	if !valid(in.Consumer) || !valid(in.Group) || len(inc) == 0 || in.Epoch == 0 {
+		return ErrInvalid
+	}
+	if _, err := t.Access(s, in.Group, principal, in.Consumer); err != nil {
+		return err
+	}
+	g := FindGroup(s, in.Group)
+	if g == nil || g.Principal != principal || g.Owner != in.Consumer ||
+		g.GetControl().GetGeneration() != in.Generation || g.Epoch != in.Epoch ||
+		!bytes.Equal(g.Incarnation, inc) || g.LeaseUntilMillis <= s.NowMillis {
+		return ErrFenced
+	}
+	// Reserve an epoch for the next acquisition as well as this revocation.
+	if g.Epoch >= math.MaxUint64-1 {
+		return ErrFull
+	}
+	return revoke(g)
+}

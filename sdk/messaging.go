@@ -54,6 +54,13 @@ type Subscription struct {
 	// MaxInFlight bounds outstanding ranges (1..16). Zero selects one.
 	// The event and byte credits are shared across all ranges.
 	MaxInFlight uint32
+	// WaitForAssignment lets the initial Receive wait for a competing lease
+	// to be released or expire. The caller's context or Close ends the wait.
+	WaitForAssignment bool
+	// ExpectedAssignmentEpoch optionally fences the opening read against
+	// Inspect or a successful frame. Zero is a valid pin. The stream updates
+	// a supplied pin for reconnects after it acquires a lease.
+	ExpectedAssignmentEpoch *uint64
 }
 
 const maxDeliveryRanges = 16
@@ -62,11 +69,13 @@ const maxDeliveryRanges = 16
 // delivery needs no acknowledgment. NextOffset is the durable resume cursor
 // and can precede Events[0].Offset when several ranges are in flight.
 // Incarnation identifies the cluster that issued the frame. It can be
-// supplied to Ack and Nack or saved for a new subscription.
+// supplied to Ack and Nack or saved for a new subscription. Use the
+// AssignmentEpoch on a successful frame to release this lease.
 type Delivery = cluster.SubscribeResponse
 
 type messagingBackend interface {
 	groupReader
+	releaseAssignment(context.Context, *messaging.ReleaseAssignmentRequest) error
 	openSubscription(context.Context, *SubscriptionStream) (*Delivery, error)
 	ack(context.Context, *messaging.AckRequest) (uint64, error)
 	nack(context.Context, *messaging.NackRequest) (*ClusterNackResponse, error)
@@ -117,6 +126,10 @@ func (s *Keyspace) Subscribe(ctx context.Context, sub Subscription, start *uint6
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	sub.ClusterIncarnation = bytes.Clone(sub.ClusterIncarnation)
+	if sub.ExpectedAssignmentEpoch != nil {
+		pin := *sub.ExpectedAssignmentEpoch
+		sub.ExpectedAssignmentEpoch = &pin
+	}
 	stream := &SubscriptionStream{ctx: ctx, cancel: cancel, stop: context.AfterFunc(s.client.streams, cancel), space: s, sub: sub, count: count, credit: credit}
 	if start != nil {
 		initial := *start
@@ -171,7 +184,13 @@ func streamEnd(w *deliveryStream) error {
 
 func (s *SubscriptionStream) receive() (*Delivery, error) {
 	if s.wire == nil {
-		ctx, cancel := context.WithTimeout(s.ctx, s.space.client.operationTimeout)
+		budget := s.space.client.operationTimeout
+		if s.sub.WaitForAssignment {
+			// Allow a complete 30-second lease without reopening the stream.
+			// A shorter caller deadline still wins.
+			budget = max(budget, 40*time.Second)
+		}
+		ctx, cancel := context.WithTimeout(s.ctx, budget)
 		defer cancel()
 		return s.space.client.backend.openSubscription(ctx, s)
 	}
@@ -256,6 +275,10 @@ func (s *SubscriptionStream) Receive() (*Delivery, error) {
 				return nil, publicError(connect.NewError(connect.CodeAborted, routing.ErrClusterIncarnationChanged))
 			}
 			s.start = nil
+			s.sub.WaitForAssignment = false
+			if s.sub.ExpectedAssignmentEpoch != nil && !r.OffsetExpired {
+				*s.sub.ExpectedAssignmentEpoch = r.AssignmentEpoch
+			}
 			if r.OffsetExpired {
 				s.drop()
 				_ = s.Close()
@@ -331,6 +354,22 @@ func (s *Keyspace) ack(ctx context.Context, sub Subscription, tokens [][]byte, e
 		Tokens: tokens, Effects: effects,
 	})
 	return next, normalizeError(err)
+}
+
+// ReleaseAssignment conditionally relinquishes the current lease. Stop new
+// receives, close streams and join handlers before release. Pin the observed
+// incarnation in sub and supply the epoch from a successful frame or Inspect.
+// Unacknowledged ranges can be redelivered. Inspect after an uncertain reply.
+func (s *Keyspace) ReleaseAssignment(ctx context.Context, sub Subscription, epoch uint64) error {
+	if s == nil || s.client == nil || !sub.valid() || len(sub.ClusterIncarnation) == 0 || epoch == 0 {
+		return invalidRequest("release requires a subscription, incarnation and positive epoch")
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.client.operationTimeout)
+	defer cancel()
+	return normalizeError(s.client.backend.releaseAssignment(ctx, &messaging.ReleaseAssignmentRequest{
+		Topic: s.topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation,
+		Incarnation: sub.ClusterIncarnation, Epoch: epoch,
+	}))
 }
 
 // Nack records a failed head delivery for a protected Group configured with

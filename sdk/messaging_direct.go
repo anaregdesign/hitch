@@ -7,12 +7,11 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
-	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
 	messaging "github.com/anaregdesign/hitch/pb/hitch/messaging/v1"
 	"github.com/anaregdesign/hitch/sdk/internal/routing"
 )
 
-type messageCall func(context.Context, clusterv1connect.MessagingServiceClient, *cluster.ShardTarget) error
+type messageCall func(context.Context, *routing.MessageClient, *cluster.ShardTarget) error
 
 // routeMessage consults the owning shard, refreshing on a stale target.
 // Once a Catalog incarnation has been observed no retry may unpin it.
@@ -68,13 +67,14 @@ func (b *directBackend) routeMessage(ctx context.Context, topic *ClusterTopicPar
 
 func (b *directBackend) openSubscription(attempt context.Context, s *SubscriptionStream) (*Delivery, error) {
 	t := s.space.topic(s.sub)
-	err := b.routeMessage(attempt, t, s.sub.ClusterIncarnation, func(attempt context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := b.routeMessage(attempt, t, s.sub.ClusterIncarnation, func(attempt context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		if len(s.sub.ClusterIncarnation) == 0 {
 			s.sub.ClusterIncarnation = bytes.Clone(target.ClusterIncarnation)
 		}
 		return s.handshake(attempt, func(ctx context.Context) (*deliveryStream, error) {
 			return c.Subscribe(ctx, connect.NewRequest(&cluster.SubscribeRequest{
 				Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation,
+				WaitForAssignment: s.sub.WaitForAssignment, ExpectedAssignmentEpoch: s.sub.ExpectedAssignmentEpoch,
 				StartOffset: s.start, MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
 			}))
 		})
@@ -87,7 +87,7 @@ func (b *directBackend) openSubscription(attempt context.Context, s *Subscriptio
 
 func (b *directBackend) confirm(ctx context.Context, topic *ClusterTopicPartition, incarnation []byte, invoke messageCall) error {
 	return retryConfirmation(ctx, func() error {
-		return b.routeMessage(ctx, topic, incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+		return b.routeMessage(ctx, topic, incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 			if len(incarnation) == 0 {
 				incarnation = target.ClusterIncarnation
 			}
@@ -98,7 +98,7 @@ func (b *directBackend) confirm(ctx context.Context, topic *ClusterTopicPartitio
 
 func (b *directBackend) ack(ctx context.Context, in *messaging.AckRequest) (uint64, error) {
 	var next uint64
-	err := b.confirm(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := b.confirm(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		res, err := c.Ack(ctx, connect.NewRequest(&cluster.AckRequest{
 			Target: target, Topic: in.Topic, Group: in.Group, Consumer: in.Consumer,
 			AckToken: in.Tokens[0], AdditionalTokens: in.Tokens[1:], Effects: in.Effects,
@@ -113,7 +113,7 @@ func (b *directBackend) ack(ctx context.Context, in *messaging.AckRequest) (uint
 
 func (b *directBackend) nack(ctx context.Context, in *messaging.NackRequest) (*ClusterNackResponse, error) {
 	var out *ClusterNackResponse
-	err := b.confirm(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := b.confirm(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		res, err := c.Nack(ctx, connect.NewRequest(&cluster.NackRequest{
 			Target: target, Topic: in.Topic, Group: in.Group, Consumer: in.Consumer,
 			AckToken: in.Token, Reason: in.Reason,
@@ -128,7 +128,7 @@ func (b *directBackend) nack(ctx context.Context, in *messaging.NackRequest) (*C
 
 func (b *directBackend) inspect(ctx context.Context, in *messaging.InspectRequest) (*ClusterInspectResponse, error) {
 	var out *ClusterInspectResponse
-	err := b.routeMessage(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := b.routeMessage(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		res, err := c.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: in.Topic, Group: in.Group}))
 		if err != nil {
 			return err
@@ -159,7 +159,7 @@ func (b *directBackend) control(ctx context.Context, in *ClusterControlRequest) 
 		req.Start = &cluster.ControlRequest_Latest{Latest: start.Latest}
 	}
 	var out *ClusterControlResponse
-	err := b.routeMessage(ctx, req.Topic, req.ExpectedIncarnation, func(ctx context.Context, c clusterv1connect.MessagingServiceClient, target *cluster.ShardTarget) error {
+	err := b.routeMessage(ctx, req.Topic, req.ExpectedIncarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		req.Target = target
 		res, err := c.Control(ctx, connect.NewRequest(req))
 		if err == nil {
@@ -168,4 +168,13 @@ func (b *directBackend) control(ctx context.Context, in *ClusterControlRequest) 
 		return err
 	})
 	return out, err
+}
+
+func (b *directBackend) releaseAssignment(ctx context.Context, in *messaging.ReleaseAssignmentRequest) error {
+	return b.routeMessage(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
+		_, err := c.ReleaseAssignment(ctx, connect.NewRequest(&cluster.ReleaseAssignmentRequest{
+			Target: target, Topic: in.Topic, Group: in.Group, Consumer: in.Consumer, Generation: in.Generation, Epoch: in.Epoch,
+		}))
+		return err
+	})
 }
