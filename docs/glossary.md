@@ -42,6 +42,20 @@ See [Graceful handoff](design/assignment-release.md) for the wire contract.
 | ReleaseAssignment | A conditional owner operation that revokes the current lease and outstanding tokens while preserving the durable next offset. |
 | Waiter | An admitted opening Subscribe that opted to wait on a competing lease and must check again before taking ownership. |
 
+## Subscription sets
+
+See [SubscribeMany](design/subscribe-many.md) for the stream protocol.
+
+| Term | Meaning |
+| --- | --- |
+| Subscription set | One logical stream across an ordered list of independent Subscribe requests. |
+| Member | One indexed assignment in a subscription set. Its Topic partition and Group are unique within the set. |
+| Frame ID | A positive, per-member sequence within a physical connection. It identifies the credit-bearing frame. |
+| Credit | The flow-control command that returns a frame's event, byte and frame charges. It does not acknowledge delivery. |
+| Park | Suspend a member while preserving its durable Group position. The lease can expire while parked. |
+| Resume | Reopen a parked member from its durable cursor. |
+| Refresh | Reopen a fenced member using an explicitly supplied assignment epoch. |
+
 ## Raft
 
 | Term | Meaning |

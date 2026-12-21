@@ -28,6 +28,34 @@ service MessagingService {
   rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);
 }
 
+// A single stream carries deliveries for multiple Topic partitions and
+// Groups. Flow credit, parking and resumption never acknowledge work.
+service SubscriptionSetService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc SubscribeMany(stream SubscribeManyRequest) returns (stream SubscribeManyResponse);
+}
+
+message SubscribeManyRequest {
+  // Exactly one Open followed by controls indexed into its subscriptions.
+  oneof command {
+    SubscribeManyOpen open = 1;
+    SubscribeManyCredit credit = 2;
+    uint32 resume = 3;
+    SubscribeManyRefresh refresh = 4;
+  }
+}
+
+message SubscribeManyOpen {
+  // 1..8192 unique (Topic partition, Group) pairs. Each includes its
+  // Keyspace, Consumer and the current cluster incarnation.
+  repeated SubscribeRequest subscriptions = 1;
+  // Total outstanding delivery credit. Respect each member's window too.
+  uint32 max_events = 2;
+  uint32 max_bytes = 3;
+  uint32 max_in_flight = 4;
+  repeated uint32 initially_parked = 5;
+}
+
 // Release requires a live lease owned by the authenticated caller.
 // It does not acknowledge any outstanding range or change Group policy.
 service AssignmentService {

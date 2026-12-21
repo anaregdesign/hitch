@@ -43,6 +43,33 @@ message SubscribeResponse {
   uint64 assignment_epoch = 9;
 }
 
+message SubscribeManyCredit {
+  // Return the sole outstanding delivery for this member. Park suppresses
+  // further deliveries and lease renewal until an explicit resume.
+  uint32 index = 1;
+  bool park = 2;
+  // Exact physical stream and member sequence from the delivery.
+  uint64 frame_id = 3;
+}
+
+message SubscribeManyRefresh {
+  // Reopen an ABORTED member with a newly observed assignment epoch.
+  uint32 index = 1;
+  uint64 expected_assignment_epoch = 2;
+}
+
+message SubscribeManyResponse {
+  // Zero-based index in the opening request.
+  uint32 index = 1;
+  // Return credit for every successful frame except offset expiry.
+  SubscribeResponse delivery = 2;
+  // Zero for a delivery. Otherwise the numeric Connect code for a member
+  // error without a delivery or credit. ABORTED permits a refresh.
+  uint32 code = 3;
+  // Starts at one per physical stream and member. Zero on status or expiry.
+  uint64 frame_id = 4;
+}
+
 message ReleaseAssignmentResponse {}
 
 message AckResponse {
