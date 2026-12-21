@@ -24,6 +24,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// MessagingServiceName is the fully-qualified name of the MessagingService service.
 	MessagingServiceName = "hitch.messaging.v1.MessagingService"
+	// SubscriptionSetServiceName is the fully-qualified name of the SubscriptionSetService service.
+	SubscriptionSetServiceName = "hitch.messaging.v1.SubscriptionSetService"
 	// AssignmentServiceName is the fully-qualified name of the AssignmentService service.
 	AssignmentServiceName = "hitch.messaging.v1.AssignmentService"
 )
@@ -46,6 +48,9 @@ const (
 	// MessagingServiceInspectProcedure is the fully-qualified name of the MessagingService's Inspect
 	// RPC.
 	MessagingServiceInspectProcedure = "/hitch.messaging.v1.MessagingService/Inspect"
+	// SubscriptionSetServiceSubscribeManyProcedure is the fully-qualified name of the
+	// SubscriptionSetService's SubscribeMany RPC.
+	SubscriptionSetServiceSubscribeManyProcedure = "/hitch.messaging.v1.SubscriptionSetService/SubscribeMany"
 	// AssignmentServiceReleaseAssignmentProcedure is the fully-qualified name of the
 	// AssignmentService's ReleaseAssignment RPC.
 	AssignmentServiceReleaseAssignmentProcedure = "/hitch.messaging.v1.AssignmentService/ReleaseAssignment"
@@ -217,6 +222,80 @@ func (UnimplementedMessagingServiceHandler) Nack(context.Context, *connect.Reque
 
 func (UnimplementedMessagingServiceHandler) Inspect(context.Context, *connect.Request[v1.InspectRequest]) (*connect.Response[v11.InspectResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.MessagingService.Inspect is not implemented"))
+}
+
+// SubscriptionSetServiceClient is a client for the hitch.messaging.v1.SubscriptionSetService
+// service.
+type SubscriptionSetServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	SubscribeMany(context.Context) *connect.BidiStreamForClient[v1.SubscribeManyRequest, v11.SubscribeManyResponse]
+}
+
+// NewSubscriptionSetServiceClient constructs a client for the
+// hitch.messaging.v1.SubscriptionSetService service. By default, it uses the Connect protocol with
+// the binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use
+// the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewSubscriptionSetServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) SubscriptionSetServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	subscriptionSetServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("SubscriptionSetService").Methods()
+	return &subscriptionSetServiceClient{
+		subscribeMany: connect.NewClient[v1.SubscribeManyRequest, v11.SubscribeManyResponse](
+			httpClient,
+			baseURL+SubscriptionSetServiceSubscribeManyProcedure,
+			connect.WithSchema(subscriptionSetServiceMethods.ByName("SubscribeMany")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// subscriptionSetServiceClient implements SubscriptionSetServiceClient.
+type subscriptionSetServiceClient struct {
+	subscribeMany *connect.Client[v1.SubscribeManyRequest, v11.SubscribeManyResponse]
+}
+
+// SubscribeMany calls hitch.messaging.v1.SubscriptionSetService.SubscribeMany.
+func (c *subscriptionSetServiceClient) SubscribeMany(ctx context.Context) *connect.BidiStreamForClient[v1.SubscribeManyRequest, v11.SubscribeManyResponse] {
+	return c.subscribeMany.CallBidiStream(ctx)
+}
+
+// SubscriptionSetServiceHandler is an implementation of the
+// hitch.messaging.v1.SubscriptionSetService service.
+type SubscriptionSetServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	SubscribeMany(context.Context, *connect.BidiStream[v1.SubscribeManyRequest, v11.SubscribeManyResponse]) error
+}
+
+// NewSubscriptionSetServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewSubscriptionSetServiceHandler(svc SubscriptionSetServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	subscriptionSetServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("SubscriptionSetService").Methods()
+	subscriptionSetServiceSubscribeManyHandler := connect.NewBidiStreamHandler(
+		SubscriptionSetServiceSubscribeManyProcedure,
+		svc.SubscribeMany,
+		connect.WithSchema(subscriptionSetServiceMethods.ByName("SubscribeMany")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.messaging.v1.SubscriptionSetService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case SubscriptionSetServiceSubscribeManyProcedure:
+			subscriptionSetServiceSubscribeManyHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedSubscriptionSetServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedSubscriptionSetServiceHandler struct{}
+
+func (UnimplementedSubscriptionSetServiceHandler) SubscribeMany(context.Context, *connect.BidiStream[v1.SubscribeManyRequest, v11.SubscribeManyResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.SubscriptionSetService.SubscribeMany is not implemented"))
 }
 
 // AssignmentServiceClient is a client for the hitch.messaging.v1.AssignmentService service.

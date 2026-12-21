@@ -11,6 +11,7 @@ import Hitch.Journal
 import Hitch.Messaging
 import Hitch.Streaming
 import Hitch.Handoff
+import Hitch.SubscriptionSet
 import Hitch.MessageProgress
 import Hitch.Subscription
 import Hitch.Producer
