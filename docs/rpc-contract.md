@@ -54,6 +54,7 @@ the same client URI and map it to the same Store principal.
 | `PrepareApply` | Send the original request without an ID. Persist the original with the returned opaque ID. Preparation can allocate a timestamp but cannot write user data. |
 | `Apply`, `ApplySingleShard`, `LookupApply` | Submit one decision, require 1PC, or inspect the saved decision respectively. The latter two use a nested request and return an outcome. Never manufacture IDs. |
 | `OpenSnapshot`, `ReadSnapshot`, `CloseSnapshot` | Supply Keyspace and TTL in whole milliseconds. Subtract acquisition time from the remaining budget. Return the token on each read and close. Discard partial reads on `SNAPSHOT_EXPIRED`. |
+| `AssignmentService.ReleaseAssignment` | Revoke the authenticated Consumer's live assignment at the specified generation, incarnation and epoch. Leave the durable ACK prefix unchanged. |
 | `MessagingService.Subscribe` | Server stream. Pin the first incarnation, drop the initial offset on reconnect and keep the generation. A frame grants no ACK. |
 | `Ack`, `Nack`, `Inspect` | ACK one to sixteen distinct completed ranges or one head range with atomic local effects. Retry only identical inputs. Nack a protected head with a reason. Inspect reads authorized live Group state. |
 | `MessagingAdminService.Inspect`, `Control` | Inspect even missing Groups. Control uses the observed incarnation and revision. Rebalance performs an independent conditional assignment per partition. |
@@ -145,7 +146,10 @@ Coordinators
 consume via server-streaming Subscribe and unary Ack or Nack. Inspect
 requires operator credentials or a live Group grant. Control requires
 operator credentials and compares incarnation and administrative revision.
-All five calls address one Topic partition through its anchor. See
+The coordinator can also use AssignmentService.ReleaseAssignment for
+its own live lease. All six calls address one Topic partition through its
+anchor. See [graceful handoff](design/assignment-release.md) for the optional
+opening epoch check and waiting behavior, and
 [durable subscriptions](design/subscriptions.md) for request fields,
 response semantics, boundaries and examples.
 
@@ -274,7 +278,8 @@ Flashlight can spread one issuer's write workload across independent key ranges 
 
 | Procedure | Authenticated caller role |
 | --- | --- |
-| Gateway `KVService` and `hitch.messaging.v1.MessagingService` | Client with matching Keyspace and applicable Topic and Group grants |
+| Store `AssignmentService.ReleaseAssignment` | Coordinator with the current Group grant and lease |
+| Gateway `KVService`, `hitch.messaging.v1.MessagingService` and `hitch.messaging.v1.AssignmentService` | Client with matching Keyspace and applicable Topic and Group grants |
 | Gateway `hitch.admin.v1.MessagingAdminService` | Operator with an explicit grant for the target Keyspace |
 | `StoreKVService`, transaction `Prewrite`, and coordinator `FinishPrimary` | Coordinator |
 | `LookupShard` | Coordinator, Store, Operator |

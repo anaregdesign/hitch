@@ -266,6 +266,11 @@ func exerciseGroup(t *testing.T, ctx context.Context, s, peer, stranger *sdk.Key
 		}
 	}
 	flashlightRecord(t, ctx, peer, anchor, []byte(group))
+	if !t.Run("assignment-release", func(t *testing.T) {
+		exerciseAssignmentRelease(t, ctx, s, peer, stranger, sub)
+	}) {
+		return
+	}
 	if !t.Run("lease-and-reconnect", func(t *testing.T) {
 		exerciseLease(t, ctx, s, peer, sub)
 	}) {

@@ -33,6 +33,9 @@ See [Graceful handoff](design/assignment-release.md) for the wire contract.
 | --- | --- |
 | Topic partition | An ordered log of events and its Group positions within one Keyspace and Topic. |
 | Group | A named subscription with a durable next offset for one Topic partition. |
+| Group generation | The administrative fence on subscriptions to this Group. An unmodified bootstrap Group uses zero. |
+| Principal | The authenticated identity checked against the Group policy. The Gateway uses matching coordinator credentials for a client. |
+| Durable ACK prefix | The contiguous progress acknowledged by the Group. Its next offset excludes completed ranges still separated by a gap. |
 | Consumer | A logical reader name scoped to the authenticated principal and Group. |
 | Assignment lease | The time-limited right of a principal and Consumer to receive and acknowledge ranges. An operator restriction can further limit which pair is eligible. |
 | Assignment epoch | A per-Group counter that fences previous leases within one cluster incarnation. It is independent of the Group generation and shard range epoch. |

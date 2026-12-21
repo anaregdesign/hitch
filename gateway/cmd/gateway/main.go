@@ -68,6 +68,8 @@ func run(ctx context.Context) error {
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayMessagingHandler(identity.Client, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	path, service = sdk.NewGatewayAssignmentHandler(identity.Client, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayAdminHandler(identity.Admin, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "operator", service, cfg.RequestTimeout))
 	mux.Handle(credentialAdminHandler(cfg.GatewayID, credentials))
