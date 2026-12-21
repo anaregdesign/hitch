@@ -242,6 +242,10 @@ func (f *tierFixture) retentionSample(ctx context.Context) tierRetention {
 
 func (f *tierFixture) abandonIntent(ctx context.Context, a, b []byte) *cluster.TxnRef {
 	f.t.Helper()
+	return f.leaveIntents(ctx, a, b, true)
+}
+
+func (f *tierFixture) leaveIntents(ctx context.Context, a, b []byte, includePrimary bool) *cluster.TxnRef {
 	// After a replica move the Catalog leader may not host the shard.
 	// Discover the serving replica independently below.
 	catalog, left := f.lookupPlacement(ctx, a, false)
@@ -251,6 +255,9 @@ func (f *tierFixture) abandonIntent(ctx context.Context, a, b []byte) *cluster.T
 		key   []byte
 		route *cluster.ShardRoute
 	}{{a, left}, {b, right}} {
+		if !includePrimary && bytes.Equal(item.key, a) {
+			continue
+		}
 		id := f.leader(ctx, item.route, item.key, 0)
 		client := clusterv1connect.NewTransactionServiceClient(f.coord, f.storeOrigin(id))
 		req := &cluster.PrewriteRequest{Target: item.route.Target, Transaction: ref,

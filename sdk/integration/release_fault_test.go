@@ -262,13 +262,14 @@ func (w receiptWrite) verify(ctx context.Context, space kvKeyspace, expectedRevi
 }
 
 type releaseEvent struct {
-	Sequence   int    `json:"sequence"`
-	Operation  string `json:"operation"`
-	ElapsedMS  int64  `json:"elapsed_ms"`
-	Outcome    string `json:"outcome"`
-	Revision   string `json:"revision,omitempty"`
-	Reconciled string `json:"reconciled,omitempty"`
-	Error      string `json:"error,omitempty"`
+	Sequence    int    `json:"sequence"`
+	Operation   string `json:"operation"`
+	ElapsedMS   int64  `json:"elapsed_ms"`
+	Outcome     string `json:"outcome"`
+	Revision    string `json:"revision,omitempty"`
+	InitialRead string `json:"initial_read,omitempty"`
+	Reconciled  string `json:"reconciled,omitempty"`
+	Error       string `json:"error,omitempty"`
 
 	write    receiptWrite
 	revision []byte
@@ -365,7 +366,7 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 		if apply.GetApplied() != nil {
 			event.revision = bytes.Clone(apply.GetApplied().Revision)
 			event.Revision = hex.EncodeToString(event.revision)
-			event.Reconciled, err = write.verify(probe, space, event.revision)
+			event.InitialRead, err = write.verify(probe, space, event.revision)
 			if err != nil {
 				event.Error = err.Error()
 			}
@@ -394,7 +395,7 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 				reads = 0
 			}
 		}
-		if !injected.IsZero() && event.Outcome == "acknowledged" && event.Reconciled == "receipt confirmed" {
+		if !injected.IsZero() && event.Outcome == "acknowledged" && event.InitialRead == "receipt confirmed" {
 			sustained++
 		} else {
 			sustained = 0
@@ -408,21 +409,24 @@ func (f *releaseFixture) exerciseFault(ctx context.Context, scenario, affected s
 	}
 	recovery = time.Now()
 	if _, err := baseline.verify(ctx, space, reply.GetApplied().Revision); err != nil {
-		t.Fatalf("%s lost the pre-fault acknowledged write: %v", scenario, err)
+		t.Fatalf("%s failed to verify the pre-fault write: %v", scenario, err)
 	}
-	if scenario == "minority" {
-		f.logRecovery(ctx, affected, "before recheck")
-	}
+	// Successful probes on other keys establish availability, not the
+	// decision of an interrupted transaction. Keep the original outcomes.
+	checkedSettlement := false
 	for i := range history {
 		event := &history[i]
+		if scenario == "minority" && event.Outcome == "unknown" && !checkedSettlement {
+			if err := f.waitConnectedIntents(ctx, affected); err != nil {
+				t.Errorf("sequence=%d original=%s: %v", event.Sequence, event.Outcome, err)
+			}
+			checkedSettlement = true
+		}
 		started := time.Now()
 		verdict, err := probeReceipt(ctx, space, event.write, event.revision)
 		if err != nil {
 			t.Errorf("%s sequence=%d original=%s initial=%q budget=5s elapsed=%s: %v",
-				scenario, event.Sequence, event.Outcome, event.Reconciled, time.Since(started), err)
-			if scenario == "minority" {
-				f.logRecovery(ctx, affected, "failed recheck")
-			}
+				scenario, event.Sequence, event.Outcome, event.InitialRead, time.Since(started), err)
 			continue
 		}
 		event.Reconciled = verdict
@@ -463,43 +467,49 @@ func probeReceipt(ctx context.Context, space kvKeyspace, write receiptWrite, rev
 	return "", fmt.Errorf("could not observe receipt (%v): %w", err, deadline.Err())
 }
 
-// Sample only the connected Stores. An unobservable read is not evidence
-// of a missing write. Keep the initial outcome and check the exact same
-// business and receipt keys again after rejoin, without resubmitting Apply.
-func (f *releaseFixture) logRecovery(ctx context.Context, disconnected, phase string) {
-	client := f.operatorHTTP()
-	defer client.CloseIdleConnections()
-	for id := uint64(1); id <= 3; id++ {
-		if fmt.Sprintf("store-%d", id) == disconnected {
-			continue
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, f.storeOrigin(id)+"/metrics", nil)
-		if err != nil {
-			f.t.Log(err)
-			continue
-		}
-		resp, err := client.Do(request)
-		if err != nil {
-			f.t.Log(err)
-			continue
-		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
-		if err != nil || resp.StatusCode != http.StatusOK {
-			f.t.Logf("Store %d metrics %s: %v", id, resp.Status, err)
-			continue
-		}
-		var signals []string
-		for _, line := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(line, "hitch_store_raft_local_leaders ") ||
-				strings.HasPrefix(line, "hitch_store_raft_elections_observed_total ") ||
-				strings.HasPrefix(line, "hitch_store_unresolved_intents ") ||
-				strings.HasPrefix(line, "hitch_store_recovery_") {
-				signals = append(signals, strings.TrimPrefix(line, "hitch_store_"))
+// In this isolated fixture a secondary may outlive the first successful
+// probes after election. Use the same finite settlement bound as the Tier 2
+// uncommitted pair. Metrics only schedule the probe. They cannot establish
+// whether an Apply committed. Keep its independent 5 s read budget.
+func (f *releaseFixture) waitConnectedIntents(ctx context.Context, disconnected string) error {
+	start := time.Now()
+	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var previous string
+	for wait.Err() == nil {
+		ready, connected := true, 0
+		var state []string
+		for id := uint64(1); id <= 3; id++ {
+			if fmt.Sprintf("store-%d", id) == disconnected {
+				continue
 			}
+			m, err := f.metrics(wait, id)
+			if err != nil {
+				ready = false
+				state = append(state, fmt.Sprintf("store=%d err=%v", id, err))
+				continue
+			}
+			intents, ok := m["hitch_store_unresolved_intents"]
+			if !ok {
+				return fmt.Errorf("Store %d missing unresolved intents", id)
+			}
+			connected++
+			ready = ready && intents == 0
+			state = append(state, fmt.Sprintf("store=%d leaders=%d intents=%d expiry=%d",
+				id, m["hitch_store_raft_local_leaders"], intents, m["hitch_store_recovery_expiry_decisions_total"]))
 		}
-		f.t.Logf("%s Store %d: %s", phase, id, strings.Join(signals, ", "))
+		if sample := strings.Join(state, ", "); previous != sample {
+			f.t.Logf("minority settlement elapsed=%s %s", time.Since(start), sample)
+			previous = sample
+		}
+		if ready && connected == 2 {
+			return nil
+		}
+		if !tierSleep(wait, 100*time.Millisecond) {
+			break
+		}
 	}
+	return fmt.Errorf("connected voters did not settle (%s): %w", previous, wait.Err())
 }
 
 func TestReleaseFaultHistories(t *testing.T) {
@@ -545,18 +555,20 @@ func TestReleaseFaultHistories(t *testing.T) {
 		disconnected.Store(false)
 		f.waitReplicasCaughtUp(ctx)
 		t.Logf("minority Store %s caught up %d ms after rejoin began", service, time.Since(rejoining).Milliseconds())
-		f.logRecovery(ctx, "", "after rejoin")
 		direct := qualificationDirect(t, filepath.Dir(f.env), f.startWire().seeds(), sdk.DefaultKeyspace)
 		for _, event := range events {
+			confirmed := event.Reconciled == "receipt confirmed"
 			for _, path := range []struct {
 				name  string
 				space kvKeyspace
 			}{{"Gateway", space}, {"Direct", direct}} {
 				verdict, err := probeReceipt(ctx, path.space, event.write, event.revision)
 				t.Logf("after rejoin %s sequence=%d original=%s result=%q err=%v", path.name, event.Sequence, event.Outcome, verdict, err)
-				if err != nil || (verdict == "receipt confirmed" && (event.Outcome == "condition_failed" || event.Outcome == "conflict")) {
+				present := verdict == "receipt confirmed"
+				if err != nil || (confirmed && !present) || (present && (event.Outcome == "condition_failed" || event.Outcome == "conflict")) {
 					t.Errorf("after rejoin %s sequence=%d original=%s verification=%q err=%v", path.name, event.Sequence, event.Outcome, verdict, err)
 				}
+				confirmed = confirmed || present
 			}
 		}
 	})

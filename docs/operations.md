@@ -386,6 +386,13 @@ observation of a pending primary before proposing expiry. Election or ownership
 change starts a new wait for that leader. Once the primary reaches a terminal
 state, the Store's transaction recovery worker uses the manifest and current
 shard map to resolve secondary intents.
+A secondary Prewrite can survive without a primary Prewrite. The recovery
+worker allows a one-second grace period for an orphan secondary before
+scheduling its resolution. The primary leader can then need its full
+observation interval before recording a rollback. Scans and elections
+also take time. Progress on unrelated keys does not imply that the original
+transaction has settled. Reconcile its own receipt and business records.
+
 Save the output of `PrepareApply` before dispatch. After a lost response use
 `LookupApply` as the original principal on the same cluster. A different
 Gateway can verify the handle with the shared signing key. Unknown or expired

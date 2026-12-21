@@ -124,6 +124,18 @@ disposable, real multi-voter mTLS fixture:
    latency and successful progress throughout; verify all acknowledged writes
    and complete pairs after convergence.
 
+The [minority receipt regression](https://github.com/anaregdesign/hitch/issues/172)
+leaves a secondary Prewrite without a primary, changes the leader and
+checks durable rollback. In the three-voter Compose fixture, record recovery
+after three successful write/read probes. Before checking an unknown
+operation during minority isolation, separately allow up to eight seconds
+for both connected Stores to report zero unresolved intents. Fail on missing
+evidence or timeout. This bound applies only to the disposable fixture.
+Each receipt check keeps its five-second budget. Only the exact records
+and revisions can confirm the write. After rejoin and catch-up, repeat
+the checks through Gateway and Direct without replaying the write.
+An absent receipt alone cannot classify an unknown operation as aborted.
+
 Run the local gates from a checkout of the source under qualification:
 
 ```sh

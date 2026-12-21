@@ -417,7 +417,7 @@ func (f *tierFixture) rawGet(ctx context.Context, store uint64, route *cluster.S
 	return reply.Msg.Response, nil
 }
 
-func (f *tierFixture) metrics(ctx context.Context, id uint64) (map[string]uint64, error) {
+func (f *releaseFixture) metrics(ctx context.Context, id uint64) (map[string]uint64, error) {
 	client := f.operatorHTTP()
 	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.storeOrigin(id)+"/metrics", nil)

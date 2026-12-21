@@ -665,3 +665,49 @@ func (f *tierFixture) proveLostResponses(ctx context.Context, epoch time.Time) [
 	}
 	return attempts
 }
+
+// A coordinator may disappear between the secondary and primary Prewrites.
+// Exercise the same receipt gate as the Compose minority history, without
+// relying on the timing of a Docker disconnect to strand an intent.
+func TestTier2MinorityReceipt(t *testing.T) {
+	tierRun(t, "minority-receipt", func(ctx context.Context, t *testing.T, dir string, evidence map[string]any) {
+		f := newTierFixture(ctx, t, dir, true, false, false, false)
+		f.checkPairRoutes(ctx)
+		base := f.pair("minority", 1, true)
+		reply, err := f.gateway.Apply(ctx, base.request())
+		rev := reply.GetApplied().GetRevision()
+		if err != nil || len(rev) == 0 {
+			t.Fatalf("baseline Apply: %v %v", reply, err)
+		}
+		waitReceipt(t, ctx, f.gateway, base, rev)
+		write := f.pair("minority", 2, true)
+		_, route := f.placement(ctx, write.key)
+		old := f.leader(ctx, route, base.key, 0)
+		ref := f.leaveIntents(ctx, write.key, write.receipt, false)
+		if f.retentionSample(ctx).Intents == 0 {
+			t.Fatal("missing secondary intent")
+		}
+		cut := &tierLinkFault{store: old}
+		f.links.Store(cut)
+		defer f.links.Store(nil)
+		evidence["old_leader"] = old
+		evidence["new_leader"] = f.leader(ctx, route, base.key, old)
+		start := time.Now()
+		if err := f.waitConnectedIntents(ctx, fmt.Sprintf("store-%d", old)); err != nil {
+			t.Fatal(err)
+		}
+		evidence["settlement_ms"] = time.Since(start).Milliseconds()
+		f.links.Store(nil)
+		status, err := f.primaryStatus(ctx, ref)
+		if err != nil || status.GetRolledBack() == nil {
+			t.Fatalf("expected durable rollback of abandoned transaction: %v %v", status, err)
+		}
+		for _, path := range []kvKeyspace{f.direct, f.gateway} {
+			waitReceipt(t, ctx, path, base, rev)
+			if verdict := waitReceipt(t, ctx, path, write, nil); verdict == "receipt confirmed" {
+				t.Fatal("abandoned secondary became visible")
+			}
+		}
+		evidence["decision"] = "rolled_back"
+	})
+}
