@@ -98,6 +98,10 @@ func (n *Node) BeginOnlineBackup(ctx context.Context, req *connect.Request[clust
 		}
 	}
 	resp, err := catalog.DecodeBeginOnlineBackup(applied)
+	if errors.Is(err, catalog.ErrExhausted) {
+		// A higher timestamp cannot restore capacity. Stop leader retries.
+		return nil, connect.NewError(connect.CodeOutOfRange, err)
+	}
 	if err != nil {
 		return nil, topologyError(err)
 	}

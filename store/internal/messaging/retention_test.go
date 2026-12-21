@@ -118,6 +118,33 @@ func TestMixedRetentionAndReplayVisibility(t *testing.T) {
 	}
 }
 
+func TestReplayWatchNarrowLimits(t *testing.T) {
+	topic := testPolicy(t).Topic("shop", "orders")
+	s := &cluster.TopicPartitionState{NowMillis: 100, Next: 9, History: []*cluster.TopicEvent{
+		{Offset: 7, AcceptedUnixMillis: 50}, {Offset: 8, AcceptedUnixMillis: 90},
+	}}
+	policy := &cluster.SubscriptionPolicy{ReplayMillis: 25}
+	g := &cluster.GroupPosition{Group: "billing", Next: 8, Control: &cluster.GroupControl{Policy: policy}}
+	check := func(now int64, tail uint64, want bool) {
+		t.Helper()
+		if got := topic.WatchReplay(s, g).NeedsCheck(now, tail); got != want {
+			t.Fatalf("cursor %d policy %v now %d tail %d rechecked=%t", g.Next, policy, now, tail, got)
+		}
+	}
+	check(114, 10, false)
+	check(115, 9, true)
+	policy.ReplayBytes = uint32(topic.RetentionBytes)
+	check(100, 10, false)
+	policy.ReplayBytes--
+	check(100, 9, false)
+	check(100, 10, true)
+	g.Next = 9
+	check(115, 10, false) // idle stream already watches appends
+	g.Next = 8
+	g.Control.Policy = &cluster.SubscriptionPolicy{Protected: true}
+	check(100000, 10, false)
+}
+
 func TestQuarantinePinAndFinalGroupRetirement(t *testing.T) {
 	topic := testPolicy(t).Topic("shop", "orders")
 	topic.RetainUntilAck, topic.RetentionMillis = true, 0

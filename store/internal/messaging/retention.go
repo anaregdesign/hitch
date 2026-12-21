@@ -37,25 +37,65 @@ func (t *Topic) ProtectedFloor(s *cluster.TopicPartitionState) uint64 {
 	return floor
 }
 
-// ReplayFloor is the first offset visible to a Group. A protected pin
-// may keep more rows than replay readers are entitled to see. A nil
-// policy selects the Topic's replay limits.
-func (t *Topic) ReplayFloor(s *cluster.TopicPartitionState, p *cluster.SubscriptionPolicy) uint64 {
-	low := s.Next - uint64(len(s.History))
+// Only a byte budget narrower than the physical cap can expire a cursor
+// without also moving the physical floor.
+func (t *Topic) replayLimits(p *cluster.SubscriptionPolicy) (int64, int) {
 	if t.RetainUntilAck || p.GetProtected() {
-		return low
+		return 0, 0
 	}
 	age := t.RetentionMillis
 	if p.GetReplayMillis() > 0 {
 		age = min(age, p.ReplayMillis)
 	}
+	if free := int(p.GetReplayBytes()); free > 0 && free < t.RetentionBytes {
+		return age, free
+	}
+	return age, 0
+}
+
+// ReplayWatch stores only hints for a visible cursor. Applied notices
+// contain a retained length but no event payloads or acceptance times.
+type ReplayWatch struct {
+	accepted, age int64
+	tail          uint64
+	narrowBytes   bool
+}
+
+// WatchReplay samples the same quorum image as a successful Subscribe.
+// Changes to the cursor or policy independently wake or fence the stream.
+func (t *Topic) WatchReplay(s *cluster.TopicPartitionState, g *cluster.GroupPosition) ReplayWatch {
+	if g.Next == s.Next {
+		return ReplayWatch{}
+	}
+	age, free := t.replayLimits(t.PolicyFor(g, g.Group))
+	if age == 0 {
+		return ReplayWatch{}
+	}
+	base := s.Next - uint64(len(s.History))
+	return ReplayWatch{accepted: s.History[g.Next-base].AcceptedUnixMillis,
+		age: age, tail: s.Next, narrowBytes: free > 0}
+}
+
+// NeedsCheck tests expiry without adding the TTL to a signed timestamp.
+// For a narrower byte budget, re-read on append to measure the new suffix.
+func (w ReplayWatch) NeedsCheck(now int64, tail uint64) bool {
+	return w.age > 0 && (w.accepted <= now-w.age || w.narrowBytes && tail > w.tail)
+}
+
+// ReplayFloor is the first offset visible to a Group. A protected pin
+// may keep more rows than replay readers are entitled to see. A nil
+// policy selects the Topic's replay limits.
+func (t *Topic) ReplayFloor(s *cluster.TopicPartitionState, p *cluster.SubscriptionPolicy) uint64 {
+	low := s.Next - uint64(len(s.History))
+	age, free := t.replayLimits(p)
+	if age == 0 {
+		return low
+	}
 	// Acceptance time is nondecreasing even across leader changes.
 	first := sort.Search(len(s.History), func(i int) bool {
 		return s.History[i].AcceptedUnixMillis > s.NowMillis-age
 	})
-	// Append already enforces the physical byte cap. Only a narrower
-	// logical budget needs to count the newest encoded rows again.
-	if free := int(p.GetReplayBytes()); free > 0 && free < t.RetentionBytes {
+	if free > 0 {
 		for i := len(s.History) - 1; i >= first; i-- {
 			free -= proto.Size(s.History[i])
 			if free < 0 {

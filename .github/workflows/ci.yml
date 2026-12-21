@@ -115,6 +115,8 @@ jobs:
           cache: false
       - name: Verify composition with the pinned Tarp module
         run: sh verify-composition.sh
+      - name: Compare executable Lean predictions with the Go SDK and Store
+        run: sh verify-differential.sh
 
   conformance:
     name: Direct and Gateway conformance

@@ -192,7 +192,7 @@ a changed observation in full within the deadline. Reject oversized combined
 responses. A shard-scoped ReadView cannot certify another shard. Independent
 BulkGet and BulkApply report individual results and failures. Never silently
 convert an oversized atomic operation to bulk processing. Preserve at least
-128 combined checks and mutations, 4 MiB per public request, 16 KiB per key
+128 combined checks and mutations, 4 MiB per logical request, 16 KiB per key
 and 512 KiB per value.
 
 Apply is strict serializable over the declared ReadSet and effects in one

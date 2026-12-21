@@ -40,11 +40,15 @@ cluster-wide point-in-time consistent backup cut while `1PC`, `2PC`,
 
 `Catalog` manages active online backup pins in its replicated state machine:
 
-1. **`BeginOnlineBackup(id, ttl)`**: Validates `ttl > 0` and uniqueness of `id`,
-   allocates a single timestamp strictly above `Catalog`'s `TimestampHighWater`
-   (`highWater < backup_ts`) via `reserveTimestamps`, advances
-   `highWater := backup_ts`, and persists
-   `BackupPin { id, backup_ts, expires_at = now + ttl }`.
+1. **`BeginOnlineBackup(id, ttl)`** accepts a 16-byte ID in the current incarnation,
+   a positive lease of at most 24 hours, and a positive Catalog time whose sum
+   with the lease fits in `uint64`. Reclaim expired pins before looking up the
+   ID. For a still-active ID, return the existing cut and expiration, even if
+   the caller supplied a different valid TTL. For a new or expired ID, require
+   fewer than 64 active pins and `highWater + 1 <= MaxUint64 - 2`. Allocate
+   `backup_ts = highWater + 1`, advance `highWater` to that cut and persist
+   `BackupPin { id, backup_ts, expires_at = now + ttl }`. This leaves at least
+   one allocatable timestamp after restore, below the exhausted sentinel.
 2. **MVCC compaction hold (`min_active_backup_ts`)**: Let
    `min_active_backup_ts` be the minimum `backup_ts` across all pins satisfying
    `now < expires_at`. Every shard clamps its MVCC history compaction watermark
@@ -73,9 +77,10 @@ key range `[subStart, subStop)` from its current shard Leader at `backup_ts`:
    - Every subsequent `1PC` mutation proposes `commit_ts > readFence >= backup_ts`
      and is therefore strictly above `backup_ts` and invisible to
      `newestVersionAt(..., backup_ts)`.
-   - Every subsequent `2PC` `Prewrite` assigns
-     `lowerBound = max(start_ts, readFence) + 1 > backup_ts`; any resulting
-     commit satisfies `commit_ts >= lowerBound > backup_ts` and cannot alter the
+   - For new `2PC` intents, use `effectiveFence = readFence` or, with a
+     Messaging policy, `max(readFence, lastCommit)`. A successful `Prewrite`
+     assigns `lowerBound = max(start_ts, effectiveFence) + 1 > backup_ts`.
+     Any resulting commit satisfies `commit_ts >= lowerBound > backup_ts` and cannot alter the
      cut at `backup_ts`.
 3. **Selective pre-existing intent resolution**: While scanning the local Tarp
    snapshot over `[subStart, subStop)`:
@@ -97,7 +102,7 @@ sequenceDiagram
     participant P as Primary Shard (if pre-existing intent)
 
     B->>C: BeginOnlineBackup(id, ttl)
-    C-->>B: BackupPin { backup_ts > highWater, expires_at }
+    C-->>B: New or existing BackupPin { backup_ts, expires_at }
     loop While cursor != ∞
         B->>C: LocateOwner(cursor)
         C-->>B: Shard S [start, stop), epoch
@@ -268,9 +273,9 @@ stateDiagram-v2
 ```
 
 1. **Admission guards**: `Catalog` admits `MergeShard(L, R)` only when
-   `L.stop = some R.start`, `L.voters == R.voters` (relocate voters first if
-   placement differs), and neither $L$ nor $R$ has an active topology
-   transition.
+   `L.stop = some R.start`, the two shards have the same set of voter Store
+   IDs in any order, and neither shard has an active topology transition.
+   Relocate voters first if the Store sets differ.
 2. **Drain prerequisite & irreversible commit boundary (`FENCE_MERGE_SOURCE`)**:
    - During `preparing`, $R$ drains in-flight client transactions and async
      Secondary lock-resolution tasks. Before `FENCE_MERGE_SOURCE` commits, a
@@ -366,7 +371,7 @@ governed by a strict **immutable-shared / dirty-local** engine boundary:
 
 1. **Decouple single-record admission from cache pool size (`tarp/internal/engine/options.go`)**:
    - Separate `MaxRecordBytes` (the maximum logical KV record size permitted by
-     Hitch's 4 MiB request envelope and 32,844-byte version key bound) and
+     Hitch's 4 MiB logical request limit and 32,844-byte version key bound) and
      `MaxSingleCacheEntryBytes` (the largest individual entry eligible for cache
      insertion) from total cache capacity. Oversized reads bypass cache
      insertion cleanly without failing storage admission.
@@ -428,7 +433,7 @@ ergonomically in the Go SDK:
   `request.keys`. During `Prewrite`, shards owning read-only guarded keys acquire
   check-only Percolator intents (`phase_prewrite_reserves_check_only_key`),
   verifying `latestKeyVersion <= start_ts` and `checksKey(db, check) == true`
-  and contributing `lowerBound = max(start_ts, readFence) + 1` to
+  and contributing `lowerBound = max(start_ts, effectiveFence) + 1` to
   `minCommitTimestamp`. On commit, check-only intents release cleanly without
   writing synthetic MVCC versions.
 - **Point-Key Strict Serializability guarantee**:
@@ -527,7 +532,10 @@ should proceed in small, independently testable increments:
 - `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` excludes renewal or release of a new cut by a stale owner.
 
 - `Hitch.CapacityBoundaries.cycles_possible` constructs arbitrarily many reversals under the minimum valid hysteresis ratio.
-- `Hitch.Operations.OnlineBackup.begin_online_backup_allocates_above_high_water` proves that `BeginOnlineBackup` allocates `backup_ts` strictly above `Catalog`'s high-water mark with a positive lease expiry.
+- `Hitch.Operations.OnlineBackup.begin_online_backup_allocates_above_high_water` proves a fresh pin advances the high-water mark and retains all live pins.
+- `Hitch.Operations.OnlineBackup.active_backup_retry_preserves_cut` proves a valid retry returns the original pin without advancing the high-water mark.
+- `Hitch.Operations.OnlineBackup.begin_online_backup_cut_is_loadable` checks the format-6 timestamp rule for every successful Begin.
+- `Hitch.Topology.merge_voters_aligned_iff_same_stores` matches distinct voters by Store ID regardless of replica order.
 - `Hitch.Operations.OnlineBackup.active_backup_pin_holds_mvcc_read_floor` proves that clamping a shard's MVCC `readFloor` against active `BackupPin` leases prevents history compaction above any active `backup_ts`.
 - `Hitch.Operations.OnlineBackup.crashed_backup_client_cannot_stall_mvcc_gc` proves deterministic expiry reclamation once a crashed backup client's lease expires.
 - `Hitch.Operations.OnlineBackup.online_backup_keeps_foreground_admissions_open` confirms foreground client and topology admissions stay open while backup pins are active.

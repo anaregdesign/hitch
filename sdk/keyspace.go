@@ -2,9 +2,11 @@ package sdk
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 
 	"connectrpc.com/connect"
+	"github.com/anaregdesign/hitch/pb/contract"
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -95,11 +97,26 @@ func boundRequest[Req keyspaceRequest](space *Keyspace, request Req, shallowBind
 	if name != "" && name != space.name {
 		return zero, invalidRequest("request Keyspace differs from the bound Keyspace")
 	}
-	if name == "" {
-		size := proto.Size(request) + protowire.SizeTag(1) + protowire.SizeBytes(len(space.name))
+	// Check both Apply wire shapes before handing a Gateway write to
+	// Connect. A local send-limit error must never become an unknown
+	// commit. Even with the single-shard wrapper this fits the RPC cap.
+	apply, isApply := any(request).(*ApplyRequest)
+	_, viaGateway := space.client.backend.(*gatewayBackend)
+	if name == "" || (isApply && viaGateway) {
+		size := proto.Size(request)
+		if name == "" {
+			size += protowire.SizeTag(1) + protowire.SizeBytes(len(space.name))
+		}
+		if isApply && viaGateway && len(apply.OperationId) == contract.OperationBytes+sha256.Size {
+			// Both ID lengths use a single length byte. The Gateway verifies
+			// the tag and rechecks the logical request before dispatch.
+			size -= sha256.Size
+		}
 		if size > kv.MaxMessageBytes {
 			return zero, publicError(connect.NewError(connect.CodeResourceExhausted, errors.New("request exceeds the 4 MiB limit")))
 		}
+	}
+	if name == "" {
 		request = shallowBind(request, space.name)
 	}
 	return request, nil

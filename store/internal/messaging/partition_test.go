@@ -19,6 +19,58 @@ func testPolicy(t *testing.T) *Policy {
 	return p
 }
 
+func TestStaggeredAckDeadlines(t *testing.T) {
+	topic, s := progressPartition(t)
+	sub := &cluster.SubscribeRequest{Target: &cluster.ShardTarget{ClusterIncarnation: []byte("inc")}, Topic: s.Topic,
+		Group: "billing", Consumer: "one", MaxEvents: 2, MaxBytes: 4096, MaxInFlight: 2}
+	deliver := func(k byte, now int64, sent uint64) []byte {
+		t.Helper()
+		s.NowMillis = now
+		transferPrefixes(t, topic, s, nil, laneBatch(k, 1))
+		out, err := topic.Subscribe(s, sub, "bank", sent)
+		if err != nil || len(out.Events) != 1 {
+			t.Fatalf("deliver %d: %v %v", k, out, err)
+		}
+		return out.AckToken
+	}
+	first := deliver('a', 1, 0)
+	second := deliver('b', 10001, 1)
+	g := FindGroup(s, sub.Group)
+	if g.LeaseUntilMillis != 30001 {
+		t.Fatal("a later range extended the oldest deadline")
+	}
+	s.NowMillis = 20001
+	req := &cluster.AckRequest{Target: sub.Target, Topic: s.Topic, Group: sub.Group, Consumer: sub.Consumer, AckToken: first}
+	partial := proto.CloneOf(s)
+	if out, err := topic.Ack(partial, req, "bank"); err != nil || out.NextOffset != 1 || FindGroup(partial, sub.Group).LeaseUntilMillis != 40001 {
+		t.Fatalf("partial ACK failed to adopt the next deadline: %v %v", out, err)
+	}
+	req.AdditionalTokens = [][]byte{second}
+	if out, err := topic.Ack(s, req, "bank"); err != nil || out.NextOffset != 2 || len(g.Ranges) != 0 || g.LeaseUntilMillis != 30001 {
+		t.Fatalf("draining the window changed the lease: %v %v", out, err)
+	}
+	renewed := proto.CloneOf(s)
+	for _, now := range []int64{30000, 30001, 30002} {
+		s.NowMillis = now
+		out, err := topic.Ack(s, req, "bank")
+		if now < 30001 {
+			if err != nil || out.NextOffset != 2 {
+				t.Fatalf("retry before expiry: %v %v", out, err)
+			}
+		} else if err != ErrFenced {
+			t.Fatalf("retry at %d escaped expiry: %v %v", now, out, err)
+		}
+	}
+	// Only an intervening idle renewal can keep this assignment live.
+	if _, err := topic.Subscribe(renewed, sub, "bank", 2); err != nil {
+		t.Fatal(err)
+	}
+	renewed.NowMillis = 30001
+	if out, err := topic.Ack(renewed, req, "bank"); err != nil || out.NextOffset != 2 {
+		t.Fatalf("retry after idle renewal: %v %v", out, err)
+	}
+}
+
 func TestStreamIdleRenewalAndFixedOutstandingDeadline(t *testing.T) {
 	topic := testPolicy(t).Topic("shop", "orders")
 	e := testEvent(1, 16)

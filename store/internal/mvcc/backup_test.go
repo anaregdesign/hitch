@@ -18,6 +18,24 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestBackupDigestRecordFrames(t *testing.T) {
+	address := PhysicalPosition("a", []byte("b"))
+	for _, tc := range []struct {
+		family byte
+		want   []byte
+	}{
+		{0, []byte{0, 0, 0, 3, 'a', 0, 'b', 0, 0, 0, 1, 'c'}},
+		{topicFamily, []byte{0, 0, 0, 5, 0, 'm', 'a', 0, 'b', 0, 0, 0, 1, 'c'}},
+		{outboxFamily, []byte{0, 0, 0, 5, 0, 'n', 'a', 0, 'b', 0, 0, 0, 1, 'c'}},
+	} {
+		var frame bytes.Buffer
+		DigestBackupRecord(&frame, MessageBackupAddress(uint32(tc.family), address), []byte("c"))
+		if !bytes.Equal(frame.Bytes(), tc.want) {
+			t.Errorf("family %x frame = %x, want %x", tc.family, frame.Bytes(), tc.want)
+		}
+	}
+}
+
 func TestBackupDigestRequiresCompleteOrderedRecords(t *testing.T) {
 	first, second := PhysicalPosition("default", []byte{0}), PhysicalPosition("default", []byte{0, 0xff})
 	bounds := &cluster.PhysicalKeyRange{Start: first, End: PhysicalPosition("secondary", nil)}

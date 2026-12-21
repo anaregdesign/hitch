@@ -24,6 +24,7 @@ import (
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	"github.com/anaregdesign/hitch/pb/hitch/cluster/v1/clusterv1connect"
+	"github.com/anaregdesign/hitch/store/internal/catalog"
 	"github.com/anaregdesign/hitch/store/internal/checkpoint"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/mvcc"
@@ -339,6 +340,12 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 			_ = releaseErr
 		}
 	}()
+
+	// An older Catalog can issue a cut that format 6 rejects. Release
+	// that pin before returning and never publish an unusable manifest.
+	if pin.BackupTs > catalog.MaxBackupTimestamp {
+		return nil, catalog.ErrExhausted
+	}
 
 	renew := func() error {
 		resp, err := callCatalogLeader(exportCtx, pool, func(hop context.Context, c *onlineStoreClient) (*cluster.RenewOnlineBackupResponse, error) {
@@ -706,7 +713,7 @@ func Load(ctx context.Context, directory string) (*Verified, error) {
 		return nil, err
 	}
 	if m.Format != formatVersion || len(m.Incarnation) != 16 || len(m.BackupID) != 16 ||
-		m.CreatedAt.IsZero() || m.Timestamp == 0 || m.Timestamp >= math.MaxUint64-1 || !validCutID(m.CutID) || len(m.Shards) == 0 {
+		m.CreatedAt.IsZero() || m.Timestamp == 0 || m.Timestamp > catalog.MaxBackupTimestamp || !validCutID(m.CutID) || len(m.Shards) == 0 {
 		return nil, errors.New("unsupported or incomplete cluster backup manifest")
 	}
 	ids := make(map[uint64]bool, len(m.Shards))

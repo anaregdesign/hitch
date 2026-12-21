@@ -3,6 +3,7 @@ package catalog
 import (
 	"bytes"
 	"errors"
+	"math"
 	"path/filepath"
 	"testing"
 
@@ -226,5 +227,43 @@ func TestOnlineBackupBackgroundReclaimWithoutCoordinatorContact(t *testing.T) {
 	}
 	if f.machine.HasExpiredBackupPins(15_000) || f.machine.MinActiveBackupTs(0) != 0 {
 		t.Fatalf("persisted pin remained after background reclaim: floor=%d", f.machine.MinActiveBackupTs(0))
+	}
+}
+
+func TestBeginOnlineBackupAtLastRestorableCut(t *testing.T) {
+	f := openTestCatalog(t)
+	if err := f.machine.BootstrapTimestamp(math.MaxUint64 - 3); err != nil {
+		t.Fatal(err)
+	}
+	begin := func(id byte, now, ttl uint64) (*cluster.OnlineBackupPin, error) {
+		cmd, err := BeginOnlineBackupCommand(&cluster.BeginOnlineBackupRequest{
+			ClusterIncarnation: testIncarnation, BackupId: bytes.Repeat([]byte{id}, BackupIDBytes), TtlMs: ttl,
+		}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := DecodeBeginOnlineBackup(f.apply(cmd))
+		return resp.GetPin(), err
+	}
+	const last = math.MaxUint64 - 2
+	if pin, err := begin(1, 1000, 5000); err != nil || pin.GetBackupTs() != last {
+		t.Fatalf("last fresh pin = %v, %v", pin, err)
+	}
+	if pin, err := begin(2, 1001, 5000); !errors.Is(err, ErrExhausted) || pin != nil {
+		t.Fatalf("unrestorable cut = %v, %v", pin, err)
+	}
+	// A valid retry, even with another TTL, is a lookup, not a renewal.
+	if pin, err := begin(1, 1002, 7000); err != nil || pin.GetBackupTs() != last ||
+		pin.GetExpiresUnixMs() != 6000 || pin.GetLeaseRemainingMs() != 4998 {
+		t.Fatalf("active retry = %v, %v", pin, err)
+	}
+	if pin, err := begin(1, 6000, 5000); !errors.Is(err, ErrExhausted) || pin != nil {
+		t.Fatalf("expired ID must acquire a new cut, got %v, %v", pin, err)
+	}
+	if high := f.machine.TimestampHighWater(); high != last {
+		t.Fatalf("high-water changed to %d", high)
+	}
+	if ts, err := Timestamp(f.apply([]byte{AllocateCommand})); err != nil || ts != last+1 {
+		t.Fatalf("reserved successor = %d, %v", ts, err)
 	}
 }

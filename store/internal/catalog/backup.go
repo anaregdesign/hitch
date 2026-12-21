@@ -14,6 +14,9 @@ import (
 )
 
 const (
+	// MaxBackupTimestamp leaves one allocatable timestamp after restore.
+	// The Catalog reserves MaxUint64 for the exhausted outcome.
+	MaxBackupTimestamp  uint64 = math.MaxUint64 - 2
 	BackupIDBytes              = 16
 	MaxBackupTTLMs      uint64 = 24 * 60 * 60 * 1000
 	MaxActiveBackupPins        = 64
@@ -262,6 +265,11 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 			}
 		}
 		if existing != nil {
+			// A legacy pin at MaxUint64-1 cannot seed a format-6 restore.
+			if existing.BackupTs > MaxBackupTimestamp {
+				logicErr = ErrExhausted
+				break
+			}
 			response = &cluster.BeginOnlineBackupResponse{
 				Pin: pinProto(t.incarnation, existing, input.NowUnixMs),
 			}
@@ -274,7 +282,7 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 			logicErr = ErrBusy
 			break
 		}
-		if highWater >= math.MaxUint64-1 {
+		if highWater >= MaxBackupTimestamp {
 			logicErr = ErrExhausted
 			break
 		}

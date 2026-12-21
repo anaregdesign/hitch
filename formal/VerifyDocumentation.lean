@@ -38,6 +38,10 @@ private def proseLines (lines : List String) : List String := Id.run do
         else
           body := line :: body
       | none => body := line :: body
+    else if line.contains "`Hitch." then
+      -- Retain indented continuations, but never count them as a heading
+      -- or as the required start of a verification bullet.
+      body := line :: body
   return body.reverse
 
 private def verificationNames (content : String) : Except String (List Name) := do
@@ -49,16 +53,56 @@ private def verificationNames (content : String) : Except String (List Name) := 
   let bullets := proofLines.filter (·.startsWith "- `")
   if bullets.isEmpty then
     throw "expected a verification bullet beginning with a backticked Hitch theorem name"
-  let names ← bullets.mapM fun line => do
-    match line.splitOn "`" with
-    | _ :: qualified :: detail :: _ =>
-      unless qualified.startsWith "Hitch." && !(detail.trimAscii.toString.isEmpty) do
-        throw s!"invalid theorem reference: {line}"
-      return (qualified.splitOn ".").foldl Name.str .anonymous
-    | _ => throw s!"invalid theorem reference: {line}"
+  let mut names := []
+  for line in proofLines do
+    if line.contains "Hitch." && line.contains "``" then
+      throw s!"use single backticks for theorem references: {line}"
+    let parts := line.splitOn "`"
+    if line.startsWith "- `" then
+      match parts with
+      | _ :: qualified :: detail :: _ =>
+        unless qualified.startsWith "Hitch." && !(detail.trimAscii.toString.isEmpty) do
+          throw s!"invalid theorem reference: {line}"
+      | _ => throw s!"invalid theorem reference: {line}"
+    -- Odd components are inline code, including later names on the same
+    -- bullet and names in wrapped explanations. Ignore ordinary code spans.
+    if parts.length % 2 == 0 && line.contains "`Hitch." then
+      throw s!"unterminated theorem reference: {line}"
+    for (span, i) in parts.zipIdx do
+      if i % 2 == 1 && span.startsWith "Hitch." then
+        names := (span.splitOn ".").foldl Name.str .anonymous :: names
+  names := names.reverse
   unless names.eraseDups == names do
     throw "duplicate theorem reference"
   return names
+
+private def checkedNames (env : Environment) (content : String) : Except String (List Name) := do
+  let names ← verificationNames content
+  for name in names do
+    let some index := env.getModuleIdxFor? name
+      | throw s!"unknown Hitch theorem {name}"
+    let moduleName := env.allImportedModuleNames[index.toNat]!
+    unless Name.isPrefixOf `Hitch moduleName do
+      throw s!"theorem {name} is outside the audited Hitch models"
+    match env.find? name with
+    | some (.thmInfo _) => pure ()
+    | _ => throw s!"{name} is not a theorem"
+  return names
+
+-- Exercise name validation independently of the document hash gate.
+run_cmd do
+  let env ← getEnv
+  let line := "## Verification\n- `Hitch.KV.admitted_apply_satisfies_contract` and `Apply` use "
+  let good := line ++ "`Hitch.KV.apply_count_overflow` here."
+  unless (checkedNames env good).toOption.map List.length == some 2 do
+    throwError "expected both theorems on a single bullet"
+  for extra in ["\n    `Hitch.KV.missing_theorem`.", " and ``Hitch.KV.missing_theorem``."] do
+    if (checkedNames env (good ++ extra)).isOk then
+      throwError "missed an indented or ambiguously delimited theorem"
+  for bad in ["Hitch.KV.missing_theorem", "Hitch.KV.gatewayApply",
+              "Hitch.KV.admitted_apply_satisfies_contract"] do
+    if (checkedNames env (line ++ "`" ++ bad ++ "` here.")).isOk then
+      throwError "accepted invalid second reference {bad}"
 
 private def loadSnapshot (file : FilePath) : IO (List (String × String)) := do
   let content ← IO.FS.readFile file
@@ -87,18 +131,9 @@ run_cmd do
     let some expected := snapshot.lookup path
       | throwError "Missing documentation snapshot: {path}"
     let content ← liftIO (IO.FS.readFile (FilePath.mk root / path))
-    let names ← match verificationNames content with
-      | .ok names => pure names
-      | .error reason => throwError "{path}: {reason}"
-    for name in names do
-      let some index := env.getModuleIdxFor? name
-        | throwError "{path}: unknown Hitch theorem {name}"
-      let moduleName := env.allImportedModuleNames[index.toNat]!
-      unless Name.isPrefixOf `Hitch moduleName do
-        throwError "{path}: theorem {name} is outside the audited Hitch models"
-      match env.find? name with
-      | some (.thmInfo _) => checked := checked + 1
-      | _ => throwError "{path}: {name} is not a theorem"
+    match checkedNames env content with
+    | .ok names => checked := checked + names.length
+    | .error reason => throwError "{path}: {reason}"
     let hash ← liftIO (git #["-C", root, "hash-object", "--", path])
     let actual := hash.trimAscii.toString
     unless expected == actual do

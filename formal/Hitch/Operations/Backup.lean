@@ -91,12 +91,23 @@ private def lengthFrame (bytes : List KV.Byte) : List KV.Byte :=
   let size := bytes.length
   [octet (size / 16777216), octet (size / 65536), octet (size / 256), octet size] ++ bytes
 
+/-- The wire uses family 0 for public records. Topic and Outbox address
+    bytes start with zero followed by the private family byte. -/
+def digestRecordFrame (family : KV.Byte) (address value : List KV.Byte) : List KV.Byte :=
+  let tagged := if family = 0 then address else 0 :: family :: address
+  lengthFrame tagged ++ lengthFrame value
+
+theorem digest_frame_examples :
+    digestRecordFrame 0 [97, 0, 98] [99] = [0,0,0,3,97,0,98,0,0,0,1,99] ∧
+    digestRecordFrame 109 [97, 0, 98] [99] = [0,0,0,5,0,109,97,0,98,0,0,0,1,99] ∧
+    digestRecordFrame 110 [97, 0, 98] [99] = [0,0,0,5,0,110,97,0,98,0,0,0,1,99] := by decide
+
 /-- In physical order, hash each canonical physical key and logical value as
     two four-byte big-endian length-delimited fields. The physical key contains
     the string Keyspace followed by a zero separator. -/
 def digestFrames (rows : List Row) : List KV.Byte :=
   rows.flatMap fun row =>
-    lengthFrame (KV.physical row.keyspace row.key) ++ lengthFrame row.value
+    digestRecordFrame 0 (KV.physical row.keyspace row.key) row.value
 
 structure Image where
   state : GroupCut
@@ -175,8 +186,12 @@ def backupRanges (manifest : Manifest) : List KeyRange :=
     | .catalog => none
     | .shard _ range => some range
 
+/-- Format 6 leaves one usable successor below the exhausted uint64 sentinel. -/
+def validBackupTimestamp (timestamp : Nat) : Bool :=
+  decide (0 < timestamp ∧ timestamp < 18446744073709551614)
+
 def validRestoreImages (manifest : Manifest) (readImages : List Image) (hash : Digest) : Bool :=
-  (manifest.format == 6) &&
+  (manifest.format == 6) && validBackupTimestamp manifest.timestampHighWater &&
   completeLayout (manifest.catalogAndShards.map (·.state)) &&
   (readImages == manifest.catalogAndShards) &&
   readImages.all (fun image => image.boundedAt manifest.timestampHighWater) &&
@@ -221,6 +236,22 @@ theorem verified_restore_recovers_exact_logical_rows_and_preserves_source
 
 def RestoreSeed.allocate (seed : RestoreSeed) : Nat :=
   seed.firstAllocateAfter + 1
+
+theorem restored_seed_has_usable_successor
+    (manifest : Manifest) (readImages : List Image)
+    (input : String) (seeds : SeedPlan) (hash : Digest) (fresh isolated : Bool)
+    (restored : RestoreSeed) (seeded : seedRestore manifest readImages input seeds hash
+      fresh isolated = some restored) :
+    manifest.timestampHighWater < restored.allocate ∧ restored.allocate < 18446744073709551615 := by
+  unfold seedRestore at seeded
+  split at seeded
+  · rename_i allowed
+    cases Option.some.inj seeded
+    simp only [Bool.and_eq_true, validRestoreImages, validBackupTimestamp, decide_eq_true_eq] at allowed
+    have bound := allowed.1.2.1.1.1.1.2
+    simp only [RestoreSeed.allocate]
+    omega
+  · contradiction
 
 theorem first_restore_allocation_exceeds_retained_version_and_fence
     (seed : RestoreSeed) (image : Image) (row : Row) (fence : Nat)

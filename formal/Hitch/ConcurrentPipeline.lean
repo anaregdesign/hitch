@@ -131,11 +131,11 @@ theorem simultaneous :
   let db : KV.Database := fun _ => none
   let unlocked : KV.Key → Bool := fun _ => false
   have h1 := Trace.next (.start (a := a))
-    (.participant _ _ _ ok rfl (.prepare _ db [⟨[36], 0, 0⟩] unlocked true [primary]
+    (.participant _ _ _ ok rfl (.prepare _ db [⟨[36], 0, 0, none⟩] unlocked true [primary]
       rfl (by simp) rfl))
   have h2 := Trace.next h1 (.background _ _ (.decide _ _ ok rfl))
   have h3 := Trace.next h2 (.participant _ _ _ ok rfl
-    (.prepare _ db [⟨[164], 0, 0⟩, ⟨[165], 0, 0⟩] unlocked false
+    (.prepare _ db [⟨[164], 0, 0, none⟩, ⟨[165], 0, 0, none⟩] unlocked false
       [guard, secondary, primary] rfl (by simp) rfl))
   have h4 := Trace.next h3 (.participant _ _ _ ok rfl (.finish _ ts rfl rfl))
   have h5 := Trace.next h4 (.background _ _ (.apply _ (by dsimp <;> decide) (by dsimp <;> decide)))

@@ -35,44 +35,79 @@ theorem export_requires_live_cut (pin : BackupPin) (id : String) (cut now : Nat)
     pin.id = id ∧ pin.backupTs = cut ∧ now < pin.expiresAt := by
   simpa [exportAllowed, and_assoc] using authorized
 
+def reclaimExpiredPins (catalog : BackupCatalog) (now : Nat) : BackupCatalog :=
+  { catalog with pins := catalog.pins.filter fun pin => decide (now < pin.expiresAt) }
+
+/-- IDs are opaque equality tokens after wire length and incarnation checks.
+    Pin order is immaterial. A new TTL only takes effect on allocation or Renew. -/
+def liveBackupPin (catalog : BackupCatalog) (id : String) (now : Nat) : Option BackupPin :=
+  (reclaimExpiredPins catalog now).pins.find? (fun pin => pin.id == id)
+
+def validBackupLease (now ttl : Nat) : Prop :=
+  0 < now ∧ 0 < ttl ∧ ttl ≤ 86400000 ∧ now + ttl < 18446744073709551616
+
+instance (now ttl : Nat) : Decidable (validBackupLease now ttl) := by
+  unfold validBackupLease
+  infer_instance
+
 def beginOnlineBackup (catalog : BackupCatalog) (id : String) (now ttl : Nat) :
     Option (BackupCatalog × BackupPin) :=
-  if 0 < ttl && catalog.pins.all (fun pin => pin.id != id) then
-    match reserveTimestamps catalog.highWater 0 1 with
-    | some block =>
-      let pin : BackupPin := ⟨id, block.first, now + ttl⟩
-      some (⟨block.first, pin :: catalog.pins⟩, pin)
-    | none => none
+  if validBackupLease now ttl then
+    let active := reclaimExpiredPins catalog now
+    match liveBackupPin catalog id now with
+    | some pin =>
+      if Backup.validBackupTimestamp pin.backupTs then some (active, pin) else none
+    | none =>
+      let cut := catalog.highWater + 1
+      if active.pins.length < 64 ∧ Backup.validBackupTimestamp cut then
+        let pin : BackupPin := ⟨id, cut, now + ttl⟩
+        some (⟨cut, pin :: active.pins⟩, pin)
+      else none
   else none
+
+theorem active_backup_retry_preserves_cut (catalog : BackupCatalog)
+    (id : String) (now ttl : Nat) (pin : BackupPin)
+    (valid : validBackupLease now ttl)
+    (found : liveBackupPin catalog id now = some pin)
+    (loadable : Backup.validBackupTimestamp pin.backupTs = true) :
+    beginOnlineBackup catalog id now ttl = some (reclaimExpiredPins catalog now, pin) ∧
+      (reclaimExpiredPins catalog now).highWater = catalog.highWater := by
+  simp [beginOnlineBackup, valid, found, loadable, reclaimExpiredPins]
+
+theorem begin_online_backup_cut_is_loadable (catalog next : BackupCatalog)
+    (id : String) (now ttl : Nat) (pin : BackupPin)
+    (started : beginOnlineBackup catalog id now ttl = some (next, pin)) :
+    Backup.validBackupTimestamp pin.backupTs = true := by
+  unfold beginOnlineBackup at started
+  split at started <;> try contradiction
+  cases lookup : liveBackupPin catalog id now <;> simp [lookup] at started
+  · obtain ⟨⟨_, valid⟩, _, rfl⟩ := started
+    exact valid
+  · obtain ⟨valid, _, rfl⟩ := started
+    exact valid
 
 theorem begin_online_backup_allocates_above_high_water (catalog next : BackupCatalog)
     (id : String) (now ttl : Nat) (pin : BackupPin)
+    (fresh : liveBackupPin catalog id now = none)
     (started : beginOnlineBackup catalog id now ttl = some (next, pin)) :
     catalog.highWater < pin.backupTs ∧
       next.highWater = pin.backupTs ∧
       now < pin.expiresAt ∧
-      pin ∈ next.pins ∧
-      ∀ existing ∈ catalog.pins, existing ∈ next.pins := by
-  unfold beginOnlineBackup at started
-  split at started
-  · rename_i validArgs
-    cases alloc : reserveTimestamps catalog.highWater 0 1 with
-    | none => simp [alloc] at started
-    | some block =>
-      simp only [alloc, Option.some.injEq, Prod.mk.injEq] at started
-      rcases started with ⟨rfl, rfl⟩
-      have ttlPos : 0 < ttl := (Bool.and_eq_true_iff.mp validArgs).1 |> of_decide_eq_true
-      have countPos : 0 < block.count := by
-        unfold reserveTimestamps at alloc
-        split at alloc
-        · cases Option.some.inj alloc
-          simp
-        · simp at alloc
-      have above := (allocation_strictly_above_floor catalog.highWater 0 1 block alloc 0 countPos).1
-      refine ⟨by simpa using above, rfl, by dsimp only; omega, List.mem_cons_self .., ?_⟩
-      intro existing member
-      exact List.mem_cons_of_mem _ member
-  · simp at started
+      next.pins = pin :: (reclaimExpiredPins catalog now).pins ∧
+      pin = ⟨id, catalog.highWater + 1, now + ttl⟩ ∧
+      reserveTimestamps catalog.highWater 0 1 = some ⟨pin.backupTs, 1⟩ := by
+  simp [beginOnlineBackup, fresh, validBackupLease, Backup.validBackupTimestamp] at started
+  obtain ⟨⟨_, ttlPos, _⟩, ⟨_, bound⟩, rfl, rfl⟩ := started
+  simp [reserveTimestamps, ttlPos, show catalog.highWater + 1 < 18446744073709551616 by omega]
+
+theorem last_backup_cut_retries_but_cannot_be_replaced :
+    let catalog : BackupCatalog := ⟨18446744073709551612, []⟩
+    let id := "0123456789abcdef"
+    let pin : BackupPin := ⟨id, 18446744073709551613, 6000⟩
+    let next : BackupCatalog := ⟨pin.backupTs, [pin]⟩
+    beginOnlineBackup catalog id 1000 5000 = some (next, pin) ∧
+      beginOnlineBackup next id 1002 7000 = some (next, pin) ∧
+      beginOnlineBackup next id 6000 5000 = none := by decide
 
 def minActiveBackupTs : List BackupPin → Option Nat
   | [] => none
@@ -126,9 +161,6 @@ theorem active_backup_pin_holds_mvcc_read_floor (pins : List BackupPin) (pin : B
   simp [readFloorPermitted, eqMin] at permitted
   exact Nat.le_trans permitted minLePin
 
-def reclaimExpiredPins (catalog : BackupCatalog) (now : Nat) : BackupCatalog :=
-  { catalog with pins := catalog.pins.filter fun pin => decide (now < pin.expiresAt) }
-
 /-- The catalog represents a single incarnation. Compare the cut only after
     reclaiming expired pins. A failed comparison rejects the command. -/
 def renewOnlineBackup (catalog : BackupCatalog) (id : String) (expected now ttl : Nat) :
@@ -157,22 +189,16 @@ def completeOnlineBackup (catalog : BackupCatalog) (id : String) (expected now :
     other pins have expired. -/
 theorem reused_backup_id_fences_stale_client (catalog next : BackupCatalog)
     (id : String) (issued ttl stale now extension : Nat) (pin : BackupPin)
+    (fresh : liveBackupPin catalog id issued = none)
     (started : beginOnlineBackup catalog id issued ttl = some (next, pin))
     (oldCut : stale ≤ catalog.highWater) (active : now < pin.expiresAt) :
     renewOnlineBackup next id stale now extension = none ∧
       completeOnlineBackup next id stale now = none := by
-  have fresh := (begin_online_backup_allocates_above_high_water catalog next id issued ttl pin started).1
-  have different : pin.backupTs ≠ stale := Nat.ne_of_gt (Nat.lt_of_le_of_lt oldCut fresh)
-  unfold beginOnlineBackup at started
-  split at started
-  · cases alloc : reserveTimestamps catalog.highWater 0 1 with
-    | none => simp [alloc] at started
-    | some block =>
-      simp only [alloc, Option.some.injEq, Prod.mk.injEq] at started
-      rcases started with ⟨rfl, rfl⟩
-      dsimp only at active different
-      simp [renewOnlineBackup, completeOnlineBackup, reclaimExpiredPins, active, different]
-  · simp at started
+  obtain ⟨above, _, _, pins, rfl, _⟩ :=
+    begin_online_backup_allocates_above_high_water catalog next id issued ttl pin fresh started
+  have different : catalog.highWater + 1 ≠ stale := by omega
+  simp only at active
+  simp [renewOnlineBackup, completeOnlineBackup, reclaimExpiredPins, pins, active, different]
 
 theorem expired_backup_pin_is_reclaimed (catalog : BackupCatalog) (pin : BackupPin) (now : Nat)
     (expired : pin.expiresAt ≤ now) :
@@ -265,11 +291,11 @@ theorem version_above_backup_ts_invisible_at_cut (newer : Version) (versions : L
 theorem subsequent_two_phase_prewrite_commits_strictly_above_backup_ts
     (initial afterCommit : TwoPhaseState) (db : Database) (key : Key)
     (latest readFence backupTs coordinator commitTs : Nat)
-    (occupiedByOther onPrimaryShard : Bool)
+    (occupiedByOther onPrimaryShard : Bool) (sourceFence : Option Nat)
     (fenced : backupTs ≤ readFence)
     (freshOnKey : (initial.prepared.any fun item => item.key == key) = false)
     (item : PreparedKey)
-    (added : item ∈ (initial.prewrite db key latest readFence occupiedByOther onPrimaryShard).prepared)
+    (added : item ∈ (initial.prewrite db key latest readFence occupiedByOther onPrimaryShard sourceFence).prepared)
     (forKey : item.key = key)
     (kept : item ∈ afterCommit.prepared)
     (pending : afterCommit.decision = none)
@@ -284,20 +310,10 @@ theorem subsequent_two_phase_prewrite_commits_strictly_above_backup_ts
     have found : (initial.prepared.any fun x => x.key == key) = true :=
       List.any_eq_true.mpr ⟨item, member, beq_iff_eq.mpr forKey⟩
     simp [freshOnKey] at found
-  have itemEq : item = ⟨key, max initial.start readFence + 1, onPrimaryShard⟩ := by
-    unfold TwoPhaseState.prewrite at added
-    split at added
-    · exact False.elim (notInInitial added)
-    · split at added
-      · rcases List.mem_cons.mp added with rfl | old
-        · rfl
-        · exact False.elim (notInInitial old)
-      · exact False.elim (notInInitial added)
-  have lowerGt : backupTs < item.lowerBound := by
-    rw [itemEq]
-    have fenceLeMax : readFence ≤ max initial.start readFence := Nat.le_max_right _ _
-    dsimp only
-    omega
+  obtain ⟨_, _, _, aboveRead, _⟩ :=
+    new_prewrite_bound initial db key latest readFence occupiedByOther onPrimaryShard
+      sourceFence item notInInitial added
+  have lowerGt := Nat.lt_of_le_of_lt fenced aboveRead
   obtain ⟨_, _, _, allBounds⟩ :=
     phase_commit_requires_every_participant afterCommit coordinator commitTs pending committed
   have boundLeCommit : item.lowerBound ≤ commitTs := allBounds item kept

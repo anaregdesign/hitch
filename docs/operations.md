@@ -98,8 +98,8 @@ each data directory to its original incarnation and refuses mismatched data.
 ### Merge adjacent shards
 
 Look up two contiguous routes `[a,m)` (`left_target`) and `[m,z)`
-(`right_target`) hosted on the same voter Store set (relocate voters with
-`move_replica` first if their Store sets differ). Submit `merge_shard` via
+(`right_target`) hosted on the same voter Store set. Replica order can differ.
+If the Store sets differ, use `move_replica` first. Submit `merge_shard` via
 `TopologyAdminService.SubmitTopologyChange` with a fresh 16-byte request ID and
 the current cluster incarnation:
 
@@ -853,6 +853,12 @@ need measurement.
    default `5m`), renews the lease automatically while streaming, and releases
    it via `ReleaseOnlineBackup` on completion. Pass the original nonzero
    `backup_ts` as `expected_backup_ts` on every renewal and release.
+   If the Begin response is lost, repeat the request with the same ID. An
+   active ID returns the original cut and expiration. Only Renew extends a
+   live pin. After expiry, Begin allocates a fresh cut, so restart the export.
+   Format 6 requires `1 <= backup_ts <= MaxUint64 - 2`. A fresh Begin that
+   would exceed this limit fails with `OutOfRange`. The next timestamp
+   must remain available after restore and `MaxUint64` signals exhaustion.
    The Catalog checks both the ID and cut. A stale owner receives
    `FailedPrecondition` if another cut now owns the ID. A repeated release
    with no active pin succeeds. Export checks the active incarnation,
@@ -910,9 +916,18 @@ configured input and seed origins when restarting these Stores.
 
 Keep the cut itself immutable and protect it as application data. The manifest
 identifies the pinned `backup_ts` and physical range images covered by the
-backup. Its cluster SHA-256 hashes the ordered visible records, encoding each
-Keyspace name, logical key, and value as length-delimited byte fields in
-physical key order (`<keyspace>\x00<logical_key>`). For a restored cluster,
+backup. Compute the cluster SHA-256 in manifest shard order. Within each
+shard, visit visible KV records, private Topic records and private Outbox
+records in that order, sorting each family by physical key. For every record
+append `uint32be(len(address)) || address || uint32be(len(value)) || value`
+with lengths in bytes. For KV, `address` is the physical key
+`keyspace || 0x00 || logical_key`. For Topic and Outbox, prefix that key
+with `0x00 0x6d` and `0x00 0x6e`, respectively. For example, a KV record
+with Keyspace `a`, key `b` and value `c` contributes the hexadecimal bytes
+`000000036100620000000163`. Exclude the commit timestamp and separately
+verified terminal decisions from the logical digest.
+
+For a restored cluster,
 `HITCH_STORE_RESTORE_BACKUP_DIR` is removed after initial bootstrap and live
 verification complete.
 
@@ -958,6 +973,10 @@ fixture budget prescribes production sizing.
 
 ## Verification
 
+- `Hitch.Operations.OnlineBackup.last_backup_cut_retries_but_cannot_be_replaced` checks the last cut, retry and lease expiry.
+- `Hitch.Operations.Backup.restored_seed_has_usable_successor` reserves a timestamp above the restored cut and below the exhausted sentinel.
+- `Hitch.Operations.Backup.digest_frame_examples` checks length framing for KV, Topic and Outbox addresses.
+- `Hitch.Topology.merge_voters_aligned_iff_same_stores` accounts for reordered voters with distinct Store IDs.
 - `Hitch.Operations.OnlineBackup.reused_backup_id_fences_stale_client` protects a replacement cut from delayed renewals and releases.
 - `Hitch.Operations.OnlineBackup.export_requires_live_cut` excludes stale or expired pins at each export check.
 

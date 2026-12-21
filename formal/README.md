@@ -14,9 +14,10 @@ From a Git checkout, use the [pinned Lean toolchain](lean-toolchain) and run:
 cd formal
 lake build && lake env lean VerifyDocumentation.lean
 sh verify-composition.sh
+sh verify-differential.sh
 ```
 
-The build checks every Hitch model and audits its axioms. The final
+The build checks every Hitch model and audits its axioms. The composition
 command uses the Store's checksummed Go dependency to import the published
 Tarp Lean model. It verifies whole-group recovery and suffix replay,
 a shared execution witness and a conditional cost comparison in
@@ -26,8 +27,27 @@ and a populated module cache or Go proxy access.
 The second command reads
 the current working copies of tracked documentation on every invocation,
 including after an incremental build. It checks that each page has a reviewed
-Git blob ID and references existing theorems from the audited models. All three
-commands run in the required **Lean specification** GitHub Actions job.
+Git blob ID and checks every backticked `Hitch.` theorem reference in its
+verification section, including later references on a bullet. A built-in
+regression check rejects unknown names, definitions and duplicates in the
+second position. All four commands run in the required **Lean specification**
+GitHub Actions job.
+
+### Differential checks
+
+[Differential.lean](Differential.lean) evaluates the model over a deterministic
+corpus. The runner sends those inputs and predictions to the local Go workspace.
+The SDK checks names, empty ranges across split boundaries, continuation positions
+and Apply error categories. Store checks names, bootstrap splits, retention
+wakeups and backup frames. Catalog compares all distinct three-voter placements
+over four Stores and replays Begin histories through retry, expiry and exhaustion.
+The checks use fresh temporary files and uncached tests. A missing suite,
+truncated corpus, unexpected error or disagreement fails the job.
+
+These are bounded comparisons. The model assumes authenticated inputs and
+decoded Protobuf fields. The SDK tests exercise actual prepared request sizes
+and both transports. The Store tests cover durable intent replays, staggered
+ACK windows and online backup recovery. Use the Compose suite for live RPCs.
 
 ### Update a document
 
@@ -35,7 +55,7 @@ commands run in the required **Lean specification** GitHub Actions job.
    when the documented contract changes. Use the [requirements map](#requirements)
    or the page's own `Verification` section to find the model.
 2. In that section, list each relevant theorem in a bullet beginning with its
-   full `Hitch.…` name in backticks, followed by the property it proves. Keep the
+   full `Hitch.…` name in single backticks, followed by the property it proves. Keep the
    runtime checks for commands, integrations, or measured claims visible there.
 3. Review the document, the theorem references, and any changes in proof
    scope. Compute its blob ID from the repository root using

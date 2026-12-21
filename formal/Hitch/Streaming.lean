@@ -377,6 +377,33 @@ theorem quiet_publication (w : Watch) (c : Published)
   unfold relevant at quiet
   cases h : w.pending <;> simp [h] at quiet ⊢ <;> omega
 
+-- A protected pin can keep the physical floor below the replay floor.
+-- A waiter samples the acceptance time at its durable cursor while the
+-- quorum image is available. Zero age disables this hint for protected
+-- or idle readers. An applied notice carries only time and the new tail.
+def replayRecheck (accepted age observedTail now tail : Nat) (narrowBytes : Bool) : Bool :=
+  decide (0 < age ∧ (accepted + age ≤ now ∨ narrowBytes = true ∧ observedTail < tail))
+
+-- A positive budget denotes a narrower per-Group byte cap. The size of
+-- the immutable suffix at the same cursor cannot grow without an append.
+-- Together with the physical check this covers all three expiry modes.
+theorem quiet_replay_visible (w : Watch) (c : Published)
+    (accepted age observedTail budget used latest : Nat)
+    (valid : c.cursor ≤ c.tail) (quiet : ¬ relevant w c)
+    (replay : 0 < age) (fits : 0 < budget → used ≤ budget)
+    (stable : c.tail ≤ observedTail → latest ≤ used)
+    (silent : replayRecheck accepted age observedTail c.now c.tail (decide (0 < budget)) = false) :
+    c.oldest ≤ w.cursor ∧ c.now < accepted + age ∧ (0 < budget → latest ≤ budget) := by
+  have kept := (quiet_publication w c valid quiet).2.2.2.2.2.1
+  simp [replayRecheck, replay] at silent
+  exact ⟨kept, by omega, by intro narrow; exact Nat.le_trans (stable (by omega)) (fits narrow)⟩
+
+theorem mixed_retention_wakes :
+    ¬ relevant ⟨1,0,30001,true⟩ ⟨1,0,30001,1001,0,2⟩ ∧
+    replayRecheck 1 1000 1 1001 2 false = true := by
+  unfold relevant
+  decide
+
 -- The destination takes one quorum cut, verifies the source, and then
 -- reopens the partition under the writer gate. Scope includes replica,
 -- term and target incarnation. Receipt denotes the exact ID, digest and

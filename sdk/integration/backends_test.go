@@ -187,7 +187,19 @@ func exerciseGroup(t *testing.T, ctx context.Context, s, peer, stranger *sdk.Key
 	}
 	sub.Generation, sub.ClusterIncarnation = state.Generation, state.Incarnation
 	p := &sdk.Publication{TopicId: topic.TopicId, Key: []byte(group), Payload: []byte("message")}
-	publishEvent(t, ctx, s, peer, p)
+	// Cover the transactional publication path on both backends. The
+	// subsequent lease and reassignment tests use standalone Publish.
+	prepared, err := s.PrepareApply(ctx, &sdk.ApplyRequest{
+		Mutations:    []*sdk.Mutation{sdk.PutMutation(p.Key, []byte("committed"))},
+		Publications: []*sdk.Publication{p},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := peer.Apply(ctx, prepared); err != nil || out.GetApplied() == nil {
+		t.Fatalf("apply with publication: %v %v", out, err)
+	}
+	flashlightRecord(t, ctx, s, p.Key, []byte("committed"))
 	d := receiveEvent(t, ctx, s, sub)
 	if !proto.Equal(d.Events[0].Publication, p) {
 		t.Fatalf("unexpected publication: %v", d.Events[0])
