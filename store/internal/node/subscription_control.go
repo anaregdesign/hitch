@@ -103,3 +103,22 @@ func (n *Node) Nack(ctx context.Context, req *connect.Request[cluster.NackReques
 	}
 	return connect.NewResponse(out), nil
 }
+
+func (n *Node) ReleaseAssignment(ctx context.Context, req *connect.Request[cluster.ReleaseAssignmentRequest]) (*connect.Response[cluster.ReleaseAssignmentResponse], error) {
+	id, err := n.permitSpace(ctx, req.Msg.GetTopic().GetKeyspace(), identity.CoordinatorRole)
+	if err != nil {
+		return nil, err
+	}
+	in := req.Msg
+	t, err := n.messageTopic(in.Topic)
+	if err != nil {
+		return nil, messageFailure(err)
+	}
+	err = n.partition(ctx, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
+		return t.ReleaseAssignment(s, in, id.ID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(&cluster.ReleaseAssignmentResponse{}), nil
+}

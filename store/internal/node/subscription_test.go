@@ -176,3 +176,147 @@ func TestMessagingPipelineAckRecoveryAcrossLeaderTransfer(t *testing.T) {
 	ack(4, tokens[3], tokens[1])
 	read(open(), 4, -1)
 }
+
+// HA-03. Observe both competitors in the registry before release. A timeout
+// shorter than the lease rules out expiry as the source of the first wake.
+func TestAssignmentWaitersReleaseAndLeadership(t *testing.T) {
+	ensureTestPKI(t)
+	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
+	policy, err := messaging.Parse(`[{"keyspace":"default","id":"events","partitions":1,"publishers":["test-coordinator"],"groups":{"workers":["test-coordinator"]},"retention_bytes":8192,"retain_until_ack":true}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range f.stores[1:] {
+		p.cfg.Messaging = policy
+		f.start(p.ID)
+	}
+	target := f.leader(catalogGroupID).node.catalog.Route(2).Target
+	leader := f.leader(2)
+	ctx, cancel := context.WithTimeout(f.ctx, 12*time.Second)
+	defer cancel()
+	httpClient := f.client(leader, f.writer)
+	client := clusterv1connect.NewMessagingServiceClient(httpClient, leader.origin)
+	assignments := clusterv1connect.NewAssignmentServiceClient(httpClient, leader.origin)
+	sub := &cluster.SubscribeRequest{Target: target, Topic: &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}, Group: "workers", Consumer: "first", MaxEvents: 1, MaxBytes: 4096}
+	stream, err := client.Subscribe(ctx, connect.NewRequest(sub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if !stream.Receive() || stream.Msg().AssignmentEpoch == 0 {
+		t.Fatalf("open: %v", stream.Err())
+	}
+	first := stream.Msg().AssignmentEpoch
+	type result struct {
+		name  string
+		epoch uint64
+		err   error
+	}
+	completed := make(chan result, 3)
+	launch := func(life context.Context, name string) {
+		in := proto.CloneOf(sub)
+		in.WaitForAssignment = true
+		in.ExpectedAssignmentEpoch = proto.Uint64(first)
+		in.Consumer = name
+		go func() {
+			s, err := client.Subscribe(life, connect.NewRequest(in))
+			if err != nil {
+				completed <- result{name, 0, err}
+				return
+			}
+			defer s.Close()
+			if !s.Receive() {
+				completed <- result{name, 0, s.Err()}
+				return
+			}
+			completed <- result{name, s.Msg().AssignmentEpoch, nil}
+		}()
+	}
+	await := func() result {
+		t.Helper()
+		select {
+		case r := <-completed:
+			return r
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return result{}
+		}
+	}
+	waitFor := func(count int) {
+		t.Helper()
+		f.wait("standby leases", func() bool {
+			m := &leader.node.messages
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			n := 0
+			for w := range m.streams {
+				if w.standby {
+					n++
+				}
+			}
+			return n == count
+		})
+	}
+	abandoned, stop := context.WithCancel(ctx)
+	defer stop()
+	launch(abandoned, "abandoned")
+	waitFor(1)
+	stop()
+	if r := await(); r.err == nil {
+		t.Fatalf("cancelled standby acquired: %+v", r)
+	}
+	waitFor(0)
+	launch(ctx, "second")
+	launch(ctx, "third")
+	waitFor(2)
+	q := connect.NewRequest(&cluster.ReleaseAssignmentRequest{Target: target, Topic: sub.Topic, Group: sub.Group, Consumer: sub.Consumer, Epoch: first})
+	if _, err := assignments.ReleaseAssignment(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	winner := await()
+	if winner.err != nil || winner.epoch != first+2 {
+		t.Fatalf("winner: %+v", winner)
+	}
+	if stream.Receive() || connect.CodeOf(stream.Err()) != connect.CodeAborted {
+		t.Fatalf("revoked stream: %v", stream.Err())
+	}
+	waitFor(1)
+	if _, err := assignments.ReleaseAssignment(ctx, q); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("release retry: %v", err)
+	}
+	info, err := client.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: sub.Topic, Group: sub.Group}))
+	if err != nil || info.Msg.Owner != winner.name || info.Msg.Epoch != winner.epoch {
+		t.Fatalf("owner after delayed release: %v, %v", info, err)
+	}
+	if err := leader.node.localReplica(2).raft.TransferLeader(ctx, leader.ID%3+1); err != nil {
+		t.Fatal(err)
+	}
+	if r := await(); r.name == winner.name || connect.CodeOf(r.err) != connect.CodeUnavailable {
+		t.Fatalf("standby on leader loss: %+v", r)
+	}
+	f.wait("freed stream slots", func() bool { return leader.node.messages.active() == 0 })
+}
+
+func TestStandbyLatchesAppliedReleaseBeforeArming(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m messageSignals
+		m.init()
+		w := &subscriptionWaiter{topic: &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}, group: "g", wake: make(chan struct{}, 1)}
+		if !m.register(w) {
+			t.Fatal("admission")
+		}
+		defer m.remove(w)
+		now := time.Now()
+		g := &cluster.GroupPosition{Group: "g", Epoch: 3, LeaseUntilMillis: now.UnixMilli() + messaging.AssignmentMillis}
+		released := &cluster.TopicPartitionState{Topic: w.topic, NowMillis: now.UnixMilli(), Groups: []*cluster.GroupPosition{{Group: "g", Epoch: 4}}}
+		m.applied(released)
+		m.armStandby(w, g)
+		if err := w.waitUntil(t.Context(), g.LeaseUntilMillis, false); err != nil || !time.Now().Equal(now) {
+			t.Fatalf("lost early wake: %v", err)
+		}
+		m.applied(&cluster.TopicPartitionState{Topic: w.topic, Groups: []*cluster.GroupPosition{g}, Next: 1})
+		if err := w.waitUntil(t.Context(), g.LeaseUntilMillis, false); err != nil || time.Now().UnixMilli() != g.LeaseUntilMillis {
+			t.Fatalf("standby should wait for expiry: %v", err)
+		}
+	})
+}

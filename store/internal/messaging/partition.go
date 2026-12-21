@@ -86,7 +86,8 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		return nil, err
 	}
 	g := FindGroup(s, in.Group)
-	if in.Generation != g.GetControl().GetGeneration() {
+	if in.Generation != g.GetControl().GetGeneration() ||
+		in.ExpectedAssignmentEpoch != nil && *in.ExpectedAssignmentEpoch != g.GetEpoch() {
 		return nil, ErrFenced
 	}
 	low := t.ReplayFloor(s, p)
@@ -120,6 +121,9 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 	same := g.Principal == principal && g.Owner == in.Consumer
 	current := bytes.Equal(g.Incarnation, in.Target.GetClusterIncarnation()) && g.LeaseUntilMillis > s.NowMillis
 	if current && !same {
+		if in.WaitForAssignment {
+			return nil, ErrHeld
+		}
 		return nil, ErrFenced
 	}
 	if !current {
@@ -131,6 +135,7 @@ func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeR
 		g.Incarnation = bytes.Clone(in.Target.GetClusterIncarnation())
 		g.Ranges, g.LastAck = nil, nil
 	}
+	out.AssignmentEpoch = g.Epoch
 	if !current || len(g.Ranges) == 0 && g.LeaseUntilMillis <= s.NowMillis+AssignmentMillis/2 {
 		g.LeaseUntilMillis = s.NowMillis + AssignmentMillis
 	}

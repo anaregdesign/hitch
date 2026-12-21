@@ -31,6 +31,8 @@ var (
 	ErrDenied  = errors.New("messaging access denied")
 	ErrFull    = errors.New("messaging capacity exceeded")
 	ErrFenced  = errors.New("messaging authority changed")
+	// ErrHeld is returned only during an opted-in open blocked by another live owner.
+	ErrHeld = errors.New("messaging lease held")
 )
 
 type Topic struct {

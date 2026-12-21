@@ -312,3 +312,84 @@ func TestSubscriptionRetriesPeerResetButNotApplicationError(t *testing.T) {
 		t.Fatalf("after reset: calls=%d err=%v", topic.calls.Load(), err)
 	}
 }
+
+type handoffTopic struct {
+	clusterv1connect.UnimplementedMessagingServiceHandler
+	opens    atomic.Int32
+	releases atomic.Int32
+}
+
+func (s *handoffTopic) Subscribe(_ context.Context, req *connect.Request[cluster.SubscribeRequest], stream *connect.ServerStream[cluster.SubscribeResponse]) error {
+	in := req.Msg
+	first := s.opens.Add(1) == 1
+	if in.ExpectedAssignmentEpoch == nil || first != in.WaitForAssignment || first && *in.ExpectedAssignmentEpoch != 0 || !first && *in.ExpectedAssignmentEpoch != 1 {
+		return connect.NewError(connect.CodeAborted, errors.New("wrong opening conditions"))
+	}
+	// End after the first frame to force an SDK reconnect.
+	return stream.Send(&cluster.SubscribeResponse{AssignmentEpoch: 1})
+}
+
+func (s *handoffTopic) ReleaseAssignment(_ context.Context, req *connect.Request[cluster.ReleaseAssignmentRequest]) (*connect.Response[cluster.ReleaseAssignmentResponse], error) {
+	s.releases.Add(1)
+	in := req.Msg
+	if in.Topic.Keyspace != "shop" || in.Topic.TopicId != "jobs" || in.Group != "jobs" || in.Consumer != "worker" || in.Generation != 0 ||
+		in.Target.ShardId != 2 || len(in.Target.ClusterIncarnation) == 0 || in.Epoch != 1 {
+		return nil, connect.NewError(connect.CodeAborted, errors.New("wrong assignment"))
+	}
+	return connect.NewResponse(&cluster.ReleaseAssignmentResponse{}), nil
+}
+
+func TestPinnedSubscriptionReconnectAndRelease(t *testing.T) {
+	p := newTestPKI(t)
+	service := new(handoffTopic)
+	store := new(testStore)
+	mux := http.NewServeMux()
+	mux.Handle("/", store.handler())
+	mux.Handle(clusterv1connect.NewMessagingServiceHandler(service))
+	mux.Handle(clusterv1connect.NewAssignmentServiceHandler(service))
+	seed := p.seed(t, 1, mux)
+	store.route.Store(testShard(seed))
+	handle, err := p.client(t, nil, seed).Keyspace("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var epoch uint64
+	sub := sdk.Subscription{TopicID: "jobs", Group: "jobs", Consumer: "worker", WaitForAssignment: true, ExpectedAssignmentEpoch: &epoch}
+	stream, err := handle.Subscribe(ctx, sub, nil, 1, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	epoch = 99 // The lazy stream must own a private copy.
+	var frame *sdk.Delivery
+	for range 2 {
+		frame, err = stream.Receive()
+		if err != nil || frame.AssignmentEpoch != 1 || len(frame.Incarnation) == 0 {
+			t.Fatalf("frame: %v %v", frame, err)
+		}
+	}
+	if epoch != 99 || service.opens.Load() != 2 {
+		t.Fatal("reconnect mutated caller pin or skipped open")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.ReleaseAssignment(ctx, sub, 1); !errors.Is(err, sdk.ErrInvalidArgument) {
+		t.Fatalf("unpinned release: %v", err)
+	}
+	sub.ClusterIncarnation = frame.Incarnation
+	if err := handle.ReleaseAssignment(ctx, sub, 0); !errors.Is(err, sdk.ErrInvalidArgument) {
+		t.Fatalf("zero epoch: %v", err)
+	}
+	if err := handle.ReleaseAssignment(ctx, sub, frame.AssignmentEpoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.ReleaseAssignment(ctx, sub, 2); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("expected fence: %v", err)
+	}
+	if service.releases.Load() != 2 {
+		t.Fatalf("unexpected releases: %d", service.releases.Load())
+	}
+}

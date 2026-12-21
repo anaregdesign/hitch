@@ -27,6 +27,11 @@ func NewGatewayMessagingHandler(authorize func(context.Context, string) (*Client
 	return path, limitSubscriptions(h)
 }
 
+// NewGatewayAssignmentHandler exposes conditional lease release for authorized Direct clients.
+func NewGatewayAssignmentHandler(authorize func(context.Context, string) (*Client, error), opts ...connect.HandlerOption) (string, http.Handler) {
+	return messagingv1connect.NewAssignmentServiceHandler(messagingService{authorize}, opts...)
+}
+
 // NewGatewayAdminHandler exposes Group management for authorized Direct operators.
 func NewGatewayAdminHandler(authorize func(context.Context, string) (*MessagingAdmin, error), opts ...connect.HandlerOption) (string, http.Handler) {
 	return adminv1connect.NewMessagingAdminServiceHandler(messagingAdminService{authorize}, opts...)
@@ -121,6 +126,8 @@ func (s messagingService) Subscribe(ctx context.Context, req *connect.Request[me
 
 	sub := subscription(in.Topic, in.Group, in.Consumer, in.Incarnation)
 	sub.Generation, sub.MaxInFlight = in.Generation, in.MaxInFlight
+	sub.WaitForAssignment = in.WaitForAssignment
+	sub.ExpectedAssignmentEpoch = in.ExpectedAssignmentEpoch
 	stream, err := space.Subscribe(ctx, sub, in.StartOffset, in.MaxEvents, in.MaxBytes)
 	if err != nil {
 		return subscriptionError(ctx, err)
@@ -169,6 +176,20 @@ func (s messagingService) Ack(ctx context.Context, req *connect.Request[messagin
 		return nil, wireError(err)
 	}
 	return connect.NewResponse(&cluster.AckResponse{NextOffset: next}), nil
+}
+
+func (s messagingService) ReleaseAssignment(ctx context.Context, req *connect.Request[messaging.ReleaseAssignmentRequest]) (*connect.Response[cluster.ReleaseAssignmentResponse], error) {
+	in := req.Msg
+	space, err := s.keyspace(ctx, in.Topic.GetKeyspace())
+	if err != nil {
+		return nil, err
+	}
+	sub := subscription(in.Topic, in.Group, in.Consumer, in.Incarnation)
+	sub.Generation = in.Generation
+	if err := space.ReleaseAssignment(ctx, sub, in.Epoch); err != nil {
+		return nil, wireError(err)
+	}
+	return connect.NewResponse(&cluster.ReleaseAssignmentResponse{}), nil
 }
 
 func (s messagingService) Nack(ctx context.Context, req *connect.Request[messaging.NackRequest]) (*connect.Response[ClusterNackResponse], error) {

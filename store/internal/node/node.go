@@ -1183,6 +1183,7 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewStoreBackupServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewMessagingServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewAssignmentServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreMergeServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
 	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {

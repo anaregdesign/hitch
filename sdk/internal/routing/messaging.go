@@ -7,8 +7,14 @@ import (
 	"github.com/anaregdesign/hitch/sdk/internal/kv"
 )
 
+// MessageClient routes delivery and conditional lease operations together.
+type MessageClient struct {
+	clusterv1connect.MessagingServiceClient
+	clusterv1connect.AssignmentServiceClient
+}
+
 // Messages uses the same pinned mTLS connection pool as Store transactions.
-func (r *Router) Messages(endpoint *cluster.StoreEndpoint) (clusterv1connect.MessagingServiceClient, error) {
+func (r *Router) Messages(endpoint *cluster.StoreEndpoint) (*MessageClient, error) {
 	key, err := parseStoreEndpoint(endpoint)
 	if err != nil {
 		return nil, err
