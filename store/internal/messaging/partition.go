@@ -74,11 +74,18 @@ func DeliveryCredits(g *cluster.GroupPosition, in *cluster.SubscribeRequest) (ui
 	return end, in.MaxEvents - uint32(end-g.Next), free, nil
 }
 
+// ValidSubscription checks the static fields before any member of a
+// subscription set can acquire a lease. Authorization uses the quorum image.
+func ValidSubscription(in *cluster.SubscribeRequest) bool {
+	return valid(in.GetGroup()) && valid(in.GetConsumer()) && in.MaxEvents > 0 && in.MaxEvents <= 128 &&
+		in.MaxBytes > 0 && in.MaxBytes <= 4<<20 && in.MaxInFlight <= maxDeliveryRanges
+}
+
 // sent is the exclusive end already delivered on this stream, zero on open.
 // It controls replay on this connection only. A filter can advance g.Next
 // over an excluded prefix only when the durable window is empty.
 func (t *Topic) Subscribe(s *cluster.TopicPartitionState, in *cluster.SubscribeRequest, principal string, sent uint64) (*cluster.SubscribeResponse, error) {
-	if !valid(in.Consumer) || in.MaxEvents == 0 || in.MaxEvents > 128 || in.MaxBytes == 0 || in.MaxBytes > 4<<20 || in.MaxInFlight > maxDeliveryRanges {
+	if !ValidSubscription(in) {
 		return nil, ErrInvalid
 	}
 	p, err := t.Access(s, in.Group, principal, in.Consumer)

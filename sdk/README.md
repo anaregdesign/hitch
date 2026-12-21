@@ -308,6 +308,32 @@ reconciliation. Streams stop on fencing. Reopen only under the current
 assignment. See [durable subscriptions](../docs/design/subscriptions.md)
 for seek, protection release, filtering and quarantine rules.
 
+## Receiving several assignments
+
+Use `client.SubscribeMany(ctx, members, limits)` for assignments that
+share client credentials and a cluster incarnation. Each
+`sdk.SubscriptionMember` supplies its Keyspace, Subscription, MaxEvents
+and MaxBytes. Carry the generation, incarnation and expected epoch from
+Inspect. Set the per-member MaxInFlight to zero or one. Choose aggregate
+`sdk.SubscriptionLimits` that can cover at least one full member window
+on every destination Store. Larger limits let independent deliveries run
+while another member holds credit.
+
+Read `set.Receive()` from one goroutine. Check the returned error for a
+stream failure and `frame.Err` for a member failure. Use `frame.Index` to
+find the matching Keyspace and Subscription. After ABORTED, Inspect that
+member and use `set.Refresh(index, epoch)` if the generation and incarnation
+are unchanged. Call `set.Close()` on shutdown.
+
+For a successful frame, use the normal per-member ACK after processing
+events. Call `frame.Release()` once the frame is no longer in use, including
+for empty frames. To stop deliveries for a slow member, save the function
+returned by `resume := frame.Park()` and call `resume()` when ready.
+Copy any data needed after returning credit. Neither method advances
+the durable cursor or revokes the lease. See
+[SubscribeMany](../docs/design/subscribe-many.md) for limits, fencing
+and replay.
+
 ## Single-shard and bulk batch helpers
 
 `space.BulkGet(ctx, keys)` and `space.BulkApply(ctx, requests)` run up to

@@ -73,7 +73,7 @@ func limitSubscriptions(next http.Handler) http.Handler {
 	slots := make(chan struct{}, maxSubscriptions)
 	errorsOut := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != messagingv1connect.MessagingServiceSubscribeProcedure {
+		if r.URL.Path != messagingv1connect.MessagingServiceSubscribeProcedure && r.URL.Path != messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure {
 			next.ServeHTTP(w, r)
 			return
 		}
