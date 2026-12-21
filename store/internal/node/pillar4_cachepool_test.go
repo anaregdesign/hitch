@@ -89,8 +89,28 @@ func TestPillar4CachePoolDecouplesMaxRecordBytesAndExportsMetrics(t *testing.T) 
 	}
 	f.apply(group, req)
 
-	// Also write and repeatedly read smaller keys so both cache hits and misses/evictions occur.
+	// An acknowledged Apply can still be draining to Tarp. Separate the
+	// cache samples from backlog admission on every voter, including after
+	// small writes. A failed or stalled flush must still fail this test.
 	for i := range 24 {
+		applied := f.leader(group).node.localReplica(group).shardState.Applied()
+		f.wait(fmt.Sprintf("cache test write before sample %d to persist", i), func() bool {
+			for id := 1; id <= 3; id++ {
+				m := f.stores[id].node.localReplica(group).shardState
+				if m.Applied() < applied {
+					return false
+				}
+				debt := m.PersistenceDebt()
+				if debt.Failed {
+					t.Fatalf("Store %d failed to persist a cache test write", id)
+				}
+				if debt.Frames != 0 {
+					return false
+				}
+			}
+			return true
+		})
+
 		smallKey := []byte(fmt.Sprintf("small-record-%02d", i))
 		f.apply(group, f.onePhase(target, smallKey, bytes.Repeat([]byte{byte(i + 1)}, 8<<10)))
 	}
