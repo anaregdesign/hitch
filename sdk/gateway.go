@@ -41,6 +41,7 @@ type gatewayBackend struct {
 	service     kvv1connect.KVServiceClient
 	messages    messagingv1connect.MessagingServiceClient
 	assignments messagingv1connect.AssignmentServiceClient
+	sets        messagingv1connect.SubscriptionSetServiceClient
 	admin       adminv1connect.MessagingAdminServiceClient
 	rawGet      *connect.Client[GetRequest, kv.RawBufferSlot]
 	rawBatch    *connect.Client[BatchGetRequest, kv.RawBufferSlot]
@@ -87,6 +88,7 @@ func newGatewayBackend(cfg GatewayConfig, role string) (*gatewayBackend, error) 
 		b.service = kvv1connect.NewKVServiceClient(client, origin, opts...)
 		b.messages = messagingv1connect.NewMessagingServiceClient(client, origin, opts...)
 		b.assignments = messagingv1connect.NewAssignmentServiceClient(client, origin, opts...)
+		b.sets = messagingv1connect.NewSubscriptionSetServiceClient(client, origin, opts...)
 		b.rawGet = connect.NewClient[GetRequest, kv.RawBufferSlot](client, origin+kvv1connect.KVServiceGetProcedure, opts...)
 		b.rawBatch = connect.NewClient[BatchGetRequest, kv.RawBufferSlot](client, origin+kvv1connect.KVServiceBatchGetProcedure, opts...)
 		b.rawScan = connect.NewClient[ScanRequest, kv.RawBufferSlot](client, origin+kvv1connect.KVServiceScanProcedure, opts...)

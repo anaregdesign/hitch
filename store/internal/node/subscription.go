@@ -24,6 +24,9 @@ const maxSubscriptionStreams = 256
 type messageSignals struct {
 	mu            sync.Mutex
 	streams       map[*subscriptionWaiter]struct{}
+	sets          int
+	members       int
+	byPartition   map[subscriptionPartition]map[*subscriptionWaiter]struct{}
 	gates         map[partitionKey]chan struct{}
 	relay         chan struct{}
 	scans, checks atomic.Uint64
@@ -52,6 +55,11 @@ type subscriptionWaiter struct {
 	group string
 	wake  chan struct{}
 	lost  context.CancelCauseFunc
+	// Many members share a single channel. One slot per registered member
+	// guarantees that publishing a new edge never blocks Raft application.
+	notices  chan<- *subscriptionWaiter
+	index    uint32
+	signaled bool
 
 	// Only hints for deciding when to recheck under quorum. Protected by
 	// messageSignals.mu. Zero epoch means the first read is still pending.
@@ -63,6 +71,7 @@ type subscriptionWaiter struct {
 
 func (m *messageSignals) init() {
 	m.streams = make(map[*subscriptionWaiter]struct{})
+	m.byPartition = make(map[subscriptionPartition]map[*subscriptionWaiter]struct{})
 	m.gates = make(map[partitionKey]chan struct{})
 	m.relay = make(chan struct{}, 1)
 }
@@ -70,13 +79,13 @@ func (m *messageSignals) init() {
 func (m *messageSignals) active() uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return uint64(len(m.streams))
+	return uint64(len(m.streams) + m.sets)
 }
 
 func (m *messageSignals) register(w *subscriptionWaiter) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.streams) >= maxSubscriptionStreams {
+	if len(m.streams)+m.sets >= maxSubscriptionStreams {
 		return false
 	}
 	m.streams[w] = struct{}{}
@@ -145,10 +154,11 @@ func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
 	// Index the bounded Group list once, only for a matching subscription.
 	var groups map[string]*cluster.GroupPosition
 	topic := s.Topic
-	for w := range m.streams {
-		if w.topic.Keyspace != topic.Keyspace || w.topic.TopicId != topic.TopicId || w.topic.Partition != topic.Partition {
-			continue
-		}
+	matching := m.byPartition[partitionOf(topic)]
+	if len(m.streams) == 0 && len(matching) == 0 {
+		return
+	}
+	check := func(w *subscriptionWaiter) {
 		if groups == nil {
 			groups = make(map[string]*cluster.GroupPosition, len(s.Groups))
 			for _, g := range s.Groups {
@@ -156,8 +166,20 @@ func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
 			}
 		}
 		if w.needsCheck(s, groups[w.group]) {
-			signal(w.wake)
+			if w.notices != nil {
+				w.notice()
+			} else {
+				signal(w.wake)
+			}
 		}
+	}
+	for w := range m.streams {
+		if partitionOf(w.topic) == partitionOf(topic) {
+			check(w)
+		}
+	}
+	for w := range matching {
+		check(w)
 	}
 }
 
@@ -172,6 +194,76 @@ func (m *messageSignals) leadershipChanged(shard uint64) {
 			w.lost(errSubscriptionLeader)
 		}
 	}
+	for _, members := range m.byPartition {
+		for w := range members {
+			if w.shard == shard {
+				w.notice()
+			}
+		}
+	}
+}
+
+type subscriptionRead struct {
+	delivery          *cluster.SubscribeResponse
+	epoch, frameEnd   uint64
+	lease, heldUntil  int64
+	outstanding, more bool
+}
+
+// checkSubscription runs one serialized transition shared by Subscribe
+// and SubscribeMany. It never sleeps on a lease or retains a snapshot.
+func (n *Node) checkSubscription(ctx context.Context, w *subscriptionWaiter, in *cluster.SubscribeRequest, t *messaging.Topic, principal string, epoch, sent uint64) (subscriptionRead, error) {
+	check, done := context.WithTimeout(ctx, transactionRPCBudget)
+	var out *cluster.SubscribeResponse
+	var confirmedEpoch, frameEnd uint64
+	var confirmedLease, heldUntil int64
+	var outstanding, more bool
+	err := n.partition(check, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
+		n.messages.checks.Add(1)
+		if epoch != 0 {
+			g := messaging.FindGroup(s, in.Group)
+			if g == nil || g.Epoch != epoch || g.Owner != in.Consumer || g.Principal != principal ||
+				!bytes.Equal(g.Incarnation, in.Target.ClusterIncarnation) || g.LeaseUntilMillis <= s.NowMillis {
+				return messaging.ErrFenced
+			}
+		}
+		var e error
+		out, e = t.Subscribe(s, in, principal, sent)
+		if e == messaging.ErrHeld && epoch == 0 {
+			g := messaging.FindGroup(s, in.Group)
+			heldUntil = g.LeaseUntilMillis
+			n.messages.armStandby(w, g)
+			// The opening pin has been checked. An admitted waiter can now
+			// observe the release and any intervening competing acquisitions.
+			in.ExpectedAssignmentEpoch = nil
+			return nil
+		}
+		if e != nil || out.OffsetExpired {
+			return e
+		}
+		g := messaging.FindGroup(s, in.Group)
+		confirmedEpoch, confirmedLease = g.Epoch, g.LeaseUntilMillis
+		outstanding = len(g.Ranges) > 0
+		issued, count, credit, e := messaging.DeliveryCredits(g, in)
+		if e != nil {
+			return e
+		}
+		// Drain an existing window on reconnect. If the next event is
+		// too large for the remaining credit, only an ACK can free it.
+		room := count > 0 && credit > 0
+		if n := len(out.Events); n > 0 {
+			frameEnd = out.Events[n-1].Offset + 1
+			more = frameEnd < issued
+			if !more && room && issued < s.Next {
+				next := s.History[issued-(s.Next-uint64(len(s.History)))]
+				more = t.Matches(t.PolicyFor(g, g.Group), next) && proto.Size(next) <= int(credit)
+			}
+		}
+		n.messages.arm(w, g, issued, room && issued == s.Next, t.WatchReplay(s, g))
+		return nil
+	})
+	done()
+	return subscriptionRead{out, confirmedEpoch, frameEnd, confirmedLease, heldUntil, outstanding, more}, err
 }
 
 type streamWriterKey struct{}
@@ -211,59 +303,14 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 	var epoch, sent uint64
 	var lease int64
 	for {
-		check, done := context.WithTimeout(ctx, transactionRPCBudget)
-		var out *cluster.SubscribeResponse
-		var confirmedEpoch, frameEnd uint64
-		var confirmedLease, heldUntil int64
-		var outstanding, more bool
-		err = n.partition(check, in.Target, in.Topic, t, func(s *cluster.TopicPartitionState) error {
-			n.messages.checks.Add(1)
-			if epoch != 0 {
-				g := messaging.FindGroup(s, in.Group)
-				if g == nil || g.Epoch != epoch || g.Owner != in.Consumer || g.Principal != id.ID ||
-					!bytes.Equal(g.Incarnation, in.Target.ClusterIncarnation) || g.LeaseUntilMillis <= s.NowMillis {
-					return messaging.ErrFenced
-				}
-			}
-			var e error
-			out, e = t.Subscribe(s, in, id.ID, sent)
-			if e == messaging.ErrHeld && epoch == 0 {
-				g := messaging.FindGroup(s, in.Group)
-				heldUntil = g.LeaseUntilMillis
-				n.messages.armStandby(w, g)
-				// The opening pin has been checked. An admitted waiter can now
-				// observe the release and any intervening competing acquisitions.
-				in.ExpectedAssignmentEpoch = nil
-				return nil
-			}
-			if e != nil || out.OffsetExpired {
-				return e
-			}
-			g := messaging.FindGroup(s, in.Group)
-			confirmedEpoch, confirmedLease = g.Epoch, g.LeaseUntilMillis
-			outstanding = len(g.Ranges) > 0
-			issued, count, credit, e := messaging.DeliveryCredits(g, in)
-			if e != nil {
-				return e
-			}
-			// Drain an existing window on reconnect. If the next event is
-			// too large for the remaining credit, only an ACK can free it.
-			room := count > 0 && credit > 0
-			if n := len(out.Events); n > 0 {
-				frameEnd = out.Events[n-1].Offset + 1
-				more = frameEnd < issued
-				if !more && room && issued < s.Next {
-					next := s.History[issued-(s.Next-uint64(len(s.History)))]
-					more = t.Matches(t.PolicyFor(g, g.Group), next) && proto.Size(next) <= int(credit)
-				}
-			}
-			n.messages.arm(w, g, issued, room && issued == s.Next, t.WatchReplay(s, g))
-			return nil
-		})
-		done()
-		if err != nil {
-			return err
+		check, e := n.checkSubscription(ctx, w, in, t, id.ID, epoch, sent)
+		if e != nil {
+			return e
 		}
+		out, confirmedEpoch, frameEnd := check.delivery, check.epoch, check.frameEnd
+		confirmedLease, heldUntil := check.lease, check.heldUntil
+		outstanding, more := check.outstanding, check.more
+
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

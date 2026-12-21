@@ -19,7 +19,7 @@
   "docs/design/replication.md": "c32bff7ee783be58f2b0b2f228031ecf749626b9",
   "docs/design/snapshot.md": "0273e8e70c92f99c6277af105cae5d2c48b842e7",
   "docs/design/storewal-stall-mitigation.md": "db5fca327bf803ba01cba5d4c52e046c7fca9f66",
-  "docs/design/subscribe-many.md": "1613df5b00a53cbe7446de55b7bc7d4befcd82aa",
+  "docs/design/subscribe-many.md": "69c6db501f0d770dbb57d6856512ae713554aad4",
   "docs/design/subscriptions.md": "23fef60a58c2e52b47d4e52348ccb73a7d6699f2",
   "docs/design/v1-lifecycle-and-2pc-design.md": "ef8b41ffc94037f37d566f8d47613e364d81057b",
   "docs/glossary.md": "633dc87e2bcb0024a11ad88a9aa3cec4e0e4206b",
@@ -30,6 +30,6 @@
   "formal/README.md": "6cb7d96516566023d4edd6317d44dc588e5bbd53",
   "gateway/README.md": "b9193a986c7d1636bd94c8e7c41ddfd96a390ecb",
   "pb/README.md": "2457af334252f63b861862e21917eb1cc412465d",
-  "sdk/README.md": "0b065efca8c3e7b9ee68e4dbdbe05d7e8f4c0e5c",
+  "sdk/README.md": "93b9d58bc03d74b584c2af9576b4a62c5369bf38",
   "store/README.md": "76ac72e96fd9a22131ed7aaa44d1acd38f3d3c46"
 }

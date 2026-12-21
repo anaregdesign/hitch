@@ -3,6 +3,8 @@ import Hitch.KeyspaceConfig
 import Hitch.Batch
 import Hitch.Streaming
 import Hitch.Handoff
+import Hitch.SubscriptionSet
+import Hitch.SubscriptionSplit
 import Hitch.Operations.OnlineBackup
 
 /-! Emit executable model predictions and their inputs together. The Go tests
@@ -151,8 +153,62 @@ private def handoffs : List Json := Id.run do
                   ("available", toJson (Hitch.Handoff.available after now))] :: rows
   return rows
 
+open Lean
+
+private def allocations : List Json :=
+  (List.range 6).flatMap fun a =>
+  (List.range 6).flatMap fun b =>
+  (List.range 17).map fun budget =>
+    let floors := [a+1,b+1,1]
+    Json.mkObj [("floors",toJson floors),("budget",toJson budget),
+      ("shares",toJson (Hitch.SubscriptionSet.Split.divide floors budget))]
+
+open Hitch.SubscriptionSet in
+private def setCases : List Json := Id.run do
+  let mut rows := []
+  for start in [0,1,2] do
+    for parked in [0,1,2,3] do
+      for events in [0,1,2,3] do
+        for bytes in [0,4,8,12] do
+          for frames in [0,1,2] do
+            let free : Cost := ⟨frames,events,bytes⟩
+            let cost := fun i => Cost.mk 1 (i+1) ((3-i)*4)
+            let eligible := fun i => i != parked && fits free (cost i)
+            let order := [0,1,2].mergeSort (fun a b => distance 3 start a ≤ distance 3 start b)
+            let winner := (order.find? eligible).getD 3
+            let after := if winner = 3 then free else debit free (cost winner)
+            rows := Json.mkObj [("start",toJson start), ("parked",toJson parked),
+              ("frames",toJson frames), ("events",toJson events), ("bytes",toJson bytes),
+              ("winner",toJson winner), ("free",toJson [after.frames,after.events,after.bytes])] :: rows
+  return rows
+
+open Hitch.SubscriptionSet in
+private def returns : List Json := Id.run do
+  let mut rows := []
+  for held in [false,true] do
+    for seq in [0,1,2,2^64-1] do
+      for frame in [0,1,2,2^64-1] do
+        for park in [false,true] do
+          let m : Member := ⟨if held then .held else .ready,seq,17,8⟩
+          let result := credit m frame park
+          rows := Json.mkObj [("held",toJson held), ("seq",toJson seq), ("frame",toJson frame),
+            ("park",toJson park), ("accepted",toJson result.isSome),
+            ("parked",toJson (decide ((result.getD m).phase = .parked)))] :: rows
+  return rows
+
+private def raises : List Json :=
+  (List.range 6).flatMap fun a =>
+  (List.range 6).flatMap fun b =>
+  (List.range 13).map fun spare =>
+    let rooms := [min a b, max a b]
+    let add := Hitch.SubscriptionSet.Split.raiseBy rooms spare
+    let floors := add.map (· + 5)
+    Json.mkObj [("rooms",toJson rooms),("budget",toJson (10 + spare)),
+      ("shares",toJson (Hitch.SubscriptionSet.Split.divide floors (10 + spare)))]
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
+  IO.println (Json.mkObj [("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
+    ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),
     ("frames",toJson frames),("placements",toJson placements),("batches",toJson batches)]).compress

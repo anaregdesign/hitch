@@ -1184,6 +1184,7 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewMessagingServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewAssignmentServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewSubscriptionSetServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreMergeServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
 	raftLimits := append(slices.Clone(limits), connect.WithConditionalHandlerOptions(func(spec connect.Spec) []connect.HandlerOption {
@@ -1229,7 +1230,7 @@ func (n *Node) Handler() http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), callerIdentityKey{}, caller)
-		if r.URL.Path == clusterv1connect.MessagingServiceSubscribeProcedure {
+		if r.URL.Path == clusterv1connect.MessagingServiceSubscribeProcedure || r.URL.Path == clusterv1connect.SubscriptionSetServiceSubscribeManyProcedure {
 			ctx = context.WithValue(ctx, streamWriterKey{}, http.NewResponseController(w))
 		}
 		mux.ServeHTTP(w, r.WithContext(ctx))

@@ -11,6 +11,7 @@ import (
 type MessageClient struct {
 	clusterv1connect.MessagingServiceClient
 	clusterv1connect.AssignmentServiceClient
+	clusterv1connect.SubscriptionSetServiceClient
 }
 
 // Messages uses the same pinned mTLS connection pool as Store transactions.

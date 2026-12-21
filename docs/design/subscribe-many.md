@@ -14,14 +14,18 @@ is a Subscribe request identified by a zero-based index. Specify its
 Keyspace, Topic, partition, Group, Consumer, generation and pinned
 cluster incarnation. No two members may name the same Keyspace, Topic,
 partition and Group, even with different Consumers. Keep all existing
-Subscribe bounds and Group policy checks. All members use one authenticated
+Subscribe bounds and Group policy checks. Use no start offset and
+a single outstanding range per member (zero or one for its
+`max_in_flight`). All members use one authenticated
 client and cluster incarnation. Cross-Keyspace opens require every relevant
 grant. The request starts with one Open and may then carry Credit, Resume
 and Refresh commands. Reject malformed commands, repeated opens, duplicate
 parked indexes and out-of-range indexes.
 
-The Direct SDK routes members by destination Store. Its public indexes
-remain stable across regrouping. A physical open carries the current
+The Direct SDK routes members by destination Store. When the Catalog has
+no leader hint, the SDK resolves ownership once per affected shard during
+planning with a read-only Inspect barrier. Its public indexes remain
+stable across regrouping. A physical open carries the current
 target of each member. The Gateway authenticates the client, checks
 Keyspace grants and delegates the set to the Direct SDK. Its wire format
 omits the Store targets. No server-side application Namespace convention
@@ -70,7 +74,17 @@ Open specifies these aggregate limits.
 The SDK partitions credit across physical Stores without increasing the
 logical limits. Each physical stream requires at least one frame and
 enough events and bytes for its largest configured member window in each
-dimension. Reject a plan that cannot fit. Before issuing a read, reserve
+dimension. Reject a plan that cannot fit. For each dimension, the Direct
+SDK first reserves these floors. In ascending order of remaining demand
+(sum of member windows minus the floor), increase each floor by the
+smaller of its remaining demand and its share of the spare capacity
+(integer division by the remaining route count). Divide any surplus
+among the routes. This covers all member windows when enough total credit
+is available. For example, three unit windows on two Stores with two
+members on the first need a split of two and one. Giving two slots to
+the single-member Store instead would delay independent work on the first.
+
+Before issuing a read, reserve
 one frame and the member's maximum event and byte cost. Return unused
 credit on completion. A status or a read without a frame releases the
 whole reservation. Count credit through callback completion. The limits
@@ -122,6 +136,8 @@ network delivery or fairness for permanently unaffordable requests.
 ## Verification
 
 - `Hitch.SubscriptionSet.conservation` proves that refund restores the admitted budget.
+- `Hitch.SubscriptionSet.Split.splitSafe` and `Hitch.SubscriptionSet.Split.splitPossible` check per-Store floors and the aggregate limit.
+- `Hitch.SubscriptionSet.Split.withinSpare` and `Hitch.SubscriptionSet.Split.fullCoverage` check the adjustment for routes with unequal demand.
 - `Hitch.SubscriptionSet.shrink` replaces a reservation with its actual cost.
 - `Hitch.SubscriptionSet.credit_preserves_cursor` keeps the durable cursor and epoch unchanged.
 - `Hitch.SubscriptionSet.stale_credit_rejected` and `Hitch.SubscriptionSet.credit_once` distinguish delayed and repeated returns.
