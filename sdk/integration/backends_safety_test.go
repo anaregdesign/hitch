@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"connectrpc.com/connect"
 	"github.com/anaregdesign/hitch/sdk"
@@ -279,5 +280,95 @@ func exerciseReassignment(t *testing.T, ctx context.Context, owner, replacement 
 	}
 	if next, err := replacement.Ack(ctx, sub, replayed.AckToken); err != nil || next != d.NextOffset+1 {
 		t.Fatalf("standby ACK: %d %v", next, err)
+	}
+}
+
+// An unacknowledged event must move to a competing reader well before
+// expiry. Run the same sequence on Direct and through two Gateways.
+func exerciseAssignmentRelease(t *testing.T, parent context.Context, s, peer, stranger *sdk.Keyspace, sub sdk.Subscription) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(parent, 12*time.Second)
+	defer cancel()
+	open := func(space *sdk.Keyspace, in sdk.Subscription) *sdk.SubscriptionStream {
+		t.Helper()
+		stream, err := space.Subscribe(ctx, in, nil, 1, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stream.Close() })
+		return stream
+	}
+	idle := open(s, sub)
+	ready, err := idle.Receive()
+	if err != nil || len(ready.Events) != 0 || ready.AssignmentEpoch == 0 {
+		t.Fatalf("idle: %v %v", ready, err)
+	}
+	_ = idle.Close()
+	if err := stranger.ReleaseAssignment(ctx, sub, ready.AssignmentEpoch); !errors.Is(err, sdk.ErrPermissionDenied) {
+		t.Fatalf("unauthorized release: %v", err)
+	}
+	if err := peer.ReleaseAssignment(ctx, sub, ready.AssignmentEpoch); err != nil {
+		t.Fatal(err)
+	}
+	sub.ExpectedAssignmentEpoch = &ready.AssignmentEpoch
+	delayed := open(s, sub)
+	if _, err := delayed.Receive(); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("late opening acquired after release: %v", err)
+	}
+	state, err := s.Inspect(ctx, sub)
+	if err != nil || state.Owner != "" || state.NextOffset != ready.NextOffset || state.Epoch <= ready.AssignmentEpoch {
+		t.Fatalf("released idle lease: %v %v", state, err)
+	}
+	sub.ExpectedAssignmentEpoch = &state.Epoch
+	publishEvent(t, ctx, s, peer, &sdk.Publication{TopicId: sub.TopicID, Key: []byte(sub.Group), Payload: []byte("release")})
+	d := receiveEvent(t, ctx, s, sub)
+	if d.AssignmentEpoch <= state.Epoch {
+		t.Fatal("delivery omitted new epoch")
+	}
+	other := sub
+	other.Consumer = "waiting"
+	other.ExpectedAssignmentEpoch = nil
+	failFast := open(peer, other)
+	if _, err := failFast.Receive(); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("default contention: %v", err)
+	}
+	other.WaitForAssignment = true
+	waiting := open(peer, other)
+	type response struct {
+		d   *sdk.Delivery
+		err error
+	}
+	ch := make(chan response, 1)
+	go func() { next, err := waiting.Receive(); ch <- response{next, err} }()
+	select {
+	case r := <-ch:
+		t.Fatalf("early takeover: %v %v", r.d, r.err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := s.ReleaseAssignment(ctx, sub, d.AssignmentEpoch); err != nil {
+		t.Fatal(err)
+	}
+	r := <-ch
+	_ = waiting.Close()
+	if r.err != nil || r.d.AssignmentEpoch <= d.AssignmentEpoch || r.d.NextOffset != d.NextOffset ||
+		len(r.d.Events) != 1 || !proto.Equal(r.d.Events[0], d.Events[0]) || bytes.Equal(r.d.AckToken, d.AckToken) {
+		t.Fatalf("handoff: %v %v", r.d, r.err)
+	}
+	if err := peer.ReleaseAssignment(ctx, sub, d.AssignmentEpoch); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("release retry: %v", err)
+	}
+	if _, err := s.Ack(ctx, sub, d.AckToken); connect.CodeOf(err) != connect.CodeAborted {
+		t.Fatalf("old ACK: %v", err)
+	}
+	next, err := s.Ack(ctx, other, r.d.AckToken)
+	if err != nil || next != d.NextOffset+1 {
+		t.Fatalf("ACK: %d %v", next, err)
+	}
+	if err := peer.ReleaseAssignment(ctx, other, r.d.AssignmentEpoch); err != nil {
+		t.Fatal(err)
+	}
+	state, err = s.Inspect(ctx, sub)
+	if err != nil || state.Owner != "" || state.NextOffset != next || state.OutstandingRanges != 0 {
+		t.Fatalf("release lost ACK: %v %v", state, err)
 	}
 }

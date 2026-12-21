@@ -404,7 +404,14 @@ finish and ACK a full delivery within its lease.
 `Subscribe` validates local arguments. The first `Receive` opens the RPC.
 On a transient transport or routing failure, `Receive` retries while the
 context is live, refreshing the route and backing off with jitter up to
-2 seconds. A competing owner's `ABORTED` ends the attempt. Cancel the
+2 seconds. By default a competing owner's `ABORTED` ends the attempt.
+Set `sub.WaitForAssignment` to wait for an applied change or lease
+expiry during opening. A waiting handshake allows at least 40 seconds
+per attempt, subject to the caller deadline. To fence a delayed open,
+set `sub.ExpectedAssignmentEpoch` from Inspect. After closing and joining
+receives, call `space.ReleaseAssignment(ctx, sub, d.AssignmentEpoch)` with
+`sub.ClusterIncarnation` pinned to the successful frame. See
+[graceful handoff](assignment-release.md) for the complete protocol. Cancel the
 context or call `Close` to stop receiving. The SDK never sends an ACK
 automatically.
 

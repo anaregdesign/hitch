@@ -284,6 +284,18 @@ publications. A failed guard or nonlocal key returns `FailedPrecondition`.
 Retry an uncertain ACK only with identical effects and token. Otherwise
 reconcile the Group cursor and projection together.
 
+For a graceful handoff, assign distinct Consumer names. Set
+`sub.WaitForAssignment = true` to wait for a competing lease when opening.
+Use the generation and incarnation from Inspect and set
+`sub.ExpectedAssignmentEpoch = &state.Epoch` to reject a delayed opening.
+After each successful Receive, remember `d.AssignmentEpoch`, including on
+empty readiness frames. On shutdown stop new opens, close the stream,
+join receives and finish any ACKs. Use a live shutdown context for
+`space.ReleaseAssignment(ctx, sub, epoch)` with that observed epoch.
+Unacknowledged ranges can be redelivered. After an uncertain release,
+Inspect before retrying the same request. See
+[graceful Group handoff](../docs/design/assignment-release.md).
+
 For discovery-driven assignment, collect `admin.Inspect` for each partition
 in one incarnation. Pass `admin.Rebalance` an `sdk.RebalancePlan` with
 `Keyspace`, `TopicID`, `Group`, `Reason`, `ClusterIncarnation`, a strictly

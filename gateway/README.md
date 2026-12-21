@@ -21,7 +21,7 @@ Supply equivalent replicas in `AdditionalEndpoints` or put them behind a TCP loa
 
 | RPC or endpoint | Verified inbound identity | Store identity |
 | --- | --- | --- |
-| `KVService`, `MessagingService` | `hitch://client/alice` | `hitch://coordinator/alice` |
+| `KVService`, `MessagingService`, `AssignmentService` | `hitch://client/alice` | `hitch://coordinator/alice` |
 | `MessagingAdminService` | `hitch://operator/ops` | `hitch://operator/ops` |
 | `GET /metrics`, `CredentialAdminService.RotateCredentials` | Authenticated operator | Handled locally |
 
