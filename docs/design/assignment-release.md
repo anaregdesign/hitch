@@ -20,8 +20,11 @@ owner alone cannot establish liveness.
 Stop opening streams, cancel and join receives, then finish or abandon
 outstanding processing. Call `Keyspace.ReleaseAssignment(ctx, sub, epoch)`
 with the observed epoch and the Subscription pinned to the observed
-incarnation. An in-flight fresh Subscribe for the same Consumer could
-otherwise acquire again after release. Use `AssignmentService.ReleaseAssignment`
+incarnation. For successive short streams, set
+`Subscription.ExpectedAssignmentEpoch` to a copy of the epoch from Inspect
+or the last successful frame, including zero for a never-assigned Group.
+A delayed, unpinned Subscribe is a fresh acquisition and could otherwise
+reacquire after release. Use `AssignmentService.ReleaseAssignment`
 through either the Gateway or Direct path. The Gateway uses the existing
 messaging authorization and forwards through the SDK. No operator grant
 is needed.
@@ -60,7 +63,14 @@ Set `Subscription.WaitForAssignment` to opt into waiting during the
 opening Subscribe. The default remains immediate ABORTED. Only a live,
 different owner can cause a wait. Validate permission, generation, start
 offset and replay floor first. A parked or excluded Consumer cannot wait.
-An established stream whose epoch was revoked cannot become a waiter.
+With an expected epoch, compare it on the first serialized read before
+acquiring or waiting. A stale pin returns ABORTED even when the Group has
+no owner. Inspect again after a mismatch. An exact pin on an expired lease
+allows normal reacquisition. Once a competing lease has been observed and
+the waiter admitted, subsequent checks may follow the lease through release
+or expiry. The SDK updates a supplied pin on successful delivery, including
+an empty frame, for automatic reconnects. An established Store stream whose
+epoch was revoked cannot become a waiter.
 
 Use the existing bounded stream admission. Register before the authoritative
 read. Coalesce applied changes in a latched wake signal and retain it across
@@ -97,6 +107,7 @@ and expiry against Stores.
 - `Hitch.Handoff.release_requires_owner` binds accepted releases to the live credentials and scope.
 - `Hitch.Handoff.release_preserves_progress` keeps the durable prefix and clears outstanding authority.
 - `Hitch.Handoff.retry_fenced` prevents a delayed release from revoking a later epoch.
+- `Hitch.Handoff.old_open_fenced` rejects a delayed pinned open after release, even before takeover.
 - `Hitch.Handoff.release_wakes` establishes a reason to recheck after application.
 - `Hitch.Handoff.expired_available` covers expiry with no release event.
 - `Hitch.Handoff.signal_latched` covers a signal arriving before the waiter arms.

@@ -124,8 +124,11 @@ type SubscribeRequest struct {
 	Incarnation []byte `protobuf:"bytes,9,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
 	// Wait at open for a competing live owner to release or expire.
 	WaitForAssignment bool `protobuf:"varint,10,opt,name=wait_for_assignment,json=waitForAssignment,proto3" json:"wait_for_assignment,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Check once on opening against the observed epoch, including zero.
+	// An admitted waiter can then wait through a release or a new lease.
+	ExpectedAssignmentEpoch *uint64 `protobuf:"varint,11,opt,name=expected_assignment_epoch,json=expectedAssignmentEpoch,proto3,oneof" json:"expected_assignment_epoch,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *SubscribeRequest) Reset() {
@@ -226,6 +229,13 @@ func (x *SubscribeRequest) GetWaitForAssignment() bool {
 		return x.WaitForAssignment
 	}
 	return false
+}
+
+func (x *SubscribeRequest) GetExpectedAssignmentEpoch() uint64 {
+	if x != nil && x.ExpectedAssignmentEpoch != nil {
+		return *x.ExpectedAssignmentEpoch
+	}
+	return 0
 }
 
 type AckRequest struct {
@@ -473,7 +483,7 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"generation\x18\x04 \x01(\x04R\n" +
 	"generation\x12 \n" +
 	"\vincarnation\x18\x05 \x01(\fR\vincarnation\x12\x14\n" +
-	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\"\x87\x03\n" +
+	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\"\xe6\x03\n" +
 	"\x10SubscribeRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x12\x1a\n" +
@@ -488,8 +498,10 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"generation\x12 \n" +
 	"\vincarnation\x18\t \x01(\fR\vincarnation\x12.\n" +
 	"\x13wait_for_assignment\x18\n" +
-	" \x01(\bR\x11waitForAssignmentB\x0f\n" +
-	"\r_start_offset\"\xe5\x01\n" +
+	" \x01(\bR\x11waitForAssignment\x12?\n" +
+	"\x19expected_assignment_epoch\x18\v \x01(\x04H\x01R\x17expectedAssignmentEpoch\x88\x01\x01B\x0f\n" +
+	"\r_start_offsetB\x1c\n" +
+	"\x1a_expected_assignment_epoch\"\xe5\x01\n" +
 	"\n" +
 	"AckRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +

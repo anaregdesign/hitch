@@ -59,6 +59,9 @@ message SubscribeRequest {
   uint64 generation = 9;
   // Wait at open for a competing live owner to release or expire.
   bool wait_for_assignment = 10;
+  // Check once on opening against the observed epoch, including zero.
+  // An admitted waiter can then wait through a release or a new lease.
+  optional uint64 expected_assignment_epoch = 11;
 }
 
 message AckRequest {

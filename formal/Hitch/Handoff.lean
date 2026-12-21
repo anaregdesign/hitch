@@ -66,6 +66,16 @@ theorem retry_fenced (s : State) (r : Evidence) (now : Nat) (access : Bool)
   have invalid : ¬ permitted s r now access := fun h => (Nat.ne_of_lt later) h.2.2.1.symm
   simp [release, invalid]
 
+def pinMatches (pin : Option Nat) (s : State) : Bool :=
+  pin.all (· == s.epoch)
+
+theorem old_open_fenced {s s' : State} {r : Evidence} {now : Nat} {access : Bool}
+    (h : release s r now access = some s') {observed : Nat} (prior : observed ≤ s.epoch) :
+    pinMatches (some observed) s' = false := by
+  obtain ⟨_, _, _, _, _, e⟩ := release_preserves_progress h
+  simp [pinMatches, e]
+  omega
+
 theorem release_wakes {s s' : State} {r : Evidence} {now : Nat} {access : Bool}
     (h : release s r now access = some s') (atTime : Nat) :
     recheck s.epoch atTime s' = true ∧ available s' atTime = true := by
