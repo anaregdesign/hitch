@@ -25,6 +25,20 @@ storage, and recovery invariants, see the [specification](specification.md).
 | Catalog | The replicated metadata and timestamp authority for the cluster. Its state includes shard routes, Store endpoints, topology changes, replica assignments, and the timestamp high-water mark. |
 | Cluster incarnation | The identity of a cluster's current history. A restore creates a new incarnation. Routed requests, transaction references, read views, and scan continuations carry this identity. |
 
+## Group handoff
+
+See [Graceful handoff](design/assignment-release.md) for the wire contract.
+
+| Term | Meaning |
+| --- | --- |
+| Topic partition | An ordered log of events and its Group positions within one Keyspace and Topic. |
+| Group | A named subscription with a durable next offset for one Topic partition. |
+| Consumer | A logical reader name scoped to the authenticated principal and Group. |
+| Assignment lease | The time-limited right of a principal and Consumer to receive and acknowledge ranges. An operator restriction can further limit which pair is eligible. |
+| Assignment epoch | A per-Group counter that fences previous leases within one cluster incarnation. It is independent of the Group generation and shard range epoch. |
+| ReleaseAssignment | A conditional owner operation that revokes the current lease and outstanding tokens while preserving the durable next offset. |
+| Waiter | An admitted opening Subscribe that opted to wait on a competing lease and must check again before taking ownership. |
+
 ## Raft
 
 | Term | Meaning |

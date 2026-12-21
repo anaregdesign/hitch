@@ -28,6 +28,22 @@ service MessagingService {
   rpc VerifySource(VerifySourceRequest) returns (VerifySourceResponse);
 }
 
+// Release requires a live lease owned by the authenticated caller.
+// It does not acknowledge any outstanding range or change Group policy.
+service AssignmentService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ReleaseAssignment(ReleaseAssignmentRequest) returns (ReleaseAssignmentResponse);
+}
+
+message ReleaseAssignmentRequest {
+  ShardTarget target = 1;
+  TopicPartition topic = 2;
+  string group = 3;
+  string consumer = 4;
+  uint64 generation = 5;
+  uint64 epoch = 6;
+}
+
 message SubscribeRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
@@ -41,6 +57,11 @@ message SubscribeRequest {
   // apply across all outstanding ranges, including completed gaps.
   uint32 max_in_flight = 8;
   uint64 generation = 9;
+  // Wait at open for a competing live owner to release or expire.
+  bool wait_for_assignment = 10;
+  // Check once on opening against the observed epoch, including zero.
+  // An admitted waiter can then wait through a release or a new lease.
+  optional uint64 expected_assignment_epoch = 11;
 }
 
 message AckRequest {
