@@ -37,6 +37,11 @@ jobs:
         run: |
           commit=$(git rev-parse HEAD)
           git merge-base --is-ancestor "$commit" origin/main
+          version=$(sed -n 's/^ARG HITCH_BUILD_VERSION=//p' store/Dockerfile)
+          if [[ "$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::Store build version $version differs from service tag $GITHUB_REF_NAME"
+            exit 1
+          fi
           image="ghcr.io/${GITHUB_REPOSITORY,,}-$SERVICE"
           printf 'commit=%s\nname=%s\nreference=%s:%s\n' "$commit" "$image" "$image" "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -54,6 +59,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          build-args: ${{ matrix.service == 'store' && format('HITCH_BUILD_VERSION={0}', github.ref_name) || '' }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.image.outputs.reference }}
