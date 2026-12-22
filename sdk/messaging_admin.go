@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -68,7 +69,7 @@ func (s *Keyspace) Inspect(ctx context.Context, sub Subscription) (*ClusterInspe
 	if s == nil || s.client == nil {
 		return nil, invalidRequest("a configured Keyspace is required")
 	}
-	return inspectGroup(ctx, s.client.backend, s.client.operationTimeout, s.topic(sub), sub.Group, sub.ClusterIncarnation)
+	return inspectGroup(ctx, s.client.backend, s.client.operationTimeout, s.topic(sub), sub.Group, sub.ClusterIncarnation, sub.RoutingRevision)
 }
 
 // Inspect reads the current Group state, including the revision of a deleted
@@ -81,18 +82,25 @@ func (a *MessagingAdmin) Inspect(ctx context.Context, topic *ClusterTopicPartiti
 }
 
 func validGroup(topic *ClusterTopicPartition, group string) bool {
-	return ValidKeyspace(topic.GetKeyspace()) && ValidKeyspace(topic.GetTopicId()) && topic.Partition < 256 && ValidKeyspace(group)
+	return ValidKeyspace(topic.GetKeyspace()) && ValidKeyspace(topic.GetTopicId()) && ValidKeyspace(group)
 }
 
-func inspectGroup(ctx context.Context, backend groupReader, timeout time.Duration, topic *ClusterTopicPartition, group string, incarnation []byte) (*ClusterInspectResponse, error) {
+func inspectGroup(ctx context.Context, backend groupReader, timeout time.Duration, topic *ClusterTopicPartition, group string, incarnation []byte, revisions ...uint64) (*ClusterInspectResponse, error) {
 	if !validGroup(topic, group) || len(incarnation) > 64 {
 		return nil, invalidRequest("invalid Topic partition or Group")
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := backend.inspect(ctx, &messaging.InspectRequest{Topic: topic, Group: group, Incarnation: incarnation})
+	var revision uint64
+	if len(revisions) > 0 {
+		revision = revisions[0]
+	}
+	out, err := backend.inspect(ctx, &messaging.InspectRequest{Topic: topic, Group: group, Incarnation: incarnation, RoutingRevision: revision})
 	if err != nil {
 		return nil, normalizeError(err)
+	}
+	if revision != 0 && revision != out.RoutingRevision {
+		return nil, publicError(connect.NewError(connect.CodeAborted, errors.New("Topic routing revision changed")))
 	}
 	if len(out.Incarnation) == 0 || len(out.Incarnation) > 64 || (len(incarnation) > 0 && !bytes.Equal(incarnation, out.Incarnation)) {
 		return nil, publicError(connect.NewError(connect.CodeAborted, routing.ErrClusterIncarnationChanged))
@@ -129,6 +137,7 @@ type Worker struct {
 // the observed Group revision for every partition in order starting at zero.
 // Keep both revisions and the full roster unchanged across retries.
 type RebalancePlan struct {
+	RoutingRevision    uint64
 	Keyspace           string
 	TopicID            string
 	Group              string
@@ -139,18 +148,20 @@ type RebalancePlan struct {
 	Workers            []Worker
 }
 
-// Rebalance assigns each partition by rendezvous hashing over up to 256
+// Rebalance assigns each partition by rendezvous hashing over a versioned roster of
 // distinct workers. An empty roster parks every partition. Each assignment
 // is independent. On error the result contains the confirmed prefix only.
 // Retry the same plan after transient failure, or reconcile using Inspect.
 func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*ClusterControlResponse, error) {
 	if a == nil || a.backend == nil || len(plan.ClusterIncarnation) == 0 || plan.Revision == 0 || !validReason(plan.Reason) ||
-		len(plan.ExpectedRevisions) == 0 || len(plan.ExpectedRevisions) > 256 || len(plan.Workers) > 256 {
+		len(plan.ExpectedRevisions) == 0 || len(plan.ExpectedRevisions) > (1<<20)/8 || len(plan.Workers) > (1<<20)/16 {
 		return nil, invalidRequest("invalid Group rebalance plan")
 	}
+	remaining := 1 << 20
 	seen := make(map[Worker]bool, len(plan.Workers))
 	for _, w := range plan.Workers {
-		if !instanceID(w.Principal) || !ValidKeyspace(w.Consumer) || seen[w] {
+		remaining -= len(w.Principal) + len(w.Consumer) + 16
+		if remaining < 0 || !instanceID(w.Principal) || !ValidKeyspace(w.Consumer) || seen[w] {
 			return nil, invalidRequest("invalid or duplicate Group worker")
 		}
 		seen[w] = true
@@ -158,7 +169,7 @@ func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*
 	topic := &ClusterTopicPartition{Keyspace: plan.Keyspace, TopicId: plan.TopicID}
 	// Check the vector length before changing any partition. Never replace a
 	// caller-supplied CAS value with the revision observed by this read.
-	state, err := inspectGroup(ctx, a.backend, a.timeout, topic, plan.Group, plan.ClusterIncarnation)
+	state, err := inspectGroup(ctx, a.backend, a.timeout, topic, plan.Group, plan.ClusterIncarnation, plan.RoutingRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +182,7 @@ func (a *MessagingAdmin) Rebalance(ctx context.Context, plan RebalancePlan) ([]*
 		w := plan.winner(topic.Partition)
 		result, err := a.Control(ctx, &ClusterControlRequest{
 			Topic: topic, Group: plan.Group, Reason: plan.Reason,
-			ExpectedIncarnation: plan.ClusterIncarnation, ExpectedRevision: expected,
+			ExpectedIncarnation: plan.ClusterIncarnation, ExpectedRevision: expected, RoutingRevision: state.RoutingRevision,
 			Action:     ClusterControlAction_CONTROL_ACTION_ASSIGN,
 			Assignment: &ClusterAssignment{Revision: plan.Revision, Principal: w.Principal, Consumer: w.Consumer},
 		})

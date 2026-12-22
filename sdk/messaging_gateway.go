@@ -20,7 +20,7 @@ func (b *gatewayBackend) openSubscription(attempt context.Context, s *Subscripti
 	}
 	err := s.handshake(attempt, func(ctx context.Context) (*deliveryStream, error) {
 		return b.messages.Subscribe(ctx, connect.NewRequest(&messaging.SubscribeRequest{
-			Topic: s.space.topic(s.sub), Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation,
+			Topic: s.space.topic(s.sub), Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation, RoutingRevision: s.sub.RoutingRevision,
 			WaitForAssignment: s.sub.WaitForAssignment, ExpectedAssignmentEpoch: s.sub.ExpectedAssignmentEpoch,
 			Incarnation: s.sub.ClusterIncarnation, StartOffset: s.start,
 			MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
@@ -72,7 +72,7 @@ func (b *gatewayBackend) inspect(ctx context.Context, in *messaging.InspectReque
 type operatorGateway struct{ *gatewayBackend }
 
 func (b operatorGateway) inspect(ctx context.Context, in *messaging.InspectRequest) (*ClusterInspectResponse, error) {
-	return unary(ctx, &admin.InspectRequest{Topic: in.Topic, Group: in.Group}, b.admin.Inspect)
+	return unary(ctx, &admin.InspectRequest{Topic: in.Topic, Group: in.Group, RoutingRevision: in.RoutingRevision}, b.admin.Inspect)
 }
 
 func (b operatorGateway) control(ctx context.Context, in *ClusterControlRequest) (*ClusterControlResponse, error) {

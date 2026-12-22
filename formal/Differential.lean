@@ -3,6 +3,7 @@ import Hitch.KeyspaceConfig
 import Hitch.Batch
 import Hitch.Streaming
 import Hitch.Handoff
+import Hitch.AssignmentBatch
 import Hitch.SubscriptionSet
 import Hitch.SubscriptionSplit
 import Hitch.Operations.OnlineBackup
@@ -216,8 +217,37 @@ private def openings : List Json :=
     Json.mkObj [("wait",toJson wait), ("seen",toJson seen), ("inspected",toJson inspected),
       ("first",toJson (standby acquired seen)),("again",toJson (standby refreshed inspected))]
 
+open Hitch.AssignmentBatch in
+private def assignmentCases : List Json := Id.run do
+  let mut rows := []
+  for mask in List.range 32 do
+    let pin : Pin := ⟨1,1,1,1,1⟩
+    let value := fun bit => 1 + (mask / 2^bit) % 2
+    let seen : Pin := ⟨value 0,value 1,value 2,value 3,value 4⟩
+    for temporary in [true,false] do
+      for live in [true,false] do
+        rows := Json.mkObj [("mask",toJson mask),("temporary",toJson temporary),("live",toJson live),
+          ("allowed",toJson (retry pin seen temporary live).isSome)] :: rows
+  return rows
+
+private def assignmentChunks : List Json :=
+  [0,1,255,256,257].flatMap fun n =>
+  [0,1,262143,262144,262145].flatMap fun used =>
+  [1,2,262144,262145].map fun extra =>
+    Json.mkObj [("count",toJson n),("used",toJson used),("extra",toJson extra),
+      ("fits",toJson (Hitch.AssignmentBatch.fits n used extra))]
+
+private def assignmentOutcomes : List Json :=
+  [true,false].flatMap fun a =>
+  [true,false].flatMap fun b =>
+  [true,false].map fun c =>
+    Json.mkObj [("attempted",toJson a), ("replied",toJson b),("ok",toJson c),
+       ("confirmed",toJson (Hitch.AssignmentBatch.confirmed a b c))]
+
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
+  IO.println (Json.mkObj [("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
+    ("assignmentOutcomes",toJson assignmentOutcomes), ("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),

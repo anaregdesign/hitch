@@ -40,13 +40,20 @@ func (s *Keyspace) Publish(ctx context.Context, operationID []byte, publication 
 	return s.Apply(ctx, publishRequest(operationID, publication))
 }
 
-// Subscription identifies one independently acknowledged partition. Consumer
+// AssignmentPosition identifies one independently acknowledged partition. Consumer
 // should be a unique process identity within a Group.
+type AssignmentPosition struct {
+	Keyspace     string
+	Subscription Subscription
+}
+
+// Subscription scopes delivery to an observed Topic routing revision.
 type Subscription struct {
-	TopicID   string
-	Partition uint32
-	Group     string
-	Consumer  string
+	RoutingRevision uint64
+	TopicID         string
+	Partition       uint32
+	Group           string
+	Consumer        string
 	// Copy Generation and ClusterIncarnation from Inspect for an administered
 	// Group. A stream never acquires a newer generation on reconnect.
 	Generation         uint64
@@ -139,7 +146,7 @@ func (s *Keyspace) Subscribe(ctx context.Context, sub Subscription, start *uint6
 }
 
 func (sub Subscription) valid() bool {
-	return ValidKeyspace(sub.TopicID) && sub.Partition < 256 && ValidKeyspace(sub.Group) && ValidKeyspace(sub.Consumer) &&
+	return ValidKeyspace(sub.TopicID) && ValidKeyspace(sub.Group) && ValidKeyspace(sub.Consumer) &&
 		len(sub.ClusterIncarnation) <= 64 && (sub.Generation == 0 || len(sub.ClusterIncarnation) != 0)
 }
 
@@ -368,7 +375,7 @@ func (s *Keyspace) ReleaseAssignment(ctx context.Context, sub Subscription, epoc
 	defer cancel()
 	return normalizeError(s.client.backend.releaseAssignment(ctx, &messaging.ReleaseAssignmentRequest{
 		Topic: s.topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation,
-		Incarnation: sub.ClusterIncarnation, Epoch: epoch,
+		Incarnation: sub.ClusterIncarnation, Epoch: epoch, RoutingRevision: sub.RoutingRevision,
 	}))
 }
 
