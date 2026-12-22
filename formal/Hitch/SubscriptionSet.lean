@@ -93,4 +93,23 @@ theorem fair_step (size start winner waiting : Nat)
   by_cases h : winner + 1 = size <;> simp only [h, ite_true, ite_false] <;>
     split at first <;> split at first <;> (repeat' split) <;> omega
 
+-- HM-02. A received frame and a checked Refresh can update the pin.
+-- Neither can change the caller's requested behavior under contention.
+structure Opening where
+  waitForAssignment : Bool
+  epoch : Nat
+
+def repin (o : Opening) (observed : Nat) : Opening := {o with epoch := observed}
+
+def standby (o : Opening) (current : Nat) : Bool :=
+  decide (o.epoch = current) && o.waitForAssignment
+
+theorem reopen_wait (o : Opening) (seen inspected : Nat) :
+    standby (repin (repin o seen) inspected) inspected = o.waitForAssignment := by
+  simp [standby,repin]
+
+theorem changed_fenced (o : Opening) (seen current : Nat) (changed : seen ≠ current) :
+    standby (repin o seen) current = false := by
+  simp [standby,repin,changed]
+
 end Hitch.SubscriptionSet
