@@ -37,3 +37,26 @@ with bounded memory, reject gaps, wrong byte positions, duplicate pages
 and incomplete series before publication. No single page changes a
 cursor. Fresh initialization is required for the new Store format.
 
+
+## Verification boundaries
+
+| ID | Proven in Hitch.TopicLifecycle | Tested in Go |
+| --- | --- | --- |
+| H-RET-01 | admitted_capacity, rolling_length | TestRetentionPages, TestRetentionTransferLimits |
+| H-RET-02 | protected_preserved | TestLeanRetention (72 cases), TestProtectedSaturationAndReceiptReplay, TestRelayRotatesPastFullOffersAtCapacity |
+| H-RET-03 | protected_preserved, rolling_length | TestMessagingReclaimAndAppendShareRevision, TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC, TestRetentionPages |
+
+**Tested** on a local macOS process, GOMAXPROCS=4, using
+`go test -c ./store/internal/mvcc` then
+`/usr/bin/time -l ./mvcc.test -test.run '^TestRetentionPages$' -test.v`.
+A single hot key, 4 MiB budget and an unopened protected Group retained
+4,096,968 bytes in ten 400 KiB writes in 119 ms. All 32 further offers
+were refused in 1.15 ms by the in-memory transition. Reading and ACKing
+ten offsets from the decoded restored state took 0.125 ms. Process
+peak RSS was 86,540,288 bytes including the test's full input, bad
+backups, duplicate records and assertion copies. One observation only.
+
+**Assumed** local durable Tarp commits and a consistent export pin.
+**Unverified** production RSS, sustained throughput and catch-up time
+over a network under this workload. The replay measurement excludes
+quorum, decoding, disk and consumer work.

@@ -63,6 +63,17 @@ func TestRetentionPages(t *testing.T) {
 	}
 	t.Logf("10 x 400 KiB, %d retained in %s", used, time.Since(start))
 	verify(m)
+	start = time.Now()
+	for i := range 32 {
+		id := messaging.Digest(binary.BigEndian.AppendUint64(nil, 100+uint64(i)))
+		e := &cluster.TopicEvent{EventId: id, TransactionId: id, CommitTs: 12, Publication: &kv.Publication{TopicId: "events", Key: key, Payload: make([]byte, 400<<10)}}
+		b := &cluster.SourcePrefix{Key: key, Generation: 1, First: state.Next, Events: []*cluster.TopicEvent{e}}
+		if _, err := topic.Transfer(state, []*cluster.SourcePrefix{b}, nil); err != messaging.ErrFull {
+			t.Fatalf("missing pressure at %d: %v", i, err)
+		}
+	}
+	t.Logf("32 rejected hot offers in %s", time.Since(start))
+	verify(m)
 	requireNoError(t, m.Close())
 	m = openTestMachine(t, dir)
 	m.ConfigureMessaging(policy)
