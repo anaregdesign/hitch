@@ -29,7 +29,7 @@ type SeedStore struct {
 type Config struct {
 	GatewayID                      string
 	ListenAddr                     string
-	ReadinessAddr                  string
+	HealthAddr                     string
 	RequestTimeout                 time.Duration
 	SeedStores                     []SeedStore
 	TLS                            identity.Files
@@ -88,9 +88,19 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		}
 		cfg.ListenAddr = address
 	}
-	cfg.ReadinessAddr, _ = lookup("HITCH_GATEWAY_READINESS_ADDR")
-	if cfg.ReadinessAddr != "" && !validListenAddr(cfg.ReadinessAddr) {
-		return Config{}, errors.New("HITCH_GATEWAY_READINESS_ADDR must be empty or contain a host:port address")
+	cfg.HealthAddr, _ = lookup("HITCH_GATEWAY_HEALTH_ADDR")
+	// Existing installations may still bind the pre-v0.24 readiness address.
+	if old, _ := lookup("HITCH_GATEWAY_READINESS_ADDR"); old != "" {
+		if !validListenAddr(old) {
+			return Config{}, errors.New("HITCH_GATEWAY_READINESS_ADDR must contain a host:port address")
+		}
+		if cfg.HealthAddr != "" && old != cfg.HealthAddr {
+			return Config{}, errors.New("HITCH_GATEWAY_HEALTH_ADDR conflicts with HITCH_GATEWAY_READINESS_ADDR")
+		}
+		cfg.HealthAddr = old
+	}
+	if cfg.HealthAddr != "" && !validListenAddr(cfg.HealthAddr) {
+		return Config{}, errors.New("HITCH_GATEWAY_HEALTH_ADDR must be empty or contain a host:port address")
 	}
 	if duration, ok := lookup("HITCH_GATEWAY_REQUEST_TIMEOUT"); ok {
 		timeout, err := time.ParseDuration(duration)

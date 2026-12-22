@@ -67,6 +67,7 @@ type Config struct {
 	Messaging             *messaging.Policy
 	StoreID               uint64
 	ListenAddr            string
+	HealthAddr            string
 	DataDir               string
 	Bootstrap             bool
 	Incarnation           []byte
@@ -256,6 +257,11 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 	cfg.ListenAddr, _ = valueOrDefault(lookup, "HITCH_STORE_LISTEN_ADDR", defaultListenAddr)
 	if err := validateListenAddress(cfg.ListenAddr); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_LISTEN_ADDR: %w", err)
+	}
+	if cfg.HealthAddr, _ = lookup("HITCH_STORE_HEALTH_ADDR"); cfg.HealthAddr != "" {
+		if err := validateListenAddress(cfg.HealthAddr); err != nil {
+			return Config{}, fmt.Errorf("HITCH_STORE_HEALTH_ADDR: %w", err)
+		}
 	}
 	seedList, _ := lookup("HITCH_STORE_SEEDS")
 	if cfg.SeedStores, err = ParseSeedStores(seedList); err != nil {

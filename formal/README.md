@@ -44,6 +44,13 @@ over four Stores and replays Begin histories through retry, expiry and exhaustio
 The checks use fresh temporary files and uncached tests. A missing suite,
 truncated corpus, unexpected error or disagreement fails the job.
 
+For [private probes](../docs/design/health.md), `verify-health.sh` compares
+60 Store and 120 Gateway HTTP cases. The command tests also compare eight
+cases per role at the boundary between the process and its probe handler.
+The Store model takes a published RPC listener as evidence of completed
+local recovery. The Gateway model takes the authenticated Catalog result
+as an input. Run the Compose suite to exercise actual mTLS connections.
+
 These are bounded comparisons. The model assumes authenticated inputs and
 decoded Protobuf fields. The SDK tests exercise actual prepared request sizes
 and both transports. The Store tests cover durable intent replays, staggered

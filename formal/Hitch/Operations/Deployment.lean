@@ -1,4 +1,5 @@
 import Hitch.Topology
+import Hitch.Health
 
 /-! Default three-voter availability, Gateway readiness and command startup. -/
 
@@ -99,6 +100,30 @@ theorem subsequent_success_restores_readiness (current : GatewayHealth)
     (success : catalogProbe reachable mutualTLS fresh withinDeadline = true) :
     (current.probe reachable mutualTLS fresh withinDeadline).ready = true := by
   simp [GatewayHealth.probe, GatewayHealth.ready, running, listening, success]
+
+/-- HP-02. A Store publishes its listener only after local recovery.
+    The admission gate can close independently of the listener. -/
+def storeStatus (route : Health.Route) (bound admitting draining : Bool) : Nat :=
+  Health.status route .get true (bound && admitting) draining true
+
+/-- The most recent check is the authenticated lookup shared by probes. -/
+def GatewayHealth.status (current : GatewayHealth) (route : Health.Route) (draining : Bool) : Nat :=
+  Health.status route .get current.running current.listening draining current.latestProbe
+
+theorem store_ready_iff (bound admitting draining : Bool) :
+    storeStatus .ready bound admitting draining = 204 ↔ bound ∧ admitting ∧ ¬draining := by
+  simp [storeStatus, Health.ready_iff, and_assoc]
+
+theorem gateway_ready_iff (g : GatewayHealth) (draining : Bool) :
+    g.status .ready draining = 204 ↔ g.ready ∧ ¬draining := by
+  simp [GatewayHealth.status, GatewayHealth.ready, Health.ready_iff, and_assoc, and_comm,
+    and_left_comm]
+
+theorem probes_during_drain (g : GatewayHealth) (running : g.running = true)
+    (bound admitting : Bool) :
+    storeStatus .live bound admitting true = 204 ∧ storeStatus .ready bound admitting true = 503 ∧
+    g.status .live true = 204 ∧ g.status .ready true = 503 := by
+  simp [storeStatus, GatewayHealth.status, Health.status, running]
 
 /-- Store peer discovery has its own visibility gate to permit bootstrap before quorum.
     DNS and local recovery are deployment inputs, independent of this Store's client readiness. -/

@@ -22,12 +22,18 @@ resources; a Gateway may share a host with a Store. With fewer hosts the extra
 replica remains unscheduled. Choose independent failure domains and durable
 storage for HA; three kind nodes on one machine are not three physical hosts.
 
-The Deployments set `HITCH_GATEWAY_READINESS_ADDR=:8080` and kubelet polls
-`GET /readyz` every two seconds. The Gateway performs an authenticated Catalog lookup on demand.
-Concurrent probes reuse the result for two seconds. An idle Gateway sends no periodic probe. A failed check removes that
-Gateway from the ready endpoints, and a successful check restores it while
-the Gateway process and its RPC listener keep running. The Service exposes
-only the mTLS RPC port, `8443`. See [Gateway readiness](../../docs/operations.md#gateway-readiness).
+Each Store and Gateway Pod serves private HTTP probes on port 8081.
+The templates set `HITCH_STORE_HEALTH_ADDR` and `HITCH_GATEWAY_HEALTH_ADDR`
+respectively. Startup and liveness probes request `/livez`. Readiness probes
+request `/readyz` every two seconds with a three-second timeout. The Services
+expose only the mTLS RPC port, 8443. Restrict Pod port 8081 to the deployment
+network and keep it out of Ingress.
+
+The Store becomes ready after local recovery and RPC admission, including
+before quorum. The Gateway checks the Catalog over mTLS on demand and shares
+results for less than a second. A failed check withdraws Gateway readiness
+without restarting the process or closing the RPC listener. See the
+[status codes and migration steps](../../docs/operations.md#gateway-readiness).
 
 ## Render the manifests
 
@@ -131,6 +137,9 @@ runs both profiles on Linux with the published Store and Gateway digests and
 a probe built against the checksummed public SDK and PB modules.
 
 ## Verification
+
+- `Hitch.Operations.store_ready_iff` requires local Store admission independently of quorum.
+- `Hitch.Operations.probes_during_drain` keeps the process live while refusing readiness during drain.
 
 - `Hitch.Documentation.Deployment.kubernetes_anti_affinity_requires_three_hosts` requires at least three eligible hosts to separate the three Store voters.
 - `Hitch.Documentation.Deployment.kubernetes_profiles_can_share_three_eligible_hosts` gives a placement on three eligible hosts when Store and Gateway anti-affinity apply separately.

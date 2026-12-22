@@ -36,6 +36,24 @@ case "$#:$*" in
     *) echo 'usage: render.sh [--seeds]' >&2; exit 1 ;;
 esac
 
+health_probes() {
+    cat <<EOF
+          startupProbe:
+            httpGet: {path: /livez, port: health}
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet: {path: /livez, port: health}
+            periodSeconds: 10
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet: {path: /readyz, port: health}
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 1
+EOF
+}
+
 cat <<EOF
 apiVersion: v1
 kind: Service
@@ -103,7 +121,9 @@ spec:
               drop: ["ALL"]
           ports:
             - {name: rpc, containerPort: 8443}
+            - {name: health, containerPort: 8081}
           env:
+            - {name: HITCH_STORE_HEALTH_ADDR, value: ":8081"}
             - {name: HITCH_STORE_ID, value: "$id"}
             - {name: HITCH_STORE_KEYSPACE_GRANTS, value: "coordinator/$principal=default,coordinator/$principal=secondary"}
             - {name: HITCH_STORE_DATA_DIR, value: "/var/lib/hitch"}
@@ -113,9 +133,7 @@ spec:
             - {name: HITCH_TLS_CERT_FILE, value: "/etc/hitch/pki/cert.pem"}
             - {name: HITCH_TLS_KEY_FILE, value: "/etc/hitch/pki/key.pem"}
             - {name: HITCH_TLS_CA_FILE, value: "/etc/hitch/pki/ca.pem"}
-          readinessProbe:
-            tcpSocket: {port: rpc}
-            periodSeconds: 2
+$(health_probes)
           volumeMounts:
             - {name: data, mountPath: /var/lib/hitch}
             - {name: credentials, mountPath: /etc/hitch/pki, readOnly: true}
@@ -206,10 +224,10 @@ spec:
               drop: ["ALL"]
           ports:
             - {name: rpc, containerPort: 8443}
-            - {name: readiness, containerPort: 8080}
+            - {name: health, containerPort: 8081}
           env:
             - {name: HITCH_GATEWAY_ID, value: "gateway-$id"}
-            - {name: HITCH_GATEWAY_READINESS_ADDR, value: ":8080"}
+            - {name: HITCH_GATEWAY_HEALTH_ADDR, value: ":8081"}
             - {name: HITCH_STORE_SEEDS, value: "$seeds"}
             - {name: HITCH_TLS_CERT_FILE, value: "/etc/hitch/pki/cert.pem"}
             - {name: HITCH_TLS_KEY_FILE, value: "/etc/hitch/pki/key.pem"}
@@ -218,11 +236,7 @@ spec:
             - name: HITCH_GATEWAY_PRINCIPALS
               value: >-
                 [{"role":"client","id":"$principal","keyspaces":["default","secondary"],"cert_file":"/etc/hitch/pki/coordinator-cert.pem","key_file":"/etc/hitch/pki/coordinator-key.pem"}]
-          readinessProbe:
-            httpGet: {path: /readyz, port: readiness}
-            periodSeconds: 2
-            timeoutSeconds: 3
-            failureThreshold: 1
+$(health_probes)
           volumeMounts:
             - {name: credentials, mountPath: /etc/hitch/pki, readOnly: true}
       volumes:

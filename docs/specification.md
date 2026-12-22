@@ -549,12 +549,27 @@ At three Stores, every Store hosts a replica of the catalog Raft group and of ev
 
 Kubernetes is the reference deployment. Run Gateways as a Deployment behind an endpoint that passes client TLS through to a Gateway, or configure public Connect clients with Gateway instance origins. When using a shared origin, provision it as a DNS SAN on each serving certificate while keeping separate instance identities. Run Stores as a StatefulSet with a stable peer address and persistent volume per instance. Publish Store peer DNS independently of readiness, for example through a headless Service with `publishNotReadyAddresses`. An initial voter must be reachable after local recovery while it is still waiting for quorum. Check each Store ID against its credential and persistent state. Disable ingress retries for a dispatched Apply. The same binaries support equivalent endpoints and persistent directories outside Kubernetes. [Kubernetes Pod DNS](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/#pods)
 
-Gateways become ready after authenticated catalog discovery and after their
-client listener starts accepting connections. Kubernetes uses a dedicated HTTP
-readiness listener. A probe triggers an authenticated Catalog lookup when the cached result is two seconds old. Concurrent probes share the check. There is no idle readiness loop. A failed probe
-removes the Gateway from the client Service until a later probe succeeds. The
-Gateway process and mTLS listener remain available during a temporary catalog
-failure. [Kubernetes readiness probes](https://kubernetes.io/docs/concepts/workloads/pods/probes/#readiness-probe)
+### Private health probes
+
+[Issue #219](https://github.com/anaregdesign/hitch/issues/219) adopts the
+[shared probe contract](design/health.md) and the [role definitions](glossary.md#private-health-probes).
+
+- **HP-01** When configured, bind a separate private HTTP listener before Store
+  recovery or Gateway discovery. Serve unauthenticated GET and HEAD only on
+  `/livez` and `/readyz`. Keep RPC, metrics and operator endpoints on mTLS.
+- **HP-02** While the process can serve probes, `/livez` returns 204 even during
+  startup, loss of quorum or drain. Store readiness requires local recovery,
+  a bound RPC listener and foreground RPC admission. A Store checks no peers.
+  Gateway readiness requires a bound client listener and a successful Catalog
+  check. Neither process is ready during drain. Return 204 when ready or 503
+  otherwise, with no body.
+- **HP-03** The Gateway must discover the Catalog before binding its client
+  listener. After binding, only readiness requests initiate a Catalog check.
+  Concurrent probes share one check with a two-second deadline. Reuse its
+  result for less than one second. Failure withdraws Gateway readiness while
+  RPCs keep listening. A later success restores readiness outside drain.
+- **HP-04** See the [migration steps](operations.md#gateway-readiness) and
+  [differential checks](../formal/README.md#differential-checks).
 
 ## Startup configuration
 
@@ -660,6 +675,10 @@ Use the following scenarios to exercise the contracts against the existing RPC s
 The [contract Issue](https://github.com/anaregdesign/hitch/issues/6) tracks the schema and release. For primary-side independent verification of 2PC, the primary needs participant prepare evidence or a way to query it. `FinishPrimary` currently carries the commit timestamp and transaction identity, and two executions with different remote prepare results can produce the same request. For remote cluster-wide backup orchestration, the catalog needs a maintenance barrier with persisted begin, status and release actions. The existing topology and credential services provide no such action.
 
 ## Verification
+
+- `Hitch.Operations.store_ready_iff` requires local recovery, RPC admission and a Store outside drain.
+- `Hitch.Operations.gateway_ready_iff` checks the Gateway listener, Catalog check and drain.
+- `Hitch.Operations.probes_during_drain` keeps both roles live and unready during drain.
 
 - `Hitch.Decisions.crashDuringFlush` checks atomic state and progress publication in the adopted design.
 

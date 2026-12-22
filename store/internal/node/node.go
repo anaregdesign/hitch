@@ -1247,6 +1247,12 @@ func (n *Node) Handler() http.Handler {
 	})
 }
 
+// AcceptingRPCs reports local foreground admission independently of Raft
+// leadership, quorum, or the availability of any particular shard.
+func (n *Node) AcceptingRPCs() bool {
+	return !n.isShuttingDown() && (n.fgCtx == nil || n.fgCtx.Err() == nil)
+}
+
 func (n *Node) isShuttingDown() bool {
 	return n.shuttingDown.Load() || (n.ctx != nil && n.ctx.Err() != nil)
 }

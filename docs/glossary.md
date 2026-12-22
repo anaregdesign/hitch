@@ -25,6 +25,17 @@ storage, and recovery invariants, see the [specification](specification.md).
 | Catalog | The replicated metadata and timestamp authority for the cluster. Its state includes shard routes, Store endpoints, topology changes, replica assignments, and the timestamp high-water mark. |
 | Cluster incarnation | The identity of a cluster's current history. A restore creates a new incarnation. Routed requests, transaction references, read views, and scan continuations carry this identity. |
 
+## Private health probes
+
+Use the [shared glossary](design/health.md#glossary) for HP-01 through HP-03.
+These terms refine [HP-02](specification.md#private-health-probes) for each role.
+
+| ID | Term | Meaning |
+| --- | --- | --- |
+| HP-S | Store readiness | Local recovery has completed, the mTLS RPC listener is bound and the Store admits foreground RPCs outside drain. A follower can be ready before quorum. |
+| HP-G | Gateway readiness | The Gateway has bound the client listener after authenticated Catalog discovery. Its latest on-demand Catalog check succeeds and drain has not begun. |
+| HP-C | Catalog check | A Gateway lookup through the authenticated Direct SDK. A timeout or an authentication error fails the check. |
+
 ## Group handoff
 
 See [Graceful handoff](design/assignment-release.md) for the wire contract.
@@ -143,6 +154,9 @@ The following terms are used by [online administration](design/online-topics.md)
 | HC07 | Topic tombstone | Retired definition retaining its revision for H-CAT-03. |
 
 ## Verification
+
+- `Hitch.Operations.store_ready_iff` identifies the local conditions for Store readiness.
+- `Hitch.Operations.gateway_ready_iff` connects Gateway readiness to the Catalog check and drain.
 
 - `Hitch.KV.split_namespace_roundtrip` proves that the modeled physical framing recovers the exact Keyspace and suffix.
 - `Hitch.KV.successful_apply_has_one_revision` covers the meaning of a shared revision for puts in one Apply.

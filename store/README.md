@@ -75,6 +75,7 @@ Note: `PlacementService.LookupShard` confirms `Catalog` route ownership and repl
 | `HITCH_STORE_ID`, `HITCH_STORE_DATA_DIR`, `HITCH_STORE_SEEDS` | Required | Unique nonzero Store ID, dedicated persistent directory, and canonical 3-voter seed list (`1=https://...,2=https://...,3=https://...`). |
 | `HITCH_TLS_CERT_FILE`, `HITCH_TLS_KEY_FILE`, `HITCH_TLS_CA_FILE` | Required | Dual server/client Store certificate (`hitch://store/<id>`) and cluster CA bundle. |
 | `HITCH_STORE_KEYSPACE_GRANTS` | Required | Comma-separated `coordinator/<id>=<name>` and `operator/<id>=<name>` grants. |
+| `HITCH_STORE_HEALTH_ADDR` | Unset | [Private HTTP probes](../docs/design/health.md) for GET and HEAD on `/livez` and `/readyz`. Readiness requires local recovery and a bound RPC listener accepting work, independently of leadership or quorum. |
 | `HITCH_STORE_MESSAGING` | Unset | Topic and consumer Group configuration and access policy. See the [Compose example](../deploy/compose/compose.yaml). |
 | `HITCH_STORE_BOOTSTRAP`, `HITCH_CLUSTER_INCARNATION` | `false` / bootstrap-only | Set `HITCH_STORE_BOOTSTRAP=true` with a shared 32-hex-digit incarnation on the three initial `Catalog` voters; omit incarnation on joining Stores (`store-4+`). |
 | `HITCH_STORE_SPLITS` | `default:80` at bootstrap | Comma-separated `<keyspace>:<even-hex-logical-key>` initial shard boundaries in strictly ascending physical key order above `0\x00` (empty hex suffix `<keyspace>:` splits at `<keyspace>\x00`). |
@@ -110,6 +111,8 @@ docker build -t hitch-store:dev ./store
 `store/integration` tests skip automatically unless their disposable Docker Compose fixture environment variables (`HITCH_COMPOSE_FIXTURE_ENV`, `HITCH_COMPOSE_TOPOLOGY_ENV`, `HITCH_COMPOSE_TXN_ENV`, `HITCH_COMPOSE_OPS_ENV`, `HITCH_COMPOSE_BACKUP_SOURCE_ENV`, etc.) are set. Follow [`deploy/compose/README.md`](../deploy/compose/README.md) to run them against an isolated local cluster.
 
 ## Verification
+
+- `Hitch.Operations.store_ready_iff` requires local foreground admission for readiness.
 
 - `Hitch.Storage.replayAfterUncertainApply` makes replay after uncertain batch durability equivalent to applying the entry once.
 - `Hitch.Operations.raft_transport_binds_role_store_and_membership` requires the modeled transport peer to have the Store role, the claimed Store ID, and replica membership.

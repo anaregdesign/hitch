@@ -363,21 +363,40 @@ maintenance.
 
 ## Gateway readiness
 
-Set `HITCH_GATEWAY_READINESS_ADDR` for a dedicated `GET /readyz` probe.
-The listener returns `200` when the client listener has started and the
-latest authenticated catalog probe succeeded. It returns `503` during startup
-and after a failed probe. The response reports readiness only. Keep the probe
-port on the deployment network and publish the regular mTLS Gateway port to
-clients. After startup, the first probe after a two-second cache window
-checks the Catalog with a two-second budget. Concurrent probes share the
-result. A subsequent successful check restores readiness. An idle Gateway
-with no probes performs no scheduled checks.
+Set `HITCH_STORE_HEALTH_ADDR` and `HITCH_GATEWAY_HEALTH_ADDR` on the
+respective processes to enable [private HTTP probes](design/health.md).
+Use a unique address per process, for example `127.0.0.1:8081` for a single
+local process or `:8081` in each Pod. Keep the unauthenticated port off
+client Services and Ingress. Limit access to the deployment network.
 
-Kubernetes removes an unready Gateway from the client Service and adds it back
-when catalog access recovers. Service readiness controls endpoint selection
-for new connections. Configure `GatewayConfig.AdditionalEndpoints` for read failover. Keep Store endpoints for Raft transport reachable while the groups
-form quorums.
-[Kubernetes reference](../deploy/kubernetes/README.md)
+| Request | 204 | 503 |
+| --- | --- | --- |
+| GET or HEAD `/livez` | The process is serving probes, including during recovery and drain. | Local failure. A stopped process cannot answer. |
+| GET or HEAD `/readyz` on Store | Local recovery is complete and the RPC listener accepts work. | Startup, closed admission or drain. |
+| GET or HEAD `/readyz` on Gateway | The client listener is bound and the authenticated Catalog check passed. | Startup, failed check, timeout or drain. |
+
+Check the HTTP status alone. For a local process, run
+`curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8081/readyz`.
+Test authenticated RPCs separately. A ready Store can be a follower and
+cannot guarantee a quorum. Keep Store endpoints reachable for Raft.
+
+The Gateway binds its client listener after authenticated Catalog discovery.
+Subsequent readiness requests share a Catalog check with a two-second deadline.
+Reuse the result for less than one second from completion. An idle Gateway
+performs no scheduled checks. A failed check removes it from the Kubernetes
+client Service until a later check succeeds. Existing connections may remain
+open. Configure `GatewayConfig.AdditionalEndpoints` for read failover.
+
+### Migrating to v0.24.0
+
+1. Allow 200 and 204 in existing Gateway readiness monitors during the rollout.
+   Keep `HITCH_GATEWAY_READINESS_ADDR` at its old address for older images.
+2. Deploy the new images with the [matching Pod templates](../deploy/kubernetes/README.md).
+   Set each health address and switch probes together with its image. The
+   templates replace Store TCP readiness and use port 8081 on both roles.
+3. Require 204 after migration and remove the old Gateway variable. For
+   rollback restore the earlier image and Pod template together. The earlier
+   Store has no HTTP probes and the earlier Gateway serves only GET `/readyz`.
 
 ## Transaction recovery
 
@@ -987,6 +1006,9 @@ fixture budget prescribes production sizing.
 [Startup and command settings](configuration.md) · [Local recovery drill](../deploy/compose/README.md#operations-and-recovery)
 
 ## Verification
+
+- `Hitch.Operations.store_ready_iff` identifies the local Store admission gate.
+- `Hitch.Operations.probes_during_drain` preserves liveness while withdrawing readiness.
 
 - `Hitch.Operations.OnlineBackup.last_backup_cut_retries_but_cannot_be_replaced` checks the last cut, retry and lease expiry.
 - `Hitch.Operations.Backup.restored_seed_has_usable_successor` reserves a timestamp above the restored cut and below the exhausted sentinel.
