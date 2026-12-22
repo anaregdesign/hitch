@@ -9,6 +9,7 @@ import Hitch.SubscriptionSet
 import Hitch.SubscriptionBudget
 import Hitch.SubscriptionGrant
 import Hitch.Operations.OnlineBackup
+import Hitch.Operations.Deployment
 
 /-! Emit executable model predictions and their inputs together. The Go tests
     consume these cases using the same checkout's SDK and Store packages. -/
@@ -293,8 +294,20 @@ private def rosterCases : List Json :=
     Json.mkObj [("prior",toJson prior),("winner",toJson winner),("revision",toJson rev),
        ("epoch",toJson v.epoch),("next",toJson v.next)]
 
+open Hitch.Operations in
+private def healthCases : List Json :=
+  [true,false].flatMap fun bound =>
+  [true,false].flatMap fun passed =>
+  [true,false].map fun draining =>
+    let g : GatewayHealth := ⟨true, bound, passed⟩
+    Json.mkObj [("bound",toJson bound), ("passed",toJson passed), ("draining",toJson draining),
+      ("storeLive",toJson (storeStatus .live bound passed draining)),
+      ("storeReady",toJson (storeStatus .ready bound passed draining)),
+      ("gatewayLive",toJson (g.status .live draining)),
+      ("gatewayReady",toJson (g.status .ready draining))]
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("routes",toJson routeCases),("rosters",toJson rosterCases),("retention",toJson retentionCases),("admission",toJson admissionCases), ("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
+  IO.println (Json.mkObj [("roleProbes",toJson healthCases), ("routes",toJson routeCases),("rosters",toJson rosterCases),("retention",toJson retentionCases),("admission",toJson admissionCases), ("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
     ("assignmentOutcomes",toJson assignmentOutcomes), ("openings",toJson openings), ("grants",toJson grants), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),

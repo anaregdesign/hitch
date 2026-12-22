@@ -21,6 +21,11 @@ sh deploy/compose/hitch-compose.sh "$fixture_env" ps
 
 Each invocation of the PKI generator creates a private temporary directory, a unique Compose project, separate Store credentials, and a test coordinator credential. The three Store containers use independent project-scoped data volumes and share the Store image. The wrapper uses the generated environment file even when the shell already has Compose project or fixture settings.
 
+The fixture also enables [private HTTP probes](../../docs/design/health.md)
+on port 8081 of each Store and Gateway. This port stays on the Compose network.
+The conformance runner checks the probe responses, rejection of anonymous TLS on
+the RPC port and authorized operator access to metrics.
+
 Connect to the Stores at `https://localhost:18441`, `https://localhost:18442` and `https://localhost:18443`. The fixture directory is the parent of `$fixture_env`. Trust its `ca.pem`, use `coordinator/cert.pem` and `coordinator/key.pem` for SDK procedures, and use `store-2/cert.pem` and `store-2/key.pem` to exercise internal procedures as Store 2.
 
 Run the fixed-range integration suite against a freshly generated fixture. It kills one Store and restarts the service containers while retaining their data.
@@ -271,6 +276,8 @@ full `backup-data` volume name when using the restore overlay (`restore.yaml` ke
 until live verification completes).
 
 ## Verification
+
+- `Hitch.Health.head_get` gives GET and HEAD equivalent status codes.
 
 - `Hitch.Documentation.Deployment.compose_down_preserves_volume_unless_own_project_requests_removal` scopes modeled volume removal to the selected Compose project when explicitly requested.
 - `Hitch.Topology.boot_mismatch_cannot_reopen_or_vote` rejects reopening or voting with a mismatched bootstrap layout.

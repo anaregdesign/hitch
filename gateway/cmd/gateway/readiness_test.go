@@ -50,6 +50,8 @@ func TestGatewayReadinessFollowsCatalogAvailabilityWhileRPCStaysUp(t *testing.T)
 		})
 	}()
 	waitForReadiness(t, ctx, probeURL, http.StatusServiceUnavailable)
+	checkProbeRequest(t, ctx, probeURL+"/livez", http.MethodGet, http.StatusNoContent)
+	checkProbeRequest(t, ctx, probeURL+"/readyz", http.MethodHead, http.StatusServiceUnavailable)
 	select {
 	case <-binding:
 		t.Fatal("public listener bound before a successful catalog lookup")
@@ -70,15 +72,18 @@ func TestGatewayReadinessFollowsCatalogAvailabilityWhileRPCStaysUp(t *testing.T)
 	case <-ctx.Done():
 		t.Fatal("Gateway did not bind its public listener")
 	}
-	waitForReadiness(t, ctx, probeURL, http.StatusOK)
+	waitForReadiness(t, ctx, probeURL, http.StatusNoContent)
+	checkProbeRequest(t, ctx, probeURL+"/livez", http.MethodHead, http.StatusNoContent)
+	checkProbeRequest(t, ctx, probeURL+"/readyz", http.MethodHead, http.StatusNoContent)
 	checkProbeRequest(t, ctx, probeURL+"/metrics", http.MethodGet, http.StatusNotFound)
 	checkProbeRequest(t, ctx, probeURL+"/readyz", http.MethodPost, http.StatusMethodNotAllowed)
 
 	available.Store(false)
 	waitForReadiness(t, ctx, probeURL, http.StatusServiceUnavailable)
+	checkProbeRequest(t, ctx, probeURL+"/livez", http.MethodGet, http.StatusNoContent)
 	checkPublicListener(t, tlsFixture.Client(), ctx, rpcURL)
 	available.Store(true)
-	waitForReadiness(t, ctx, probeURL, http.StatusOK)
+	waitForReadiness(t, ctx, probeURL, http.StatusNoContent)
 	checkPublicListener(t, tlsFixture.Client(), ctx, rpcURL)
 	cancel()
 	if err := <-done; err != nil {
@@ -96,7 +101,7 @@ func TestGatewayShutdownCancelsInFlightReadinessCheck(t *testing.T) {
 	inFlight := make(chan context.Context, 1)
 	var calls atomic.Int32
 	refresh := func(ctx context.Context) error {
-		if calls.Add(1) == 1 {
+		if calls.Add(1) <= 2 { // startup discovery and the first readiness request
 			return nil
 		}
 		inFlight <- ctx
@@ -108,11 +113,11 @@ func TestGatewayShutdownCancelsInFlightReadinessCheck(t *testing.T) {
 		done <- serveGateway(ctx, public, func() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }, probe, refresh)
 	}()
 	url := "http://" + probe.Addr().String()
-	waitForReadiness(t, ctx, url, http.StatusOK)
+	waitForReadiness(t, ctx, url, http.StatusNoContent)
 	select {
 	case <-inFlight:
 		t.Fatal("catalog polled without a probe")
-	case <-time.After(catalogCheckEvery + 100*time.Millisecond):
+	case <-time.After(time.Second + 100*time.Millisecond):
 	}
 	go func() {
 		res, err := http.Get(url + "/readyz")
@@ -191,7 +196,11 @@ func checkProbeRequest(t *testing.T, ctx context.Context, url, method string, ex
 	if err != nil {
 		t.Fatal(err)
 	}
+	body, err := io.ReadAll(res.Body)
 	res.Body.Close()
+	if err != nil || len(body) != 0 || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("probe %s %s: body=%q err=%v headers=%v", method, url, body, err, res.Header)
+	}
 	if res.StatusCode != expected {
 		t.Fatalf("probe request %s %s = %d, want %d", method, url, res.StatusCode, expected)
 	}

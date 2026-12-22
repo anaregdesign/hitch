@@ -25,7 +25,7 @@ func TestGatewayStartupSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.ReadinessAddr != "" ||
+	if cfg.GatewayID != "gateway-1" || cfg.RequestTimeout != 10*time.Second || cfg.ListenAddr != ":8443" || cfg.HealthAddr != "" ||
 		cfg.ParallelSecondaryPrewriteLimit != 8 || !cfg.CachedPrimaryFinishRoute {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
@@ -67,17 +67,26 @@ func TestGatewayStartupSettings(t *testing.T) {
 		t.Fatalf("expected argument rejection, got %v", err)
 	}
 	for _, address := range []string{"", ":8080", "127.0.0.1:8080", "[::1]:8080"} {
-		vars["HITCH_GATEWAY_READINESS_ADDR"] = address
+		vars["HITCH_GATEWAY_HEALTH_ADDR"] = address
 		cfg, err := Parse(nil, lookup)
-		if err != nil || cfg.ReadinessAddr != address {
-			t.Fatalf("readiness address %q configured as %q, %v", address, cfg.ReadinessAddr, err)
+		if err != nil || cfg.HealthAddr != address {
+			t.Fatalf("health address %q configured as %q, %v", address, cfg.HealthAddr, err)
 		}
 	}
 	for _, address := range []string{" ", "localhost", "http://localhost:8080", ":65536"} {
-		vars["HITCH_GATEWAY_READINESS_ADDR"] = address
-		if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_GATEWAY_READINESS_ADDR") {
-			t.Fatalf("expected readiness address %q to be rejected, got %v", address, err)
+		vars["HITCH_GATEWAY_HEALTH_ADDR"] = address
+		if _, err := Parse(nil, lookup); err == nil || !strings.Contains(err.Error(), "HITCH_GATEWAY_HEALTH_ADDR") {
+			t.Fatalf("expected health address %q to be rejected, got %v", address, err)
 		}
+	}
+	vars["HITCH_GATEWAY_READINESS_ADDR"] = ":8080"
+	vars["HITCH_GATEWAY_HEALTH_ADDR"] = ":8081"
+	if _, err := Parse(nil, lookup); err == nil {
+		t.Fatal("conflicting Gateway probe addresses accepted")
+	}
+	delete(vars, "HITCH_GATEWAY_HEALTH_ADDR")
+	if cfg, err := Parse(nil, lookup); err != nil || cfg.HealthAddr != ":8080" {
+		t.Fatalf("legacy Gateway probe address: %+v, %v", cfg, err)
 	}
 	delete(vars, "HITCH_GATEWAY_READINESS_ADDR")
 	vars["HITCH_GATEWAY_REQUEST_TIMEOUT"] = "0s"

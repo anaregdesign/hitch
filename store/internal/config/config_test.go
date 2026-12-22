@@ -9,6 +9,25 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/identity"
 )
 
+func TestStoreHealthAddress(t *testing.T) {
+	env := commonEnv()
+	if cfg, err := Parse(nil, lookup(env)); err != nil || cfg.HealthAddr != "" {
+		t.Fatalf("default probe address: %+v, %v", cfg, err)
+	}
+	for _, addr := range []string{"", ":8081", "127.0.0.1:0", "[::1]:8081"} {
+		env["HITCH_STORE_HEALTH_ADDR"] = addr
+		if cfg, err := Parse(nil, lookup(env)); err != nil || cfg.HealthAddr != addr {
+			t.Fatalf("probe address %q: %+v, %v", addr, cfg, err)
+		}
+	}
+	for _, addr := range []string{"http://localhost:8081", " ", ":65536", "localhost"} {
+		env["HITCH_STORE_HEALTH_ADDR"] = addr
+		if _, err := Parse(nil, lookup(env)); err == nil || !strings.Contains(err.Error(), "HITCH_STORE_HEALTH_ADDR") {
+			t.Fatalf("expected invalid probe address %q to be rejected, got %v", addr, err)
+		}
+	}
+}
+
 func TestParseBootstrapAndJoin(t *testing.T) {
 	env := commonEnv()
 	cfg, err := Parse(nil, lookup(env))

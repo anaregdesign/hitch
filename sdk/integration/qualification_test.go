@@ -144,7 +144,7 @@ func (q *parityFixture) startGateway(t *testing.T, index int) {
 	command := exec.Command(binary)
 	command.Env = append(os.Environ(),
 		"HITCH_GATEWAY_ID="+id, "HITCH_GATEWAY_LISTEN_ADDR="+strings.TrimPrefix(q.origins[index], "https://"),
-		"HITCH_GATEWAY_READINESS_ADDR=", "HITCH_GATEWAY_REQUEST_TIMEOUT=10s", "HITCH_STORE_SEEDS="+q.wire.seedEnv(),
+		"HITCH_GATEWAY_HEALTH_ADDR=", "HITCH_GATEWAY_READINESS_ADDR=", "HITCH_GATEWAY_REQUEST_TIMEOUT=10s", "HITCH_STORE_SEEDS="+q.wire.seedEnv(),
 		"HITCH_TLS_CA_FILE="+filepath.Join(server, "ca.pem"),
 		"HITCH_TLS_CERT_FILE="+filepath.Join(server, "cert.pem"), "HITCH_TLS_KEY_FILE="+filepath.Join(server, "key.pem"),
 		"HITCH_GATEWAY_SIGNING_KEY_FILE="+filepath.Join(q.dir, "gateway-signing.key"),

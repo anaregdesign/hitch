@@ -75,7 +75,7 @@ The binary reads environment variables and rejects CLI flags.
 | `HITCH_GATEWAY_PRINCIPALS` | Required | JSON array of grants. Include at least one client. |
 | `HITCH_GATEWAY_SIGNING_KEY_FILE` | Required | File containing exactly 32 random bytes shared only among Gateway replicas for this cluster. |
 | `HITCH_GATEWAY_LISTEN_ADDR` | `:8443` | Public mTLS listener. |
-| `HITCH_GATEWAY_READINESS_ADDR` | Unset | Optional internal HTTP listener serving `GET /readyz`. |
+| `HITCH_GATEWAY_HEALTH_ADDR` | Unset | Optional private HTTP listener for `/livez` and `/readyz`. [Migration from the previous address](../docs/operations.md#gateway-readiness). |
 | `HITCH_GATEWAY_REQUEST_TIMEOUT` | `10s` | Unary request deadline. Streaming subscriptions use caller cancellation and per-write deadlines. |
 | `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT` | `8` | Concurrent secondary 2PC prewrites. Values 0 and 1 serialize this work. |
 | `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE` | `true` | Attempt the cached primary route before refreshing during commit or rollback. |
@@ -96,7 +96,14 @@ For live TLS rotation, stage the server chain, every outbound chain and the CA b
 
 ## Readiness
 
-The public listener binds only after an authenticated Catalog check succeeds. The optional readiness listener returns 503 during startup and shutdown. After startup an HTTP probe triggers a Catalog check when its cached result is at least two seconds old. Concurrent probes share one check with a two-second deadline. Configure a probe timeout above two seconds. With no incoming probes the Gateway performs no periodic readiness RPCs. Keep this unauthenticated listener private.
+The public listener binds only after authenticated Catalog discovery.
+The [private listener](../docs/design/health.md) accepts unauthenticated GET
+and HEAD. While the process is serving probes, `/livez` returns 204.
+During startup or drain `/readyz` returns 503. Otherwise it checks the
+Catalog over mTLS, returning 204 on success and 503 on failure. Concurrent
+probes share one check with a two-second deadline. Results are reused for
+less than a second. Configure a probe timeout above two seconds. An idle
+Gateway performs no periodic readiness RPCs.
 
 ## Build and test
 

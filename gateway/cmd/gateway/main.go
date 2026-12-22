@@ -112,12 +112,12 @@ func run(ctx context.Context) error {
 	}
 	server.RegisterOnShutdown(credentials.Close)
 	var probeListener net.Listener
-	if cfg.ReadinessAddr != "" {
-		probeListener, err = net.Listen("tcp", cfg.ReadinessAddr)
+	if cfg.HealthAddr != "" {
+		probeListener, err = net.Listen("tcp", cfg.HealthAddr)
 		if err != nil {
-			return fmt.Errorf("listen for Gateway readiness: %w", err)
+			return fmt.Errorf("listen for Gateway health: %w", err)
 		}
-		slog.Info("Gateway readiness listening", "gateway_id", cfg.GatewayID, "address", probeListener.Addr())
+		slog.Info("Gateway health listening", "gateway_id", cfg.GatewayID, "address", probeListener.Addr())
 	}
 	bindPublic := func() (net.Listener, error) {
 		listener, err := net.Listen("tcp", cfg.ListenAddr)

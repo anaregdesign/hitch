@@ -20,6 +20,7 @@ online backup, credential rotation, and isolated restore sequences.
 | `HITCH_STORE_DATA_DIR` | Required | Path to this Store's persistent directory. Each Store requires its own directory. |
 | `HITCH_STORE_SEEDS` | Required | Three comma-separated `id=https://host:port` bootstrap Store origins. Use the same list on every Store. |
 | `HITCH_STORE_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. |
+| `HITCH_STORE_HEALTH_ADDR` | Unset | Optional private HTTP `host:port` for [health probes](design/health.md). The reference manifests use `:8081`. |
 | `HITCH_STORE_BOOTSTRAP` | `false` | Set to `true` on each of the three seed Stores hosting voting replicas of the catalog Raft group. Keep the same bootstrap configuration when restarting that Store. Additional Stores use the default and discover the cluster incarnation through the authenticated seed origins. |
 | `HITCH_CLUSTER_INCARNATION` | Required for bootstrap | Nonzero 16-byte incarnation input encoded as 32 hexadecimal digits. Use the same input across initial voters. Placement advertises the effective incarnation derived from this input and the shared layout. |
 | `HITCH_STORE_KEYSPACE_GRANTS` | Required | Comma-separated exact grants such as `coordinator/orders=shop,operator/ops=shop`. An explicit `*` grants that principal all names. Deploy the same policy on every voter. |
@@ -107,7 +108,8 @@ keys or values. Treat a limit or deadline failure as a closed gate, not a pass.
 | --- | --- | --- |
 | `HITCH_GATEWAY_ID` | Required | Gateway instance name. Use 1 to 128 ASCII letters, digits, periods, underscores or hyphens, beginning with a letter or digit. It must match the Gateway certificate identity. |
 | `HITCH_GATEWAY_LISTEN_ADDR` | `:8443` | TCP listen address in `host:port` form. The Gateway binds the listener after catalog discovery. |
-| `HITCH_GATEWAY_READINESS_ADDR` | Unset | Optional `host:port` address for the dedicated HTTP `GET /readyz` listener. The Kubernetes reference uses `:8080` and keeps the port outside the client Service. |
+| `HITCH_GATEWAY_HEALTH_ADDR` | Unset | Optional private HTTP `host:port` for [health probes](design/health.md). The reference manifests use `:8081`. |
+| `HITCH_GATEWAY_READINESS_ADDR` | Unset | [Migration alias](operations.md#gateway-readiness) for `HITCH_GATEWAY_HEALTH_ADDR`. Conflicting nonempty values prevent startup. |
 | `HITCH_GATEWAY_REQUEST_TIMEOUT` | `10s` | Positive Go duration. It bounds each accepted public operation, including routing and retries. |
 | `HITCH_GATEWAY_PARALLEL_SECONDARY_PREWRITE_LIMIT` | `8` | Canonical integer in `0..8`. Bounds concurrent shard prewrites per two-phase `Apply` (`0` or `1` retains serial prewrites). |
 | `HITCH_GATEWAY_CACHED_PRIMARY_FINISH_ROUTE` | `true` | Tries the cached primary shard route before refreshing on two-phase commit and coordinator rollback. Set to `false` to refresh first. |
