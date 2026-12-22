@@ -12,6 +12,7 @@ import Hitch.Messaging
 import Hitch.Streaming
 import Hitch.Handoff
 import Hitch.SubscriptionSet
+import Hitch.SubscriptionBudget
 import Hitch.SubscriptionSplit
 import Hitch.MessageProgress
 import Hitch.Subscription

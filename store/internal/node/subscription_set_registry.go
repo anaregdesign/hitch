@@ -29,21 +29,24 @@ func (m *messageSignals) consumed(w *subscriptionWaiter) {
 // Count a stream before reading its opening envelope. Bound per-member
 // metadata independently from the number of active transport streams.
 func (m *messageSignals) admitSet() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.streams)+m.sets >= maxSubscriptionStreams {
+	if !m.budget.take(subscriptionUsage{streams: 1, bytes: streamCharge}) {
 		return false
 	}
+	m.mu.Lock()
 	m.sets++
+	m.mu.Unlock()
 	return true
 }
 
-func (m *messageSignals) attachSet(members []setMember) bool {
+// Charge each page before allocating and registering the member table.
+func (m *messageSignals) stage(count int, payload uint32) (subscriptionUsage, bool) {
+	charge := subscriptionUsage{members: uint64(count), bytes: memberCharge*uint64(count) + uint64(payload)}
+	return charge, m.budget.take(charge)
+}
+
+func (m *messageSignals) attachSet(members []setMember) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(members) > maxSetMembers*8-m.members {
-		return false
-	}
 	for i := range members {
 		w := &members[i].waiter
 		key := partitionOf(w.topic)
@@ -53,10 +56,9 @@ func (m *messageSignals) attachSet(members []setMember) bool {
 		m.byPartition[key][w] = struct{}{}
 	}
 	m.members += len(members)
-	return true
 }
 
-func (m *messageSignals) removeSet(members []setMember) {
+func (m *messageSignals) removeSet(members []setMember, staged subscriptionUsage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i := range members {
@@ -69,4 +71,7 @@ func (m *messageSignals) removeSet(members []setMember) {
 	}
 	m.members -= len(members)
 	m.sets--
+	staged.streams = 1
+	staged.bytes += streamCharge
+	m.budget.release(staged)
 }

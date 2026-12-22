@@ -4,6 +4,7 @@ import Hitch.Batch
 import Hitch.Streaming
 import Hitch.Handoff
 import Hitch.SubscriptionSet
+import Hitch.SubscriptionBudget
 import Hitch.SubscriptionSplit
 import Hitch.Operations.OnlineBackup
 
@@ -216,8 +217,24 @@ private def openings : List Json :=
     Json.mkObj [("wait",toJson wait), ("seen",toJson seen), ("inspected",toJson inspected),
       ("first",toJson (standby acquired seen)),("again",toJson (standby refreshed inspected))]
 
+open Hitch.SubscriptionBudget in
+private def admissionCases : List Json := Id.run do
+  let mut rows := []
+  for s in [255,256,257] do
+    for m in [65535,65536,65537] do
+      for b in [0,1,4095,4096,4097] do
+        for ds in [0,1] do
+          for dm in [0,1] do
+            for db in [0,1,4096] do
+              let u : Usage := ⟨s,m,b,0⟩
+              let charge : Usage := ⟨ds,dm,db,0⟩
+              let cap : Usage := ⟨257,65537,4097,1⟩
+              rows := Json.mkObj [("used",toJson [s,m,b]),("charge",toJson [ds,dm,db]),
+                ("ok",toJson (fits u cap charge))] :: rows
+  return rows
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
+  IO.println (Json.mkObj [("admission",toJson admissionCases), ("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),

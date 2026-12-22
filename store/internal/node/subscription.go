@@ -11,17 +11,17 @@ import (
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/config"
 	"github.com/anaregdesign/hitch/store/internal/identity"
 	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"google.golang.org/protobuf/proto"
 )
 
-const maxSubscriptionStreams = 256
-
 // A single producer may wake several independent Groups. The bounded
 // registry owns only routing metadata and one latch per active stream.
 // Never hold this mutex over a storage read, network write or wait.
 type messageSignals struct {
+	budget        subscriptionBudget
 	mu            sync.Mutex
 	streams       map[*subscriptionWaiter]struct{}
 	sets          int
@@ -50,11 +50,12 @@ func (m *messageSignals) gate(t *messaging.Topic, partition uint32) chan struct{
 }
 
 type subscriptionWaiter struct {
-	shard uint64
-	topic *cluster.TopicPartition
-	group string
-	wake  chan struct{}
-	lost  context.CancelCauseFunc
+	charge subscriptionUsage
+	shard  uint64
+	topic  *cluster.TopicPartition
+	group  string
+	wake   chan struct{}
+	lost   context.CancelCauseFunc
 	// Many members share a single channel. One slot per registered member
 	// guarantees that publishing a new edge never blocks Raft application.
 	notices  chan<- *subscriptionWaiter
@@ -70,6 +71,7 @@ type subscriptionWaiter struct {
 }
 
 func (m *messageSignals) init() {
+	m.budget.init(config.DefaultSubscriptionLimits())
 	m.streams = make(map[*subscriptionWaiter]struct{})
 	m.byPartition = make(map[subscriptionPartition]map[*subscriptionWaiter]struct{})
 	m.gates = make(map[partitionKey]chan struct{})
@@ -83,11 +85,12 @@ func (m *messageSignals) active() uint64 {
 }
 
 func (m *messageSignals) register(w *subscriptionWaiter) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.streams)+m.sets >= maxSubscriptionStreams {
+	w.charge = subscriptionUsage{streams: 1, bytes: streamCharge + w.charge.bytes}
+	if !m.budget.take(w.charge) {
 		return false
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.streams[w] = struct{}{}
 	return true
 }
@@ -95,6 +98,7 @@ func (m *messageSignals) register(w *subscriptionWaiter) bool {
 func (m *messageSignals) remove(w *subscriptionWaiter) {
 	m.mu.Lock()
 	delete(m.streams, w)
+	m.budget.release(w.charge)
 	m.mu.Unlock()
 }
 
@@ -213,6 +217,10 @@ type subscriptionRead struct {
 // checkSubscription runs one serialized transition shared by Subscribe
 // and SubscribeMany. It never sleeps on a lease or retains a snapshot.
 func (n *Node) checkSubscription(ctx context.Context, w *subscriptionWaiter, in *cluster.SubscribeRequest, t *messaging.Topic, principal string, epoch, sent uint64) (subscriptionRead, error) {
+	if err := n.messages.budget.enter(ctx); err != nil {
+		return subscriptionRead{}, err
+	}
+	defer n.messages.budget.leave()
 	check, done := context.WithTimeout(ctx, transactionRPCBudget)
 	var out *cluster.SubscribeResponse
 	var confirmedEpoch, frameEnd uint64
@@ -287,7 +295,10 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	w := &subscriptionWaiter{shard: in.Target.GetShardId(), topic: in.Topic, group: in.Group, wake: make(chan struct{}, 1), lost: cancel}
+	if !messaging.ValidSubscription(in) {
+		return rpcError(connect.CodeInvalidArgument, "invalid subscription")
+	}
+	w := &subscriptionWaiter{charge: subscriptionUsage{bytes: uint64(in.MaxBytes)}, shard: in.Target.GetShardId(), topic: in.Topic, group: in.Group, wake: make(chan struct{}, 1), lost: cancel}
 	if !n.messages.register(w) {
 		return rpcError(connect.CodeResourceExhausted, "subscription stream limit")
 	}
