@@ -255,6 +255,10 @@ func (t *topology) applyBackup(input backupCommandInput, highWater uint64) (*top
 	case readerOpen, readerClose:
 		response, nextHighWater, logicErr = state.changeReader(input, highWater)
 	case backupKindBegin:
+		if t.registry().Pending != nil {
+			logicErr = ErrBusy
+			break
+		}
 		if len(input.BackupID) != BackupIDBytes || input.TTLMs == 0 || input.TTLMs > MaxBackupTTLMs ||
 			input.NowUnixMs == 0 || input.NowUnixMs > math.MaxUint64-input.TTLMs {
 			logicErr = ErrInvalid

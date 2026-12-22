@@ -56,7 +56,10 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(messaging.Digest(raw), c.ExpectedDigest) {
+	if reg := m.policy.Registry(); reg.Decision == "sealed" && reg.Frozen(ks, t.ID) {
+		return ErrTxnConflict
+	}
+	if !bytes.Equal(RevisionDigest(messaging.Digest(raw), t.Revision()), c.ExpectedDigest) {
 		return ErrTxnConflict
 	}
 	h, err := parseHead(raw, true)

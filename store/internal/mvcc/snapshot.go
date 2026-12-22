@@ -335,6 +335,15 @@ func (s *PreparedRestore) publish(syncDir func(string) error) error {
 	if err := m.persist.wait(); err != nil {
 		return err
 	}
+	reg, err := readRegistry(s.db)
+	if err != nil {
+		return err
+	}
+	if reg != nil {
+		if err := m.policy.Fork().Install(reg); err != nil {
+			return err
+		}
+	}
 	// A failed directory sync after rename leaves an uncertain pointer.
 	// Block new pins until publication has succeeded or latched the failure.
 	m.readMu.Lock()
@@ -362,6 +371,8 @@ func (s *PreparedRestore) publish(syncDir func(string) error) error {
 	m.db, m.generation, s.db = s.db, s.name, nil
 	m.target, m.bounds = s.route.Target, s.route.Range
 	m.familySample = FamilySample{}
+	m.registry = reg
+	_ = m.policy.Install(reg)
 	m.publishState(s.next)
 	m.readMu.Unlock()
 	var closeErr error

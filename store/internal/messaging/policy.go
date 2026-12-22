@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -55,6 +56,7 @@ type Topic struct {
 	ChangeRange     *kv.KeyRange        `json:"cdc,omitempty"`
 }
 type Policy struct {
+	live   atomic.Pointer[installed]
 	topics []Topic
 	digest []byte
 }
@@ -95,7 +97,7 @@ func valid(s string) bool {
 // Parse rejects unbounded retention, overlapping identities and implicit grants.
 // Range endpoints use JSON's base64 encoding for byte strings.
 func Parse(raw string) (*Policy, error) {
-	if len(raw) == 0 || len(raw) > 1<<20 {
+	if len(raw) == 0 || len(raw) > MaxDefinitionBytes+2 {
 		return nil, ErrInvalid
 	}
 	d := json.NewDecoder(strings.NewReader(raw))
@@ -104,7 +106,7 @@ func Parse(raw string) (*Policy, error) {
 	if err := d.Decode(&p.topics); err != nil {
 		return nil, err
 	}
-	if d.Decode(new(any)) != io.EOF || len(p.topics) == 0 {
+	if d.Decode(new(any)) != io.EOF || p.topics == nil {
 		return nil, ErrInvalid
 	}
 	for i, t := range p.topics {
@@ -155,6 +157,16 @@ func (p *Policy) Fingerprint() []byte {
 	return bytes.Clone(p.digest)
 }
 func (p *Policy) Topic(ks, id string) *Topic {
+	if p != nil {
+		if i := p.live.Load(); i != nil {
+			if t, ok := i.byName[index(ks, id)]; ok {
+				return t
+			}
+		}
+	}
+	return p.bootstrap(ks, id)
+}
+func (p *Policy) bootstrap(ks, id string) *Topic {
 	if p != nil {
 		for i, t := range p.topics {
 			if t.Keyspace == ks && t.ID == id {
@@ -235,7 +247,7 @@ func (p *Policy) Validate(tx *cluster.TxnRef, mutations []*kv.Mutation, publicat
 		if t == nil || !slices.Contains(t.Publishers, tx.GetCoordinatorId()) {
 			return ErrDenied
 		}
-		return nil
+		return p.Admit(tx.Keyspace, pub)
 	}
 	var ords [MaxPublications]bool
 	for _, m := range mutations {
@@ -294,7 +306,7 @@ func (p *Policy) Project(tx *cluster.TxnRef, m *kv.Mutation, explicit []*kv.Publ
 			header = append(header, m.Key...)
 		}
 		e := &cluster.TopicEvent{EventId: Digest(header), TransactionId: id, Publication: &kv.Publication{
-			TopicId: pub.TopicId, Key: m.Key, Payload: pub.Payload, Ordinal: ord}, CommitTs: ts, Change: change, SourceUnixMillis: admitted}
+			TopicId: pub.TopicId, RoutingRevision: pub.RoutingRevision, Key: m.Key, Payload: pub.Payload, Ordinal: ord}, CommitTs: ts, Change: change, SourceUnixMillis: admitted}
 		t := p.Topic(tx.Keyspace, pub.TopicId)
 		if t == nil {
 			return ErrDenied

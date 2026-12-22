@@ -30,7 +30,10 @@ type outboxUsage struct {
 	bytes int
 }
 
-func (m *Machine) ConfigureMessaging(p *messaging.Policy) { m.policy = p }
+func (m *Machine) ConfigureMessaging(p *messaging.Policy) error {
+	m.policy = p.Fork()
+	return m.policy.Install(m.registry)
+}
 
 // A batch can coalesce several source updates. Partition transitions are
 // isolated in their own asynchronous frames. Rejected staging never
@@ -128,6 +131,13 @@ func (m *Machine) enqueue(batch txnWrites, next *state, view mvccReader, txn *cl
 	events, err := m.policy.Project(txn, mu, explicit, current.timestamp != 0 && !current.deleted, ts, admitted)
 	if err != nil {
 		return messageError(err)
+	}
+	if prepared == nil {
+		for _, e := range events {
+			if err := m.policy.Admit(txn.Keyspace, e.Publication); err != nil {
+				return ErrTxnConflict
+			}
+		}
 	}
 	if len(events) == 0 {
 		return nil

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"maps"
 	"slices"
 
@@ -25,6 +26,7 @@ const (
 	automaticFamily
 	protocolFamily
 	backupFamily
+	topicsFamily
 )
 
 type catalogRow struct {
@@ -136,6 +138,13 @@ func topologyLayoutRows(t, previous *topology) ([]catalogRow, error) {
 		}
 		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], protocolFamily}, value: raw})
 	}
+	if t.topics != nil && (previous == nil || previous.topics != t.topics) {
+		raw, err := json.Marshal(t.topics)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, catalogRow{key: []byte{topologyPrefix[0], topicsFamily}, value: raw})
+	}
 	if t.backup != nil && (previous == nil || t.backup != previous.backup) {
 		raw, err := marshalBackupState(t.backup)
 		if err != nil {
@@ -246,6 +255,9 @@ func (t *topology) loadRow(row catalogRow) error {
 		var err error
 		t.protocol, err = unmarshalProtocolState(row.value)
 		return err
+	case row.key[1] == topicsFamily && len(row.key) == 2 && t.topics == nil:
+		t.topics = new(messaging.Registry)
+		return json.Unmarshal(row.value, t.topics)
 	case row.key[1] == backupFamily && len(row.key) == 2 && t.backup == nil:
 		var err error
 		t.backup, err = unmarshalBackupState(row.value)

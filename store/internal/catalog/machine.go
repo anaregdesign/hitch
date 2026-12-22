@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"math"
 	"sync"
 
@@ -27,6 +28,7 @@ const (
 	ReserveTimestampsCommand byte = 8
 	protocolCommand          byte = 9
 	backupCommand            byte = 10
+	topicCommand             byte = 11
 
 	MaxSnapshotBytes   = 64 << 20
 	MaxTimestampWindow = 65536
@@ -44,6 +46,7 @@ var (
 
 // Machine applies and persists the catalog Raft group's timestamp and topology commands.
 type Machine struct {
+	policy             *messaging.Policy
 	mu                 sync.Mutex
 	db                 *tarp.DB
 	dbMetrics          telemetry.TarpDatabase
@@ -251,6 +254,12 @@ func (c *Machine) ApplyBatch(entries []BatchEntry) ([][]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+		case topicCommand:
+			var err error
+			nextTopology, outcome, err = workTopology.applyTopic(c.policy, data[1:])
+			if err != nil {
+				return nil, err
+			}
 		case backupCommand:
 			if workTopology == nil {
 				return nil, errors.New("catalog topology is uninitialized")
@@ -428,7 +437,7 @@ func encodeState(index, value uint64, command byte) []byte {
 func decodeState(data []byte) (uint64, uint64, byte, error) {
 	if len(data) == 17 {
 		switch data[16] {
-		case 0, AllocateCommand, submitCommand, reconcileCommand, phaseCommand, automaticCommand, ReserveTimestampsCommand, protocolCommand, backupCommand:
+		case 0, AllocateCommand, submitCommand, reconcileCommand, phaseCommand, automaticCommand, ReserveTimestampsCommand, protocolCommand, backupCommand, topicCommand:
 			return binary.BigEndian.Uint64(data[:8]), binary.BigEndian.Uint64(data[8:16]), data[16], nil
 		}
 	}

@@ -39,6 +39,7 @@ const (
 	fenceBackup
 	messageUpdate
 	_ // Opcode 25 is retired. Never reinterpret its Raft entries.
+	topicUpdate
 )
 
 const MaxCommandBytes = 7 << 20
