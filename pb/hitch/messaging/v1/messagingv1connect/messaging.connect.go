@@ -28,6 +28,12 @@ const (
 	SubscriptionSetServiceName = "hitch.messaging.v1.SubscriptionSetService"
 	// AssignmentServiceName is the fully-qualified name of the AssignmentService service.
 	AssignmentServiceName = "hitch.messaging.v1.AssignmentService"
+	// AssignmentBatchServiceName is the fully-qualified name of the AssignmentBatchService service.
+	AssignmentBatchServiceName = "hitch.messaging.v1.AssignmentBatchService"
+	// AssignmentWatchServiceName is the fully-qualified name of the AssignmentWatchService service.
+	AssignmentWatchServiceName = "hitch.messaging.v1.AssignmentWatchService"
+	// TopicMetadataServiceName is the fully-qualified name of the TopicMetadataService service.
+	TopicMetadataServiceName = "hitch.messaging.v1.TopicMetadataService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -54,6 +60,18 @@ const (
 	// AssignmentServiceReleaseAssignmentProcedure is the fully-qualified name of the
 	// AssignmentService's ReleaseAssignment RPC.
 	AssignmentServiceReleaseAssignmentProcedure = "/hitch.messaging.v1.AssignmentService/ReleaseAssignment"
+	// AssignmentBatchServiceInspectManyProcedure is the fully-qualified name of the
+	// AssignmentBatchService's InspectMany RPC.
+	AssignmentBatchServiceInspectManyProcedure = "/hitch.messaging.v1.AssignmentBatchService/InspectMany"
+	// AssignmentBatchServiceReleaseAssignmentsProcedure is the fully-qualified name of the
+	// AssignmentBatchService's ReleaseAssignments RPC.
+	AssignmentBatchServiceReleaseAssignmentsProcedure = "/hitch.messaging.v1.AssignmentBatchService/ReleaseAssignments"
+	// AssignmentWatchServiceWatchAssignmentsProcedure is the fully-qualified name of the
+	// AssignmentWatchService's WatchAssignments RPC.
+	AssignmentWatchServiceWatchAssignmentsProcedure = "/hitch.messaging.v1.AssignmentWatchService/WatchAssignments"
+	// TopicMetadataServiceGetTopicProcedure is the fully-qualified name of the TopicMetadataService's
+	// GetTopic RPC.
+	TopicMetadataServiceGetTopicProcedure = "/hitch.messaging.v1.TopicMetadataService/GetTopic"
 )
 
 // MessagingServiceClient is a client for the hitch.messaging.v1.MessagingService service.
@@ -369,4 +387,253 @@ type UnimplementedAssignmentServiceHandler struct{}
 
 func (UnimplementedAssignmentServiceHandler) ReleaseAssignment(context.Context, *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v11.ReleaseAssignmentResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.AssignmentService.ReleaseAssignment is not implemented"))
+}
+
+// AssignmentBatchServiceClient is a client for the hitch.messaging.v1.AssignmentBatchService
+// service.
+type AssignmentBatchServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v11.InspectManyResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v11.ReleaseAssignmentsResponse], error)
+}
+
+// NewAssignmentBatchServiceClient constructs a client for the
+// hitch.messaging.v1.AssignmentBatchService service. By default, it uses the Connect protocol with
+// the binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use
+// the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewAssignmentBatchServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) AssignmentBatchServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	assignmentBatchServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentBatchService").Methods()
+	return &assignmentBatchServiceClient{
+		inspectMany: connect.NewClient[v1.InspectManyRequest, v11.InspectManyResponse](
+			httpClient,
+			baseURL+AssignmentBatchServiceInspectManyProcedure,
+			connect.WithSchema(assignmentBatchServiceMethods.ByName("InspectMany")),
+			connect.WithClientOptions(opts...),
+		),
+		releaseAssignments: connect.NewClient[v1.ReleaseAssignmentsRequest, v11.ReleaseAssignmentsResponse](
+			httpClient,
+			baseURL+AssignmentBatchServiceReleaseAssignmentsProcedure,
+			connect.WithSchema(assignmentBatchServiceMethods.ByName("ReleaseAssignments")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// assignmentBatchServiceClient implements AssignmentBatchServiceClient.
+type assignmentBatchServiceClient struct {
+	inspectMany        *connect.Client[v1.InspectManyRequest, v11.InspectManyResponse]
+	releaseAssignments *connect.Client[v1.ReleaseAssignmentsRequest, v11.ReleaseAssignmentsResponse]
+}
+
+// InspectMany calls hitch.messaging.v1.AssignmentBatchService.InspectMany.
+func (c *assignmentBatchServiceClient) InspectMany(ctx context.Context, req *connect.Request[v1.InspectManyRequest]) (*connect.Response[v11.InspectManyResponse], error) {
+	return c.inspectMany.CallUnary(ctx, req)
+}
+
+// ReleaseAssignments calls hitch.messaging.v1.AssignmentBatchService.ReleaseAssignments.
+func (c *assignmentBatchServiceClient) ReleaseAssignments(ctx context.Context, req *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v11.ReleaseAssignmentsResponse], error) {
+	return c.releaseAssignments.CallUnary(ctx, req)
+}
+
+// AssignmentBatchServiceHandler is an implementation of the
+// hitch.messaging.v1.AssignmentBatchService service.
+type AssignmentBatchServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v11.InspectManyResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v11.ReleaseAssignmentsResponse], error)
+}
+
+// NewAssignmentBatchServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewAssignmentBatchServiceHandler(svc AssignmentBatchServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	assignmentBatchServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentBatchService").Methods()
+	assignmentBatchServiceInspectManyHandler := connect.NewUnaryHandler(
+		AssignmentBatchServiceInspectManyProcedure,
+		svc.InspectMany,
+		connect.WithSchema(assignmentBatchServiceMethods.ByName("InspectMany")),
+		connect.WithHandlerOptions(opts...),
+	)
+	assignmentBatchServiceReleaseAssignmentsHandler := connect.NewUnaryHandler(
+		AssignmentBatchServiceReleaseAssignmentsProcedure,
+		svc.ReleaseAssignments,
+		connect.WithSchema(assignmentBatchServiceMethods.ByName("ReleaseAssignments")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.messaging.v1.AssignmentBatchService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case AssignmentBatchServiceInspectManyProcedure:
+			assignmentBatchServiceInspectManyHandler.ServeHTTP(w, r)
+		case AssignmentBatchServiceReleaseAssignmentsProcedure:
+			assignmentBatchServiceReleaseAssignmentsHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedAssignmentBatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAssignmentBatchServiceHandler struct{}
+
+func (UnimplementedAssignmentBatchServiceHandler) InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v11.InspectManyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.AssignmentBatchService.InspectMany is not implemented"))
+}
+
+func (UnimplementedAssignmentBatchServiceHandler) ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v11.ReleaseAssignmentsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.AssignmentBatchService.ReleaseAssignments is not implemented"))
+}
+
+// AssignmentWatchServiceClient is a client for the hitch.messaging.v1.AssignmentWatchService
+// service.
+type AssignmentWatchServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest]) (*connect.ServerStreamForClient[v11.WatchAssignmentsResponse], error)
+}
+
+// NewAssignmentWatchServiceClient constructs a client for the
+// hitch.messaging.v1.AssignmentWatchService service. By default, it uses the Connect protocol with
+// the binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use
+// the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewAssignmentWatchServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) AssignmentWatchServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	assignmentWatchServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentWatchService").Methods()
+	return &assignmentWatchServiceClient{
+		watchAssignments: connect.NewClient[v1.WatchAssignmentsRequest, v11.WatchAssignmentsResponse](
+			httpClient,
+			baseURL+AssignmentWatchServiceWatchAssignmentsProcedure,
+			connect.WithSchema(assignmentWatchServiceMethods.ByName("WatchAssignments")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// assignmentWatchServiceClient implements AssignmentWatchServiceClient.
+type assignmentWatchServiceClient struct {
+	watchAssignments *connect.Client[v1.WatchAssignmentsRequest, v11.WatchAssignmentsResponse]
+}
+
+// WatchAssignments calls hitch.messaging.v1.AssignmentWatchService.WatchAssignments.
+func (c *assignmentWatchServiceClient) WatchAssignments(ctx context.Context, req *connect.Request[v1.WatchAssignmentsRequest]) (*connect.ServerStreamForClient[v11.WatchAssignmentsResponse], error) {
+	return c.watchAssignments.CallServerStream(ctx, req)
+}
+
+// AssignmentWatchServiceHandler is an implementation of the
+// hitch.messaging.v1.AssignmentWatchService service.
+type AssignmentWatchServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest], *connect.ServerStream[v11.WatchAssignmentsResponse]) error
+}
+
+// NewAssignmentWatchServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewAssignmentWatchServiceHandler(svc AssignmentWatchServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	assignmentWatchServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("AssignmentWatchService").Methods()
+	assignmentWatchServiceWatchAssignmentsHandler := connect.NewServerStreamHandler(
+		AssignmentWatchServiceWatchAssignmentsProcedure,
+		svc.WatchAssignments,
+		connect.WithSchema(assignmentWatchServiceMethods.ByName("WatchAssignments")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.messaging.v1.AssignmentWatchService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case AssignmentWatchServiceWatchAssignmentsProcedure:
+			assignmentWatchServiceWatchAssignmentsHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedAssignmentWatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAssignmentWatchServiceHandler struct{}
+
+func (UnimplementedAssignmentWatchServiceHandler) WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest], *connect.ServerStream[v11.WatchAssignmentsResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.AssignmentWatchService.WatchAssignments is not implemented"))
+}
+
+// TopicMetadataServiceClient is a client for the hitch.messaging.v1.TopicMetadataService service.
+type TopicMetadataServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error)
+}
+
+// NewTopicMetadataServiceClient constructs a client for the hitch.messaging.v1.TopicMetadataService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewTopicMetadataServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) TopicMetadataServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	topicMetadataServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("TopicMetadataService").Methods()
+	return &topicMetadataServiceClient{
+		getTopic: connect.NewClient[v11.GetTopicRequest, v11.GetTopicResponse](
+			httpClient,
+			baseURL+TopicMetadataServiceGetTopicProcedure,
+			connect.WithSchema(topicMetadataServiceMethods.ByName("GetTopic")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// topicMetadataServiceClient implements TopicMetadataServiceClient.
+type topicMetadataServiceClient struct {
+	getTopic *connect.Client[v11.GetTopicRequest, v11.GetTopicResponse]
+}
+
+// GetTopic calls hitch.messaging.v1.TopicMetadataService.GetTopic.
+func (c *topicMetadataServiceClient) GetTopic(ctx context.Context, req *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error) {
+	return c.getTopic.CallUnary(ctx, req)
+}
+
+// TopicMetadataServiceHandler is an implementation of the hitch.messaging.v1.TopicMetadataService
+// service.
+type TopicMetadataServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error)
+}
+
+// NewTopicMetadataServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewTopicMetadataServiceHandler(svc TopicMetadataServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	topicMetadataServiceMethods := v1.File_hitch_messaging_v1_messaging_proto.Services().ByName("TopicMetadataService").Methods()
+	topicMetadataServiceGetTopicHandler := connect.NewUnaryHandler(
+		TopicMetadataServiceGetTopicProcedure,
+		svc.GetTopic,
+		connect.WithSchema(topicMetadataServiceMethods.ByName("GetTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.messaging.v1.TopicMetadataService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case TopicMetadataServiceGetTopicProcedure:
+			topicMetadataServiceGetTopicHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedTopicMetadataServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedTopicMetadataServiceHandler struct{}
+
+func (UnimplementedTopicMetadataServiceHandler) GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.messaging.v1.TopicMetadataService.GetTopic is not implemented"))
 }

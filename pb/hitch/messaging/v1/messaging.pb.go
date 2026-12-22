@@ -25,7 +25,7 @@ const (
 
 type SubscribeManyRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Exactly one Open followed by controls indexed into its subscriptions.
+	// One or more consecutive Open pages, then controls indexed across the complete set.
 	//
 	// Types that are valid to be assigned to Command:
 	//
@@ -141,7 +141,7 @@ func (*SubscribeManyRequest_Refresh) isSubscribeManyRequest_Command() {}
 
 type SubscribeManyOpen struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// 1..8192 unique (Topic partition, Group) pairs. Each includes its
+	// 1..8192 unique (Topic partition, Group) pairs on this page. Each includes its
 	// Keyspace, Consumer and the current cluster incarnation.
 	Subscriptions []*SubscribeRequest `protobuf:"bytes,1,rep,name=subscriptions,proto3" json:"subscriptions,omitempty"`
 	// Total outstanding delivery credit. Respect each member's window too.
@@ -149,6 +149,7 @@ type SubscribeManyOpen struct {
 	MaxBytes        uint32   `protobuf:"varint,3,opt,name=max_bytes,json=maxBytes,proto3" json:"max_bytes,omitempty"`
 	MaxInFlight     uint32   `protobuf:"varint,4,opt,name=max_in_flight,json=maxInFlight,proto3" json:"max_in_flight,omitempty"`
 	InitiallyParked []uint32 `protobuf:"varint,5,rep,packed,name=initially_parked,json=initiallyParked,proto3" json:"initially_parked,omitempty"`
+	More            bool     `protobuf:"varint,6,opt,name=more,proto3" json:"more,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -218,16 +219,24 @@ func (x *SubscribeManyOpen) GetInitiallyParked() []uint32 {
 	return nil
 }
 
+func (x *SubscribeManyOpen) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
+}
+
 type ReleaseAssignmentRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Topic         *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
-	Group         string                 `protobuf:"bytes,2,opt,name=group,proto3" json:"group,omitempty"`
-	Consumer      string                 `protobuf:"bytes,3,opt,name=consumer,proto3" json:"consumer,omitempty"`
-	Generation    uint64                 `protobuf:"varint,4,opt,name=generation,proto3" json:"generation,omitempty"`
-	Incarnation   []byte                 `protobuf:"bytes,5,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Topic           *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
+	Group           string                 `protobuf:"bytes,2,opt,name=group,proto3" json:"group,omitempty"`
+	Consumer        string                 `protobuf:"bytes,3,opt,name=consumer,proto3" json:"consumer,omitempty"`
+	Generation      uint64                 `protobuf:"varint,4,opt,name=generation,proto3" json:"generation,omitempty"`
+	Incarnation     []byte                 `protobuf:"bytes,5,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	Epoch           uint64                 `protobuf:"varint,6,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	RoutingRevision uint64                 `protobuf:"varint,7,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ReleaseAssignmentRequest) Reset() {
@@ -302,6 +311,13 @@ func (x *ReleaseAssignmentRequest) GetEpoch() uint64 {
 	return 0
 }
 
+func (x *ReleaseAssignmentRequest) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
+	}
+	return 0
+}
+
 type SubscribeRequest struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	Topic    *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
@@ -322,6 +338,7 @@ type SubscribeRequest struct {
 	// Check once on opening against the observed epoch, including zero.
 	// An admitted waiter can then wait through a release or a new lease.
 	ExpectedAssignmentEpoch *uint64 `protobuf:"varint,11,opt,name=expected_assignment_epoch,json=expectedAssignmentEpoch,proto3,oneof" json:"expected_assignment_epoch,omitempty"`
+	RoutingRevision         uint64  `protobuf:"varint,12,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -429,6 +446,13 @@ func (x *SubscribeRequest) GetWaitForAssignment() bool {
 func (x *SubscribeRequest) GetExpectedAssignmentEpoch() uint64 {
 	if x != nil && x.ExpectedAssignmentEpoch != nil {
 		return *x.ExpectedAssignmentEpoch
+	}
+	return 0
+}
+
+func (x *SubscribeRequest) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
 	}
 	return 0
 }
@@ -609,9 +633,10 @@ type InspectRequest struct {
 	Topic *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
 	Group string                 `protobuf:"bytes,2,opt,name=group,proto3" json:"group,omitempty"`
 	// Optional pin from a previous Inspect or Subscribe.
-	Incarnation   []byte `protobuf:"bytes,3,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Incarnation     []byte `protobuf:"bytes,3,opt,name=incarnation,proto3" json:"incarnation,omitempty"`
+	RoutingRevision uint64 `protobuf:"varint,4,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *InspectRequest) Reset() {
@@ -665,6 +690,161 @@ func (x *InspectRequest) GetIncarnation() []byte {
 	return nil
 }
 
+func (x *InspectRequest) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
+	}
+	return 0
+}
+
+type InspectManyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Items         []*InspectRequest      `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *InspectManyRequest) Reset() {
+	*x = InspectManyRequest{}
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *InspectManyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*InspectManyRequest) ProtoMessage() {}
+
+func (x *InspectManyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use InspectManyRequest.ProtoReflect.Descriptor instead.
+func (*InspectManyRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_messaging_v1_messaging_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *InspectManyRequest) GetItems() []*InspectRequest {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+type ReleaseAssignmentsRequest struct {
+	state         protoimpl.MessageState      `protogen:"open.v1"`
+	Items         []*ReleaseAssignmentRequest `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseAssignmentsRequest) Reset() {
+	*x = ReleaseAssignmentsRequest{}
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseAssignmentsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseAssignmentsRequest) ProtoMessage() {}
+
+func (x *ReleaseAssignmentsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseAssignmentsRequest.ProtoReflect.Descriptor instead.
+func (*ReleaseAssignmentsRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_messaging_v1_messaging_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ReleaseAssignmentsRequest) GetItems() []*ReleaseAssignmentRequest {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+type WatchAssignmentsRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Items          []*InspectRequest      `protobuf:"bytes,1,rep,name=items,proto3" json:"items,omitempty"`
+	Consumers      []string               `protobuf:"bytes,2,rep,name=consumers,proto3" json:"consumers,omitempty"`
+	ResumeRevision uint64                 `protobuf:"varint,3,opt,name=resume_revision,json=resumeRevision,proto3" json:"resume_revision,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *WatchAssignmentsRequest) Reset() {
+	*x = WatchAssignmentsRequest{}
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WatchAssignmentsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WatchAssignmentsRequest) ProtoMessage() {}
+
+func (x *WatchAssignmentsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_hitch_messaging_v1_messaging_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WatchAssignmentsRequest.ProtoReflect.Descriptor instead.
+func (*WatchAssignmentsRequest) Descriptor() ([]byte, []int) {
+	return file_hitch_messaging_v1_messaging_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *WatchAssignmentsRequest) GetItems() []*InspectRequest {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+func (x *WatchAssignmentsRequest) GetConsumers() []string {
+	if x != nil {
+		return x.Consumers
+	}
+	return nil
+}
+
+func (x *WatchAssignmentsRequest) GetResumeRevision() uint64 {
+	if x != nil {
+		return x.ResumeRevision
+	}
+	return 0
+}
+
 var File_hitch_messaging_v1_messaging_proto protoreflect.FileDescriptor
 
 const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
@@ -675,14 +855,15 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"\x06credit\x18\x02 \x01(\v2%.hitch.cluster.v1.SubscribeManyCreditH\x00R\x06credit\x12\x18\n" +
 	"\x06resume\x18\x03 \x01(\rH\x00R\x06resume\x12B\n" +
 	"\arefresh\x18\x04 \x01(\v2&.hitch.cluster.v1.SubscribeManyRefreshH\x00R\arefreshB\t\n" +
-	"\acommand\"\xea\x01\n" +
+	"\acommand\"\xfe\x01\n" +
 	"\x11SubscribeManyOpen\x12J\n" +
 	"\rsubscriptions\x18\x01 \x03(\v2$.hitch.messaging.v1.SubscribeRequestR\rsubscriptions\x12\x1d\n" +
 	"\n" +
 	"max_events\x18\x02 \x01(\rR\tmaxEvents\x12\x1b\n" +
 	"\tmax_bytes\x18\x03 \x01(\rR\bmaxBytes\x12\"\n" +
 	"\rmax_in_flight\x18\x04 \x01(\rR\vmaxInFlight\x12)\n" +
-	"\x10initially_parked\x18\x05 \x03(\rR\x0finitiallyParked\"\xdc\x01\n" +
+	"\x10initially_parked\x18\x05 \x03(\rR\x0finitiallyParked\x12\x12\n" +
+	"\x04more\x18\x06 \x01(\bR\x04more\"\x87\x02\n" +
 	"\x18ReleaseAssignmentRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x12\x1a\n" +
@@ -691,7 +872,8 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"generation\x18\x04 \x01(\x04R\n" +
 	"generation\x12 \n" +
 	"\vincarnation\x18\x05 \x01(\fR\vincarnation\x12\x14\n" +
-	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\"\xe6\x03\n" +
+	"\x05epoch\x18\x06 \x01(\x04R\x05epoch\x12)\n" +
+	"\x10routing_revision\x18\a \x01(\x04R\x0froutingRevision\"\x91\x04\n" +
 	"\x10SubscribeRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x12\x1a\n" +
@@ -707,7 +889,8 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"\vincarnation\x18\t \x01(\fR\vincarnation\x12.\n" +
 	"\x13wait_for_assignment\x18\n" +
 	" \x01(\bR\x11waitForAssignment\x12?\n" +
-	"\x19expected_assignment_epoch\x18\v \x01(\x04H\x01R\x17expectedAssignmentEpoch\x88\x01\x01B\x0f\n" +
+	"\x19expected_assignment_epoch\x18\v \x01(\x04H\x01R\x17expectedAssignmentEpoch\x88\x01\x01\x12)\n" +
+	"\x10routing_revision\x18\f \x01(\x04R\x0froutingRevisionB\x0f\n" +
 	"\r_start_offsetB\x1c\n" +
 	"\x1a_expected_assignment_epoch\"\xe5\x01\n" +
 	"\n" +
@@ -724,11 +907,20 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"\bconsumer\x18\x03 \x01(\tR\bconsumer\x12\x14\n" +
 	"\x05token\x18\x04 \x01(\fR\x05token\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x12 \n" +
-	"\vincarnation\x18\x06 \x01(\fR\vincarnation\"\x80\x01\n" +
+	"\vincarnation\x18\x06 \x01(\fR\vincarnation\"\xab\x01\n" +
 	"\x0eInspectRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x12 \n" +
-	"\vincarnation\x18\x03 \x01(\fR\vincarnation2\xcd\x02\n" +
+	"\vincarnation\x18\x03 \x01(\fR\vincarnation\x12)\n" +
+	"\x10routing_revision\x18\x04 \x01(\x04R\x0froutingRevision\"N\n" +
+	"\x12InspectManyRequest\x128\n" +
+	"\x05items\x18\x01 \x03(\v2\".hitch.messaging.v1.InspectRequestR\x05items\"_\n" +
+	"\x19ReleaseAssignmentsRequest\x12B\n" +
+	"\x05items\x18\x01 \x03(\v2,.hitch.messaging.v1.ReleaseAssignmentRequestR\x05items\"\x9a\x01\n" +
+	"\x17WatchAssignmentsRequest\x128\n" +
+	"\x05items\x18\x01 \x03(\v2\".hitch.messaging.v1.InspectRequestR\x05items\x12\x1c\n" +
+	"\tconsumers\x18\x02 \x03(\tR\tconsumers\x12'\n" +
+	"\x0fresume_revision\x18\x03 \x01(\x04R\x0eresumeRevision2\xcd\x02\n" +
 	"\x10MessagingService\x12X\n" +
 	"\tSubscribe\x12$.hitch.messaging.v1.SubscribeRequest\x1a#.hitch.cluster.v1.SubscribeResponse0\x01\x12D\n" +
 	"\x03Ack\x12\x1e.hitch.messaging.v1.AckRequest\x1a\x1d.hitch.cluster.v1.AckResponse\x12G\n" +
@@ -737,7 +929,14 @@ const file_hitch_messaging_v1_messaging_proto_rawDesc = "" +
 	"\x16SubscriptionSetService\x12f\n" +
 	"\rSubscribeMany\x12(.hitch.messaging.v1.SubscribeManyRequest\x1a'.hitch.cluster.v1.SubscribeManyResponse(\x010\x012\x83\x01\n" +
 	"\x11AssignmentService\x12n\n" +
-	"\x11ReleaseAssignment\x12,.hitch.messaging.v1.ReleaseAssignmentRequest\x1a+.hitch.cluster.v1.ReleaseAssignmentResponseBAZ?github.com/anaregdesign/hitch/pb/hitch/messaging/v1;messagingv1b\x06proto3"
+	"\x11ReleaseAssignment\x12,.hitch.messaging.v1.ReleaseAssignmentRequest\x1a+.hitch.cluster.v1.ReleaseAssignmentResponse2\xe9\x01\n" +
+	"\x16AssignmentBatchService\x12\\\n" +
+	"\vInspectMany\x12&.hitch.messaging.v1.InspectManyRequest\x1a%.hitch.cluster.v1.InspectManyResponse\x12q\n" +
+	"\x12ReleaseAssignments\x12-.hitch.messaging.v1.ReleaseAssignmentsRequest\x1a,.hitch.cluster.v1.ReleaseAssignmentsResponse2\x87\x01\n" +
+	"\x16AssignmentWatchService\x12m\n" +
+	"\x10WatchAssignments\x12+.hitch.messaging.v1.WatchAssignmentsRequest\x1a*.hitch.cluster.v1.WatchAssignmentsResponse0\x012i\n" +
+	"\x14TopicMetadataService\x12Q\n" +
+	"\bGetTopic\x12!.hitch.cluster.v1.GetTopicRequest\x1a\".hitch.cluster.v1.GetTopicResponseBAZ?github.com/anaregdesign/hitch/pb/hitch/messaging/v1;messagingv1b\x06proto3"
 
 var (
 	file_hitch_messaging_v1_messaging_proto_rawDescOnce sync.Once
@@ -751,54 +950,73 @@ func file_hitch_messaging_v1_messaging_proto_rawDescGZIP() []byte {
 	return file_hitch_messaging_v1_messaging_proto_rawDescData
 }
 
-var file_hitch_messaging_v1_messaging_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_hitch_messaging_v1_messaging_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_hitch_messaging_v1_messaging_proto_goTypes = []any{
-	(*SubscribeManyRequest)(nil),         // 0: hitch.messaging.v1.SubscribeManyRequest
-	(*SubscribeManyOpen)(nil),            // 1: hitch.messaging.v1.SubscribeManyOpen
-	(*ReleaseAssignmentRequest)(nil),     // 2: hitch.messaging.v1.ReleaseAssignmentRequest
-	(*SubscribeRequest)(nil),             // 3: hitch.messaging.v1.SubscribeRequest
-	(*AckRequest)(nil),                   // 4: hitch.messaging.v1.AckRequest
-	(*NackRequest)(nil),                  // 5: hitch.messaging.v1.NackRequest
-	(*InspectRequest)(nil),               // 6: hitch.messaging.v1.InspectRequest
-	(*v1.SubscribeManyCredit)(nil),       // 7: hitch.cluster.v1.SubscribeManyCredit
-	(*v1.SubscribeManyRefresh)(nil),      // 8: hitch.cluster.v1.SubscribeManyRefresh
-	(*v1.TopicPartition)(nil),            // 9: hitch.cluster.v1.TopicPartition
-	(*v11.ApplyRequest)(nil),             // 10: hitch.kv.v1.ApplyRequest
-	(*v1.SubscribeResponse)(nil),         // 11: hitch.cluster.v1.SubscribeResponse
-	(*v1.AckResponse)(nil),               // 12: hitch.cluster.v1.AckResponse
-	(*v1.NackResponse)(nil),              // 13: hitch.cluster.v1.NackResponse
-	(*v1.InspectResponse)(nil),           // 14: hitch.cluster.v1.InspectResponse
-	(*v1.SubscribeManyResponse)(nil),     // 15: hitch.cluster.v1.SubscribeManyResponse
-	(*v1.ReleaseAssignmentResponse)(nil), // 16: hitch.cluster.v1.ReleaseAssignmentResponse
+	(*SubscribeManyRequest)(nil),          // 0: hitch.messaging.v1.SubscribeManyRequest
+	(*SubscribeManyOpen)(nil),             // 1: hitch.messaging.v1.SubscribeManyOpen
+	(*ReleaseAssignmentRequest)(nil),      // 2: hitch.messaging.v1.ReleaseAssignmentRequest
+	(*SubscribeRequest)(nil),              // 3: hitch.messaging.v1.SubscribeRequest
+	(*AckRequest)(nil),                    // 4: hitch.messaging.v1.AckRequest
+	(*NackRequest)(nil),                   // 5: hitch.messaging.v1.NackRequest
+	(*InspectRequest)(nil),                // 6: hitch.messaging.v1.InspectRequest
+	(*InspectManyRequest)(nil),            // 7: hitch.messaging.v1.InspectManyRequest
+	(*ReleaseAssignmentsRequest)(nil),     // 8: hitch.messaging.v1.ReleaseAssignmentsRequest
+	(*WatchAssignmentsRequest)(nil),       // 9: hitch.messaging.v1.WatchAssignmentsRequest
+	(*v1.SubscribeManyCredit)(nil),        // 10: hitch.cluster.v1.SubscribeManyCredit
+	(*v1.SubscribeManyRefresh)(nil),       // 11: hitch.cluster.v1.SubscribeManyRefresh
+	(*v1.TopicPartition)(nil),             // 12: hitch.cluster.v1.TopicPartition
+	(*v11.ApplyRequest)(nil),              // 13: hitch.kv.v1.ApplyRequest
+	(*v1.GetTopicRequest)(nil),            // 14: hitch.cluster.v1.GetTopicRequest
+	(*v1.SubscribeResponse)(nil),          // 15: hitch.cluster.v1.SubscribeResponse
+	(*v1.AckResponse)(nil),                // 16: hitch.cluster.v1.AckResponse
+	(*v1.NackResponse)(nil),               // 17: hitch.cluster.v1.NackResponse
+	(*v1.InspectResponse)(nil),            // 18: hitch.cluster.v1.InspectResponse
+	(*v1.SubscribeManyResponse)(nil),      // 19: hitch.cluster.v1.SubscribeManyResponse
+	(*v1.ReleaseAssignmentResponse)(nil),  // 20: hitch.cluster.v1.ReleaseAssignmentResponse
+	(*v1.InspectManyResponse)(nil),        // 21: hitch.cluster.v1.InspectManyResponse
+	(*v1.ReleaseAssignmentsResponse)(nil), // 22: hitch.cluster.v1.ReleaseAssignmentsResponse
+	(*v1.WatchAssignmentsResponse)(nil),   // 23: hitch.cluster.v1.WatchAssignmentsResponse
+	(*v1.GetTopicResponse)(nil),           // 24: hitch.cluster.v1.GetTopicResponse
 }
 var file_hitch_messaging_v1_messaging_proto_depIdxs = []int32{
 	1,  // 0: hitch.messaging.v1.SubscribeManyRequest.open:type_name -> hitch.messaging.v1.SubscribeManyOpen
-	7,  // 1: hitch.messaging.v1.SubscribeManyRequest.credit:type_name -> hitch.cluster.v1.SubscribeManyCredit
-	8,  // 2: hitch.messaging.v1.SubscribeManyRequest.refresh:type_name -> hitch.cluster.v1.SubscribeManyRefresh
+	10, // 1: hitch.messaging.v1.SubscribeManyRequest.credit:type_name -> hitch.cluster.v1.SubscribeManyCredit
+	11, // 2: hitch.messaging.v1.SubscribeManyRequest.refresh:type_name -> hitch.cluster.v1.SubscribeManyRefresh
 	3,  // 3: hitch.messaging.v1.SubscribeManyOpen.subscriptions:type_name -> hitch.messaging.v1.SubscribeRequest
-	9,  // 4: hitch.messaging.v1.ReleaseAssignmentRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	9,  // 5: hitch.messaging.v1.SubscribeRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	9,  // 6: hitch.messaging.v1.AckRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	10, // 7: hitch.messaging.v1.AckRequest.effects:type_name -> hitch.kv.v1.ApplyRequest
-	9,  // 8: hitch.messaging.v1.NackRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	9,  // 9: hitch.messaging.v1.InspectRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	3,  // 10: hitch.messaging.v1.MessagingService.Subscribe:input_type -> hitch.messaging.v1.SubscribeRequest
-	4,  // 11: hitch.messaging.v1.MessagingService.Ack:input_type -> hitch.messaging.v1.AckRequest
-	5,  // 12: hitch.messaging.v1.MessagingService.Nack:input_type -> hitch.messaging.v1.NackRequest
-	6,  // 13: hitch.messaging.v1.MessagingService.Inspect:input_type -> hitch.messaging.v1.InspectRequest
-	0,  // 14: hitch.messaging.v1.SubscriptionSetService.SubscribeMany:input_type -> hitch.messaging.v1.SubscribeManyRequest
-	2,  // 15: hitch.messaging.v1.AssignmentService.ReleaseAssignment:input_type -> hitch.messaging.v1.ReleaseAssignmentRequest
-	11, // 16: hitch.messaging.v1.MessagingService.Subscribe:output_type -> hitch.cluster.v1.SubscribeResponse
-	12, // 17: hitch.messaging.v1.MessagingService.Ack:output_type -> hitch.cluster.v1.AckResponse
-	13, // 18: hitch.messaging.v1.MessagingService.Nack:output_type -> hitch.cluster.v1.NackResponse
-	14, // 19: hitch.messaging.v1.MessagingService.Inspect:output_type -> hitch.cluster.v1.InspectResponse
-	15, // 20: hitch.messaging.v1.SubscriptionSetService.SubscribeMany:output_type -> hitch.cluster.v1.SubscribeManyResponse
-	16, // 21: hitch.messaging.v1.AssignmentService.ReleaseAssignment:output_type -> hitch.cluster.v1.ReleaseAssignmentResponse
-	16, // [16:22] is the sub-list for method output_type
-	10, // [10:16] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	12, // 4: hitch.messaging.v1.ReleaseAssignmentRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	12, // 5: hitch.messaging.v1.SubscribeRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	12, // 6: hitch.messaging.v1.AckRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	13, // 7: hitch.messaging.v1.AckRequest.effects:type_name -> hitch.kv.v1.ApplyRequest
+	12, // 8: hitch.messaging.v1.NackRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	12, // 9: hitch.messaging.v1.InspectRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	6,  // 10: hitch.messaging.v1.InspectManyRequest.items:type_name -> hitch.messaging.v1.InspectRequest
+	2,  // 11: hitch.messaging.v1.ReleaseAssignmentsRequest.items:type_name -> hitch.messaging.v1.ReleaseAssignmentRequest
+	6,  // 12: hitch.messaging.v1.WatchAssignmentsRequest.items:type_name -> hitch.messaging.v1.InspectRequest
+	3,  // 13: hitch.messaging.v1.MessagingService.Subscribe:input_type -> hitch.messaging.v1.SubscribeRequest
+	4,  // 14: hitch.messaging.v1.MessagingService.Ack:input_type -> hitch.messaging.v1.AckRequest
+	5,  // 15: hitch.messaging.v1.MessagingService.Nack:input_type -> hitch.messaging.v1.NackRequest
+	6,  // 16: hitch.messaging.v1.MessagingService.Inspect:input_type -> hitch.messaging.v1.InspectRequest
+	0,  // 17: hitch.messaging.v1.SubscriptionSetService.SubscribeMany:input_type -> hitch.messaging.v1.SubscribeManyRequest
+	2,  // 18: hitch.messaging.v1.AssignmentService.ReleaseAssignment:input_type -> hitch.messaging.v1.ReleaseAssignmentRequest
+	7,  // 19: hitch.messaging.v1.AssignmentBatchService.InspectMany:input_type -> hitch.messaging.v1.InspectManyRequest
+	8,  // 20: hitch.messaging.v1.AssignmentBatchService.ReleaseAssignments:input_type -> hitch.messaging.v1.ReleaseAssignmentsRequest
+	9,  // 21: hitch.messaging.v1.AssignmentWatchService.WatchAssignments:input_type -> hitch.messaging.v1.WatchAssignmentsRequest
+	14, // 22: hitch.messaging.v1.TopicMetadataService.GetTopic:input_type -> hitch.cluster.v1.GetTopicRequest
+	15, // 23: hitch.messaging.v1.MessagingService.Subscribe:output_type -> hitch.cluster.v1.SubscribeResponse
+	16, // 24: hitch.messaging.v1.MessagingService.Ack:output_type -> hitch.cluster.v1.AckResponse
+	17, // 25: hitch.messaging.v1.MessagingService.Nack:output_type -> hitch.cluster.v1.NackResponse
+	18, // 26: hitch.messaging.v1.MessagingService.Inspect:output_type -> hitch.cluster.v1.InspectResponse
+	19, // 27: hitch.messaging.v1.SubscriptionSetService.SubscribeMany:output_type -> hitch.cluster.v1.SubscribeManyResponse
+	20, // 28: hitch.messaging.v1.AssignmentService.ReleaseAssignment:output_type -> hitch.cluster.v1.ReleaseAssignmentResponse
+	21, // 29: hitch.messaging.v1.AssignmentBatchService.InspectMany:output_type -> hitch.cluster.v1.InspectManyResponse
+	22, // 30: hitch.messaging.v1.AssignmentBatchService.ReleaseAssignments:output_type -> hitch.cluster.v1.ReleaseAssignmentsResponse
+	23, // 31: hitch.messaging.v1.AssignmentWatchService.WatchAssignments:output_type -> hitch.cluster.v1.WatchAssignmentsResponse
+	24, // 32: hitch.messaging.v1.TopicMetadataService.GetTopic:output_type -> hitch.cluster.v1.GetTopicResponse
+	23, // [23:33] is the sub-list for method output_type
+	13, // [13:23] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_hitch_messaging_v1_messaging_proto_init() }
@@ -819,9 +1037,9 @@ func file_hitch_messaging_v1_messaging_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_hitch_messaging_v1_messaging_proto_rawDesc), len(file_hitch_messaging_v1_messaging_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   10,
 			NumExtensions: 0,
-			NumServices:   3,
+			NumServices:   6,
 		},
 		GoTypes:           file_hitch_messaging_v1_messaging_proto_goTypes,
 		DependencyIndexes: file_hitch_messaging_v1_messaging_proto_depIdxs,

@@ -24,6 +24,8 @@ const _ = connect.IsAtLeastVersion1_13_0
 const (
 	// MessagingAdminServiceName is the fully-qualified name of the MessagingAdminService service.
 	MessagingAdminServiceName = "hitch.admin.v1.MessagingAdminService"
+	// TopicAdminServiceName is the fully-qualified name of the TopicAdminService service.
+	TopicAdminServiceName = "hitch.admin.v1.TopicAdminService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -40,6 +42,12 @@ const (
 	// MessagingAdminServiceControlProcedure is the fully-qualified name of the MessagingAdminService's
 	// Control RPC.
 	MessagingAdminServiceControlProcedure = "/hitch.admin.v1.MessagingAdminService/Control"
+	// TopicAdminServiceGetTopicProcedure is the fully-qualified name of the TopicAdminService's
+	// GetTopic RPC.
+	TopicAdminServiceGetTopicProcedure = "/hitch.admin.v1.TopicAdminService/GetTopic"
+	// TopicAdminServiceChangeTopicProcedure is the fully-qualified name of the TopicAdminService's
+	// ChangeTopic RPC.
+	TopicAdminServiceChangeTopicProcedure = "/hitch.admin.v1.TopicAdminService/ChangeTopic"
 )
 
 // MessagingAdminServiceClient is a client for the hitch.admin.v1.MessagingAdminService service.
@@ -145,4 +153,104 @@ func (UnimplementedMessagingAdminServiceHandler) Inspect(context.Context, *conne
 
 func (UnimplementedMessagingAdminServiceHandler) Control(context.Context, *connect.Request[v1.ControlRequest]) (*connect.Response[v11.ControlResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.admin.v1.MessagingAdminService.Control is not implemented"))
+}
+
+// TopicAdminServiceClient is a client for the hitch.admin.v1.TopicAdminService service.
+type TopicAdminServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ChangeTopic(context.Context, *connect.Request[v11.ChangeTopicRequest]) (*connect.Response[v11.ChangeTopicResponse], error)
+}
+
+// NewTopicAdminServiceClient constructs a client for the hitch.admin.v1.TopicAdminService service.
+// By default, it uses the Connect protocol with the binary Protobuf Codec, asks for gzipped
+// responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply the
+// connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewTopicAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) TopicAdminServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	topicAdminServiceMethods := v1.File_hitch_admin_v1_messaging_proto.Services().ByName("TopicAdminService").Methods()
+	return &topicAdminServiceClient{
+		getTopic: connect.NewClient[v11.GetTopicRequest, v11.GetTopicResponse](
+			httpClient,
+			baseURL+TopicAdminServiceGetTopicProcedure,
+			connect.WithSchema(topicAdminServiceMethods.ByName("GetTopic")),
+			connect.WithClientOptions(opts...),
+		),
+		changeTopic: connect.NewClient[v11.ChangeTopicRequest, v11.ChangeTopicResponse](
+			httpClient,
+			baseURL+TopicAdminServiceChangeTopicProcedure,
+			connect.WithSchema(topicAdminServiceMethods.ByName("ChangeTopic")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// topicAdminServiceClient implements TopicAdminServiceClient.
+type topicAdminServiceClient struct {
+	getTopic    *connect.Client[v11.GetTopicRequest, v11.GetTopicResponse]
+	changeTopic *connect.Client[v11.ChangeTopicRequest, v11.ChangeTopicResponse]
+}
+
+// GetTopic calls hitch.admin.v1.TopicAdminService.GetTopic.
+func (c *topicAdminServiceClient) GetTopic(ctx context.Context, req *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error) {
+	return c.getTopic.CallUnary(ctx, req)
+}
+
+// ChangeTopic calls hitch.admin.v1.TopicAdminService.ChangeTopic.
+func (c *topicAdminServiceClient) ChangeTopic(ctx context.Context, req *connect.Request[v11.ChangeTopicRequest]) (*connect.Response[v11.ChangeTopicResponse], error) {
+	return c.changeTopic.CallUnary(ctx, req)
+}
+
+// TopicAdminServiceHandler is an implementation of the hitch.admin.v1.TopicAdminService service.
+type TopicAdminServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ChangeTopic(context.Context, *connect.Request[v11.ChangeTopicRequest]) (*connect.Response[v11.ChangeTopicResponse], error)
+}
+
+// NewTopicAdminServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewTopicAdminServiceHandler(svc TopicAdminServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	topicAdminServiceMethods := v1.File_hitch_admin_v1_messaging_proto.Services().ByName("TopicAdminService").Methods()
+	topicAdminServiceGetTopicHandler := connect.NewUnaryHandler(
+		TopicAdminServiceGetTopicProcedure,
+		svc.GetTopic,
+		connect.WithSchema(topicAdminServiceMethods.ByName("GetTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	topicAdminServiceChangeTopicHandler := connect.NewUnaryHandler(
+		TopicAdminServiceChangeTopicProcedure,
+		svc.ChangeTopic,
+		connect.WithSchema(topicAdminServiceMethods.ByName("ChangeTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.admin.v1.TopicAdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case TopicAdminServiceGetTopicProcedure:
+			topicAdminServiceGetTopicHandler.ServeHTTP(w, r)
+		case TopicAdminServiceChangeTopicProcedure:
+			topicAdminServiceChangeTopicHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedTopicAdminServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedTopicAdminServiceHandler struct{}
+
+func (UnimplementedTopicAdminServiceHandler) GetTopic(context.Context, *connect.Request[v11.GetTopicRequest]) (*connect.Response[v11.GetTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.admin.v1.TopicAdminService.GetTopic is not implemented"))
+}
+
+func (UnimplementedTopicAdminServiceHandler) ChangeTopic(context.Context, *connect.Request[v11.ChangeTopicRequest]) (*connect.Response[v11.ChangeTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.admin.v1.TopicAdminService.ChangeTopic is not implemented"))
 }

@@ -162,6 +162,7 @@ message Publication {
   bytes payload = 3;
   // Assigned by the coordinator when partitioning the request.
   uint32 ordinal = 4;
+  uint64 routing_revision = 5;
 }
 
 message ApplyResponse {

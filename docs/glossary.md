@@ -128,6 +128,20 @@ Use *Gateway* for the public process, *shard routing* for the SDK's route select
 | Replica move | Replacing one replica of a shard Raft group with a replica on a different Store. The incoming replica first joins as a learner. |
 | Cluster backup cut | A consistent, snapshot-pinned recovery point (`backup_ts`) captured online across the catalog and physical key domain without blocking foreground writes. A *restore seed* initializes fresh replica state from the verified backup. |
 
+## Online Topics and assignments
+
+The following terms are used by [online administration](design/online-topics.md).
+
+| ID | Term | Meaning and use |
+| --- | --- | --- |
+| HC01 | Routing revision | Monotone per-Topic version checked by H-CAT-01 to H-CAT-04, distinct from shard placement and Group generation. |
+| HC02 | Admission fence | Replicated barrier closing an affected routing domain to new publications during H-CAT-02. |
+| HC03 | Protected suffix | History required by at least one protected Group or quarantine, including unopened obligations in H-RET-02. |
+| HC04 | Roster revision | Deployment-supplied version of the eligible workers for H-ASSIGN-01. |
+| HC05 | Assignment snapshot | Consumer-specific set of eligible input positions in H-ASSIGN-03. It grants no lease or ACK authority. |
+| HC06 | Assignment epoch | Per-position generation of a delivery lease. A change fences outstanding tokens independently of the roster version. |
+| HC07 | Topic tombstone | Retired definition retaining its revision for H-CAT-03. |
+
 ## Verification
 
 - `Hitch.KV.split_namespace_roundtrip` proves that the modeled physical framing recovers the exact Keyspace and suffix.
