@@ -11,7 +11,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.17.0` and `pb/v0.16.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.17.1` and `pb/v0.16.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |

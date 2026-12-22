@@ -10,4 +10,4 @@ require (
 	google.golang.org/protobuf v1.36.12
 )
 
-require github.com/anaregdesign/hitch/sdk v0.17.0
+require github.com/anaregdesign/hitch/sdk v0.17.1
