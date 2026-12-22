@@ -417,6 +417,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 
 	logical := sha256.New()
 	var cursor []byte
+	var snapshot mvcc.RegistryCut
 	for len(manifest.Shards) < maxOnlineRangeCount {
 		if err := context.Cause(exportCtx); err != nil {
 			return nil, err
@@ -460,7 +461,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 				continue
 			}
 		}
-		if err := verifyShard(exportCtx, cfg.Destination, cut, pin.GetBackupTs(), logical); err != nil {
+		if err := verifyShard(exportCtx, cfg.Destination, cut, pin.GetBackupTs(), logical, &snapshot); err != nil {
 			return nil, err
 		}
 		manifest.Shards = append(manifest.Shards, cut)
@@ -715,6 +716,7 @@ func shardFile(id uint64) string { return fmt.Sprintf("shard-%d.bin", id) }
 
 type Verified struct {
 	Manifest  Manifest
+	Topics    mvcc.RegistryCut
 	directory string
 }
 
@@ -744,7 +746,7 @@ func Load(ctx context.Context, directory string) (*Verified, error) {
 			return nil, errors.New("backup manifest contains incomplete or overlapping shard ranges")
 		}
 		ids[id], prior = true, bounds.End
-		if err := verifyShard(ctx, directory, shard, m.Timestamp, logical); err != nil {
+		if err := verifyShard(ctx, directory, shard, m.Timestamp, logical, &verified.Topics); err != nil {
 			return nil, err
 		}
 	}
@@ -754,10 +756,10 @@ func Load(ctx context.Context, directory string) (*Verified, error) {
 	return verified, nil
 }
 
-func verifyShard(ctx context.Context, dir string, shard Shard, floor uint64, logical hash.Hash) error {
+func verifyShard(ctx context.Context, dir string, shard Shard, floor uint64, logical hash.Hash, topics *mvcc.RegistryCut) error {
 	id := shard.Route.GetTarget().GetShardId()
 	return readArtifact(ctx, dir, shard.Image, shardFile(id), func(reader io.Reader) error {
-		digest, err := mvcc.BackupDigest(ctx, reader, shard.Route.Range, floor, logical)
+		digest, err := topics.Digest(ctx, reader, shard.Route.Range, floor, logical)
 		if err != nil || digest != shard.ImageDigest {
 			return errors.Join(fmt.Errorf("shard %d logical content does not match the manifest", id), err)
 		}

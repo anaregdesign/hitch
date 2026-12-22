@@ -455,7 +455,7 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 		return err
 	}
 	if restore != nil && !reopening {
-		if err := n.catalog.BootstrapTimestamp(restore.Manifest.Timestamp); err != nil {
+		if err := n.catalog.BootstrapCut(restore.Manifest.Timestamp, restore.Topics.Registry); err != nil {
 			return err
 		}
 	}

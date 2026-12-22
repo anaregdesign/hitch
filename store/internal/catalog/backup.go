@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -535,12 +536,29 @@ func (c *Machine) InspectionRoutes(ctx context.Context, maxBytes int) ([]byte, [
 // BootstrapTimestamp seeds a fresh catalog Raft group above the backup cut.
 // Index and election state start over in the new incarnation.
 func (c *Machine) BootstrapTimestamp(floor uint64) error {
+	return c.BootstrapCut(floor, nil)
+}
+
+// BootstrapCut persists the committed Topic decisions and the timestamp
+// fence together. Keep the new cluster incarnation from BootstrapTopology.
+func (c *Machine) BootstrapCut(floor uint64, topics *messaging.Registry) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.applied != 0 || c.topology == nil || (c.timestampHighWater != 0 && c.timestampHighWater != floor) {
 		return errors.New("timestamp floor requires a fresh catalog")
 	}
 	next := *c.topology
+	if topics != nil && (topics.Pending != nil || topics.Decision != "" || c.policy.Fork().Install(topics) != nil) {
+		return ErrInvalid
+	}
+	if next.topics != nil {
+		before, _ := json.Marshal(next.topics)
+		after, _ := json.Marshal(topics)
+		if !bytes.Equal(before, after) {
+			return ErrInvalid
+		}
+	}
+	next.topics = topics
 	if floor != 0 {
 		next.phase = &phaseSeal{PhaseFloor: PhaseFloor{Through: floor, Certified: floor}}
 	}

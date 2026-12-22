@@ -60,3 +60,20 @@ backups, duplicate records and assertion copies. One observation only.
 **Unverified** production RSS, sustained throughput and catch-up time
 over a network under this workload. The replay measurement excludes
 quorum, decoding, disk and consumer work.
+
+### Online Topic definitions
+
+An active backup pin excludes new Topic changes and an undecided Topic
+change excludes a fresh pin. Each logical shard stream includes the same
+committed Registry, when present, in private 256 KiB blocks ahead of
+the first Topic row. Blocks carry a byte offset in a separate record
+family. They bind the original bootstrap policy digest, entries, deletion
+tombstones, serial and operation receipts. Their order and bytes enter
+the logical and file digests. Capture and restore reject incomplete,
+pending, inconsistent or mixed registries, even on an empty shard.
+
+Validate the Registry on a private policy copy before admitting restored
+Group positions. Recreate durable copies in each shard and publish the
+Catalog copy with the timestamp floor, keeping the new incarnation.
+The original bootstrap policy must still be supplied. See
+`TestTopicRegistryCut` and `TestBootstrapTopicDecisions`.

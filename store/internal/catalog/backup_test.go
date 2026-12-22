@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"github.com/anaregdesign/hitch/store/internal/telemetry"
 )
 
@@ -301,5 +302,56 @@ func TestReplayLegacyBeginAtExhaustion(t *testing.T) {
 	}
 	if f.machine.TimestampHighWater() != cut || f.machine.MinActiveBackupTs(1002) != cut {
 		t.Fatal("retry modified legacy allocation")
+	}
+}
+
+func TestBootstrapTopicDecisions(t *testing.T) {
+	f := openTestCatalog(t)
+	p, err := messaging.Parse("[]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := &cluster.ChangeTopicRequest{Incarnation: bytes.Repeat([]byte{0xff}, 16), Keyspace: "shop", TopicId: "events", OperationId: "create",
+		Definition: []byte(`{"keyspace":"shop","id":"events","partitions":257,"publishers":["app"],"groups":{"audit":["r"]},"retention_bytes":4194304,"retain_until_ack":true}`)}
+	pending, err := new(messaging.Registry).Begin(p, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.machine.ConfigureMessaging(p)
+	if f.machine.BootstrapCut(12, pending) == nil {
+		t.Fatal("accepted pending registry")
+	}
+	current := pending.Finish(true)
+	if err := f.machine.BootstrapCut(12, current); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.machine.BootstrapCut(12, current); err != nil {
+		t.Fatal(err)
+	}
+	if f.machine.BootstrapCut(12, pending.Finish(false)) == nil {
+		t.Fatal("overwrote restored decisions")
+	}
+	if ts, err := Timestamp(f.apply([]byte{AllocateCommand})); err != nil || ts <= 12 {
+		t.Fatal(ts, err)
+	}
+	idx, err := f.machine.Applied()
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := f.machine.Snapshot(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := Open(t.TempDir(), []byte("catalog-test"), false, telemetry.TarpDatabase{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	if err := dest.Restore(idx, snap); err != nil {
+		t.Fatal(err)
+	}
+	receipt, ok, err := dest.Topics().Completed(q)
+	if err != nil || !ok || !receipt.Accepted || dest.Topics().Serial != 1 {
+		t.Fatal("lost restored decision", err)
 	}
 }

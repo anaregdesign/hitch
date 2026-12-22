@@ -408,7 +408,7 @@ func (m *Machine) InspectDigest(ctx context.Context, target *cluster.ShardTarget
 		return nil
 	})
 	if err == nil {
-		pin := BackupExportPin{snapshot: snapshot, exportedRange: bounds, backupTs: math.MaxUint64}
+		pin := BackupExportPin{policy: m.policy, snapshot: snapshot, exportedRange: bounds, backupTs: math.MaxUint64}
 		err = pin.visitMessages(ctx, func(rec *cluster.BackupRecord) error {
 			digest.Records++
 			digestRecord(sum, MessageBackupAddress(rec.PrivateFamily, PhysicalPosition(rec.Keyspace, rec.LogicalKey)), rec.Value)
@@ -448,7 +448,7 @@ func digestRecord(digest io.Writer, address, value []byte) {
 
 // BackupDigest verifies the ordered logical content and range of an image.
 func BackupDigest(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords hash.Hash) (ImageDigest, error) {
-	return walkBackup(ctx, input, bounds, floor, clusterRecords, nil, nil)
+	return walkBackup(ctx, input, bounds, floor, clusterRecords, nil, nil, nil)
 }
 
 // PrepareBackup builds a fresh database directly from logical rows. The caller
@@ -556,7 +556,13 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 	// Logical cuts contain latest values, not the predecessor's history.
 	next := state{readFence: floor, readFloor: floor, phaseFloor: floor}
 	versionValue := []byte{0}
-	actual, err := walkBackup(ctx, input, route.Range, floor, nil, func(address []byte, timestamp uint64, value []byte) error {
+	policy = policy.Fork()
+	actual, err := walkBackup(ctx, input, route.Range, floor, nil, func(data []byte, r *messaging.Registry) error {
+		if !bytes.Equal(data[:sha256.Size], policy.Fingerprint()) || policy.Install(r) != nil {
+			return errors.New("Topic registry requires the original bootstrap policy")
+		}
+		return batch.put(TopicRegistryKey, data[sha256.Size:])
+	}, func(address []byte, timestamp uint64, value []byte) error {
 		next.mutations++
 		next.lastCommit = max(next.lastCommit, timestamp)
 		ks, logicalKey, _ := SplitPhysicalPosition(address)
@@ -633,7 +639,7 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 	return next, batch.flush()
 }
 
-func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords hash.Hash, visit func([]byte, uint64, []byte) error, decision func([]byte, []byte) error) (ImageDigest, error) {
+func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKeyRange, floor uint64, clusterRecords hash.Hash, registry func([]byte, *messaging.Registry) error, visit func([]byte, uint64, []byte) error, decision func([]byte, []byte) error) (ImageDigest, error) {
 	var result ImageDigest
 	reader := bufio.NewReaderSize(input, 64<<10)
 	var header [len(backupMagic)]byte
@@ -644,12 +650,30 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 	var key, value, previous []byte
 	var decided bool
 	var series topicSeries
+	var registryData []byte
+	finishRegistry := func() error {
+		r, err := decodeRegistry(registryData)
+		if err != nil {
+			return err
+		}
+		if registry != nil {
+			return registry(registryData, r)
+		}
+		return nil
+	}
 	lastFamily := indexFamily
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 		family, err := reader.ReadByte()
+		if lastFamily == registryFamily && family != registryFamily {
+			if err := finishRegistry(); err != nil {
+				return result, err
+			}
+			lastFamily = topicFamily
+			previous = nil
+		}
 		if errors.Is(err, io.EOF) {
 			break
 		}
@@ -685,7 +709,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			previous = append(previous[:0], key...)
 			continue
 		}
-		if family < lastFamily || (family != indexFamily && family != topicFamily && family != outboxFamily) || decided {
+		if family < lastFamily || (family != indexFamily && family != registryFamily && family != topicFamily && family != outboxFamily) || decided {
 			return result, errors.New("invalid logical backup record family")
 		}
 		if family != lastFamily {
@@ -695,7 +719,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		key, err = readBackupField(reader, key, MaxPhysicalKeyBytes)
 		_, logicalKey, validPos := SplitPhysicalPosition(key)
 		if err != nil || !validPos || len(logicalKey) == 0 ||
-			!Contains(bounds, key) || !series.pending() && bytes.Compare(previous, key) >= 0 {
+			family != registryFamily && !Contains(bounds, key) || !series.pending() && bytes.Compare(previous, key) >= 0 {
 			return result, errors.Join(errors.New("logical backup key is invalid, unordered, or outside its range"), err)
 		}
 		var rawTimestamp [8]byte
@@ -707,7 +731,9 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			return result, errors.New("logical backup record has invalid commit timestamp")
 		}
 		valueLimit := MaxValueBytes
-		if family != indexFamily {
+		if family == registryFamily {
+			valueLimit = registryBlock
+		} else if family != indexFamily {
 			valueLimit = messaging.MaxStateBytes
 		}
 		value, err = readBackupField(reader, value, valueLimit)
@@ -715,6 +741,19 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			return result, err
 		}
 		result.Records++
+		if family == registryFamily {
+			if timestamp != 1 || len(value) == 0 || len(registryData)%registryBlock != 0 || len(registryData)+len(value) > messaging.MaxRegistryBytes+sha256.Size || !bytes.Equal(key, PhysicalPosition("hitch", binary.BigEndian.AppendUint32(nil, uint32(len(registryData))))) {
+				return result, errCorrupt
+			}
+			registryData = append(registryData, value...)
+			addr := MessageBackupAddress(uint32(family), key)
+			digestRecord(records, addr, value)
+			if clusterRecords != nil {
+				digestRecord(clusterRecords, addr, value)
+			}
+			previous = append(previous[:0], key...)
+			continue
+		}
 		if family != indexFamily {
 			if series.pending() {
 				if err := series.consume(ctx, key, timestamp, value, nil); err != nil {

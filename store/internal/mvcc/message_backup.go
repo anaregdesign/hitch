@@ -156,6 +156,9 @@ func (p *BackupExportPin) projectReservation(ctx context.Context, rec *cluster.B
 }
 
 func (p *BackupExportPin) visitMessages(ctx context.Context, visit func(*cluster.BackupRecord) error) error {
+	if err := p.visitRegistry(ctx, visit); err != nil {
+		return err
+	}
 	for _, f := range []byte{topicFamily, outboxFamily} {
 		for address, err := range messageAddresses(ctx, p.snapshot, p.exportedRange, f) {
 			if err != nil {
@@ -210,7 +213,7 @@ func MessageBackupAddress(f uint32, address []byte) []byte {
 
 func WriteBackupEntry(w io.Writer, rec *cluster.BackupRecord) error {
 	f := rec.GetPrivateFamily()
-	if f != 0 && f != uint32(topicFamily) && f != uint32(outboxFamily) {
+	if f != 0 && f != uint32(registryFamily) && f != uint32(topicFamily) && f != uint32(outboxFamily) {
 		return ErrInvalid
 	}
 	if f == 0 {
