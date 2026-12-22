@@ -1052,9 +1052,10 @@ type Publication struct {
 	Key     []byte                 `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	Payload []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
 	// Assigned by the coordinator when partitioning the request.
-	Ordinal       uint32 `protobuf:"varint,4,opt,name=ordinal,proto3" json:"ordinal,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ordinal         uint32 `protobuf:"varint,4,opt,name=ordinal,proto3" json:"ordinal,omitempty"`
+	RoutingRevision uint64 `protobuf:"varint,5,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Publication) Reset() {
@@ -1111,6 +1112,13 @@ func (x *Publication) GetPayload() []byte {
 func (x *Publication) GetOrdinal() uint32 {
 	if x != nil {
 		return x.Ordinal
+	}
+	return 0
+}
+
+func (x *Publication) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
 	}
 	return 0
 }
@@ -2126,12 +2134,13 @@ const file_hitch_kv_v1_kv_proto_rawDesc = "" +
 	"\fpublications\x18\x05 \x03(\v2\x18.hitch.kv.v1.PublicationR\fpublicationsB\v\n" +
 	"\toperation\"\b\n" +
 	"\x06Delete\"\r\n" +
-	"\vPublishOnly\"n\n" +
+	"\vPublishOnly\"\x99\x01\n" +
 	"\vPublication\x12\x19\n" +
 	"\btopic_id\x18\x01 \x01(\tR\atopicId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\fR\x03key\x12\x18\n" +
 	"\apayload\x18\x03 \x01(\fR\apayload\x12\x18\n" +
-	"\aordinal\x18\x04 \x01(\rR\aordinal\"\x96\x01\n" +
+	"\aordinal\x18\x04 \x01(\rR\aordinal\x12)\n" +
+	"\x10routing_revision\x18\x05 \x01(\x04R\x0froutingRevision\"\x96\x01\n" +
 	"\rApplyResponse\x120\n" +
 	"\aapplied\x18\x01 \x01(\v2\x14.hitch.kv.v1.AppliedH\x00R\aapplied\x12I\n" +
 	"\x10condition_failed\x18\x02 \x01(\v2\x1c.hitch.kv.v1.ConditionFailedH\x00R\x0fconditionFailedB\b\n" +

@@ -21,6 +21,7 @@ service MessagingAdminService {
 message InspectRequest {
   hitch.cluster.v1.TopicPartition topic = 1;
   string group = 2;
+  uint64 routing_revision = 3;
 }
 
 message ControlRequest {
@@ -42,4 +43,12 @@ message ControlRequest {
   optional uint64 expected_next = 13;
   bool release_protection = 14;
   bytes dead_letter_id = 15;
+  uint64 routing_revision = 16;
+}
+
+service TopicAdminService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc GetTopic(hitch.cluster.v1.GetTopicRequest) returns (hitch.cluster.v1.GetTopicResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ChangeTopic(hitch.cluster.v1.ChangeTopicRequest) returns (hitch.cluster.v1.ChangeTopicResponse);
 }

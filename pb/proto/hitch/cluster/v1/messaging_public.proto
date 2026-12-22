@@ -68,6 +68,10 @@ message SubscribeManyResponse {
   uint32 code = 3;
   // Starts at one per physical stream and member. Zero on status or expiry.
   uint64 frame_id = 4;
+  // A notice is only a candidate for a grant. An idle reply refunds it.
+  uint64 notice_id = 5;
+  bool idle = 6;
+  bool attached = 7;
 }
 
 message ReleaseAssignmentResponse {}
@@ -158,6 +162,8 @@ message InspectResponse {
   uint32 partitions = 24;
   bytes policy_digest = 25;
   DeadLetter dead_letter_info = 26;
+  uint64 routing_revision = 27;
+  bool lease_active = 28;
 }
 
 message NackResponse {
@@ -172,4 +178,54 @@ message DeadLetter {
   string principal = 3;
   uint32 attempts = 4;
   int64 unix_millis = 5;
+}
+
+message AssignmentResult {
+  InspectResponse state = 1;
+  // Numeric Connect status, zero on confirmed success.
+  uint32 code = 2;
+  bool attempted = 3;
+  bool confirmed = 4;
+}
+message InspectManyResponse {
+  repeated AssignmentResult results = 1;
+}
+message ReleaseAssignmentsResponse {
+  repeated AssignmentResult results = 1;
+}
+message WatchAssignmentsResponse {
+  // A complete snapshot at this position, scoped to the authorized input.
+  uint64 revision = 1;
+  repeated uint32 assigned = 2;
+}
+
+message GetTopicRequest {
+  string keyspace = 1;
+  string topic_id = 2;
+  uint64 revision = 3;
+  bytes incarnation = 4;
+  uint32 offset = 5;
+}
+message GetTopicResponse {
+  uint64 revision = 1;
+  bytes incarnation = 2;
+  bytes definition = 3;
+  uint32 next_offset = 4;
+  bytes digest = 5;
+  bool deleted = 6;
+}
+message ChangeTopicRequest {
+  string keyspace = 1;
+  string topic_id = 2;
+  uint64 expected_revision = 3;
+  bytes incarnation = 4;
+  string operation_id = 5;
+  bytes definition = 6;
+  bool delete = 7;
+  uint32 offset = 8;
+  bool more = 9;
+}
+message ChangeTopicResponse {
+  uint64 revision = 1;
+  bool complete = 2;
 }
