@@ -73,7 +73,7 @@ func limitSubscriptions(next http.Handler) http.Handler {
 	fallback, _ := NewGatewaySubscriptions(nil)
 	errorsOut := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != messagingv1connect.MessagingServiceSubscribeProcedure && r.URL.Path != messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure {
+		if r.URL.Path != messagingv1connect.MessagingServiceSubscribeProcedure && r.URL.Path != messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure && r.URL.Path != messagingv1connect.AssignmentWatchServiceWatchAssignmentsProcedure {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -139,6 +139,7 @@ func (s messagingService) Subscribe(ctx context.Context, req *connect.Request[me
 	}
 
 	sub := subscription(in.Topic, in.Group, in.Consumer, in.Incarnation)
+	sub.RoutingRevision = in.RoutingRevision
 	sub.Generation, sub.MaxInFlight = in.Generation, in.MaxInFlight
 	sub.WaitForAssignment = in.WaitForAssignment
 	sub.ExpectedAssignmentEpoch = in.ExpectedAssignmentEpoch
@@ -200,6 +201,7 @@ func (s messagingService) ReleaseAssignment(ctx context.Context, req *connect.Re
 	}
 	sub := subscription(in.Topic, in.Group, in.Consumer, in.Incarnation)
 	sub.Generation = in.Generation
+	sub.RoutingRevision = in.RoutingRevision
 	if err := space.ReleaseAssignment(ctx, sub, in.Epoch); err != nil {
 		return nil, wireError(err)
 	}
@@ -225,7 +227,9 @@ func (s messagingService) Inspect(ctx context.Context, req *connect.Request[mess
 	if err != nil {
 		return nil, err
 	}
-	result, err := space.Inspect(ctx, subscription(in.Topic, in.Group, "", in.Incarnation))
+	sub := subscription(in.Topic, in.Group, "", in.Incarnation)
+	sub.RoutingRevision = in.RoutingRevision
+	result, err := space.Inspect(ctx, sub)
 	if err != nil {
 		return nil, wireError(err)
 	}

@@ -73,7 +73,7 @@ func (b *directBackend) openSubscription(attempt context.Context, s *Subscriptio
 		}
 		return s.handshake(attempt, func(ctx context.Context) (*deliveryStream, error) {
 			return c.Subscribe(ctx, connect.NewRequest(&cluster.SubscribeRequest{
-				Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation,
+				Target: target, Topic: t, Group: s.sub.Group, Consumer: s.sub.Consumer, Generation: s.sub.Generation, RoutingRevision: s.sub.RoutingRevision,
 				WaitForAssignment: s.sub.WaitForAssignment, ExpectedAssignmentEpoch: s.sub.ExpectedAssignmentEpoch,
 				StartOffset: s.start, MaxEvents: s.count, MaxBytes: s.credit, MaxInFlight: s.sub.MaxInFlight,
 			}))
@@ -129,7 +129,7 @@ func (b *directBackend) nack(ctx context.Context, in *messaging.NackRequest) (*C
 func (b *directBackend) inspect(ctx context.Context, in *messaging.InspectRequest) (*ClusterInspectResponse, error) {
 	var out *ClusterInspectResponse
 	err := b.routeMessage(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
-		res, err := c.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: in.Topic, Group: in.Group}))
+		res, err := c.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: target, Topic: in.Topic, Group: in.Group, RoutingRevision: in.RoutingRevision}))
 		if err != nil {
 			return err
 		}
@@ -144,7 +144,7 @@ func (b *directBackend) inspect(ctx context.Context, in *messaging.InspectReques
 
 func (b *directBackend) control(ctx context.Context, in *ClusterControlRequest) (*ClusterControlResponse, error) {
 	req := &cluster.ControlRequest{
-		Topic: in.Topic, Group: in.Group, ExpectedIncarnation: in.ExpectedIncarnation, ExpectedRevision: in.ExpectedRevision,
+		Topic: in.Topic, Group: in.Group, ExpectedIncarnation: in.ExpectedIncarnation, ExpectedRevision: in.ExpectedRevision, RoutingRevision: in.RoutingRevision,
 		Action: in.Action, Reason: in.Reason, Policy: in.Policy, Assignment: in.Assignment, ExpectedNext: in.ExpectedNext,
 		ReleaseProtection: in.ReleaseProtection, DeadLetterId: in.DeadLetterId,
 	}
@@ -173,7 +173,7 @@ func (b *directBackend) control(ctx context.Context, in *ClusterControlRequest) 
 func (b *directBackend) releaseAssignment(ctx context.Context, in *messaging.ReleaseAssignmentRequest) error {
 	return b.routeMessage(ctx, in.Topic, in.Incarnation, func(ctx context.Context, c *routing.MessageClient, target *cluster.ShardTarget) error {
 		_, err := c.ReleaseAssignment(ctx, connect.NewRequest(&cluster.ReleaseAssignmentRequest{
-			Target: target, Topic: in.Topic, Group: in.Group, Consumer: in.Consumer, Generation: in.Generation, Epoch: in.Epoch,
+			Target: target, Topic: in.Topic, Group: in.Group, Consumer: in.Consumer, Generation: in.Generation, Epoch: in.Epoch, RoutingRevision: in.RoutingRevision,
 		}))
 		return err
 	})

@@ -38,16 +38,20 @@ func NewGatewayClient(cfg GatewayConfig) (*Client, error) {
 }
 
 type gatewayBackend struct {
-	service     kvv1connect.KVServiceClient
-	messages    messagingv1connect.MessagingServiceClient
-	assignments messagingv1connect.AssignmentServiceClient
-	sets        messagingv1connect.SubscriptionSetServiceClient
-	admin       adminv1connect.MessagingAdminServiceClient
-	rawGet      *connect.Client[GetRequest, kv.RawBufferSlot]
-	rawBatch    *connect.Client[BatchGetRequest, kv.RawBufferSlot]
-	rawScan     *connect.Client[ScanRequest, kv.RawBufferSlot]
-	transport   gatewayTransport
-	timeout     time.Duration
+	service           kvv1connect.KVServiceClient
+	messages          messagingv1connect.MessagingServiceClient
+	assignments       messagingv1connect.AssignmentServiceClient
+	assignmentBatches messagingv1connect.AssignmentBatchServiceClient
+	assignmentWatches messagingv1connect.AssignmentWatchServiceClient
+	topics            messagingv1connect.TopicMetadataServiceClient
+	sets              messagingv1connect.SubscriptionSetServiceClient
+	admin             adminv1connect.MessagingAdminServiceClient
+	topicAdmin        adminv1connect.TopicAdminServiceClient
+	rawGet            *connect.Client[GetRequest, kv.RawBufferSlot]
+	rawBatch          *connect.Client[BatchGetRequest, kv.RawBufferSlot]
+	rawScan           *connect.Client[ScanRequest, kv.RawBufferSlot]
+	transport         gatewayTransport
+	timeout           time.Duration
 }
 
 type gatewayTransport struct {
@@ -84,10 +88,14 @@ func newGatewayBackend(cfg GatewayConfig, role string) (*gatewayBackend, error) 
 	opts := []connect.ClientOption{connect.WithCodec(kv.PooledProtoCodec{}), connect.WithReadMaxBytes(kv.MaxMessageBytes + 1024), connect.WithSendMaxBytes(kv.MaxMessageBytes + 1024)}
 	if role == "operator" {
 		b.admin = adminv1connect.NewMessagingAdminServiceClient(client, origin, opts...)
+		b.topicAdmin = adminv1connect.NewTopicAdminServiceClient(client, origin, opts...)
 	} else {
 		b.service = kvv1connect.NewKVServiceClient(client, origin, opts...)
 		b.messages = messagingv1connect.NewMessagingServiceClient(client, origin, opts...)
 		b.assignments = messagingv1connect.NewAssignmentServiceClient(client, origin, opts...)
+		b.assignmentBatches = messagingv1connect.NewAssignmentBatchServiceClient(client, origin, append(opts, connect.WithReadMaxBytes(8<<20))...)
+		b.assignmentWatches = messagingv1connect.NewAssignmentWatchServiceClient(client, origin, opts...)
+		b.topics = messagingv1connect.NewTopicMetadataServiceClient(client, origin, opts...)
 		b.sets = messagingv1connect.NewSubscriptionSetServiceClient(client, origin, opts...)
 		b.rawGet = connect.NewClient[GetRequest, kv.RawBufferSlot](client, origin+kvv1connect.KVServiceGetProcedure, opts...)
 		b.rawBatch = connect.NewClient[BatchGetRequest, kv.RawBufferSlot](client, origin+kvv1connect.KVServiceBatchGetProcedure, opts...)

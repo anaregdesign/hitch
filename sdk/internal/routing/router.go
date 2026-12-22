@@ -201,6 +201,10 @@ func (r *Router) getStoreClients(key storeEndpointKey) (storeClients, error) {
 		messages: &MessageClient{
 			MessagingServiceClient:       clusterv1connect.NewMessagingServiceClient(&direct, key.origin, opts...),
 			AssignmentServiceClient:      clusterv1connect.NewAssignmentServiceClient(&direct, key.origin, opts...),
+			AssignmentBatchServiceClient: clusterv1connect.NewAssignmentBatchServiceClient(&direct, key.origin, append(opts, connect.WithReadMaxBytes(8<<20))...),
+			AssignmentWatchServiceClient: clusterv1connect.NewAssignmentWatchServiceClient(&direct, key.origin, opts...),
+			TopicMetadataServiceClient:   clusterv1connect.NewTopicMetadataServiceClient(&direct, key.origin, opts...),
+			TopicAdminServiceClient:      clusterv1connect.NewTopicAdminServiceClient(&direct, key.origin, opts...),
 			SubscriptionSetServiceClient: clusterv1connect.NewSubscriptionSetServiceClient(&direct, key.origin, opts...),
 		},
 		rawGet:      connect.NewClient[cluster.GetRequest, kv.RawBufferSlot](&direct, key.origin+clusterv1connect.StoreKVServiceGetProcedure, rawOpts...),
