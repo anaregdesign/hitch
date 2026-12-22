@@ -225,6 +225,34 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.24.0 beta record](../.github/qualification/releases/v0.24.0.json) pins both
+[published images](https://github.com/anaregdesign/hitch/actions/runs/51018962148) to the
+[service revision](https://github.com/anaregdesign/hitch/commit/cbc359fbf1881735e3872be73788c6232bd3e26b),
+SDK v0.18.0 and PB v0.17.0. Store uses Tarp v0.26.1.
+[Source CI](https://github.com/anaregdesign/hitch/actions/runs/51015409879) passed. The five local Tier 2 gates and
+the minority receipt regression passed across the runs described below.
+
+The first overload trial overlapped other local tests, including the Tarp
+race suite. All six baseline 2PC attempts at 6 offers/s returned conflicts,
+so the baseline failed the 2PC progress check. An isolated run recalibrated
+to 30 offers/s. At 360 offers/s the driver attempted 674 of 1,080 offers
+and received 15 2PC ACKs. The baseline and recovery windows each attempted
+all 90 offers at 30 offers/s. They recorded 62 and 61 ACKs respectively.
+Across all attempts, p95 was 952.2 ms before overload and 935.1 ms after.
+Neither trial found a lost ACK, partial pair or unresolved outcome.
+
+On Linux arm64, all three Stores reported v0.24.0 and storage format 13
+through GetClusterProtocol. The two Gateways continued to answer
+`/livez` with 204 while two voters were stopped. Both returned 503 on
+`/readyz` and recovered to 204 without a restart when the voters returned.
+The remaining Store stayed ready. All five private listeners returned
+404 for `/metrics` and the mTLS ports required a client certificate.
+Use the [updated Pod templates](../deploy/kubernetes/README.md) with the
+[probe migration steps](operations.md#migrating-to-v0240). Reproduce older
+releases with their matching harness revision. The independent-host
+campaign in [#119](https://github.com/anaregdesign/hitch/issues/119)
+remains open.
+
 The [v0.23.1 beta record](../.github/qualification/releases/v0.23.1.json)
 pins both [published images](https://github.com/anaregdesign/hitch/actions/runs/50954278504) to
 [the service revision](https://github.com/anaregdesign/hitch/commit/6ffeed06f9c668007b8c25b7b25bc82f7fd32ce8),
@@ -232,8 +260,7 @@ SDK v0.18.0 and PB v0.17.0. Store uses Tarp v0.26.1.
 [Source CI](https://github.com/anaregdesign/hitch/actions/runs/50953488047), the five local Tier 2 gates
 and the minority receipt test passed. All three published Stores report
 v0.23.1 through GetClusterProtocol. This version supersedes the staged
-v0.23.0 images, whose Store reported v0.22.0. Use v0.23.1 for fresh
-provisioning. [The packaging check](https://github.com/anaregdesign/hitch/pull/217)
+v0.23.0 images, whose Store reported v0.22.0. [The packaging check](https://github.com/anaregdesign/hitch/pull/217)
 now rejects a mismatched build version before publishing.
 
 For the preceding packaging revision, a concurrent Tarp race run
@@ -451,11 +478,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.23.1
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.24.0
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.23.1`. It runs only when dispatched or called; it cannot
+with `release: v0.24.0`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
