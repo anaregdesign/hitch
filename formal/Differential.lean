@@ -7,7 +7,7 @@ import Hitch.Handoff
 import Hitch.AssignmentBatch
 import Hitch.SubscriptionSet
 import Hitch.SubscriptionBudget
-import Hitch.SubscriptionSplit
+import Hitch.SubscriptionGrant
 import Hitch.Operations.OnlineBackup
 
 /-! Emit executable model predictions and their inputs together. The Go tests
@@ -158,13 +158,22 @@ private def handoffs : List Json := Id.run do
 
 open Lean
 
-private def allocations : List Json :=
-  (List.range 6).flatMap fun a =>
-  (List.range 6).flatMap fun b =>
-  (List.range 17).map fun budget =>
-    let floors := [a+1,b+1,1]
-    Json.mkObj [("floors",toJson floors),("budget",toJson budget),
-      ("shares",toJson (Hitch.SubscriptionSet.Split.divide floors budget))]
+open Hitch.SubscriptionSet in
+private def grants : List Json := Id.run do
+  let mut rows := []
+  for attached in [false,true] do
+    for pending in [false,true] do
+      for held in [false,true] do
+        for parked in [false,true] do
+          for frames in [0,1,8] do
+            for events in [0,1,8] do
+              for bytes in [0,328191,328192,4194304] do
+                let m : Grant.Request := ⟨attached,pending,held,parked,⟨1,1,328192⟩⟩
+                let result := Grant.grant ⟨frames,events,bytes⟩ m
+                rows := Json.mkObj [("attached",toJson attached), ("pending",toJson pending),
+                  ("held",toJson held),("parked",toJson parked),("frames",toJson frames),
+                  ("events",toJson events),("bytes",toJson bytes),("ok",toJson result.isSome)] :: rows
+  return rows
 
 open Hitch.SubscriptionSet in
 private def setCases : List Json := Id.run do
@@ -198,16 +207,6 @@ private def returns : List Json := Id.run do
             ("park",toJson park), ("accepted",toJson result.isSome),
             ("parked",toJson (decide ((result.getD m).phase = .parked)))] :: rows
   return rows
-
-private def raises : List Json :=
-  (List.range 6).flatMap fun a =>
-  (List.range 6).flatMap fun b =>
-  (List.range 13).map fun spare =>
-    let rooms := [min a b, max a b]
-    let add := Hitch.SubscriptionSet.Split.raiseBy rooms spare
-    let floors := add.map (· + 5)
-    Json.mkObj [("rooms",toJson rooms),("budget",toJson (10 + spare)),
-      ("shares",toJson (Hitch.SubscriptionSet.Split.divide floors (10 + spare)))]
 
 open Hitch.SubscriptionSet in
 private def openings : List Json :=
@@ -279,7 +278,7 @@ private def retentionCases : List Json := Id.run do
 
 def main : IO Unit := do
   IO.println (Json.mkObj [("retention",toJson retentionCases),("admission",toJson admissionCases), ("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
-    ("assignmentOutcomes",toJson assignmentOutcomes), ("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
+    ("assignmentOutcomes",toJson assignmentOutcomes), ("openings",toJson openings), ("grants",toJson grants), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),

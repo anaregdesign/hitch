@@ -315,8 +315,8 @@ share client credentials and a cluster incarnation. Each
 `sdk.SubscriptionMember` supplies its Keyspace, Subscription, MaxEvents
 and MaxBytes. Carry the generation, incarnation and expected epoch from
 Inspect. Set the per-member MaxInFlight to zero or one. Choose aggregate
-`sdk.SubscriptionLimits` that can cover at least one full member window
-on every destination Store. Larger limits let independent deliveries run
+`sdk.SubscriptionLimits` that cover each individual member window. The SDK shares
+credit across destinations on demand and pages large opens automatically. Larger limits let independent deliveries run
 while another member holds credit.
 
 Read `set.Receive()` from one goroutine. Check the returned error for a

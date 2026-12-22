@@ -3,6 +3,7 @@ package sdk
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"time"
 
@@ -24,13 +25,7 @@ func invalidSet() error {
 }
 
 func (s messagingService) openSet(ctx context.Context, open *messaging.SubscribeManyOpen) (*SubscriptionSet, error) {
-	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > 8192 || open.MaxBytes == 0 || open.MaxBytes > 256<<20 || open.MaxEvents == 0 || open.MaxEvents > 4096 || open.MaxInFlight == 0 || open.MaxInFlight > 4096 {
-		return nil, invalidSet()
-	}
 	claim := ctx.Value(ingressKey{}).(*ingressClaim)
-	if err := claim.charge(ingressCost{members: uint64(len(open.Subscriptions)), bytes: 2048*uint64(len(open.Subscriptions)) + uint64(open.MaxBytes)}); err != nil {
-		return nil, err
-	}
 	if err := claim.enter(ctx); err != nil {
 		return nil, err
 	}
@@ -50,7 +45,7 @@ func (s messagingService) openSet(ctx context.Context, open *messaging.Subscribe
 		}
 		client = space.client
 		sub := subscription(q.Topic, q.Group, q.Consumer, q.Incarnation)
-		sub.Generation, sub.MaxInFlight = q.Generation, q.MaxInFlight
+		sub.Generation, sub.MaxInFlight, sub.RoutingRevision = q.Generation, q.MaxInFlight, q.RoutingRevision
 		sub.WaitForAssignment, sub.ExpectedAssignmentEpoch = q.WaitForAssignment, q.ExpectedAssignmentEpoch
 		members[i] = SubscriptionMember{q.Topic.Keyspace, sub, q.MaxEvents, q.MaxBytes}
 	}
@@ -111,14 +106,44 @@ func (s messagingService) SubscribeMany(ctx context.Context, stream *connect.Bid
 	if !ok {
 		return connect.NewError(connect.CodeInternal, errors.New("subscription writer is missing"))
 	}
-	first, err := stream.Receive()
-	if err != nil {
-		return subscriptionError(ctx, err)
+	claim := ctx.Value(ingressKey{}).(*ingressClaim)
+	open := new(messaging.SubscribeManyOpen)
+	for {
+		req, err := stream.Receive()
+		if err != nil {
+			return subscriptionError(ctx, err)
+		}
+		page := req.GetOpen()
+		if page == nil || len(page.Subscriptions) == 0 || len(page.Subscriptions) > openPageMembers || len(page.InitiallyParked) > len(page.Subscriptions) ||
+			uint64(len(open.Subscriptions))+uint64(len(page.Subscriptions)) > math.MaxUint32 ||
+			page.MaxBytes == 0 || page.MaxBytes > 256<<20 || page.MaxInFlight == 0 || page.MaxInFlight > 4096 || page.MaxEvents == 0 || page.MaxEvents > 4096 {
+			return invalidSet()
+		}
+		base := uint32(len(open.Subscriptions))
+		var payload uint32
+		if base == 0 {
+			open.MaxEvents, open.MaxBytes, open.MaxInFlight = page.MaxEvents, page.MaxBytes, page.MaxInFlight
+			payload = page.MaxBytes
+		} else if page.MaxEvents != open.MaxEvents || page.MaxBytes != open.MaxBytes || page.MaxInFlight != open.MaxInFlight {
+			return invalidSet()
+		}
+		if err := claim.charge(ingressCost{members: uint64(len(page.Subscriptions)), bytes: 2048*uint64(len(page.Subscriptions)) + uint64(payload)}); err != nil {
+			return err
+		}
+		for _, i := range page.InitiallyParked {
+			if i >= uint32(len(page.Subscriptions)) {
+				return invalidSet()
+			}
+			open.InitiallyParked = append(open.InitiallyParked, base+i)
+		}
+		open.Subscriptions = append(open.Subscriptions, page.Subscriptions...)
+		if !page.More {
+			break
+		}
 	}
 	if err := writer.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
-	open := first.GetOpen()
 	set, err := s.openSet(ctx, open)
 	if err != nil {
 		return err

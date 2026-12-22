@@ -15,7 +15,7 @@ import Hitch.AssignmentBatch
 import Hitch.SubscriptionSet
 import Hitch.SubscriptionBudget
 import Hitch.TopicLifecycle
-import Hitch.SubscriptionSplit
+import Hitch.SubscriptionGrant
 import Hitch.MessageProgress
 import Hitch.Subscription
 import Hitch.Producer
