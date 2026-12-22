@@ -206,8 +206,18 @@ private def raises : List Json :=
     Json.mkObj [("rooms",toJson rooms),("budget",toJson (10 + spare)),
       ("shares",toJson (Hitch.SubscriptionSet.Split.divide floors (10 + spare)))]
 
+open Hitch.SubscriptionSet in
+private def openings : List Json :=
+  [false,true].flatMap fun wait =>
+  [1,9,18446744073709551615].flatMap fun seen =>
+  [0,2,18446744073709551615].map fun inspected =>
+    let acquired := repin ⟨wait,0⟩ seen
+    let refreshed := repin acquired inspected
+    Json.mkObj [("wait",toJson wait), ("seen",toJson seen), ("inspected",toJson inspected),
+      ("first",toJson (standby acquired seen)),("again",toJson (standby refreshed inspected))]
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
+  IO.println (Json.mkObj [("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),
     ("pins",toJson ([5,18446744073709551612,18446744073709551613].map pins)),

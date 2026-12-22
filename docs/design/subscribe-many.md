@@ -60,6 +60,11 @@ frame ID zero. Route loss or transport failure requires the SDK to
 refresh routes as needed and reopen from the durable cursor. Temporary
 failures must not discard charges for callbacks still in progress.
 Outstanding ranges can repeat. Retain parked members across reconnect.
+Keep the original `wait_for_assignment` setting when a frame updates the
+epoch and when Refresh supplies a new pin. Check the pin before waiting.
+After a change of owner, reject the stale pin. With an explicitly refreshed
+pin a waiting member can await handoff, while a nonwaiting member still
+gets a fence. Never turn a successful delivery into a change of wait policy.
 
 ## HM-03. Backpressure
 
@@ -135,6 +140,8 @@ network delivery or fairness for permanently unaffordable requests.
 
 ## Verification
 
+- `Hitch.SubscriptionSet.reopen_wait` preserves waiting across deliveries and Refresh.
+- `Hitch.SubscriptionSet.changed_fenced` rejects a changed epoch before waiting.
 - `Hitch.SubscriptionSet.conservation` proves that refund restores the admitted budget.
 - `Hitch.SubscriptionSet.Split.splitSafe` and `Hitch.SubscriptionSet.Split.splitPossible` check per-Store floors and the aggregate limit.
 - `Hitch.SubscriptionSet.Split.withinSpare` and `Hitch.SubscriptionSet.Split.fullCoverage` check the adjustment for routes with unequal demand.
