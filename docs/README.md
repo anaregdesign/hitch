@@ -17,13 +17,14 @@ define the behavior shared by the SDK, Gateway, and Store.
 
 ## Architecture designs
 
-Core guides above describe `v0.21.0` behavior (`pb@v0.15.0`, `sdk@v0.16.0`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
+Core guides above describe `v0.22.0` behavior (`pb@v0.16.0`, `sdk@v0.17.1`). Design documents under `docs/design/` record the architecture and Lean 4 invariants behind multi-pillar initiatives:
 
 | Issue | Design specification | Scope |
 | --- | --- | --- |
 | [#99](https://github.com/anaregdesign/hitch/issues/99) | [v1 lifecycle, shard scale, shared Tarp memory, and zero-tradeoff 2PC design](design/v1-lifecycle-and-2pc-design.md) | Online non-quiesced cluster backup at pinned `backup_ts`, rolling upgrades via `active_protocol_version`, chunked checkpoints with `MergeShard` and hysteresis, node-shared `tarp.CachePool`, and `sdk.ReadSet` / batched timestamps / Primary-pushed `ResolveLocks`. |
 | [#102](https://github.com/anaregdesign/hitch/issues/102) | [Bounding shared StoreWAL sync stalls on the durable Raft write path](design/storewal-stall-mitigation.md) | Bounded `StoreWAL` and Raft phase Prometheus telemetry, direct post-quorum `applyCh` dispatch, `Commit`-only `HardState` deferral with crash/reopen reconciliation, and sync-adaptive streaming-group `StoreJournal` coalescing. |
 | [#195](https://github.com/anaregdesign/hitch/issues/195) | [Graceful Group handoff](design/assignment-release.md) | Conditional release, opening epoch checks and waiting for an applied change or lease expiry. |
+| [#199](https://github.com/anaregdesign/hitch/issues/199) | [SubscribeMany](design/subscribe-many.md) | One logical stream across assignments with bounded flow credit, independent ACKs and fair scheduling. |
 
 ## Benchmarks
 

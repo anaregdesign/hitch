@@ -21,13 +21,24 @@ Supply equivalent replicas in `AdditionalEndpoints` or put them behind a TCP loa
 
 | RPC or endpoint | Verified inbound identity | Store identity |
 | --- | --- | --- |
-| `KVService`, `MessagingService`, `AssignmentService` | `hitch://client/alice` | `hitch://coordinator/alice` |
+| `KVService`, `MessagingService`, `SubscriptionSetService`, `AssignmentService` | `hitch://client/alice` | `hitch://coordinator/alice` |
 | `MessagingAdminService` | `hitch://operator/ops` | `hitch://operator/ops` |
 | `GET /metrics`, `CredentialAdminService.RotateCredentials` | Authenticated operator | Handled locally |
 
 Each client or Messaging administrator needs a configured identity and explicit Keyspace grants. Use distinct key pairs for the public and Store legs. The operator role is privileged, including local administration. Issue it only to trusted administrators. A verified URI SAN selects an embedded Direct client or Messaging administrator. HTTP headers, request IDs and message fields cannot select a different identity. Store enforces its own [Keyspace, Topic and Group policy](../store/README.md#mtls-identities-and-operator-endpoints). A coordinator ID identifies one logical principal throughout the cluster. Use the same ID for Direct and Gateway access only when both represent that principal.
 
-The Direct backend handles routing, 1PC and 2PC. Binary Protobuf POSTs to `Get`, `BatchGet` and `Scan` use raw response bytes, avoiding a second serialization of each record. Typed operations include `Apply`, Snapshot reads and ACK with effects. Publication participates in the Store transaction. A Gateway forwards a subscription one delivery at a time, bounds active streams at 256, and limits each downstream write to five seconds. Store holds offsets, leases, delivery tokens and effects. A disconnected consumer can reconnect through another replica and receive unacknowledged messages again.
+The Direct backend handles routing, 1PC and 2PC. Binary Protobuf POSTs to `Get`, `BatchGet` and `Scan` use raw response bytes, avoiding a second serialization of each record. Typed operations include `Apply`, Snapshot reads and ACK with effects. Publication participates in the Store transaction. A Gateway forwards a subscription one delivery at a time, bounds active streams at 256 per subscription service, and limits each downstream write to five seconds. Store holds offsets, leases, delivery tokens and effects. A disconnected consumer can reconnect through another replica and receive unacknowledged messages again.
+
+### Multiplexed subscriptions
+
+For [SubscribeMany](https://github.com/anaregdesign/hitch/issues/199), allow
+bidirectional gRPC over HTTP/2 on `/hitch.messaging.v1.SubscriptionSetService/SubscribeMany`.
+Disable proxy buffering. Keep the transport open while idle. The Gateway
+authenticates the client once per stream. The SDK checks every member's
+Keyspace grant against that principal and delegates to the same Direct client.
+The Gateway applies the credential lifetime and rotation rules for subscriptions
+instead of the unary request timeout. Each successful data frame must return
+flow credit. ACK and NACK remain separate, assignment-specific operations.
 
 ## Stateless recovery
 

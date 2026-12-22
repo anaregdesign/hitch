@@ -7,7 +7,11 @@ x-store: &store
 x-store-common: &store-common
   HITCH_STORE_KEYSPACE_GRANTS: "coordinator/test-coordinator=default,coordinator/test-coordinator=secondary,coordinator/test-coordinator=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz,coordinator/test-client=default,coordinator/test-client=secondary,coordinator/test-client=a,coordinator/test-client=a-,coordinator/test-client=a.,coordinator/test-client=a/,coordinator/test-client=a0,coordinator/test-client=app,coordinator/test-client=app2,coordinator/test-client=app-2,coordinator/test-client=app/v2,coordinator/test-client=empty-check,coordinator/test-client=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz,coordinator/test-other=default,operator/test-operator=default"
   HITCH_STORE_MESSAGING: >-
-    [{"keyspace":"default","id":"events","partitions":1,"publishers":["test-client","test-coordinator"],"groups":{"workers":["test-client","test-coordinator","test-other"],"direct":["test-coordinator"],"gateway":["test-client"]},"retention_bytes":1572864,"retention_millis":3600000}]
+    [{"keyspace":"default","id":"events","partitions":1,"publishers":["test-client","test-coordinator"],"groups":{"workers":["test-client","test-coordinator","test-other"],"direct":["test-coordinator"],"gateway":["test-client"]},"retention_bytes":1572864,"retention_millis":3600000},
+     {"keyspace":"default","id":"many-direct","partitions":2,"publishers":["test-coordinator"],"groups":{"main":["test-coordinator"]},"retention_bytes":1572864,"retain_until_ack":true},
+     {"keyspace":"secondary","id":"peer-direct","partitions":1,"publishers":["test-coordinator"],"groups":{"extra":["test-coordinator"]},"retention_bytes":1572864,"retain_until_ack":true},
+     {"keyspace":"default","id":"many-gateway","partitions":2,"publishers":["test-client"],"groups":{"main":["test-client"]},"retention_bytes":1572864,"retain_until_ack":true},
+     {"keyspace":"secondary","id":"peer-gateway","partitions":1,"publishers":["test-client"],"groups":{"extra":["test-client"]},"retention_bytes":1572864,"retain_until_ack":true}]
   HITCH_STORE_DATA_DIR: /var/lib/hitch
   HITCH_STORE_SEEDS: 1=https://store-1:8443,2=https://store-2:8443,3=https://store-3:8443
   HITCH_TLS_CERT_FILE: /etc/hitch/pki/cert.pem
