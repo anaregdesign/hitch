@@ -9,7 +9,7 @@ versions for this extension.
 
 ## HM-01. Open and route
 
-A subscription set is an ordered list of 1 to 8,192 members. A member
+A subscription set is an ordered, nonempty list of members. A member
 is a Subscribe request identified by a zero-based index. Specify its
 Keyspace, Topic, partition, Group, Consumer, generation and pinned
 cluster incarnation. No two members may name the same Keyspace, Topic,
@@ -18,8 +18,8 @@ Subscribe bounds and Group policy checks. Use no start offset and
 a single outstanding range per member (zero or one for its
 `max_in_flight`). All members use one authenticated
 client and cluster incarnation. Cross-Keyspace opens require every relevant
-grant. The request starts with one Open and may then carry Credit, Resume
-and Refresh commands. Reject malformed commands, repeated opens, duplicate
+grant. The request starts with consecutive Open pages and may then carry Grant,
+Credit, Resume and Refresh commands. Reject malformed commands, repeated opens, duplicate
 parked indexes and out-of-range indexes.
 
 The Direct SDK routes members by destination Store. When the Catalog has
@@ -76,18 +76,45 @@ Open specifies these aggregate limits.
 | `max_events` | 1 to 4,096 | Number of events |
 | `max_bytes` | 1 to 268,435,456 | Sum of encoded TopicEvent sizes in `outstanding_bytes` |
 
-The SDK partitions credit across physical Stores without increasing the
-logical limits. Each physical stream requires at least one frame and
-enough events and bytes for its largest configured member window in each
-dimension. Reject a plan that cannot fit. For each dimension, the Direct
-SDK first reserves these floors. In ascending order of remaining demand
-(sum of member windows minus the floor), increase each floor by the
-smaller of its remaining demand and its share of the spare capacity
-(integer division by the remaining route count). Divide any surplus
-among the routes. This covers all member windows when enough total credit
-is available. For example, three unit windows on two Stores with two
-members on the first need a split of two and one. Giving two slots to
-the single-member Store instead would delay independent work on the first.
+[Issue #208](https://github.com/anaregdesign/hitch/issues/208) replaces
+per-Store floors. Use the [admission glossary](subscription-budget.md#glossary).
+Each attached member reserves one control slot in metadata.
+
+| ID | Term | Meaning | Used by |
+| --- | --- | --- | --- |
+| CG01 | Open page | One opening transport message with 1 to 8,192 members. | H-CREDIT-03 |
+| CG02 | notice | One coalesced hint that a check may be useful, with no body or authority. | H-CREDIT-01, H-CREDIT-02 |
+| CG03 | Grant | Permission for one check of the named member and notice sequence using a reserved window. | H-CREDIT-01, H-CREDIT-02 |
+| CG04 | idle refund | A check returned no frame and releases its entire Grant. | H-CREDIT-02 |
+
+**H-CREDIT-01.** Register before checking. Each Store confirms attachment
+after validating the complete local membership. The Direct SDK waits for
+all initial attachments before granting checks. A notice uses a positive
+sequence per member and physical connection. Only a matching Grant permits
+the authoritative read. No payload is allocated to a route while it waits
+for new work. For example, nine destinations with eight frames and eight
+events share 4 MiB if every single member window fits independently.
+One frame suffices for sequential delivery. A Leader move never adds credit.
+
+**H-CREDIT-02.** Grant eligible members in cyclic order. Coalesce duplicate
+notices. Reject mismatched sequences and frame IDs. An idle refund includes
+the original notice sequence. Reset pending checks only after joining the
+old connection. Keep callback charges through disconnection until Release
+or Park. An unavailable route retries with bounded delay. Dispatch to
+healthy routes while another previously attached route is unavailable.
+Progress assumes returning sufficient credit, cooperative callbacks,
+finite checks and eventual delivery of control messages. A notification
+never changes a lease, acknowledges a range or grants access to data.
+
+**H-CREDIT-03.** Send more Open pages while `more` is true. Each page
+repeats identical aggregate limits, with parked indexes local to that page.
+After the final page all wire indexes are relative to the assembled stream.
+Validate all identities and Keyspace grants before activation. A duplicate
+across pages or an impossible window is INVALID_ARGUMENT. Budget pressure is
+RESOURCE_EXHAUSTED. Reject unfinished opens on disconnect without ACK.
+For example, 8,193 different members fit in two pages if local budgets
+permit. The Gateway authenticates every page and delegates scheduling
+to a single Direct set.
 
 Before issuing a read, reserve
 one frame and the member's maximum event and byte cost. Return unused
@@ -143,8 +170,11 @@ network delivery or fairness for permanently unaffordable requests.
 - `Hitch.SubscriptionSet.reopen_wait` preserves waiting across deliveries and Refresh.
 - `Hitch.SubscriptionSet.changed_fenced` rejects a changed epoch before waiting.
 - `Hitch.SubscriptionSet.conservation` proves that refund restores the admitted budget.
-- `Hitch.SubscriptionSet.Split.splitSafe` and `Hitch.SubscriptionSet.Split.splitPossible` check per-Store floors and the aggregate limit.
-- `Hitch.SubscriptionSet.Split.withinSpare` and `Hitch.SubscriptionSet.Split.fullCoverage` check the adjustment for routes with unequal demand.
+- `Hitch.SubscriptionSet.Grant.exact` characterizes a ready and affordable member.
+- `Hitch.SubscriptionSet.Grant.refund_idle` returns the complete window on idle checks.
+- `Hitch.SubscriptionSet.Grant.empty_frame_charged` preserves one frame charge on an empty delivery.
+- `Hitch.SubscriptionSet.Grant.conserved` proves conservation over any reachable trace for each resource.
+- `Hitch.SubscriptionSet.Grant.no_reclaim` preserves held callbacks across reconnect.
 - `Hitch.SubscriptionSet.shrink` replaces a reservation with its actual cost.
 - `Hitch.SubscriptionSet.credit_preserves_cursor` keeps the durable cursor and epoch unchanged.
 - `Hitch.SubscriptionSet.stale_credit_rejected` and `Hitch.SubscriptionSet.credit_once` distinguish delayed and repeated returns.

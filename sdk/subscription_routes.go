@@ -3,7 +3,7 @@ package sdk
 import (
 	"bytes"
 	"context"
-	"sort"
+	"sync"
 
 	"connectrpc.com/connect"
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
@@ -22,70 +22,26 @@ type setRoute struct {
 	targets      []*cluster.ShardTarget
 	limits, used SubscriptionLimits
 	commands     chan setCommand
+	attached     bool
+	cancel       context.CancelFunc
+	joined       sync.WaitGroup
 }
 
-// splitSubscriptionBudget mirrors Hitch.SubscriptionSet.Split.divide.
-// Reserve the largest frame per route before splitting the surplus.
-func splitSubscriptionBudget(floors []uint32, total uint32) []uint32 {
-	spare := uint64(total)
-	for _, n := range floors {
-		if spare < uint64(n) {
-			return nil
-		}
-		spare -= uint64(n)
-	}
-	shares := make([]uint32, len(floors))
-	for i, n := range floors {
-		part := spare / uint64(len(floors)-i)
-		spare -= part
-		shares[i] = n + uint32(part)
-	}
-	return shares
-}
+const openPageMembers = 8192
 
-// Before the final split, raise each floor toward its route's usable
-// capacity. A one-member route cannot use a second frame while a peer
-// with two members needs that spare frame for independent progress.
-func routeShares(routes []*setRoute, total uint32, window func(int) uint32) []uint32 {
-	type demand struct {
-		index    int
-		headroom uint64
-	}
-	order := make([]demand, len(routes))
-	floors := make([]uint32, len(routes))
-	spare := uint64(total)
-	for i, r := range routes {
-		var sum uint64
-		for _, j := range r.members {
-			n := window(j)
-			floors[i] = max(floors[i], n)
-			sum += uint64(n)
-		}
-		if spare < uint64(floors[i]) {
-			return nil
-		}
-		spare -= uint64(floors[i])
-		order[i] = demand{i, sum - uint64(floors[i])}
-	}
-	sort.SliceStable(order, func(i, j int) bool { return order[i].headroom < order[j].headroom })
-	for i, d := range order {
-		added := min(d.headroom, spare/uint64(len(order)-i))
-		floors[d.index] += uint32(added)
-		spare -= added
-	}
-	return splitSubscriptionBudget(floors, total)
-}
-
-func allocateRoutes(routes []*setRoute, entries []memberState, limits SubscriptionLimits) bool {
-	events := routeShares(routes, limits.MaxEvents, func(i int) uint32 { return entries[i].MaxEvents })
-	sizes := routeShares(routes, limits.MaxBytes, func(i int) uint32 { return entries[i].MaxBytes })
-	frames := routeShares(routes, limits.MaxInFlight, func(int) uint32 { return 1 })
-	if events == nil || sizes == nil || frames == nil {
+// A reconnect through a single Gateway keeps previously delivered
+// frames charged. The Gateway itself runs the Direct grant scheduler.
+func gatewayWindow(r *setRoute, entries []memberState, free SubscriptionLimits) bool {
+	if free.MaxInFlight == 0 {
 		return false
 	}
-	for i, r := range routes {
-		r.limits = SubscriptionLimits{events[i], sizes[i], frames[i]}
+	for _, i := range r.members {
+		m := &entries[i]
+		if m.MaxEvents > free.MaxEvents || m.MaxBytes > free.MaxBytes {
+			return false
+		}
 	}
+	r.limits = free
 	return true
 }
 
@@ -200,12 +156,15 @@ func (r *setRoute) pipe(ctx context.Context, entries []memberState) setPipe {
 			m := entries[i]
 			sub := m.Subscription
 			open.Subscriptions = append(open.Subscriptions, &messaging.SubscribeRequest{
-				Topic: (&Keyspace{name: m.Keyspace}).topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation, Incarnation: sub.ClusterIncarnation,
+				Topic: (&Keyspace{name: m.Keyspace}).topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation, RoutingRevision: sub.RoutingRevision, Incarnation: sub.ClusterIncarnation,
 				WaitForAssignment: sub.WaitForAssignment, ExpectedAssignmentEpoch: sub.ExpectedAssignmentEpoch, MaxInFlight: 1, MaxEvents: m.MaxEvents, MaxBytes: m.MaxBytes})
 		}
 		wire := r.gateway.sets.SubscribeMany(ctx)
 		return setPipe{func() error {
-			return wire.Send(&messaging.SubscribeManyRequest{Command: &messaging.SubscribeManyRequest_Open{Open: open}})
+			return pages(len(open.Subscriptions), parked, func(lo, hi int, local []uint32, more bool) error {
+				page := &messaging.SubscribeManyOpen{Subscriptions: open.Subscriptions[lo:hi], MaxEvents: open.MaxEvents, MaxBytes: open.MaxBytes, MaxInFlight: open.MaxInFlight, InitiallyParked: local, More: more}
+				return wire.Send(&messaging.SubscribeManyRequest{Command: &messaging.SubscribeManyRequest_Open{Open: page}})
+			})
 		}, func(c setCommand) error {
 			req := &messaging.SubscribeManyRequest{}
 			switch c.kind {
@@ -224,15 +183,20 @@ func (r *setRoute) pipe(ctx context.Context, entries []memberState) setPipe {
 		m := entries[i]
 		sub := m.Subscription
 		open.Subscriptions = append(open.Subscriptions, &cluster.SubscribeRequest{
-			Target: r.targets[j], Topic: (&Keyspace{name: m.Keyspace}).topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation,
+			Target: r.targets[j], Topic: (&Keyspace{name: m.Keyspace}).topic(sub), Group: sub.Group, Consumer: sub.Consumer, Generation: sub.Generation, RoutingRevision: sub.RoutingRevision,
 			WaitForAssignment: sub.WaitForAssignment, ExpectedAssignmentEpoch: sub.ExpectedAssignmentEpoch, MaxInFlight: 1, MaxEvents: m.MaxEvents, MaxBytes: m.MaxBytes})
 	}
 	wire := r.direct.SubscribeMany(ctx)
 	return setPipe{func() error {
-		return wire.Send(&cluster.SubscribeManyRequest{Command: &cluster.SubscribeManyRequest_Open{Open: open}})
+		return pages(len(open.Subscriptions), parked, func(lo, hi int, local []uint32, more bool) error {
+			page := &cluster.SubscribeManyOpen{Subscriptions: open.Subscriptions[lo:hi], MaxEvents: open.MaxEvents, MaxBytes: open.MaxBytes, MaxInFlight: open.MaxInFlight, InitiallyParked: local, More: more}
+			return wire.Send(&cluster.SubscribeManyRequest{Command: &cluster.SubscribeManyRequest_Open{Open: page}})
+		})
 	}, func(c setCommand) error {
 		req := &cluster.SubscribeManyRequest{}
 		switch c.kind {
+		case grantMember:
+			req.Command = &cluster.SubscribeManyRequest_Grant{Grant: &cluster.SubscribeManyGrant{Index: uint32(c.index), NoticeId: c.value}}
 		case resumeMember:
 			req.Command = &cluster.SubscribeManyRequest_Resume{Resume: uint32(c.index)}
 		case refreshMember:
@@ -242,4 +206,21 @@ func (r *setRoute) pipe(ctx context.Context, entries []memberState) setPipe {
 		}
 		return wire.Send(req)
 	}, wire.Receive, wire.CloseRequest, wire.CloseResponse}
+}
+
+// Parked indexes are sorted by construction. Open remains staged until
+// the last page, including when membership is an exact page multiple.
+func pages(n int, parked []uint32, send func(int, int, []uint32, bool) error) error {
+	for lo := 0; lo < n; lo += openPageMembers {
+		hi := min(lo+openPageMembers, n)
+		var local []uint32
+		for len(parked) > 0 && parked[0] < uint32(hi) {
+			local = append(local, parked[0]-uint32(lo))
+			parked = parked[1:]
+		}
+		if err := send(lo, hi, local, hi < n); err != nil {
+			return err
+		}
+	}
+	return nil
 }

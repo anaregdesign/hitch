@@ -31,18 +31,23 @@ func TestSubscriptionSetCreditAndFairness(t *testing.T) {
 	}
 	read := func(i uint32) *cluster.SubscribeManyResponse {
 		t.Helper()
-		m, _ := s.selectReady(1)
+		m, _ := s.nextNotice(1)
 		if m == nil || m.waiter.index != i {
 			t.Fatalf("expected %d, got %v", i, m)
 		}
+		if err := s.command(grantNotice(i, m.notice)); err != nil {
+			t.Fatal(err)
+		}
+		s.reading++
+		s.grants = s.grants[1:]
 		return s.finish(setRead{member: m, result: subscriptionRead{delivery: &cluster.SubscribeResponse{Events: []*cluster.TopicEvent{{Offset: 9}}, OutstandingBytes: 40}, epoch: 4, frameEnd: 10, lease: 40000, outstanding: true}}, 1)
 	}
 	one, two := read(0), read(1)
 	if s.free != (setCost{0, 1, 40}) || one.FrameId != 1 || two.FrameId != 1 {
 		t.Fatal(s.free)
 	}
-	if m, _ := s.selectReady(1); m != nil {
-		t.Fatal("issued above aggregate limits")
+	if err := s.command(grantNotice(2, 1)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatal("unsolicited grant")
 	}
 	if s.command(returnCredit(1, 1, false)) != nil {
 		t.Fatal("return")
@@ -167,11 +172,30 @@ func TestSubscriptionSetParkReleaseAndRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	receive := func() *cluster.SubscribeManyResponse {
+		t.Helper()
+		for {
+			d, err := stream.Receive()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d.Attached {
+				continue
+			}
+			if d.NoticeId == 0 || d.Idle {
+				return d
+			}
+			send(grantNotice(d.Index, d.NoticeId))
+		}
+	}
 	frame := func(i uint32, seq uint64) *cluster.SubscribeManyResponse {
 		t.Helper()
-		d, err := stream.Receive()
-		if err != nil || d.Index != i || d.FrameId != seq {
-			t.Fatalf("member %d seq %d: %v %v", i, seq, d, err)
+		d := receive()
+		for d.Idle {
+			d = receive()
+		}
+		if d.Index != i || d.FrameId != seq {
+			t.Fatalf("member %d seq %d: %v", i, seq, d)
 		}
 		return d
 	}
@@ -207,6 +231,9 @@ func TestSubscriptionSetParkReleaseAndRefresh(t *testing.T) {
 	}
 	held := other.Msg().AssignmentEpoch
 	send(refreshMember(0, held))
+	if f := receive(); !f.Idle {
+		t.Fatal("missing idle refund", f)
+	}
 	f.wait("refreshed member waiting for the peer", func() bool {
 		m := &leader.node.messages
 		m.mu.Lock()
@@ -234,4 +261,8 @@ func TestSubscriptionSetParkReleaseAndRefresh(t *testing.T) {
 		t.Fatalf("stale credit: %v", err)
 	}
 	f.wait("released set slots", func() bool { return leader.node.messages.active() == 0 })
+}
+
+func grantNotice(i uint32, id uint64) *cluster.SubscribeManyRequest {
+	return &cluster.SubscribeManyRequest{Command: &cluster.SubscribeManyRequest_Grant{Grant: &cluster.SubscribeManyGrant{Index: i, NoticeId: id}}}
 }

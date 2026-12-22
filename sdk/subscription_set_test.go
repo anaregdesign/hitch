@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+
 	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
@@ -49,21 +49,16 @@ func TestSetBudgetAndPins(t *testing.T) {
 	if _, err := validateMembers(testMembers(2), limits, []uint32{0, 0}); err == nil {
 		t.Fatal("duplicate park")
 	}
-	if _, err := validateMembers(testMembers(8193), limits, nil); err == nil {
-		t.Fatal("membership cap")
+	large := testMembers(8193)
+	if _, err := validateMembers(large, limits, nil); err != nil {
+		t.Fatal(err)
 	}
-	states[2].MaxEvents = 3
-	routes := []*setRoute{{members: []int{0, 2}}, {members: []int{1}}}
-	if !allocateRoutes(routes, states, limits) || routes[0].limits != (SubscriptionLimits{4, 256, 1}) || routes[1].limits != (SubscriptionLimits{2, 128, 1}) {
-		t.Fatal("unbalanced route credit")
+	large[8192] = large[0]
+	if _, err := validateMembers(large, limits, nil); err == nil {
+		t.Fatal("cross-page duplicate accepted")
 	}
-	for _, bad := range []SubscriptionLimits{{4, 384, 2}, {6, 255, 2}, {6, 384, 1}} {
-		if allocateRoutes(routes, states, bad) {
-			t.Fatal("insufficient route budget", bad)
-		}
-	}
-	if splitSubscriptionBudget([]uint32{math.MaxUint32, 1}, math.MaxUint32) != nil {
-		t.Fatal("overflow")
+	if _, err := validateMembers(testMembers(3), SubscriptionLimits{1, 384, 2}, nil); err == nil {
+		t.Fatal("impossible window")
 	}
 }
 
@@ -225,27 +220,5 @@ func TestSetRejectsInvalidFramesAndCredits(t *testing.T) {
 	}
 	if credit(1) == nil || credit(2) != nil || credit(2) == nil || len(s.commands) != 1 {
 		t.Fatal("stale credit")
-	}
-}
-
-func TestSetFullCapacityAcrossStores(t *testing.T) {
-	limits := SubscriptionLimits{6, 384, 3}
-	entries, err := validateMembers(testMembers(3), limits, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, routes := range [][]*setRoute{
-		{{members: []int{0, 1}}, {members: []int{2}}},
-		{{members: []int{0}}, {members: []int{1, 2}}},
-	} {
-		if !allocateRoutes(routes, entries, limits) {
-			t.Fatal("sufficient budget")
-		}
-		for _, r := range routes {
-			n := uint32(len(r.members))
-			if r.limits != (SubscriptionLimits{2 * n, 128 * n, n}) {
-				t.Fatalf("stranded credit: %v %v", r.members, r.limits)
-			}
-		}
 	}
 }
