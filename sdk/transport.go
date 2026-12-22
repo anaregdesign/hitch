@@ -94,6 +94,8 @@ func (c *storeCredentials) newTransport(tlsConfig *tls.Config) *http.Transport {
 		IdleConnTimeout:     90 * time.Second,
 		TLSHandshakeTimeout: defaultOperationTimeout,
 		HTTP2: &http.HTTP2Config{
+			SendPingTimeout:               20 * time.Second,
+			PingTimeout:                   10 * time.Second,
 			MaxReadFrameSize:              64 << 10,
 			MaxReceiveBufferPerConnection: 3 << 20,
 			MaxReceiveBufferPerStream:     1 << 20,

@@ -24,9 +24,17 @@ func invalidSet() error {
 }
 
 func (s messagingService) openSet(ctx context.Context, open *messaging.SubscribeManyOpen) (*SubscriptionSet, error) {
-	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > 8192 {
+	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > 8192 || open.MaxBytes == 0 || open.MaxBytes > 256<<20 || open.MaxEvents == 0 || open.MaxEvents > 4096 || open.MaxInFlight == 0 || open.MaxInFlight > 4096 {
 		return nil, invalidSet()
 	}
+	claim := ctx.Value(ingressKey{}).(*ingressClaim)
+	if err := claim.charge(ingressCost{members: uint64(len(open.Subscriptions)), bytes: 2048*uint64(len(open.Subscriptions)) + uint64(open.MaxBytes)}); err != nil {
+		return nil, err
+	}
+	if err := claim.enter(ctx); err != nil {
+		return nil, err
+	}
+	defer claim.leave()
 	var client *Client
 	members := make([]SubscriptionMember, len(open.Subscriptions))
 	for i, q := range open.Subscriptions {

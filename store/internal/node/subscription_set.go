@@ -300,7 +300,8 @@ func (n *Node) SubscribeMany(ctx context.Context, stream *setStream) error {
 		return rpcError(connect.CodeResourceExhausted, "subscription stream limit")
 	}
 	var registered []setMember
-	defer func() { n.messages.removeSet(registered) }()
+	var staged subscriptionUsage
+	defer func() { n.messages.removeSet(registered, staged) }()
 	if err := writer.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
@@ -311,13 +312,20 @@ func (n *Node) SubscribeMany(ctx context.Context, stream *setStream) error {
 	if err := writer.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
-	s, err := n.openSet(ctx, first.GetOpen())
+	open := first.GetOpen()
+	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > maxSetMembers || open.MaxBytes == 0 || open.MaxBytes > 256<<20 || open.MaxInFlight == 0 || open.MaxInFlight > 4096 || open.MaxEvents == 0 || open.MaxEvents > 4096 {
+		return badSet()
+	}
+	charge, allowed := n.messages.stage(len(open.Subscriptions), open.MaxBytes)
+	if !allowed {
+		return rpcError(connect.CodeResourceExhausted, "subscription member or byte budget")
+	}
+	staged = charge
+	s, err := n.openSet(ctx, open)
 	if err != nil {
 		return err
 	}
-	if !n.messages.attachSet(s.members) {
-		return rpcError(connect.CodeResourceExhausted, "subscription member limit")
-	}
+	n.messages.attachSet(s.members)
 	registered = s.members
 	return s.run(ctx, n, writer, stream)
 }
