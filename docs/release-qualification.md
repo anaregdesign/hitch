@@ -225,6 +225,34 @@ steady-state capacity.
 
 ## Published-artifact gate
 
+The [v0.23.1 beta record](../.github/qualification/releases/v0.23.1.json)
+pins both [published images](https://github.com/anaregdesign/hitch/actions/runs/50954278504) to
+[the service revision](https://github.com/anaregdesign/hitch/commit/6ffeed06f9c668007b8c25b7b25bc82f7fd32ce8),
+SDK v0.18.0 and PB v0.17.0. Store uses Tarp v0.26.1.
+[Source CI](https://github.com/anaregdesign/hitch/actions/runs/50953488047), the five local Tier 2 gates
+and the minority receipt test passed. All three published Stores report
+v0.23.1 through GetClusterProtocol. This version supersedes the staged
+v0.23.0 images, whose Store reported v0.22.0. Use v0.23.1 for fresh
+provisioning. [The packaging check](https://github.com/anaregdesign/hitch/pull/217)
+now rejects a mismatched build version before publishing.
+
+For the preceding packaging revision, a concurrent Tarp race run
+overlapped the first overload test. Recovery p95 exceeded the fixture
+bound (562 ms after a 131 ms baseline at 10 offers/s). That revision
+passed in isolation (965 ms after a 984 ms baseline at a recalibrated
+48 offers/s). Neither trial recorded a lost ACK, partial pair or
+unresolved outcome. At the final service revision the overload check
+passed on its first attempt. At 10 offers/s, recovery p95 measured 110 ms
+against a 124 ms baseline. Both windows acknowledged all 30 attempts.
+The trial recorded no lost ACK, partial pair or unresolved outcome.
+
+See [online Topics](design/online-topics.md),
+[retained history](design/retained-history.md), [shared subscriptions](design/subscribe-many.md)
+and [assignment batches](design/assignment-batch.md). Store format 13 and logical
+backup format 7 require fresh volumes and a new cluster incarnation.
+The independent-host campaign in [#119](https://github.com/anaregdesign/hitch/issues/119)
+remains open.
+
 The [v0.22.0 beta record](../.github/qualification/releases/v0.22.0.json)
 pins both [published images](https://github.com/anaregdesign/hitch/actions/runs/50933495810) to
 [the service revision](https://github.com/anaregdesign/hitch/commit/c1b27dd784bc3e43e51bb62dff10c8ee452b6505),
@@ -423,11 +451,11 @@ tag (not the SDK version). For example, once the workflow and release record
 are on `main`:
 
 ```sh
-gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.22.0
+gh workflow run qualify-published-artifacts.yml --ref main -f release=v0.23.1
 ```
 
 The workflow can also be called from another workflow in this repository
-with `release: v0.22.0`. It runs only when dispatched or called; it cannot
+with `release: v0.23.1`. It runs only when dispatched or called; it cannot
 publish images, change tags, or create a release. Use the same input and
 harness revision to reproduce a result. Require a green **entire run** with
 the recorded commit and digests before marking the release qualified. A
