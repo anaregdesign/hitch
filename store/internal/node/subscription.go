@@ -22,6 +22,7 @@ const maxSubscriptionStreams = 256
 // registry owns only routing metadata and one latch per active stream.
 // Never hold this mutex over a storage read, network write or wait.
 type messageSignals struct {
+	assignments   map[assignmentKey]map[*assignmentWaiter]struct{}
 	mu            sync.Mutex
 	streams       map[*subscriptionWaiter]struct{}
 	sets          int
@@ -151,6 +152,7 @@ func (m *messageSignals) applied(s *cluster.TopicPartitionState) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.notifyAssignments(s)
 	// Index the bounded Group list once, only for a matching subscription.
 	var groups map[string]*cluster.GroupPosition
 	topic := s.Topic
@@ -192,6 +194,13 @@ func (m *messageSignals) leadershipChanged(shard uint64) {
 	for w := range m.streams {
 		if w.shard == shard {
 			w.lost(errSubscriptionLeader)
+		}
+	}
+	for _, positions := range m.assignments {
+		for w := range positions {
+			if w.shard == shard {
+				w.notify()
+			}
 		}
 	}
 	for _, members := range m.byPartition {

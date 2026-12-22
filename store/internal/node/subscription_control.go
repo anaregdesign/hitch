@@ -28,6 +28,9 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 	}
 	in := req.Msg
 	t, err := n.messageTopic(in.Topic)
+	if err == nil && in.RoutingRevision != 0 && in.RoutingRevision != t.Revision() {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -67,6 +70,9 @@ func (n *Node) Control(ctx context.Context, req *connect.Request[cluster.Control
 	}
 	in := req.Msg
 	t, err := n.messageTopic(in.Topic)
+	if err == nil && in.RoutingRevision != 0 && in.RoutingRevision != t.Revision() {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -111,6 +117,9 @@ func (n *Node) ReleaseAssignment(ctx context.Context, req *connect.Request[clust
 	}
 	in := req.Msg
 	t, err := n.messageTopic(in.Topic)
+	if err == nil && in.RoutingRevision != 0 && in.RoutingRevision != t.Revision() {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}
