@@ -246,6 +246,7 @@ func openNodeContext(startup context.Context, cfg config.Config, credentials *id
 	node.observedProtocolVersion.Store(catalog.DefaultProtocolVersion)
 	if cfg.Messaging != nil {
 		node.messages.init()
+		node.messages.budget.init(cfg.Subscriptions)
 	}
 	node.tarpMetrics.SetSyncDelay(cfg.BenchmarkWALSyncDelay)
 	node.tarpMetrics.SetCachePool(cachePool)

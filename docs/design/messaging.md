@@ -427,7 +427,8 @@ an external archive. There is no automatic reset or built-in archive.
 
 ## Implementation limits
 
-A Store admits at most 256 local subscription streams. Each authoritative
+A Store defaults to 256 local subscription streams across both APIs.
+See [subscription admission](subscription-budget.md) for limits and tuning. Each authoritative
 check has a 3-second budget and each stream send has a 5-second budget.
 These limits bound work held by slow or disconnected consumers. A
 transport failure discards local state. An unresolved range remains

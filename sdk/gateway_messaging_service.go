@@ -70,20 +70,23 @@ const maxSubscriptions = 256
 // Count the request body and the lifetime of the stream in the admission
 // limit. A slow subscriber must not take a slot away from its own ACK.
 func limitSubscriptions(next http.Handler) http.Handler {
-	slots := make(chan struct{}, maxSubscriptions)
+	fallback, _ := NewGatewaySubscriptions(nil)
 	errorsOut := connect.NewErrorWriter()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != messagingv1connect.MessagingServiceSubscribeProcedure && r.URL.Path != messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure {
 			next.ServeHTTP(w, r)
 			return
 		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		default:
-			_ = errorsOut.Write(w, r, connect.NewError(connect.CodeResourceExhausted, errors.New("subscription stream limit")))
+		claim, _ := r.Context().Value(ingressKey{}).(*ingressClaim)
+		if claim == nil {
+			claim = &ingressClaim{pool: fallback}
+			r = r.WithContext(context.WithValue(r.Context(), ingressKey{}, claim))
+		}
+		if err := claim.charge(ingressCost{streams: 1, bytes: 4096}); err != nil {
+			_ = errorsOut.Write(w, r, err)
 			return
 		}
+		defer claim.close()
 		writer := http.NewResponseController(w)
 		if err := writer.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			_ = errorsOut.Write(w, r, connect.NewError(connect.CodeInternal, err))
@@ -112,7 +115,18 @@ func subscriptionError(ctx context.Context, err error) error {
 
 func (s messagingService) Subscribe(ctx context.Context, req *connect.Request[messaging.SubscribeRequest], out *connect.ServerStream[Delivery]) error {
 	in := req.Msg
+	if in.MaxEvents == 0 || in.MaxEvents > 128 || in.MaxBytes == 0 || in.MaxBytes > 4<<20 || in.MaxInFlight > maxDeliveryRanges {
+		return invalidSet()
+	}
+	claim := ctx.Value(ingressKey{}).(*ingressClaim)
+	if err := claim.charge(ingressCost{bytes: uint64(in.MaxBytes)}); err != nil {
+		return err
+	}
+	if err := claim.enter(ctx); err != nil {
+		return err
+	}
 	space, err := s.keyspace(ctx, in.Topic.GetKeyspace())
+	claim.leave()
 	if err != nil {
 		return err
 	}
