@@ -594,6 +594,7 @@ func (o *Operations) renderMetrics() []byte {
 		writeScalar(&output, "hitch_store_relay_handoffs_total", "counter", o.node.relayHandoffs.Load())
 		writeScalar(&output, "hitch_store_relay_scans_total", "counter", o.node.messages.scans.Load())
 		writeScalar(&output, "hitch_store_subscription_checks_total", "counter", o.node.messages.checks.Load())
+		o.node.messages.budget.metrics(&output)
 		writeScalar(&output, "hitch_store_subscription_streams", "gauge", o.node.messages.active())
 	}
 	poolMetrics := o.node.CachePoolMetrics()

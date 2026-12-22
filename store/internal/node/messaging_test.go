@@ -52,7 +52,7 @@ func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	if !errors.Is(context.Cause(ctxA), errSubscriptionLeader) || !errors.Is(context.Cause(ctxB), errSubscriptionLeader) || ctxC.Err() != nil {
 		t.Fatal("leadership change failed to fence exactly the affected streams")
 	}
-	for range maxSubscriptionStreams - 3 {
+	for range m.budget.limit.Streams - 3 {
 		newWaiter(3, topic)
 	}
 	if m.register(&subscriptionWaiter{}) {

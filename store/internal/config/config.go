@@ -62,6 +62,7 @@ func parseGrants(raw string) (KeyspaceGrants, error) {
 }
 
 type Config struct {
+	Subscriptions         SubscriptionLimits
 	KeyspaceGrants        KeyspaceGrants
 	Messaging             *messaging.Policy
 	StoreID               uint64
@@ -122,6 +123,10 @@ func Parse(args []string, lookup func(string) (string, bool)) (Config, error) {
 		TarpMemoryBudgetBytes:  DefaultTarpMemoryBudgetBytes,
 	}
 	var err error
+	cfg.Subscriptions, err = subscriptionLimits(lookup)
+	if err != nil {
+		return Config{}, err
+	}
 	grantList, _ := lookup("HITCH_STORE_KEYSPACE_GRANTS")
 	if cfg.KeyspaceGrants, err = parseGrants(grantList); err != nil {
 		return Config{}, fmt.Errorf("HITCH_STORE_KEYSPACE_GRANTS: %w", err)

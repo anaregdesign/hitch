@@ -87,7 +87,12 @@ func TestSubscriptionSetSharedSignals(t *testing.T) {
 	for i := range members {
 		members[i].waiter = subscriptionWaiter{notices: notices, index: uint32(i), topic: topic, shard: 2}
 	}
-	if !signals.attachSet(members) || signals.active() != 1 || len(signals.byPartition) != 1 {
+	charge, ok := signals.stage(len(members), 0)
+	if !ok {
+		t.Fatal("stage")
+	}
+	signals.attachSet(members)
+	if signals.active() != 1 || len(signals.byPartition) != 1 {
 		t.Fatal("registration not shared")
 	}
 	signals.applied(&cluster.TopicPartitionState{Topic: topic})
@@ -101,7 +106,7 @@ func TestSubscriptionSetSharedSignals(t *testing.T) {
 	if len(notices) != len(members) {
 		t.Fatal("missed subsequent edge")
 	}
-	signals.removeSet(members)
+	signals.removeSet(members, charge)
 	if signals.active() != 0 || len(signals.byPartition) != 0 || signals.members != 0 {
 		t.Fatal("leaked registry")
 	}
