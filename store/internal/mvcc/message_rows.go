@@ -21,8 +21,8 @@ const (
 	maxGroups              = messaging.MaxGroupSlots
 	queueHintBytes         = 8 + 64
 	progressRefBytes       = 8 + 4
-	// Every event includes at least its 32-byte ID and two field frames.
-	minEventBytes = 36
+	// Every event includes at least its 32-byte ID and its field frame.
+	minEventBytes = 34
 	headHeader    = 4*8 + 2*4 + 4
 )
 
@@ -31,7 +31,7 @@ const (
 // its generations by the commit that created each nonempty queue.
 type messageHead struct {
 	revision, first, next, generation uint64
-	eventBytes                        uint32   // protobuf repeated field bytes for [first,next)
+	eventBytes                        uint32   // Topic payload bytes or framed Outbox events for [first,next)
 	position                          uint32   // Topic byte position at next, modulo 2^32
 	groups                            []uint64 // current revision for each stable slot, in creation order
 	progressRevision                  uint64   // immutable lane table, replaced only on append
@@ -89,7 +89,7 @@ func parseHead(raw []byte, topic bool) (messageHead, error) {
 	raw = raw[headHeader:]
 	if h.revision == 0 || h.generation > h.revision || (h.generation == 0) != topic ||
 		h.first > h.next || h.next-h.first > uint64(h.eventBytes)/minEventBytes ||
-		h.eventBytes > messaging.MaxStateBytes || (h.first == h.next) != (h.eventBytes == 0) ||
+		h.eventBytes > messaging.MaxRetentionBytes || (h.first == h.next) != (h.eventBytes == 0) ||
 		n > maxGroups || len(raw) <= 8*n {
 		return h, errCorrupt
 	}
@@ -254,7 +254,10 @@ func (h messageHead) events(ctx context.Context, v keyGetter, ks string, key []b
 			}
 			raw = raw[4:]
 		}
-		n := fieldBytes(len(raw))
+		n := len(raw)
+		if h.generation != 0 {
+			n = fieldBytes(n)
+		}
 		if n < minEventBytes || n > int(h.eventBytes-size) {
 			return errCorrupt
 		}
@@ -347,7 +350,7 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 	if err != nil {
 		return nil, err
 	}
-	size := len(h.data) + int(h.eventBytes) + len(progress)
+	size := len(h.data) + len(progress)
 	if size > messaging.MaxStateBytes {
 		return nil, errCorrupt
 	}
@@ -363,7 +366,7 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 		}
 		groups[i] = raw
 	}
-	data := make([]byte, 0, size)
+	data := make([]byte, 0, size+int(h.eventBytes)+5*int(h.next-h.first))
 	data = append(data, h.data[:prefix]...)
 	if err := h.events(ctx, v, ks, key, h.next, func(raw []byte) error {
 		data = protowire.AppendBytes(protowire.AppendTag(data, 3, protowire.BytesType), raw)

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	backupMagic            = "hitch-logical-shard\x07"
+	backupMagic            = "hitch-logical-shard\x08"
 	BackupShardMagic       = backupMagic
 	defaultBackupChunkSize = 256 << 10
 )
@@ -546,6 +546,7 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 		return state{}, err
 	}
 	batch := restoreBatch{db: db, dir: dir}
+	var series topicSeries
 	if err := batch.put(targetKey, target); err != nil {
 		return state{}, err
 	}
@@ -573,12 +574,37 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 			if key[0] == outboxFamily {
 				rec = new(cluster.MessageQueue)
 			}
-			if policy == nil || len(value) < 9 || proto.Unmarshal(value[8:], rec) != nil || !bytes.Equal(rec.GetPolicyDigest(), policy.Fingerprint()) {
+			if len(value) < 9 {
+				return errCorrupt
+			}
+			ts := binary.BigEndian.Uint64(value)
+			data := value[8:]
+			if key[0] == topicFamily {
+				if series.pending() {
+					return series.consume(ctx, key[1:], ts, data, &batch)
+				}
+				var err error
+				data, err = series.begin(key[1:], ts, data)
+				if err != nil {
+					return err
+				}
+			}
+			if policy == nil || proto.Unmarshal(data, rec) != nil || !bytes.Equal(rec.GetPolicyDigest(), policy.Fingerprint()) {
 				return errors.New("restore requires the original messaging policy")
 			}
 			if s, ok := rec.(*cluster.TopicPartitionState); ok {
 				t := policy.Topic(s.Topic.GetKeyspace(), s.Topic.GetTopicId())
-				if t == nil || s.Topic.GetPartition() >= t.Partitions || t.CheckPositions(s, s.Next-uint64(len(s.History))) != nil {
+				oldest := s.Next - uint64(len(s.History))
+				used := int(series.total)
+				if series.pending() {
+					oldest = series.next
+				} else {
+					used = 0
+					for _, e := range s.History {
+						used += proto.Size(e)
+					}
+				}
+				if t == nil || used > t.RetentionBytes || s.Topic.GetPartition() >= t.Partitions || t.CheckPositions(s, oldest) != nil {
 					return errors.New("invalid restored subscription state")
 				}
 				for _, lane := range s.Lanes {
@@ -589,7 +615,7 @@ func loadBackup(ctx context.Context, db *tarp.DB, dir string, input io.Reader, r
 					}
 				}
 			}
-			return batch.restoreMessages(ctx, key, binary.BigEndian.Uint64(value), rec)
+			return batch.restoreMessages(ctx, key, ts, rec, &series)
 		}
 		// Preserve the exact terminal record and original transaction
 		// incarnation. Fresh timestamps fence its key from future RPCs.
@@ -617,6 +643,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 	records, decisions := sha256.New(), sha256.New()
 	var key, value, previous []byte
 	var decided bool
+	var series topicSeries
 	lastFamily := indexFamily
 	for {
 		if err := ctx.Err(); err != nil {
@@ -628,6 +655,9 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		}
 		if err != nil {
 			return result, err
+		}
+		if series.pending() && family != topicFamily {
+			return result, errCorrupt
 		}
 		if family == primaryFamily {
 			if !decided {
@@ -665,7 +695,7 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		key, err = readBackupField(reader, key, MaxPhysicalKeyBytes)
 		_, logicalKey, validPos := SplitPhysicalPosition(key)
 		if err != nil || !validPos || len(logicalKey) == 0 ||
-			!Contains(bounds, key) || bytes.Compare(previous, key) >= 0 {
+			!Contains(bounds, key) || !series.pending() && bytes.Compare(previous, key) >= 0 {
 			return result, errors.Join(errors.New("logical backup key is invalid, unordered, or outside its range"), err)
 		}
 		var rawTimestamp [8]byte
@@ -686,8 +716,21 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 		}
 		result.Records++
 		if family != indexFamily {
-			if err := validatePrivateBackup(family, key, value, timestamp); err != nil {
-				return result, err
+			if series.pending() {
+				if err := series.consume(ctx, key, timestamp, value, nil); err != nil {
+					return result, err
+				}
+			} else {
+				raw := value
+				if family == topicFamily {
+					raw, err = series.begin(key, timestamp, value)
+					if err != nil {
+						return result, err
+					}
+				}
+				if err := validatePrivateBackup(family, key, raw, timestamp); err != nil {
+					return result, err
+				}
 			}
 			addr := MessageBackupAddress(uint32(family), key)
 			digestRecord(records, addr, value)
@@ -712,6 +755,9 @@ func walkBackup(ctx context.Context, input io.Reader, bounds *cluster.PhysicalKe
 			}
 		}
 		previous = append(previous[:0], key...)
+	}
+	if series.pending() {
+		return result, errCorrupt
 	}
 	copy(result.LogicalHash[:], records.Sum(nil))
 	copy(result.DecisionHash[:], decisions.Sum(nil))

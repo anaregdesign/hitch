@@ -140,6 +140,11 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	// Always start the proposal at the latest applied state. ACKs and
 	// lease changes can commit during verification. Reusing the earlier
 	// state would lose them. The final CAS covers the entire fresh record.
+	release, err := reserveHistory(ctx, t)
+	if err != nil {
+		return err
+	}
+	defer release()
 	state, expired, digest, err := read()
 	if err != nil {
 		return err

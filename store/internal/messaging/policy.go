@@ -21,6 +21,7 @@ import (
 const (
 	// Bound the stable Group registration table separately from history.
 	MaxDefinitionBytes = 1 << 20
+	MaxRetentionBytes  = 64 << 20
 	MaxGroupSlots      = MaxDefinitionBytes / 16
 	MaxPayload         = 512 << 10
 	MaxPublications    = 128
@@ -60,7 +61,7 @@ type Policy struct {
 func (t *Topic) Revision() uint64 { return max(1, t.routingRevision) }
 
 func (t *Topic) validRetention() bool {
-	if t.RetentionBytes < 1 || t.RetentionBytes > MaxQueueBytes {
+	if t.RetentionBytes < 1 || t.RetentionBytes > MaxRetentionBytes {
 		return false
 	}
 	if t.RetainUntilAck {

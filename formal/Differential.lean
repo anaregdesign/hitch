@@ -1,4 +1,5 @@
 import Lean
+import Hitch.TopicLifecycle
 import Hitch.KeyspaceConfig
 import Hitch.Batch
 import Hitch.Streaming
@@ -262,8 +263,22 @@ private def assignmentOutcomes : List Json :=
        ("confirmed",toJson (Hitch.AssignmentBatch.confirmed a b c))]
 
 
+open Hitch.TopicLifecycle in
+private def retentionCases : List Json := Id.run do
+  let mut rows := []
+  for used in [256,4000,524288] do
+    for incoming in [256,4096,524288] do
+      for quota in [used + incoming - 1, used + incoming, used + incoming + 1, max used incoming] do
+        for pinned in [false,true] do
+          let p := if pinned then used else 0
+          let r := if used + incoming > quota && !pinned then used else 0
+          rows := Json.mkObj [("used",toJson used),("incoming",toJson incoming),
+            ("quota",toJson quota),("pinned",toJson pinned),
+            ("expected",toJson (retain used p r incoming quota))] :: rows
+  return rows
+
 def main : IO Unit := do
-  IO.println (Json.mkObj [("admission",toJson admissionCases), ("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
+  IO.println (Json.mkObj [("retention",toJson retentionCases),("admission",toJson admissionCases), ("assignmentCases",toJson assignmentCases), ("assignmentChunks",toJson assignmentChunks),
     ("assignmentOutcomes",toJson assignmentOutcomes), ("openings",toJson openings), ("raises",toJson raises), ("allocations",toJson allocations), ("setCases",toJson setCases),
     ("returns",toJson returns), ("handoffs",toJson handoffs), ("selectors",toJson selectors),("positions",toJson positions),
     ("ranges",toJson ranges),("budgets",toJson budgets),("watches",toJson watches),

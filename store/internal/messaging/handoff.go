@@ -45,7 +45,7 @@ func (t *Topic) ValidateOffer(partition *cluster.TopicPartition, batches []*clus
 			return ErrInvalid
 		}
 		for _, e := range b.Events {
-			if len(e.GetEventId()) != 32 || len(e.TransactionId) != 32 || e.GetPublication().GetTopicId() != t.ID ||
+			if len(e.GetPublication().GetPayload()) > MaxPayload || len(e.GetEventId()) != 32 || len(e.TransactionId) != 32 || e.GetPublication().GetTopicId() != t.ID ||
 				!bytes.Equal(e.Publication.Key, b.Key) || e.Offset != 0 || e.AcceptedUnixMillis != 0 || e.CommitTs == 0 {
 				return ErrInvalid
 			}

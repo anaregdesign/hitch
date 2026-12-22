@@ -45,6 +45,11 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 	if err != nil {
 		return nil, proposalError(err)
 	}
+	release, err := reserveHistory(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	raw, _, err := r.shardState.MessageSnapshot(ctx, in.Target, in.Topic.Keyspace, contract.TopicAnchor(in.Topic), true)
 	if err != nil {
 		return nil, stateError(err, r)

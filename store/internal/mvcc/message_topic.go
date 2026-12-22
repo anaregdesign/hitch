@@ -14,7 +14,7 @@ import (
 
 // A wakeup borrows just the retained length. The backing array never
 // contains event data and never grows with the number of partitions.
-var emptyHistory [messaging.MaxStateBytes / minEventBytes]*cluster.TopicEvent
+var emptyHistory [messaging.MaxRetentionBytes / minEventBytes]*cluster.TopicEvent
 
 // Trim the logical prefix in constant reads. The byte position preceding
 // each immutable event is a rolling uint32. Subtraction is unambiguous
@@ -131,7 +131,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		if err != nil {
 			return err
 		}
-		size := uint32(fieldBytes(len(row) - 4))
+		size := uint32(len(row) - 4)
 		h.position += size
 		h.eventBytes += size
 		batch.Put(keyedTimestamp(topicEventFamily, ks, key, off), row)
@@ -178,7 +178,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		return err
 	}
 	s.Groups = groups
-	if int(h.eventBytes)+int(h.progressBytes)+proto.Size(s) > messaging.MaxStateBytes || h.next-h.first > uint64(h.eventBytes)/minEventBytes {
+	if int(h.eventBytes) > t.RetentionBytes || int(h.progressBytes)+proto.Size(s) > messaging.MaxStateBytes-topicHeaderSize || h.next-h.first > uint64(h.eventBytes)/minEventBytes {
 		return ErrTooLarge
 	}
 	if err := r.replace(batch, ks, key, topicFamily, h); err != nil {

@@ -49,8 +49,8 @@ func parseHistory(raw []byte) (messageHistory, error) {
 	r.events = binary.BigEndian.Uint32(raw[4:])
 	r.payload = binary.BigEndian.Uint32(raw[8:])
 	n := int(binary.BigEndian.Uint32(raw[12:]))
-	if n > maxGroups+1 || len(raw) < historyHeader+4*n+headHeader || r.payload > maxRecordSize ||
-		r.events > messaging.MaxStateBytes/minEventBytes {
+	if n > maxGroups+1 || len(raw) < historyHeader+4*n+headHeader || r.payload > 2*messaging.MaxRetentionBytes ||
+		r.events > messaging.MaxRetentionBytes/minEventBytes {
 		return r, errCorrupt
 	}
 	r.slots = make([]uint32, n)

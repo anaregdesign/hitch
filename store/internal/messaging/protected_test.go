@@ -17,7 +17,7 @@ func TestProtectedPolicy(t *testing.T) {
 	for _, fields := range []string{
 		`"retain_until_ack":true`,
 		`"retain_until_ack":true,"retention_bytes":0`,
-		`"retain_until_ack":true,"retention_bytes":1572865`,
+		`"retain_until_ack":true,"retention_bytes":67108865`,
 		`"retain_until_ack":true,"retention_bytes":512,"retention_millis":1`,
 		`"retain_until_ack":true,"retention_bytes":512,"retention_millis":-1`,
 		`"retention_bytes":512`,
@@ -35,6 +35,7 @@ func TestProtectedPolicy(t *testing.T) {
 		}
 		return p
 	}
+	parse(`"retain_until_ack":true,"retention_bytes":67108864`)
 	protected := parse(`"retain_until_ack":true,"retention_bytes":1572864`)
 	zero := parse(`"retain_until_ack":true,"retention_bytes":1572864,"retention_millis":0`)
 	replay := parse(`"retention_bytes":1572864,"retention_millis":1000`)
@@ -245,5 +246,16 @@ func BenchmarkMessagingRetention(b *testing.B) {
 			}
 			b.ReportMetric(float64(imageBytes)/float64(b.N), "image-B/op")
 		})
+	}
+}
+
+func TestRetentionTransferLimits(t *testing.T) {
+	topic := testPolicy(t).Topic("shop", "orders")
+	topic.RetentionBytes = 4 << 20
+	key := []byte("key")
+	for _, events := range [][]*cluster.TopicEvent{{testEvent(1, MaxPayload+1)}, {testEvent(1, MaxPayload), testEvent(2, MaxPayload), testEvent(3, MaxPayload)}} {
+		if err := topic.ValidateOffer(topic.Route(key), []*cluster.SourcePrefix{{Key: key, Generation: 1, Events: events}}); err != ErrInvalid {
+			t.Fatalf("invalid transfer accepted: %v", err)
+		}
 	}
 }

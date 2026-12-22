@@ -45,6 +45,12 @@ theorem admitted_capacity (u p r a q n : Nat) (h : retain u p r a q = some n) :
 theorem protected_preserved (u p r a q n : Nat) (h : retain u p r a q = some n) :
     p + a ≤ n := by unfold retain at h; split at h <;> simp_all; omega
 
+-- Distance between two immutable byte positions in the Store.
+theorem rolling_length (start size : Nat) (a : start < 4294967296)
+    (b : size ≤ 67108864) :
+    ((start + size) % 4294967296 + 4294967296 - start) % 4294967296 = size := by
+  omega
+
 structure Owner where
   roster : Nat
   consumer : Nat
