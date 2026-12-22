@@ -1185,6 +1185,7 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewMessagingServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewAssignmentServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewTopicMetadataServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewAssignmentWatchServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewAssignmentBatchServiceHandler(n, append(limits, connect.WithSendMaxBytes(assignmentReplyBytes))...))
 	mux.Handle(clusterv1connect.NewSubscriptionSetServiceHandler(n, limits...))
