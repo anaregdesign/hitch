@@ -19,11 +19,14 @@ import (
 )
 
 const (
-	MaxPayload      = 512 << 10
-	MaxPublications = 128
-	MaxQueueBytes   = 1536 << 10
-	MaxStateBytes   = 2<<20 - 65536
-	changeOrdinal   = uint32(1 << 31)
+	// Bound the stable Group registration table separately from history.
+	MaxDefinitionBytes = 1 << 20
+	MaxGroupSlots      = MaxDefinitionBytes / 16
+	MaxPayload         = 512 << 10
+	MaxPublications    = 128
+	MaxQueueBytes      = 1536 << 10
+	MaxStateBytes      = 2<<20 - 65536
+	changeOrdinal      = uint32(1 << 31)
 )
 
 var (
@@ -36,6 +39,7 @@ var (
 )
 
 type Topic struct {
+	routingRevision uint64
 	policyDigest    []byte
 	Keyspace        string              `json:"keyspace"`
 	ID              string              `json:"id"`
@@ -52,6 +56,8 @@ type Policy struct {
 	topics []Topic
 	digest []byte
 }
+
+func (t *Topic) Revision() uint64 { return max(1, t.routingRevision) }
 
 func (t *Topic) validRetention() bool {
 	if t.RetentionBytes < 1 || t.RetentionBytes > MaxQueueBytes {
@@ -88,13 +94,13 @@ func Parse(raw string) (*Policy, error) {
 	if err := d.Decode(&p.topics); err != nil {
 		return nil, err
 	}
-	if d.Decode(new(any)) != io.EOF || len(p.topics) == 0 || len(p.topics) > 64 {
+	if d.Decode(new(any)) != io.EOF || len(p.topics) == 0 {
 		return nil, ErrInvalid
 	}
 	for i, t := range p.topics {
-		if !valid(t.ID) || !valid(t.Keyspace) || t.Partitions == 0 || t.Partitions > 256 ||
+		if !valid(t.ID) || !valid(t.Keyspace) || t.Partitions == 0 ||
 			!t.validRetention() ||
-			len(t.Groups) == 0 || len(t.Groups) > 128 || len(t.Publishers) == 0 && t.ChangeRange == nil ||
+			len(t.Groups) == 0 || len(t.Groups) > MaxGroupSlots || len(t.Publishers) == 0 && t.ChangeRange == nil ||
 			len(t.ChangeRange.GetStart()) > 16384 || len(t.ChangeRange.GetEnd()) > 16384 ||
 			len(t.ChangeRange.GetEnd()) > 0 && bytes.Compare(t.ChangeRange.Start, t.ChangeRange.End) >= 0 {
 			return nil, fmt.Errorf("topic %d: %w", i, ErrInvalid)

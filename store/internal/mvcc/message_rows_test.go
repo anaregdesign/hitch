@@ -134,7 +134,7 @@ func TestMessagingGroupRowsAndPinnedBackupAcrossPagedGC(t *testing.T) {
 		requireNoError(t, err)
 		h, err := parseHead(r.head, true)
 		requireNoError(t, err)
-		if len(before) > 1024 || len(r.slots) != 1 || r.slots[0] != byte(ts-7) || h.progressRevision != 6 {
+		if len(before) > 1024 || len(r.slots) != 1 || r.slots[0] != uint32(ts-7) || h.progressRevision != 6 {
 			t.Fatalf("ACK at %d copied unrelated state", ts)
 		}
 	}

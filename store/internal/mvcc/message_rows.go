@@ -18,12 +18,12 @@ const (
 	outboxEventFamily byte = 'c'
 	groupFamily       byte = 'g'
 	producerFamily    byte = 'h'
-	maxGroups              = 128
+	maxGroups              = messaging.MaxGroupSlots
 	queueHintBytes         = 8 + 64
 	progressRefBytes       = 8 + 4
 	// Every event includes at least its 32-byte ID and two field frames.
 	minEventBytes = 36
-	headHeader    = 4*8 + 2*4 + 1
+	headHeader    = 4*8 + 2*4 + 4
 )
 
 // A head and its predecessors reference immutable rows. Topic offsets
@@ -55,7 +55,7 @@ func (h messageHead) encode() []byte {
 	buf = binary.BigEndian.AppendUint64(buf, h.generation)
 	buf = binary.BigEndian.AppendUint32(buf, h.eventBytes)
 	buf = binary.BigEndian.AppendUint32(buf, h.position)
-	buf = append(buf, byte(len(h.groups)))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(h.groups)))
 	for _, stamp := range h.groups {
 		buf = binary.BigEndian.AppendUint64(buf, stamp)
 	}
@@ -85,7 +85,7 @@ func parseHead(raw []byte, topic bool) (messageHead, error) {
 	h.generation = binary.BigEndian.Uint64(raw[24:])
 	h.eventBytes = binary.BigEndian.Uint32(raw[32:])
 	h.position = binary.BigEndian.Uint32(raw[36:])
-	n := int(raw[40])
+	n := int(binary.BigEndian.Uint32(raw[40:]))
 	raw = raw[headHeader:]
 	if h.revision == 0 || h.generation > h.revision || (h.generation == 0) != topic ||
 		h.first > h.next || h.next-h.first > uint64(h.eventBytes)/minEventBytes ||
@@ -147,8 +147,8 @@ func (h messageHead) eventPrefix(ks string, key []byte) []byte {
 	return orderedKey(topicEventFamily, ks, key)
 }
 
-func groupKey(ks string, key []byte, slot byte, stamp uint64) []byte {
-	return binary.BigEndian.AppendUint64(append(orderedKey(groupFamily, ks, key), slot), stamp)
+func groupKey(ks string, key []byte, slot uint32, stamp uint64) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint32(orderedKey(groupFamily, ks, key), slot), stamp)
 }
 
 // Include every live physical key. Framing charged for each event bounds
@@ -220,7 +220,7 @@ func (h messageHead) topic(ctx context.Context, v keyGetter, ks string, key []by
 func (h messageHead) positions(ctx context.Context, v keyGetter, ks string, key []byte) ([]*cluster.GroupPosition, error) {
 	groups := make([]*cluster.GroupPosition, len(h.groups))
 	for i, stamp := range h.groups {
-		raw, err := lookup(ctx, v, groupKey(ks, key, byte(i), stamp))
+		raw, err := lookup(ctx, v, groupKey(ks, key, uint32(i), stamp))
 		if err != nil {
 			return nil, err
 		}
@@ -353,7 +353,7 @@ func (h messageHead) logical(ctx context.Context, v keyGetter, ks string, key []
 	}
 	groups := make([][]byte, len(h.groups))
 	for i, stamp := range h.groups {
-		raw, err := lookup(ctx, v, groupKey(ks, key, byte(i), stamp))
+		raw, err := lookup(ctx, v, groupKey(ks, key, uint32(i), stamp))
 		if err != nil {
 			return nil, err
 		}

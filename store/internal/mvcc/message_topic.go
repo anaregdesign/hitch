@@ -156,7 +156,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 				cur == prev && (g.Next < old.Next || !proto.Equal(g.Control, old.Control)) {
 				return ErrInvalid
 			}
-			r.slots = append(r.slots, byte(slot))
+			r.slots = append(r.slots, uint32(slot))
 			r.payload += uint32(proto.Size(groups[slot]))
 			groups[slot] = g
 			h.groups[slot] = c.CommitTs
@@ -165,7 +165,7 @@ func (m *Machine) updateTopic(batch txnWrites, next *state, v mvccReader, c *clu
 		if err != nil {
 			return err
 		}
-		batch.Put(groupKey(ks, key, byte(slot), c.CommitTs), row)
+		batch.Put(groupKey(ks, key, uint32(slot), c.CommitTs), row)
 	}
 	if err := t.CheckPositions(&cluster.TopicPartitionState{Groups: groups, Next: s.Next}, h.first); err != nil {
 		return ErrInvalid

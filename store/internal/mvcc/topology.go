@@ -596,7 +596,7 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		}
 	case groupFamily, outboxEventFamily:
 		address, suffix, err := splitOrderedRecordKey(record)
-		if err == nil && ((record[0] == groupFamily && len(suffix) == 9 && suffix[0] < maxGroups && binary.BigEndian.Uint64(suffix[1:]) != 0) ||
+		if err == nil && ((record[0] == groupFamily && len(suffix) == 12 && binary.BigEndian.Uint32(suffix) < maxGroups && binary.BigEndian.Uint64(suffix[4:]) != 0) ||
 			(record[0] == outboxEventFamily && len(suffix) == 16 && binary.BigEndian.Uint64(suffix) != 0)) {
 			return address, nil
 		}

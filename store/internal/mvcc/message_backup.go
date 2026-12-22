@@ -295,7 +295,7 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 			if err != nil {
 				return err
 			}
-			if err := b.put(groupKey(ks, logical, byte(slot), ts), row); err != nil {
+			if err := b.put(groupKey(ks, logical, uint32(slot), ts), row); err != nil {
 				return err
 			}
 			h.groups = append(h.groups, ts)
