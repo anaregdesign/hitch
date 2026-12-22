@@ -96,6 +96,59 @@ may still have local work, but only one lease can acknowledge it.
 A snapshot never grants delivery authority by itself. Preserve a live
 epoch through Refresh and conditional release.
 
+## Operator procedure and limits
+
+Enable messaging on all voters with identical `HITCH_STORE_MESSAGING`.
+Use `[]` for an initially empty registry. Bootstrap is immutable. Allocate
+up to 1 MiB per JSON definition including its single-element array framing,
+a 4 MiB replicated metadata budget per registry image including tombstones,
+in-progress uploads and operation receipts, and 65,536 slots per partition
+subject to encoded size limits. An exhausted registry rejects further
+changes. Back up all shards together before provisioning additional capacity.
+Use a positive uint32 partition count. No operation creates a permanent
+worker for each partition.
+
+1. Obtain the current incarnation from deployment configuration or the
+   operator's `TopicMetadata`. Pin the last revision or zero for a virgin
+   name. Use a new stable operation ID per request at this name. Check the
+   Keyspace grants for every publisher and default Group coordinator.
+2. Call `MessagingAdmin.ChangeTopic` with `TopicChange{Definition,
+   OperationID, Delete}`. The SDK uploads at most 64 KiB per page. One
+   bounded staging buffer accepts an upload at a time per Catalog leader.
+   Retry from the beginning after interruption. No staged page is active.
+   Finish topology work and release backup pins before changing routing.
+3. Retry the identical request on a transient failure. The durable intent
+   serializes administrative changes. Its admission fence stops only the
+   target Topic. Resolve prepared writes and pending Outbox transfers. Read
+   and ACK the remaining protected history under the old revision. An
+   ambiguous append is retried on the same route through retirement.
+4. A rejected seal cancels the cut. Handle quarantines, use conditional
+   Group control with explicit protection release if authorized, and submit
+   a new operation ID. Lowering capacity below current retained bytes fails
+   even when optional history could later expire. A switch freezes Group
+   writes briefly at seal. The Catalog decides before any shard unseals.
+   An interrupted decision needs an identical client retry for completion.
+   A delayed installation cannot regress a completed serial.
+5. Reread the definition. Only partition expansion and changes to
+   `retention_bytes` are accepted on an existing explicit Topic. Deletion
+   drops access to all former grants, cursors and receipts. Recreation
+   requires the tombstone revision. Consumers and writes permit an omitted routing pin only at
+   revision 1. An authorized operator can discover the current revision
+   in a read-only Inspect before constructing a conditional request. An ACK still requires its unpredictable live range token.
+   CDC creation, changes and removal remain outside online administration.
+6. Obtain usage with `InspectMany` for the caller's authorized Group,
+   pinning the same routing revision as `TopicMetadata`. Check the status,
+   capacity and retained byte counts separately per partition. Concurrent
+   ACKs and appends can advance individual reads. Metrics never add Topic,
+   Group or principal labels.
+
+An allocation snapshot is session-local. Every wire reconnect starts
+from a complete snapshot. A gap or transport loss withdraws allocations
+before resynchronization. Group revisions fence each independent operator
+update and the roster revision remains monotone. Overlap is bounded by
+one authorized lease per position at any cut. Previously issued external
+work requires application idempotency and can outlive this fence.
+
 ## Verification
 
 The Lean model assumes serialized, durable transitions and truthful drain
@@ -110,3 +163,15 @@ exercise client, Store and Gateway with failures.
 - `Hitch.TopicLifecycle.retired_fenced` excludes an old revision after name reuse.
 - `Hitch.TopicLifecycle.admitted_capacity` and `Hitch.TopicLifecycle.protected_preserved` cover retained bytes.
 - `Hitch.TopicLifecycle.moved_fences` and `Hitch.TopicLifecycle.gap_resnapshot` cover owner changes and skipped notifications.
+
+- `Hitch.TopicLifecycle.aba_fenced` proves an epoch increase after a return to an old owner.
+- `Hitch.TopicLifecycle.stale_roster` excludes roster regression.
+- `Hitch.TopicLifecycle.delayed_install_fenced` excludes an obsolete install after completion.
+
+| Requirement | Executable comparison or fault test |
+| --- | --- |
+| H-CAT-01, H-CAT-04 | `TestLeanLifecycle`, `TestControlSlotLimitReservesDefaultsAndTombstones` and `TestOnlineTopicCutoverLostRelay` cover count boundaries, pinned routing and unsupported changes. |
+| H-CAT-02, H-CAT-03 | The live three-Store cutover suppresses Relay replies, moves the Leader, writes another Topic, rejects reduction and deletion, checks reuse and reopens the replica. `TestTopicRegistryCut` and `TestBootstrapTopicDecisions` check backup. |
+| H-ASSIGN-01, H-ASSIGN-02 | `TestRebalanceAboveBootstrapLimits` exercises 1,000 positions, 257 workers and a partial retry. `TestLeanLifecycle` compares moves and parking with the executable model. |
+| H-ASSIGN-03 | `TestSubscribeManyConformance` covers both client paths with authorized withdrawal. Watch tests cover disruption, gaps and joining. The model assumes membership observations are truthful. |
+| H-RET-01 through H-RET-03 | [Retained history checks](retained-history.md) and live rejection of a one-byte quota with a pending protected delivery. |

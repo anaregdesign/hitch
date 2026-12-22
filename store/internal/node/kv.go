@@ -346,7 +346,7 @@ func (n *Node) Apply(ctx context.Context, req *connect.Request[cluster.ApplyRequ
 	if requestBytes > maxPublic {
 		return nil, rpcError(connect.CodeResourceExhausted, "public request exceeds the encoded budget")
 	}
-	if err := n.cfg.Messaging.Validate(req.Msg.Transaction, req.Msg.Request.GetMutations(), req.Msg.Request.GetPublications(), false); err != nil {
+	if err := current.shardState.Messaging().Validate(req.Msg.Transaction, req.Msg.Request.GetMutations(), req.Msg.Request.GetPublications(), false); err != nil {
 		return nil, messageFailure(err)
 	}
 	if err := current.shardState.ValidateApply(req.Msg); err != nil {
@@ -469,7 +469,7 @@ func (n *Node) Prewrite(ctx context.Context, req *connect.Request[cluster.Prewri
 		return nil, err
 	}
 	observation := n.startSplitObservation(current, req.Msg.Target, req)
-	if err := n.cfg.Messaging.Validate(req.Msg.Transaction, req.Msg.WriteSet.GetMutations(), nil, true); err != nil {
+	if err := current.shardState.Messaging().Validate(req.Msg.Transaction, req.Msg.WriteSet.GetMutations(), nil, true); err != nil {
 		return nil, messageFailure(err)
 	}
 	command, err := mvcc.PrewriteCommand(req.Msg)

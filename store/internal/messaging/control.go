@@ -74,8 +74,8 @@ func (t *Topic) Inspect(s *cluster.TopicPartitionState, in *cluster.InspectReque
 		NextOffset: g.Next, OldestOffset: t.ReplayFloor(s, p), EndOffset: s.Next,
 		OutstandingRanges: uint32(len(g.Ranges)), Epoch: g.Epoch, LeaseUntilMillis: g.LeaseUntilMillis,
 		Policy: p, Assignment: c.GetAssignment(), Audit: c.GetAudit(),
-		CapacityBytes: uint64(t.RetentionBytes), Owner: g.Owner, Partitions: t.Partitions,
-		PolicyDigest: s.PolicyDigest, DeadLetterInfo: g.DeadLetter,
+		RoutingRevision: t.Revision(), LeaseActive: g.Owner != "" && g.LeaseUntilMillis > s.NowMillis, CapacityBytes: uint64(t.RetentionBytes), Owner: g.Owner, Partitions: t.Partitions,
+		PolicyDigest: t.DefinitionDigest(), DeadLetterInfo: g.DeadLetter,
 	}
 	out.OffsetExpired = out.Exists && g.Next < out.OldestOffset
 	for _, r := range g.Ranges {
@@ -210,7 +210,7 @@ func (t *Topic) Control(s *cluster.TopicPartitionState, in *cluster.ControlReque
 		Revision: in.ExpectedRevision + 1, Incarnation: bytes.Clone(in.ExpectedIncarnation),
 	}
 	if old == nil {
-		if policy == nil && t.slots(s) >= 128 {
+		if policy == nil && t.slots(s) >= MaxGroupSlots {
 			return nil, ErrFull
 		}
 		s.Groups = append(s.Groups, g)
@@ -311,7 +311,7 @@ func (t *Topic) change(s *cluster.TopicPartitionState, g *cluster.GroupPosition,
 // CheckPositions validates the durable references without reading payloads.
 // It also applies to restored rows before the first subscriber connects.
 func (t *Topic) CheckPositions(s *cluster.TopicPartitionState, oldest uint64) error {
-	if t.slots(s) > 128 || oldest > s.Next {
+	if t.slots(s) > MaxGroupSlots || oldest > s.Next {
 		return ErrInvalid
 	}
 	seen := make(map[string]bool, len(s.Groups))

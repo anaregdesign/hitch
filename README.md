@@ -7,12 +7,12 @@ Start with the [quickstart](#quickstart), then use the
 
 ## Quickstart
 
-### 1. Use the `v0.22.0` service and matching SDK
+### 1. Use the `v0.23.0` service and matching SDK
 
-Install the matching Go SDK (`sdk@v0.17.1`, which selects `pb@v0.16.0`) in your Go `1.26.11+` module:
+Install the matching Go SDK (`sdk@v0.18.0`, which selects `pb@v0.17.0`) in your Go `1.26.11+` module:
 
 ```sh
-go get github.com/anaregdesign/hitch/sdk@v0.17.1
+go get github.com/anaregdesign/hitch/sdk@v0.18.0
 ```
 
 Import only `github.com/anaregdesign/hitch/sdk` for Direct and Gateway operations.
@@ -20,9 +20,9 @@ The [SDK examples](sdk/README.md) use `sdk.GetRequest`, `sdk.ApplyRequest`
 and `sdk.ClusterControlRequest` directly. The independent Protobuf module
 remains available for RPC clients.
 
-Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.22.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.22.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
+Run matching multi-arch (`linux/amd64`, `linux/arm64`) service containers from GHCR (`ghcr.io/anaregdesign/hitch-store:v0.23.0` and optional `ghcr.io/anaregdesign/hitch-gateway:v0.23.0`, pinned by digest in production; see the [GitHub Releases](https://github.com/anaregdesign/hitch/releases) page and [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md)).
 
-This release uses Store format 12 and logical backup format 6. It requires
+This release uses Store format 13 and logical backup format 7. It requires
 a fresh cluster. Read the [storage transition](docs/specification.md#shared-raft-journal-and-recovery)
 before moving data. [PubSub](docs/design/messaging.md) stores events
 separately from Group progress, transfers confirmed prefixes and accepts
@@ -30,6 +30,8 @@ bounded concurrent delivery with contiguous completion.
 [Relay](docs/design/producer-sequence.md) pipelines ready work to each
 partition. One append can confirm up to 32 keys with independent retry
 receipts. Sixteen reusable lanes use existing offsets for sequencing.
+[Online Topics](docs/design/online-topics.md) provide revision-pinned routing,
+operator cutovers and authorized assignment snapshots.
 [Durable subscriptions](docs/design/subscriptions.md) add online Group
 management, mixed replay and protection, worker reassignment, filtering,
 quarantine and conditional KV effects on the same shard as the ACK. The [optimization policy](docs/specification.md#optimization-policy)
@@ -119,10 +121,10 @@ the [same Keyspace methods](sdk/README.md) in either deployment.
 
 | Directory | Module / Artifact | Description |
 | --- | --- | --- |
-| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.16.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
+| [`pb/`](pb/README.md) | `github.com/anaregdesign/hitch/pb` (`v0.17.0`) | Protobuf wire contracts (`hitch.kv.v1`, `hitch.messaging.v1`, `hitch.cluster.v1`, `hitch.admin.v1`) and generated Go/Connect bindings. |
 | [`store/`](store/README.md) | `github.com/anaregdesign/hitch/store` (`hitch-store`) | Multi-Raft + `StoreJournal` + `Tarp` MVCC Store server, `hitch-cluster-backup`, and `hitch-verify-restore`. |
 | [`gateway/`](gateway/README.md) | `github.com/anaregdesign/hitch/gateway` (`hitch-gateway`) | Stateless KV and Messaging façade with binary-Protobuf read fast-path and embedded `sdk` coordinator. |
-| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.17.1`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`, `SubscribeMany`). |
+| [`sdk/`](sdk/README.md) | `github.com/anaregdesign/hitch/sdk` (`v0.18.0`) | Go client library (`NewDirectClient`, `NewGatewayClient`, `Keyspace`, `ReadSet`, `BatchGetKeys`, `Apply`, `ApplySingleShard`, `RetryCAS`, `ApplyMutations`, `SubscribeMany`). |
 | [`benchmarks/`](benchmarks/README.md) | Workload & CRUD harness | Reproducible 30-profile `crud`, `crud-mixed`, `crud-openloop`, simulated RTT/WAL latency, and `capacity` suites. See the [reporting workflow](benchmarks/README.md#recording-benchmark-results). |
 | [`deploy/`](deploy/README.md) | [`compose/`](deploy/compose/README.md) · [`kubernetes/`](deploy/kubernetes/README.md) | Disposable local mTLS Docker Compose fixtures, Tier 2 qualification gates, and Kubernetes StatefulSet/Deployment manifests. |
 | [`docs/`](docs/README.md) | Specifications & runbooks | [Adopter contract](docs/adopting.md), [specification](docs/specification.md), [RPC contract](docs/rpc-contract.md), [configuration](docs/configuration.md), [operations](docs/operations.md), [release qualification](docs/release-qualification.md), and [glossary](docs/glossary.md). |

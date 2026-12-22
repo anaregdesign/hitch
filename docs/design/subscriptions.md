@@ -11,30 +11,18 @@ persists the resulting batch and has no subscription or delivery policy.
 
 ## Routing and migration
 
-Store bootstrap owns Topic names, partition count, publishers, CDC ranges,
-default Groups and physical limits. All voters must have identical policy
-digests. A Group override takes precedence over the bootstrap grant, including
-when it is a tombstone. Neither ACK nor administration needs Catalog to
-serialize progress. Putting mutable routing in Catalog alone would leave
-prepared source writes and Relay retries on different configurations.
+Bootstrap supplies the initial definitions, CDC ranges and durable policy
+fingerprint. All voters must agree on this input. A Group override or
+tombstone shadows its default. [Catalog and data shard cutover](online-topics.md)
+supports explicit Topic creation, expansion, quota changes and removal.
+Use the operator API. ACK and Group progress remain on the data shard.
 
-**Do not expand a live Topic by changing the partition modulus.** A source
-can lose the reply after append and before retirement. The new destination
-has no receipt. Even with identical payloads the result can be two appends
-and two delivery orders for one key.
-
-For Topic creation, removal, publisher changes or expansion, stop admitting
-writes, resolve pending transactions and uncertain client results, drain
-Outbox transfers and confirm retirement. Drain every required Group, handle
-quarantines and record any explicit releases. Verify the cut against the
-source of truth. Preserve original volumes and the operator record. Move
-application data through a verified export into a fresh cluster with a new
-incarnation and matching bootstrap configuration on every voter. Reconcile
-application effects and start new producers only after switching readers.
-Abort on an incomplete cut. Restoring a backup under a changed policy or
-carrying old offsets into the new log is unsafe. A live routing change would
-need a durable revision fence across all affected participants. Only Group
-administration is online in this release.
+Do not change a live modulus in the bootstrap file. A successful append
+with a lost response can retry against the wrong partition before its
+old receipt retires. The online protocol fences the affected Topic,
+drains the old route and records the switch. Unsupported changes including
+shrinking, modifying bootstrap publishers in place and CDC registration
+changes still require a separate, quiesced deployment.
 
 ## Retention and sizing
 
@@ -48,7 +36,7 @@ for a queue containing only protected Groups. A never-opened protected
 bootstrap Group starts at zero. A newly created protected subscription
 starts at the explicitly selected available offset.
 
-* Account encoded TopicEvent bytes once, up to 1,572,864 per partition.
+* Account encoded TopicEvent bytes once, up to 67,108,864 per partition.
   The mandatory suffix begins at the minimum of the end, every live
   protected cursor and every held dead-letter offset. A replay reader
   contributes no pin. Time expiry and byte pressure can remove only a prefix
@@ -83,7 +71,7 @@ Do not publish per-Group labels, ACK tokens or worker credentials in metrics.
 
 Start with Inspect. Supply expected_incarnation, expected_revision (initially
 zero), a nonblank reason up to 128 bytes and the action parameters. Keep at
-most 128 distinct Group names per partition including defaults and tombstones.
+most 65,536 distinct Group names per partition including defaults and tombstones.
 A dynamic policy must fit 512 encoded bytes. Use explicit, nonempty principal
 grants. Use the existing Group and consumer identifier grammar. Archive
 each administrative request and response externally for long-term audit.
@@ -122,8 +110,8 @@ history. An offset above the tail is invalid.
 Removing the last Group on a pure protected queue leaves no consumers.
 Future appends keep only a handoff receipt until a new Group exists.
 
-The deployment watches membership and invokes SDK Rebalance with at most
-256 distinct workers, a monotone roster revision and the pre-read partition
+The deployment watches membership and invokes SDK Rebalance with
+distinct workers, a monotone roster revision and the pre-read partition
 revision vector. Choose highest SHA-256 of Keyspace, Topic, Group (each
 NUL-terminated), big-endian uint32 partition, principal, NUL and consumer.
 Break ties by lowest worker tuple. A roster change is a sequence of

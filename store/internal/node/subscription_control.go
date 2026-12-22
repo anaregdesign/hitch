@@ -11,8 +11,12 @@ import (
 	"github.com/anaregdesign/hitch/store/internal/messaging"
 )
 
-func (n *Node) messageTopic(topic *cluster.TopicPartition) (*messaging.Topic, error) {
-	t := n.cfg.Messaging.Topic(topic.GetKeyspace(), topic.GetTopicId())
+func (n *Node) messageTopic(target *cluster.ShardTarget, topic *cluster.TopicPartition) (*messaging.Topic, error) {
+	p := n.cfg.Messaging
+	if r := n.localReplica(target.GetShardId()); r != nil && r.shardState != nil {
+		p = r.shardState.Messaging()
+	}
+	t := p.Topic(topic.GetKeyspace(), topic.GetTopicId())
 	if t == nil || topic.GetPartition() >= t.Partitions {
 		return nil, messaging.ErrDenied
 	}
@@ -27,7 +31,14 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
+	// An operator needs one read to discover the current revision before
+	// supplying the precondition for Control or Rebalance. No writes use
+	// this exception. A consumer must pin any post-bootstrap definition.
+	discovery := id.Role == identity.OperatorRole && in.RoutingRevision == 0
+	if err == nil && !discovery && !t.MatchesRevision(in.RoutingRevision) {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -42,11 +53,16 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 	if err != nil {
 		return nil, proposalError(err)
 	}
+	release, err := reserveHistory(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	raw, _, err := r.shardState.MessageSnapshot(ctx, in.Target, in.Topic.Keyspace, contract.TopicAnchor(in.Topic), true)
 	if err != nil {
 		return nil, stateError(err, r)
 	}
-	if !r.raft.StillLeader(term) {
+	if !r.raft.StillLeader(term) || !r.shardState.Messaging().Current(t) {
 		return nil, rpcError(connect.CodeUnavailable, "messaging authority changed")
 	}
 	s, err := t.OpenPartition(in.Topic, raw, time.Now().UnixMilli())
@@ -66,7 +82,10 @@ func (n *Node) Control(ctx context.Context, req *connect.Request[cluster.Control
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
+	if err == nil && !t.MatchesRevision(in.RoutingRevision) {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -88,7 +107,7 @@ func (n *Node) Nack(ctx context.Context, req *connect.Request[cluster.NackReques
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -110,7 +129,10 @@ func (n *Node) ReleaseAssignment(ctx context.Context, req *connect.Request[clust
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
+	if err == nil && !t.MatchesRevision(in.RoutingRevision) {
+		err = messaging.ErrFenced
+	}
 	if err != nil {
 		return nil, messageFailure(err)
 	}

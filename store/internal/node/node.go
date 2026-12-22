@@ -90,7 +90,8 @@ func (r *raftReplica) hasStore(storeID uint64) bool {
 
 // Node runs a Store and serves its internal RPCs.
 type Node struct {
-	admission writeAdmission
+	topicAdmin topicAdmin
+	admission  writeAdmission
 	clusterv1connect.UnimplementedPlacementServiceHandler
 	clusterv1connect.UnimplementedTopologyAdminServiceHandler
 	clusterv1connect.UnimplementedBackupAdminServiceHandler
@@ -451,11 +452,12 @@ func (n *Node) bootstrap(ctx context.Context, restore *backup.Verified) error {
 	if marked && !reopening {
 		return errors.New("initialized Store has no catalog bootstrap marker")
 	}
+	n.catalog.ConfigureMessaging(n.cfg.Messaging)
 	if err := n.catalog.BootstrapTopology(n.cfg.Incarnation, routes, endpoints); err != nil {
 		return err
 	}
 	if restore != nil && !reopening {
-		if err := n.catalog.BootstrapTimestamp(restore.Manifest.Timestamp); err != nil {
+		if err := n.catalog.BootstrapCut(restore.Manifest.Timestamp, restore.Topics.Registry); err != nil {
 			return err
 		}
 	}
@@ -823,10 +825,13 @@ func (n *Node) openShardReplica(record *replicaAssignment) (_ *raftReplica, err 
 			err = errors.Join(err, data.Close())
 		}
 	}()
-	data.ConfigureMessaging(n.cfg.Messaging)
+	if err := data.ConfigureMessaging(n.cfg.Messaging); err != nil {
+		return nil, err
+	}
 	var leadershipChanged func()
 	if n.cfg.Messaging != nil {
 		data.ObserveMessages(n.messages.applied)
+		data.ObserveTopics(n.messages.changedTopic)
 		leadershipChanged = func() { n.messages.leadershipChanged(id) }
 	}
 	if len(record.Seed) != 0 && !record.Ready {
@@ -1185,6 +1190,10 @@ func (n *Node) Handler() http.Handler {
 	mux.Handle(clusterv1connect.NewStoreKVServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewMessagingServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewAssignmentServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewTopicAdminServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewTopicMetadataServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewAssignmentWatchServiceHandler(n, limits...))
+	mux.Handle(clusterv1connect.NewAssignmentBatchServiceHandler(n, append(limits, connect.WithSendMaxBytes(assignmentReplyBytes))...))
 	mux.Handle(clusterv1connect.NewSubscriptionSetServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewStoreMergeServiceHandler(n, limits...))
 	mux.Handle(clusterv1connect.NewTransactionServiceHandler(n, limits...))
@@ -1231,7 +1240,7 @@ func (n *Node) Handler() http.Handler {
 			return
 		}
 		ctx := context.WithValue(r.Context(), callerIdentityKey{}, caller)
-		if r.URL.Path == clusterv1connect.MessagingServiceSubscribeProcedure || r.URL.Path == clusterv1connect.SubscriptionSetServiceSubscribeManyProcedure {
+		if r.URL.Path == clusterv1connect.AssignmentWatchServiceWatchAssignmentsProcedure || r.URL.Path == clusterv1connect.MessagingServiceSubscribeProcedure || r.URL.Path == clusterv1connect.SubscriptionSetServiceSubscribeManyProcedure {
 			ctx = context.WithValue(ctx, streamWriterKey{}, http.NewResponseController(w))
 		}
 		mux.ServeHTTP(w, r.WithContext(ctx))

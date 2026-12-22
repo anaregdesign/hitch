@@ -10,7 +10,7 @@ retention pins the Raft journal.
 
 ## Source decision
 
-Use a dedicated authenticated coordinator per messaging principal, either in the trusted application or in every Gateway. A deployment declares immutable Topic identities, partitions,
+Use a dedicated authenticated coordinator per messaging principal, either in the trusted application or in every Gateway. A deployment declares bootstrap Topic identities, partitions,
 publishers, bootstrap Group membership, CDC ranges, capacity and retention before
 traffic. All voters must agree on that policy. Reject unauthorized
 combinations of principal, Keyspace, Topic and Group. Keep peer handoff
@@ -282,8 +282,10 @@ Use the coordinator IDs in the mTLS credentials. A CDC registration
 exposes committed values in its range to every authorized Group. Omit
 `cdc` for explicit publications only, use `{}` for the entire Keyspace
 or supply base64 endpoints. Omit publishers for a CDC-only Topic. The
-policy supports up to 64 Topics, 1–256 partitions and 1–128 Groups per
-Topic. Choose 1–1,572,864 retained event bytes per partition. Keep Store
+bootstrap array is limited to 1 MiB. Online definitions use
+[revision-pinned Topic administration](online-topics.md). Use positive
+uint32 partition counts and up to 65,536 Group slots per partition,
+subject to metadata capacity. Choose 1–67,108,864 retained event bytes per partition. Keep Store
 clocks synchronized for assignment leases. The default replay policy
 requires `retention_millis` from 1 ms to 365 days. Its partition leader
 applies time expiry on access and byte expiry on append.

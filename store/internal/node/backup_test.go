@@ -286,8 +286,8 @@ func sampleRestore(dir string, done <-chan struct{}, result chan<- restoreSample
 func writeOnlineCut(t *testing.T, dir string, records, valueBytes int) uint64 {
 	t.Helper()
 	manifest := backup.Manifest{
-		Format: 6, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
-		Timestamp: 2, Incarnation: []byte("format-6-source!"), BackupID: []byte("format-6-backup!"),
+		Format: 7, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
+		Timestamp: 2, Incarnation: []byte("format-7-source!"), BackupID: []byte("format-7-backup!"),
 	}
 	artifact := func(name string, size uint64, digest [32]byte) backup.Artifact {
 		return backup.Artifact{File: name, Bytes: size, SHA256: digest}
@@ -305,7 +305,7 @@ func writeOnlineCut(t *testing.T, dir string, records, valueBytes int) uint64 {
 		imageDigest, perShard := sha256.New(), sha256.New()
 		buffer := bufio.NewWriterSize(io.MultiWriter(file, imageDigest), 64<<10)
 		logicalRecords := io.MultiWriter(logical, perShard)
-		const magic = "hitch-logical-shard\x07"
+		const magic = mvcc.BackupShardMagic
 		_, _ = buffer.WriteString(magic)
 		size := uint64(len(magic))
 		for j := range records {
@@ -371,7 +371,7 @@ func changeFixtureTimestamp(t *testing.T, path string) (original, modified []byt
 	t.Helper()
 	original = mustReadBootstrapFile(t, path)
 	modified = bytes.Clone(original)
-	const timestampOffset = len("hitch-logical-shard\x07") + 1 + 4 + 10
+	const timestampOffset = len(mvcc.BackupShardMagic) + 1 + 4 + 10
 	binary.BigEndian.PutUint64(modified[timestampOffset:], 2)
 	return original, modified
 }

@@ -3,6 +3,7 @@ package catalog
 import (
 	"bytes"
 	"errors"
+	"github.com/anaregdesign/hitch/store/internal/messaging"
 	"maps"
 	"math"
 	"net/url"
@@ -52,6 +53,7 @@ var (
 )
 
 type topology struct {
+	topics      *messaging.Registry
 	incarnation []byte
 	shardIDs    uint64
 	replicaIDs  uint64
@@ -153,6 +155,9 @@ func (t *topology) submitTopology(request *cluster.SubmitTopologyChangeRequest, 
 			return nil, ErrAlreadyExists
 		}
 		return &cluster.SubmitTopologyChangeResponse{Operation: previous.status}, nil
+	}
+	if t.registry().Pending != nil {
+		return nil, ErrBusy
 	}
 	if moveOf == nil && t.automatic != nil {
 		for _, other := range t.operations {

@@ -93,6 +93,8 @@ func decodeState(raw []byte) (state, error) {
 
 type Machine struct {
 	policy         *messaging.Policy
+	registry       *messaging.Registry
+	topicApplied   func(*cluster.ChangeTopicRequest)
 	messageApplied func(*cluster.TopicPartitionState)
 	persist        *persistence
 	mu             sync.Mutex
@@ -248,6 +250,9 @@ func (m *Machine) openState(fresh bool) error {
 		return err
 	}
 	m.target, m.bounds = route.Target, route.Range
+	if m.registry, err = readRegistry(m.db); err != nil {
+		return err
+	}
 	m.publishState(next)
 	return nil
 }
@@ -413,9 +418,12 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	var timestamp uint64
 	var failure error
 	var topology *cluster.ShardRoute
+	var installed *messaging.Registry
 	// Consensus entries with no user command still advance the applied index.
 	if len(raw) != 0 {
 		switch raw[1] {
+		case topicUpdate:
+			installed, failure = m.applyTopic(&batch, raw[2:])
 		case setTarget, provedFenceSplit, provedFenceMerge, stageMergeChunk, commitMergeAbsorb:
 			topology, failure = m.applyTopology(&batch, &next, raw[1], raw[2:])
 		default:
@@ -437,6 +445,17 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 	if err := m.writeBarrier(&batch, index); err != nil {
 		m.readMu.Unlock()
 		return nil, err
+	}
+	if installed != nil && failure == nil {
+		prior := m.registry
+		m.registry = installed
+		if err := m.policy.Install(installed); err != nil {
+			m.readMu.Unlock()
+			return nil, err
+		}
+		if prior != nil && prior.Pending != nil && installed.Pending == nil && m.topicApplied != nil {
+			m.topicApplied(prior.Pending)
+		}
 	}
 	if topology != nil {
 		next.outbox = outboxUsage{}

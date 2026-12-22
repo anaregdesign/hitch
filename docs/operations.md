@@ -665,7 +665,7 @@ backup readers must understand compact terminal rows.
 
 ### Checkpoint budgets and format
 
-- The current Store uses **format 12** chunked shard checkpoints (`SnapshotHeader` +
+- The current Store uses **format 13** chunked shard checkpoints (`SnapshotHeader` +
   indexed `SnapshotChunk` frames of at most `1 MiB` with per-chunk and total
   SHA-256 digests), lifting the legacy `2 GiB` monolithic single-payload cap.
   Interrupted multi-GiB transfers query `RaftTransportService.QuerySnapshotProgress`
@@ -706,9 +706,9 @@ backup readers must understand compact terminal rows.
   entries, other groups on the stripe, frames awaiting reclamation and
   replacement data. Measure it separately from Tarp compaction.
 
-This development tree uses storage compatibility format 12
-(`min_storage_format = 12`, `max_storage_format = 12`), cluster protocol window
-`[1, 2]`, and online format-6 backup cuts (`hitch-logical-shard\x07`). MVCC
+This development tree uses storage compatibility format 13
+(`min_storage_format = 13`, `max_storage_format = 13`), cluster protocol window
+`[1, 2]`, and online format-7 backup cuts (`hitch-logical-shard\x08`). MVCC
 state carries the replicated `readFloor` (clamped by `min_active_backup_ts`
 while backup and reader pins are active), the transaction `phaseFloor`,
 receipt retirement floors and any active shard-wide range reservation.
@@ -743,8 +743,8 @@ writes before advancing. A fresh Store uses a single writer in
 `stripe-N` directory together. Each writer owns a `SEGMENTS` selector and
 numbered files. A dedicated replica uses its own `log/` directory.
 Omitting `HITCH_STORE_JOURNAL_STRIPES` on restart selects the recorded
-width. To change mode or width within format 12, quiesce writes, verify a
-format 6 logical backup and restore it to fresh volumes under a new
+width. To change mode or width within format 13, quiesce writes, verify a
+format 7 logical backup and restore it to fresh volumes under a new
 incarnation. For all earlier Store formats, follow the
 [application data migration procedure](specification.md#shared-raft-journal-and-recovery).
 Keep a verified pre-upgrade backup and matching binary.
@@ -769,7 +769,7 @@ entries. See [journal recovery and operating limits](design/journal.md#storage-l
 
 ## Store capacity preflight
 
-Use the limits and observed peaks of the exact build in use. Format-12 Raft
+Use the limits and observed peaks of the exact build in use. Format-13 Raft
 snapshot transfers and split/merge streams transfer in bounded verified chunks,
 and history, intents, retained decisions, and metadata count toward staged
 generation size on disk. The
@@ -864,7 +864,7 @@ need measurement.
    active, restorable pin returns the original cut and expiration. Only Renew
    extends a live pin. Schedule renewal using the remaining lease even if
    the requested TTL is longer. After expiry, Begin allocates a fresh cut,
-   so restart the export. Format 6 requires `1 <= backup_ts <= MaxUint64 - 2`.
+   so restart the export. Format 7 requires `1 <= backup_ts <= MaxUint64 - 2`.
    The Catalog rejects a higher new cut or legacy pin with `OutOfRange`.
    The next timestamp must remain available after restore and `MaxUint64`
    signals exhaustion. The earlier bounded-clock reservation can instead
@@ -948,7 +948,7 @@ verification complete.
 
 ### Backup and restore resource limits
 
-The public cut uses format 6 (`hitch-logical-shard\x07`). Online capture streams
+The public cut uses format 7 (`hitch-logical-shard\x08`). Online capture streams
 ranges sequentially over bounded Connect chunks and writes verified shard images
 one at a time before publishing `manifest.json`. Verification reads the entire
 cut in range order without retaining the images. Each Store then rechecks each

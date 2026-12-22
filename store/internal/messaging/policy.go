@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	cluster "github.com/anaregdesign/hitch/pb/hitch/cluster/v1"
 	kv "github.com/anaregdesign/hitch/pb/hitch/kv/v1"
@@ -19,11 +20,15 @@ import (
 )
 
 const (
-	MaxPayload      = 512 << 10
-	MaxPublications = 128
-	MaxQueueBytes   = 1536 << 10
-	MaxStateBytes   = 2<<20 - 65536
-	changeOrdinal   = uint32(1 << 31)
+	// Bound the stable Group registration table separately from history.
+	MaxDefinitionBytes = 1 << 20
+	MaxRetentionBytes  = 64 << 20
+	MaxGroupSlots      = MaxDefinitionBytes / 16
+	MaxPayload         = 512 << 10
+	MaxPublications    = 128
+	MaxQueueBytes      = 1536 << 10
+	MaxStateBytes      = 2<<20 - 65536
+	changeOrdinal      = uint32(1 << 31)
 )
 
 var (
@@ -36,6 +41,7 @@ var (
 )
 
 type Topic struct {
+	routingRevision uint64
 	policyDigest    []byte
 	Keyspace        string              `json:"keyspace"`
 	ID              string              `json:"id"`
@@ -49,12 +55,17 @@ type Topic struct {
 	ChangeRange     *kv.KeyRange        `json:"cdc,omitempty"`
 }
 type Policy struct {
+	live   atomic.Pointer[installed]
 	topics []Topic
 	digest []byte
 }
 
+func (t *Topic) DefinitionDigest() []byte { raw, _ := json.Marshal(t); return Digest(raw) }
+
+func (t *Topic) Revision() uint64 { return max(1, t.routingRevision) }
+
 func (t *Topic) validRetention() bool {
-	if t.RetentionBytes < 1 || t.RetentionBytes > MaxQueueBytes {
+	if t.RetentionBytes < 1 || t.RetentionBytes > MaxRetentionBytes {
 		return false
 	}
 	if t.RetainUntilAck {
@@ -79,7 +90,7 @@ func valid(s string) bool {
 // Parse rejects unbounded retention, overlapping identities and implicit grants.
 // Range endpoints use JSON's base64 encoding for byte strings.
 func Parse(raw string) (*Policy, error) {
-	if len(raw) == 0 || len(raw) > 1<<20 {
+	if len(raw) == 0 || len(raw) > MaxDefinitionBytes+2 {
 		return nil, ErrInvalid
 	}
 	d := json.NewDecoder(strings.NewReader(raw))
@@ -88,13 +99,13 @@ func Parse(raw string) (*Policy, error) {
 	if err := d.Decode(&p.topics); err != nil {
 		return nil, err
 	}
-	if d.Decode(new(any)) != io.EOF || len(p.topics) == 0 || len(p.topics) > 64 {
+	if d.Decode(new(any)) != io.EOF || p.topics == nil {
 		return nil, ErrInvalid
 	}
 	for i, t := range p.topics {
-		if !valid(t.ID) || !valid(t.Keyspace) || t.Partitions == 0 || t.Partitions > 256 ||
+		if !valid(t.ID) || !valid(t.Keyspace) || t.Partitions == 0 ||
 			!t.validRetention() ||
-			len(t.Groups) == 0 || len(t.Groups) > 128 || len(t.Publishers) == 0 && t.ChangeRange == nil ||
+			len(t.Groups) == 0 || len(t.Groups) > MaxGroupSlots || len(t.Publishers) == 0 && t.ChangeRange == nil ||
 			len(t.ChangeRange.GetStart()) > 16384 || len(t.ChangeRange.GetEnd()) > 16384 ||
 			len(t.ChangeRange.GetEnd()) > 0 && bytes.Compare(t.ChangeRange.Start, t.ChangeRange.End) >= 0 {
 			return nil, fmt.Errorf("topic %d: %w", i, ErrInvalid)
@@ -139,6 +150,16 @@ func (p *Policy) Fingerprint() []byte {
 	return bytes.Clone(p.digest)
 }
 func (p *Policy) Topic(ks, id string) *Topic {
+	if p != nil {
+		if i := p.live.Load(); i != nil {
+			if t, ok := i.byName[index(ks, id)]; ok {
+				return t
+			}
+		}
+	}
+	return p.bootstrap(ks, id)
+}
+func (p *Policy) bootstrap(ks, id string) *Topic {
 	if p != nil {
 		for i, t := range p.topics {
 			if t.Keyspace == ks && t.ID == id {
@@ -219,7 +240,7 @@ func (p *Policy) Validate(tx *cluster.TxnRef, mutations []*kv.Mutation, publicat
 		if t == nil || !slices.Contains(t.Publishers, tx.GetCoordinatorId()) {
 			return ErrDenied
 		}
-		return nil
+		return p.Admit(tx.Keyspace, pub)
 	}
 	var ords [MaxPublications]bool
 	for _, m := range mutations {
@@ -278,7 +299,7 @@ func (p *Policy) Project(tx *cluster.TxnRef, m *kv.Mutation, explicit []*kv.Publ
 			header = append(header, m.Key...)
 		}
 		e := &cluster.TopicEvent{EventId: Digest(header), TransactionId: id, Publication: &kv.Publication{
-			TopicId: pub.TopicId, Key: m.Key, Payload: pub.Payload, Ordinal: ord}, CommitTs: ts, Change: change, SourceUnixMillis: admitted}
+			TopicId: pub.TopicId, RoutingRevision: pub.RoutingRevision, Key: m.Key, Payload: pub.Payload, Ordinal: ord}, CommitTs: ts, Change: change, SourceUnixMillis: admitted}
 		t := p.Topic(tx.Keyspace, pub.TopicId)
 		if t == nil {
 			return ErrDenied
@@ -317,3 +338,11 @@ func (p *Policy) Project(tx *cluster.TxnRef, m *kv.Mutation, explicit []*kv.Publ
 }
 
 func isPut(m *kv.Mutation) bool { _, ok := m.Operation.(*kv.Mutation_PutValue); return ok }
+
+// ValidName checks the spelling of a Topic, Group or Consumer.
+func ValidName(name string) bool { return valid(name) }
+
+// ValidPosition checks identifiers independently of mutable authorization.
+func ValidPosition(topic *cluster.TopicPartition, group string) bool {
+	return valid(topic.GetKeyspace()) && valid(topic.GetTopicId()) && valid(group)
+}

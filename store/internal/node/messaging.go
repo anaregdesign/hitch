@@ -104,6 +104,9 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 		if err != nil {
 			return nil, false, nil, stateError(err, r)
 		}
+		if !r.shardState.Messaging().Current(t) {
+			return nil, false, nil, messageFailure(messaging.ErrFenced)
+		}
 		s, expired, err := t.OpenForUpdate(topic, raw, time.Now().UnixMilli())
 		return s, expired, digest, messageFailure(err)
 	}
@@ -134,12 +137,17 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	if err != nil {
 		return err
 	}
-	if current != r || !r.raft.StillLeader(term) {
+	if current != r || !r.raft.StillLeader(term) || !r.shardState.Messaging().Current(t) {
 		return rpcError(connect.CodeUnavailable, "messaging authority changed")
 	}
 	// Always start the proposal at the latest applied state. ACKs and
 	// lease changes can commit during verification. Reusing the earlier
 	// state would lose them. The final CAS covers the entire fresh record.
+	release, err := reserveHistory(ctx, t)
+	if err != nil {
+		return err
+	}
+	defer release()
 	state, expired, digest, err := read()
 	if err != nil {
 		return err
@@ -148,7 +156,7 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	// the quorum read. An append advances Next. Other transitions only
 	// modify Group positions or trim expired history.
 	before := proto.CloneOf(&cluster.TopicPartitionState{Next: state.Next, Groups: state.Groups})
-	cmd := &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: digest}
+	cmd := &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: mvcc.RevisionDigest(digest, t.Revision())}
 	if err := update(state, cmd); err != nil {
 		return messageFailure(err)
 	}
@@ -186,7 +194,7 @@ func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -368,13 +376,39 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 	var remote *storePeer
 	if sender != n.cfg.StoreID {
 		remote = n.storePeer(sender)
+		// After a move, non-seed Stores need not have shared a replica.
+		// Resolve only authenticated Catalog endpoints. VerifySource still
+		// checks the actual prefix under the claimed term before any write.
+		if remote == nil && len(req.Msg.Batches) > 0 {
+			ks, key := req.Msg.GetTopic().GetKeyspace(), req.Msg.Batches[0].GetKey()
+			pos := mvcc.PhysicalPosition(ks, key)
+			if !mvcc.ValidPhysicalPosition(pos) {
+				return nil, messageFailure(messaging.ErrInvalid)
+			}
+			route, err := n.lookupTxnRoute(ctx, pos)
+			if err != nil {
+				return nil, err
+			}
+			if !proto.Equal(route.Target, req.Msg.Source) {
+				return nil, messageFailure(messaging.ErrFenced)
+			}
+			for _, replica := range route.Replicas {
+				if !replica.Learner && replica.Store.StoreId == sender {
+					remote = n.storePeer(sender)
+					break
+				}
+			}
+		}
 		if remote == nil {
 			return nil, messageFailure(messaging.ErrDenied)
 		}
 	}
 	in := req.Msg
 	topic := in.Topic
-	t := n.cfg.Messaging.Topic(topic.GetKeyspace(), topic.GetTopicId())
+	t, err := n.messageTopic(in.Target, topic)
+	if err != nil {
+		return nil, messageFailure(err)
+	}
 	if t == nil || in.SourceTerm == 0 || in.Source == nil || t.ValidateOffer(topic, in.Batches) != nil {
 		return nil, messageFailure(messaging.ErrInvalid)
 	}

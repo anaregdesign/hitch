@@ -391,7 +391,7 @@ func TestTier2RollingRestart(t *testing.T) {
 		for _, st := range initialProto.GetStores() {
 			cap := st.GetCapabilities()
 			if !st.GetReachable() || cap.GetMinProtocolVersion() != 1 || cap.GetMaxProtocolVersion() < 2 ||
-				cap.GetMinStorageFormat() != 12 || cap.GetMaxStorageFormat() != 12 {
+				cap.GetMinStorageFormat() != 13 || cap.GetMaxStorageFormat() != 13 {
 				t.Fatalf("unexpected Store capability status before rolling restart: %+v", st)
 			}
 		}

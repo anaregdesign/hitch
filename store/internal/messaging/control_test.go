@@ -312,15 +312,19 @@ func TestControlSlotLimitReservesDefaultsAndTombstones(t *testing.T) {
 		q.Policy = &cluster.SubscriptionPolicy{Principals: []string{"bank"}}
 		return q
 	}
-	for i := range 126 {
+	// Leave room for exactly 128 managed names in the real table.
+	for i := range MaxGroupSlots - 130 {
+		f.topic.Groups["g"+strconv.FormatInt(int64(i), 36)] = []string{"b"}
+	}
+	for i := range 128 {
 		f.control(create("projector"+strconv.Itoa(i)), nil)
 	}
 	f.control(f.request(deleteGroup), nil)
 	f.control(create("new-name"), ErrFull)
-	f.control(create("projector125"), nil)
+	f.control(create("projector127"), nil)
 	f.sub.Group = "billing"
 	f.sub.Generation = 0
-	if d := f.pull(0); d.NextOffset != 0 || len(f.s.Groups) != 127 {
+	if d := f.pull(0); d.NextOffset != 0 || len(f.s.Groups) != 129 {
 		t.Fatal("online definitions took the reserved bootstrap slot")
 	}
 }

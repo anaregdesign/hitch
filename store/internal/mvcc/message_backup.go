@@ -156,6 +156,9 @@ func (p *BackupExportPin) projectReservation(ctx context.Context, rec *cluster.B
 }
 
 func (p *BackupExportPin) visitMessages(ctx context.Context, visit func(*cluster.BackupRecord) error) error {
+	if err := p.visitRegistry(ctx, visit); err != nil {
+		return err
+	}
 	for _, f := range []byte{topicFamily, outboxFamily} {
 		for address, err := range messageAddresses(ctx, p.snapshot, p.exportedRange, f) {
 			if err != nil {
@@ -172,6 +175,12 @@ func (p *BackupExportPin) visitMessages(ctx context.Context, visit func(*cluster
 			h, err := parseHead(raw, f == topicFamily)
 			if err != nil {
 				return err
+			}
+			if f == topicFamily && h.revision != 0 {
+				if err := h.backupTopic(ctx, p.snapshot, ks, key, visit); err != nil {
+					return err
+				}
+				continue
 			}
 			value, err := h.logical(ctx, p.snapshot, ks, key)
 			if err != nil {
@@ -204,7 +213,7 @@ func MessageBackupAddress(f uint32, address []byte) []byte {
 
 func WriteBackupEntry(w io.Writer, rec *cluster.BackupRecord) error {
 	f := rec.GetPrivateFamily()
-	if f != 0 && f != uint32(topicFamily) && f != uint32(outboxFamily) {
+	if f != 0 && f != uint32(registryFamily) && f != uint32(topicFamily) && f != uint32(outboxFamily) {
 		return ErrInvalid
 	}
 	if f == 0 {
@@ -262,7 +271,7 @@ func validatePrivateBackup(f byte, address, value []byte, ts uint64) error {
 
 // Rebuild only live references. Physical history and GC cursors stay
 // behind, but source sequences must still match destination receipts.
-func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint64, rec proto.Message) error {
+func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint64, rec proto.Message, pages *topicSeries) error {
 	ks, logical, ok := SplitPhysicalPosition(key[1:])
 	if !ok {
 		return errCorrupt
@@ -281,6 +290,11 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 		events = data.History
 		h.next = data.Next
 		h.first = h.next - uint64(len(events))
+		if pages.pending() {
+			h.first = pages.next
+			h.eventBytes = pages.total
+			h.position = pages.total
+		}
 		if h.next != 0 {
 			row, err := h.encodeProgress(data)
 			if err != nil {
@@ -295,7 +309,7 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 			if err != nil {
 				return err
 			}
-			if err := b.put(groupKey(ks, logical, byte(slot), ts), row); err != nil {
+			if err := b.put(groupKey(ks, logical, uint32(slot), ts), row); err != nil {
 				return err
 			}
 			h.groups = append(h.groups, ts)
@@ -322,7 +336,11 @@ func (b *restoreBatch) restoreMessages(ctx context.Context, key []byte, ts uint6
 		if err != nil {
 			return err
 		}
-		h.eventBytes += uint32(fieldBytes(len(row) - len(pos)))
+		if h.generation == 0 {
+			h.eventBytes += uint32(len(row) - len(pos))
+		} else {
+			h.eventBytes += uint32(fieldBytes(len(row)))
+		}
 		if h.generation == 0 {
 			h.position = h.eventBytes
 		}

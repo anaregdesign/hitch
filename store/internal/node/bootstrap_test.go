@@ -102,7 +102,7 @@ func TestUnmarkedV01BootstrapRefusedWithoutTouchingData(t *testing.T) {
 }
 
 func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
-	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`, `{"Format":6,"StoreID":1}`, `{"Format":11,"StoreID":1}`, `{"Format":4294967308,"StoreID":1}`} {
+	for _, legacy := range []string{`{"Format":1,"StoreID":1}`, `{"Format":3,"StoreID":1}`, `{"Format":4,"StoreID":1}`, `{"Format":6,"StoreID":1}`, `{"Format":11,"StoreID":1}`, `{"Format":12,"StoreID":1}`, `{"Format":4294967308,"StoreID":1}`} {
 		cfg := testBootstrapConfig(t, nil)
 		path := filepath.Join(cfg.DataDir, bootstrapLayoutName)
 		if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
@@ -121,7 +121,7 @@ func TestLegacyCheckpointLayoutRefusedBeforeOpeningStore(t *testing.T) {
 }
 
 func TestReplicaRejectsOtherFormatsWithoutMutation(t *testing.T) {
-	for _, text := range []string{"hitch-store/11\n", "hitch-store/13\n", "hitch-store/012\n", "hitch-store/4294967308\n"} {
+	for _, text := range []string{"hitch-store/12\n", "hitch-store/14\n", "hitch-store/013\n", "hitch-store/4294967309\n"} {
 		dir := t.TempDir()
 		marker := filepath.Join(dir, replicaFormatName)
 		if err := os.WriteFile(marker, []byte(text), 0600); err != nil {

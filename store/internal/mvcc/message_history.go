@@ -15,12 +15,12 @@ import (
 type messageHistory struct {
 	cursor, events uint32
 	payload        uint32 // upper bound on bytes in the retired rows
-	slots          []byte
+	slots          []uint32
 	head           []byte
 }
 
 const (
-	historyHeader = 13
+	historyHeader = 16
 	// The one producer table per Topic uses the first slot outside the
 	// Group range. Both kinds of references share a single paged GC cursor.
 	progressSlot = maxGroups
@@ -29,12 +29,14 @@ const (
 func (r messageHistory) count() uint32 { return r.events + uint32(len(r.slots)) }
 
 func (r messageHistory) encode() []byte {
-	b := make([]byte, 0, historyHeader+len(r.slots)+len(r.head))
+	b := make([]byte, 0, historyHeader+4*len(r.slots)+len(r.head))
 	b = binary.BigEndian.AppendUint32(b, r.cursor)
 	b = binary.BigEndian.AppendUint32(b, r.events)
 	b = binary.BigEndian.AppendUint32(b, r.payload)
-	b = append(b, byte(len(r.slots)))
-	b = append(b, r.slots...)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(r.slots)))
+	for _, slot := range r.slots {
+		b = binary.BigEndian.AppendUint32(b, slot)
+	}
 	return append(b, r.head...)
 }
 
@@ -46,13 +48,19 @@ func parseHistory(raw []byte) (messageHistory, error) {
 	r.cursor = binary.BigEndian.Uint32(raw)
 	r.events = binary.BigEndian.Uint32(raw[4:])
 	r.payload = binary.BigEndian.Uint32(raw[8:])
-	n := int(raw[12])
-	if n > maxGroups+1 || len(raw) < historyHeader+n+headHeader || r.payload > maxRecordSize ||
-		r.events > messaging.MaxStateBytes/minEventBytes {
+	n := int(binary.BigEndian.Uint32(raw[12:]))
+	if n > maxGroups+1 || len(raw) < historyHeader+4*n+headHeader || r.payload > 2*messaging.MaxRetentionBytes ||
+		r.events > messaging.MaxRetentionBytes/minEventBytes {
 		return r, errCorrupt
 	}
-	r.slots = raw[historyHeader : historyHeader+n]
-	r.head = raw[historyHeader+n:]
+	r.slots = make([]uint32, n)
+	for i := range r.slots {
+		r.slots[i] = binary.BigEndian.Uint32(raw[historyHeader+4*i:])
+		if r.slots[i] > progressSlot {
+			return r, errCorrupt
+		}
+	}
+	r.head = raw[historyHeader+4*n:]
 	if r.cursor > r.count() {
 		return r, errCorrupt
 	}
@@ -138,7 +146,7 @@ func (r messageHistory) prune(ctx context.Context, v *tarp.Snapshot, batch *tarp
 		batch.Put(key, r.encode())
 	} else {
 		batch.Delete(key)
-		reclaimed += uint64(8 + len(key) + historyHeader + len(r.slots) + len(r.head))
+		reclaimed += uint64(8 + len(key) + historyHeader + 4*len(r.slots) + len(r.head))
 	}
 	return reclaimed, nil
 }

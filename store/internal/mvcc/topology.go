@@ -379,6 +379,13 @@ func (m *Machine) SeedSplitChild(
 				return state{}, false, err
 			}
 		}
+		if b, err := lookup(ctx, seed.snapshot, TopicRegistryKey); err != nil {
+			return state{}, false, err
+		} else if b != nil {
+			if err := emitRow(TopicRegistryKey, b); err != nil {
+				return state{}, false, err
+			}
+		}
 		for _, family := range splitSeedFamilies {
 			lower := splitSeedBound(family, family, seed.route.Range.Start)
 			upper := splitSeedBound(family, family+1, seed.route.Range.End)
@@ -509,6 +516,13 @@ func (s *splitSeed) encode(ctx context.Context, w io.Writer) (uint64, error) {
 		}
 	}
 	var intents uint64
+	if b, err := lookup(ctx, s.snapshot, TopicRegistryKey); err != nil {
+		return 0, err
+	} else if b != nil {
+		if err := writeSnapshotRecord(w, TopicRegistryKey, b); err != nil {
+			return 0, err
+		}
+	}
 	// Visit families in encoded-key order to preserve the split seed bytes.
 	for _, family := range splitSeedFamilies {
 		lower := splitSeedBound(family, family, s.route.Range.Start)
@@ -596,7 +610,7 @@ func physicalRecordKey(record []byte) ([]byte, error) {
 		}
 	case groupFamily, outboxEventFamily:
 		address, suffix, err := splitOrderedRecordKey(record)
-		if err == nil && ((record[0] == groupFamily && len(suffix) == 9 && suffix[0] < maxGroups && binary.BigEndian.Uint64(suffix[1:]) != 0) ||
+		if err == nil && ((record[0] == groupFamily && len(suffix) == 12 && binary.BigEndian.Uint32(suffix) < maxGroups && binary.BigEndian.Uint64(suffix[4:]) != 0) ||
 			(record[0] == outboxEventFamily && len(suffix) == 16 && binary.BigEndian.Uint64(suffix) != 0)) {
 			return address, nil
 		}
