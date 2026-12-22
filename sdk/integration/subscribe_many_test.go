@@ -223,5 +223,6 @@ func checkSubscriptionSet(t *testing.T, ctx context.Context, mode string, c, lim
 			t.Fatalf("member %d not drained", i)
 		}
 	}
+	checkAssignmentBatch(t, ctx, c, limited, members)
 	t.Log("stale lease isolated, held and parked peers progressed, credit stayed independent of ACK, unacked body redelivered")
 }

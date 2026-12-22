@@ -41,6 +41,10 @@ func run(ctx context.Context) error {
 	for _, seedStore := range cfg.SeedStores {
 		seedStores = append(seedStores, sdk.SeedStore(seedStore))
 	}
+	subscriptions, err := sdk.NewGatewaySubscriptions(os.LookupEnv)
+	if err != nil {
+		return err
+	}
 	observability := metrics.New()
 	prewriteLimit := cfg.ParallelSecondaryPrewriteLimit
 	if prewriteLimit <= 1 {
@@ -67,11 +71,19 @@ func run(ctx context.Context) error {
 	path, service := sdk.NewGatewayKVHandler(identity.Client, identity.SigningKey, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayMessagingHandler(identity.Client, opts...)
-	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	mux.Handle(path, requirePrincipal(credentials, "client", subscriptions.Wrap(service), cfg.RequestTimeout))
 	path, service = sdk.NewGatewaySubscriptionSetHandler(identity.Client, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "client", subscriptions.Wrap(service), cfg.RequestTimeout))
+	path, service = sdk.NewGatewayAssignmentBatchHandler(identity.Client, append(opts, connect.WithSendMaxBytes(8<<20), connect.WithReadMaxBytes(256<<10))...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	path, service = sdk.NewGatewayTopicMetadataHandler(identity.Client, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	path, service = sdk.NewGatewayTopicAdminHandler(identity.Admin, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "operator", service, cfg.RequestTimeout))
 	path, service = sdk.NewGatewayAssignmentHandler(identity.Client, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "client", service, cfg.RequestTimeout))
+	path, service = sdk.NewGatewayAssignmentWatchHandler(identity.Client, opts...)
+	mux.Handle(path, requirePrincipal(credentials, "client", subscriptions.Wrap(service), cfg.RequestTimeout))
 	path, service = sdk.NewGatewayAdminHandler(identity.Admin, opts...)
 	mux.Handle(path, requirePrincipal(credentials, "operator", service, cfg.RequestTimeout))
 	mux.Handle(credentialAdminHandler(cfg.GatewayID, credentials))
@@ -81,6 +93,9 @@ func run(ctx context.Context) error {
 			return
 		}
 		observability.ServeHTTP(w, r)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			subscriptions.WriteMetrics(w)
+		}
 	})
 	server := &http.Server{
 		Handler:           mux,
@@ -121,7 +136,7 @@ func requirePrincipal(credentials *identity.Credentials, role string, next http.
 		// The SDK bounds the opening read and each downstream write.
 		// Both subscriptions remain pinned to this credential generation.
 		stream := r.URL.Path == messagingv1connect.MessagingServiceSubscribeProcedure ||
-			r.URL.Path == messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure
+			r.URL.Path == messagingv1connect.SubscriptionSetServiceSubscribeManyProcedure || r.URL.Path == messagingv1connect.AssignmentWatchServiceWatchAssignmentsProcedure
 		ctx, release, err := credentials.Authenticate(r.Context(), r.TLS, role, stream)
 		if err != nil {
 			_ = errorWriter.Write(w, r, err)
