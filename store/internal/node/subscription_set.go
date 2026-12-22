@@ -37,6 +37,7 @@ type setPhase uint8
 
 const (
 	setReady setPhase = iota
+	setOffered
 	setReading
 	setHeld
 	setParked
@@ -45,14 +46,14 @@ const (
 )
 
 type setMember struct {
-	in               *cluster.SubscribeRequest
-	topic            *messaging.Topic
-	waiter           subscriptionWaiter
-	phase            setPhase
-	dirty            bool
-	epoch, sent, seq uint64
-	lease, due       int64
-	cost             setCost
+	in                       *cluster.SubscribeRequest
+	topic                    *messaging.Topic
+	waiter                   subscriptionWaiter
+	phase                    setPhase
+	dirty                    bool
+	epoch, sent, seq, notice uint64
+	lease, due               int64
+	cost                     setCost
 }
 
 func (m *setMember) reserve() setCost { return setCost{1, m.in.MaxEvents, m.in.MaxBytes} }
@@ -78,6 +79,7 @@ func (m *setMember) resume() {
 type subscriptionSet struct {
 	members               []setMember
 	notices               chan *subscriptionWaiter
+	grants                []*setMember
 	free                  setCost
 	cursor, reading, live int
 	principal             string
@@ -88,7 +90,7 @@ func badSet() error {
 }
 
 func (n *Node) openSet(ctx context.Context, open *cluster.SubscribeManyOpen) (*subscriptionSet, error) {
-	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > maxSetMembers ||
+	if open == nil || len(open.Subscriptions) == 0 || uint64(len(open.Subscriptions)) > math.MaxUint32 ||
 		open.MaxInFlight == 0 || open.MaxInFlight > 4096 || open.MaxEvents == 0 || open.MaxEvents > 4096 ||
 		open.MaxBytes == 0 || open.MaxBytes > 256<<20 || len(open.InitiallyParked) > len(open.Subscriptions) {
 		return nil, badSet()
@@ -139,6 +141,18 @@ func (n *Node) openSet(ctx context.Context, open *cluster.SubscribeManyOpen) (*s
 
 func (s *subscriptionSet) command(cmd *cluster.SubscribeManyRequest) error {
 	switch c := cmd.GetCommand().(type) {
+	case *cluster.SubscribeManyRequest_Grant:
+		q := c.Grant
+		if q == nil || q.Index >= uint32(len(s.members)) {
+			return badSet()
+		}
+		m := &s.members[q.Index]
+		if m.phase != setOffered || q.NoticeId != m.notice || q.NoticeId == 0 || !m.reserve().fits(s.free) {
+			return badSet()
+		}
+		s.free.debit(m.reserve())
+		m.phase = setReading
+		s.grants = append(s.grants, m)
 	case *cluster.SubscribeManyRequest_Credit:
 		q := c.Credit
 		if q == nil || q.Index >= uint32(len(s.members)) {
@@ -171,18 +185,14 @@ func (s *subscriptionSet) command(cmd *cluster.SubscribeManyRequest) error {
 	return nil
 }
 
-// Rotate from the last selected member. One shared deadline covers idle
-// renewals, competing leases and pending range expiry. An unaffordable
-// member waits for returned credit without spinning on an overdue timer.
-func (s *subscriptionSet) selectReady(now int64) (*setMember, int64) {
+// One pending notice per member. A dirty edge racing the check stays
+// latched until the next turn. No event or lease is read until Grant.
+func (s *subscriptionSet) nextNotice(now int64) (*setMember, int64) {
 	var next int64
-	if s.reading == setChecks || s.free.frames == 0 {
-		return nil, 0
-	}
 	for j := range s.members {
 		i := (s.cursor + j) % len(s.members)
 		m := &s.members[i]
-		if m.phase != setReady || !m.reserve().fits(s.free) {
+		if m.phase != setReady {
 			continue
 		}
 		if !m.dirty && m.due > now {
@@ -195,9 +205,8 @@ func (s *subscriptionSet) selectReady(now int64) (*setMember, int64) {
 			m.resume()
 		}
 		m.dirty = false
-		m.phase = setReading
-		s.free.debit(m.reserve())
-		s.reading++
+		m.phase = setOffered
+		m.notice++
 		s.cursor = (i + 1) % len(s.members)
 		return m, 0
 	}
@@ -305,22 +314,46 @@ func (n *Node) SubscribeMany(ctx context.Context, stream *setStream) error {
 	if err := writer.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
-	first, err := stream.Receive()
-	if err != nil {
-		return err
+	open := new(cluster.SubscribeManyOpen)
+	for {
+		req, err := stream.Receive()
+		if err != nil {
+			return err
+		}
+		page := req.GetOpen()
+		if page == nil || len(page.Subscriptions) == 0 || len(page.Subscriptions) > maxSetMembers || len(page.InitiallyParked) > len(page.Subscriptions) ||
+			uint64(len(open.Subscriptions))+uint64(len(page.Subscriptions)) > math.MaxUint32 ||
+			page.MaxBytes == 0 || page.MaxBytes > 256<<20 || page.MaxInFlight == 0 || page.MaxInFlight > 4096 || page.MaxEvents == 0 || page.MaxEvents > 4096 {
+			return badSet()
+		}
+		base := uint32(len(open.Subscriptions))
+		var payload uint32
+		if base == 0 {
+			open.MaxEvents, open.MaxBytes, open.MaxInFlight = page.MaxEvents, page.MaxBytes, page.MaxInFlight
+			payload = page.MaxBytes
+		} else if page.MaxEvents != open.MaxEvents || page.MaxBytes != open.MaxBytes || page.MaxInFlight != open.MaxInFlight {
+			return badSet()
+		}
+		charge, allowed := n.messages.stage(len(page.Subscriptions), payload)
+		if !allowed {
+			return rpcError(connect.CodeResourceExhausted, "subscription member or byte budget")
+		}
+		staged.members += charge.members
+		staged.bytes += charge.bytes
+		for _, i := range page.InitiallyParked {
+			if i >= uint32(len(page.Subscriptions)) {
+				return badSet()
+			}
+			open.InitiallyParked = append(open.InitiallyParked, base+i)
+		}
+		open.Subscriptions = append(open.Subscriptions, page.Subscriptions...)
+		if !page.More {
+			break
+		}
 	}
 	if err := writer.SetReadDeadline(time.Time{}); err != nil {
 		return err
 	}
-	open := first.GetOpen()
-	if open == nil || len(open.Subscriptions) == 0 || len(open.Subscriptions) > maxSetMembers || open.MaxBytes == 0 || open.MaxBytes > 256<<20 || open.MaxInFlight == 0 || open.MaxInFlight > 4096 || open.MaxEvents == 0 || open.MaxEvents > 4096 {
-		return badSet()
-	}
-	charge, allowed := n.messages.stage(len(open.Subscriptions), open.MaxBytes)
-	if !allowed {
-		return rpcError(connect.CodeResourceExhausted, "subscription member or byte budget")
-	}
-	staged = charge
 	s, err := n.openSet(ctx, open)
 	if err != nil {
 		return err
@@ -372,19 +405,54 @@ func (s *subscriptionSet) run(parent context.Context, n *Node, writer *http.Resp
 			}
 		})
 	}
+	send := func(frame *cluster.SubscribeManyResponse, lease int64) error {
+		deadline := time.Now().Add(5 * time.Second)
+		if frame.FrameId != 0 && lease < deadline.UnixMilli() {
+			deadline = time.UnixMilli(lease)
+		}
+		if err := writer.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		if err := stream.Send(frame); err != nil {
+			return err
+		}
+		return writer.SetWriteDeadline(time.Time{})
+	}
+	if err := send(&cluster.SubscribeManyResponse{Attached: true}, 0); err != nil {
+		return err
+	}
+	immediate := make(chan time.Time)
+	close(immediate)
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
 	for s.live > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		m, due := s.selectReady(time.Now().UnixMilli())
-		if m != nil {
+		for len(s.grants) > 0 && s.reading < setChecks {
+			m := s.grants[0]
+			s.grants = s.grants[1:]
+			if m.epoch != 0 && m.lease <= time.Now().UnixMilli() {
+				m.resume()
+				m.phase = setReading
+				m.dirty = false
+			}
+			s.reading++
 			jobs <- m
-			continue
+		}
+		m, due := s.nextNotice(time.Now().UnixMilli())
+		if m != nil {
+			if m.notice == 0 {
+				return rpcError(connect.CodeResourceExhausted, "notice sequence exhausted")
+			}
+			if err := send(&cluster.SubscribeManyResponse{Index: m.waiter.index, NoticeId: m.notice}, 0); err != nil {
+				return err
+			}
 		}
 		var timeout <-chan time.Time
-		if due != 0 {
+		if m != nil {
+			timeout = immediate
+		} else if due != 0 {
 			timer.Reset(time.Until(time.UnixMilli(due)))
 			timeout = timer.C
 		}
@@ -408,19 +476,9 @@ func (s *subscriptionSet) run(parent context.Context, n *Node, writer *http.Resp
 		case r := <-results:
 			frame := s.finish(r, time.Now().UnixMilli())
 			if frame == nil {
-				continue
+				frame = &cluster.SubscribeManyResponse{Index: r.member.waiter.index, NoticeId: r.member.notice, Idle: true}
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			if frame.FrameId != 0 && r.member.lease < deadline.UnixMilli() {
-				deadline = time.UnixMilli(r.member.lease)
-			}
-			if err := writer.SetWriteDeadline(deadline); err != nil {
-				return err
-			}
-			if err := stream.Send(frame); err != nil {
-				return err
-			}
-			if err := writer.SetWriteDeadline(time.Time{}); err != nil {
+			if err := send(frame, r.member.lease); err != nil {
 				return err
 			}
 		}

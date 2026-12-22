@@ -37,7 +37,7 @@ func (r *setRoute) start(ctx context.Context, wg *sync.WaitGroup, pipe setPipe, 
 			return err == nil
 		}
 	}
-	r.commands = make(chan setCommand, 2*len(r.members))
+	r.commands = make(chan setCommand, 3*len(r.members))
 	wg.Go(func() {
 		defer pipe.closeRequest()
 		if err := pipe.open(); err != nil {
@@ -240,13 +240,13 @@ func (s *SubscriptionSet) runSet(b setBackend, entries []memberState, limits Sub
 		if isGateway {
 			preferred = gateway.transport.preferred.Load()
 		}
-		if err == nil {
-			if !allocateRoutes(routes, entries, limits) {
-				return invalidRequest("SubscribeMany limits cannot cover all Store routes")
+		if err == nil && !isGateway {
+			start := time.Now()
+			err = s.directRound(b, routes, entries, limits, timeout)
+			if time.Since(start) > 2*time.Second {
+				backoff = 50 * time.Millisecond
 			}
-			// Old, unreturned deliveries keep their charges. Open their members
-			// parked and let other members make progress on the remaining
-			// budget. Wait only if even one full frame per route cannot fit.
+		} else if err == nil {
 			free := limits
 			for _, m := range entries {
 				if m.held != 0 {
@@ -255,7 +255,7 @@ func (s *SubscriptionSet) runSet(b setBackend, entries []memberState, limits Sub
 					free.MaxInFlight--
 				}
 			}
-			if free != limits && !allocateRoutes(routes, entries, free) {
+			if len(routes) != 0 && !gatewayWindow(routes[0], entries, free) {
 				select {
 				case <-s.ctx.Done():
 					return s.ctx.Err()

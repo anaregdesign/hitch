@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -20,7 +21,7 @@ type SubscriptionMember struct {
 }
 
 // SubscriptionLimits bounds outstanding frames across the entire logical
-// stream, including all Store streams. Each route must fit its largest member.
+// stream, including all Store streams. Each member must fit individually.
 type SubscriptionLimits struct {
 	MaxEvents, MaxBytes, MaxInFlight uint32
 }
@@ -63,6 +64,7 @@ const (
 	parkCredit
 	resumeMember
 	refreshMember
+	grantMember
 )
 
 // SubscriptionSet has one reader. Concurrent credit returns, resumes,
@@ -116,14 +118,15 @@ func (c *Client) subscribeSet(ctx context.Context, members []SubscriptionMember,
 
 type memberState struct {
 	SubscriptionMember
-	parked, terminal bool
-	held             uint64
-	sequence         uint64
-	cost             SubscriptionLimits
+	parked, terminal       bool
+	notice, pending, grant uint64
+	held                   uint64
+	sequence               uint64
+	cost                   SubscriptionLimits
 }
 
 func validateMembers(members []SubscriptionMember, limits SubscriptionLimits, parked []uint32) ([]memberState, error) {
-	if len(members) == 0 || len(members) > 8192 || limits.MaxEvents == 0 || limits.MaxEvents > 4096 || limits.MaxBytes == 0 || limits.MaxBytes > 256<<20 || limits.MaxInFlight == 0 || limits.MaxInFlight > 4096 {
+	if len(members) == 0 || uint64(len(members)) > math.MaxUint32 || len(members) > math.MaxInt/3 || limits.MaxEvents == 0 || limits.MaxEvents > 4096 || limits.MaxBytes == 0 || limits.MaxBytes > 256<<20 || limits.MaxInFlight == 0 || limits.MaxInFlight > 4096 {
 		return nil, invalidRequest("invalid SubscribeMany membership or limits")
 	}
 	type key struct {

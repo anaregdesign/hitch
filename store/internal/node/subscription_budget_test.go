@@ -63,7 +63,7 @@ func TestSubscriptionBudgetChecks(t *testing.T) {
 func TestSubscriptionAdmissionAtScale(t *testing.T) {
 	ensureTestPKI(t)
 	f := newQualificationClusterWithStores(t, "off", true, "default:80", 3)
-	topics := make([]string, 32)
+	topics := make([]string, 33)
 	for i := range topics {
 		topics[i] = fmt.Sprintf(`{"keyspace":"default","id":"events%d","partitions":256,"publishers":["test-coordinator"],"groups":{"worker":["test-coordinator"]},"retention_bytes":8192,"retain_until_ack":true}`, i)
 	}
@@ -107,6 +107,51 @@ func TestSubscriptionAdmissionAtScale(t *testing.T) {
 			defer b.mu.Unlock()
 			return b.used == (subscriptionUsage{s, m, s*(streamCharge+512) + m*memberCharge})
 		})
+	}
+	// Page one stays staged. Failure on the last page cannot acquire a
+	// lease or make any part of the selection available to readers.
+	for _, test := range []struct {
+		name string
+		code connect.Code
+	}{
+		{"disconnect", 0}, {"duplicate", connect.CodeInvalidArgument}, {"forbidden", connect.CodePermissionDenied}, {"ok", 0},
+	} {
+		sub, cancel := context.WithCancel(ctx)
+		stream := sets.SubscribeMany(sub)
+		send := func(page *cluster.SubscribeManyOpen) {
+			t.Helper()
+			if err := stream.Send(&cluster.SubscribeManyRequest{Command: &cluster.SubscribeManyRequest_Open{Open: page}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send(&cluster.SubscribeManyOpen{Subscriptions: members, MaxEvents: 1, MaxBytes: 512, MaxInFlight: 1, InitiallyParked: parked, More: true})
+		wait(1, maxSetMembers)
+		if test.name != "disconnect" {
+			topic, space := "events32", "default"
+			if test.name == "duplicate" {
+				topic = "events0"
+			}
+			if test.name == "forbidden" {
+				space = "forbidden"
+			}
+			last := &cluster.SubscribeRequest{Target: target, Topic: &cluster.TopicPartition{Keyspace: space, TopicId: topic}, Group: "worker", Consumer: "reader", MaxEvents: 1, MaxBytes: 512}
+			send(&cluster.SubscribeManyOpen{Subscriptions: []*cluster.SubscribeRequest{last}, MaxEvents: 1, MaxBytes: 512, MaxInFlight: 1, InitiallyParked: []uint32{0}})
+			d, err := stream.Receive()
+			if test.code != 0 {
+				if connect.CodeOf(err) != test.code {
+					t.Fatalf("%s final page: %v %v", test.name, d, err)
+				}
+			} else {
+				if err != nil || !d.GetAttached() {
+					t.Fatalf("attachment: %v %v", d, err)
+				}
+				wait(1, maxSetMembers+1)
+			}
+		}
+		cancel()
+		_ = stream.CloseRequest()
+		_ = stream.CloseResponse()
+		wait(0, 0)
 	}
 	for _, tc := range []struct{ pages, count int }{{256, 1}, {8, maxSetMembers}} {
 		sub, cancel := context.WithCancel(ctx)
