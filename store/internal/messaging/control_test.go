@@ -312,7 +312,10 @@ func TestControlSlotLimitReservesDefaultsAndTombstones(t *testing.T) {
 		q.Policy = &cluster.SubscriptionPolicy{Principals: []string{"bank"}}
 		return q
 	}
-	f.topic.slotLimit = 130
+	// Leave room for exactly 128 managed names in the real table.
+	for i := range MaxGroupSlots - 130 {
+		f.topic.Groups["g"+strconv.FormatInt(int64(i), 36)] = []string{"b"}
+	}
 	for i := range 128 {
 		f.control(create("projector"+strconv.Itoa(i)), nil)
 	}

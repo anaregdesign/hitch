@@ -32,7 +32,11 @@ func (n *Node) Inspect(ctx context.Context, req *connect.Request[cluster.Inspect
 	}
 	in := req.Msg
 	t, err := n.messageTopic(in.Target, in.Topic)
-	if err == nil && !t.MatchesRevision(in.RoutingRevision) {
+	// An operator needs one read to discover the current revision before
+	// supplying the precondition for Control or Rebalance. No writes use
+	// this exception. A consumer must pin any post-bootstrap definition.
+	discovery := id.Role == identity.OperatorRole && in.RoutingRevision == 0
+	if err == nil && !discovery && !t.MatchesRevision(in.RoutingRevision) {
 		err = messaging.ErrFenced
 	}
 	if err != nil {

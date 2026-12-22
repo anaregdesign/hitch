@@ -132,8 +132,9 @@ worker for each partition.
 5. Reread the definition. Only partition expansion and changes to
    `retention_bytes` are accepted on an existing explicit Topic. Deletion
    drops access to all former grants, cursors and receipts. Recreation
-   requires the tombstone revision. A zero routing pin is only valid at
-   revision 1. An ACK still requires its unpredictable live range token.
+   requires the tombstone revision. Consumers and writes permit an omitted routing pin only at
+   revision 1. An authorized operator can discover the current revision
+   in a read-only Inspect before constructing a conditional request. An ACK still requires its unpredictable live range token.
    CDC creation, changes and removal remain outside online administration.
 6. Obtain usage with `InspectMany` for the caller's authorized Group,
    pinning the same routing revision as `TopicMetadata`. Check the status,

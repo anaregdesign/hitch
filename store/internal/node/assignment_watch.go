@@ -124,6 +124,9 @@ func (v *assignmentView) refresh(ctx context.Context, dirty []int) error {
 		if err != nil {
 			return stateError(err, r)
 		}
+		if !r.shardState.Messaging().Current(t) {
+			return messageFailure(messaging.ErrFenced)
+		}
 		policy := t.PolicyFor(g, q.Group)
 		if policy == nil || !slices.Contains(policy.Principals, v.caller) {
 			return messageFailure(messaging.ErrDenied)

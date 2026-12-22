@@ -16,7 +16,7 @@
   "docs/design/durable-decisions.md": "c2cae005a8df268184ead4098197430b6e3eb4ac",
   "docs/design/journal.md": "7d58d23e6c8d4a6468eb74848893535bea501770",
   "docs/design/messaging.md": "20fc5c5030ff4d8cba0e051847bbcf7bf1db5091",
-  "docs/design/online-topics.md": "64f3746fb8d83277c3e53110c88956967078d5e1",
+  "docs/design/online-topics.md": "da221900d3cab0fddc21e4734eb7076cca5fb922",
   "docs/design/producer-sequence.md": "0d87246c262fb3385445ea083342bb72d995ff27",
   "docs/design/replication.md": "c32bff7ee783be58f2b0b2f228031ecf749626b9",
   "docs/design/retained-history.md": "575b1a3acb79d883ea1b9db0dc599c5ef23614d2",

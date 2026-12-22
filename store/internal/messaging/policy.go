@@ -41,7 +41,6 @@ var (
 )
 
 type Topic struct {
-	slotLimit       int
 	routingRevision uint64
 	policyDigest    []byte
 	Keyspace        string              `json:"keyspace"`
@@ -61,12 +60,6 @@ type Policy struct {
 	digest []byte
 }
 
-func (t *Topic) slotCapacity() int {
-	if t.slotLimit > 0 {
-		return t.slotLimit
-	}
-	return MaxGroupSlots
-}
 func (t *Topic) DefinitionDigest() []byte { raw, _ := json.Marshal(t); return Digest(raw) }
 
 func (t *Topic) Revision() uint64 { return max(1, t.routingRevision) }

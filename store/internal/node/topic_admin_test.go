@@ -196,6 +196,12 @@ func TestOnlineTopicCutoverLostRelay(t *testing.T) {
 	f.wait("resume identical operation", func() bool { r, e := change("grow", 1, false); return e == nil && r.Complete })
 	t.Logf("H-CAT-02 blocked orders for %v including forced leader transfer and protected ACK", time.Since(start))
 	metadata(2, false)
+	operator := f.leader(2)
+	admin := clusterv1connect.NewMessagingServiceClient(f.client(operator, f.operator), operator.origin)
+	discovered, e := admin.Inspect(ctx, connect.NewRequest(&cluster.InspectRequest{Target: dst, Topic: old, Group: "group"}))
+	if e != nil || discovered.Msg.RoutingRevision != 2 {
+		t.Fatalf("operator cannot discover revision: %v %v", discovered, e)
+	}
 	if r := inspect(old, 2); r.EndOffset != 2 || r.NextOffset != 2 {
 		t.Fatalf("duplicated old delivery: %v", r)
 	}

@@ -210,7 +210,7 @@ func (t *Topic) Control(s *cluster.TopicPartitionState, in *cluster.ControlReque
 		Revision: in.ExpectedRevision + 1, Incarnation: bytes.Clone(in.ExpectedIncarnation),
 	}
 	if old == nil {
-		if policy == nil && t.slots(s) >= t.slotCapacity() {
+		if policy == nil && t.slots(s) >= MaxGroupSlots {
 			return nil, ErrFull
 		}
 		s.Groups = append(s.Groups, g)
@@ -311,7 +311,7 @@ func (t *Topic) change(s *cluster.TopicPartitionState, g *cluster.GroupPosition,
 // CheckPositions validates the durable references without reading payloads.
 // It also applies to restored rows before the first subscriber connects.
 func (t *Topic) CheckPositions(s *cluster.TopicPartitionState, oldest uint64) error {
-	if t.slots(s) > t.slotCapacity() || oldest > s.Next {
+	if t.slots(s) > MaxGroupSlots || oldest > s.Next {
 		return ErrInvalid
 	}
 	seen := make(map[string]bool, len(s.Groups))
