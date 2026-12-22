@@ -27,6 +27,14 @@ const (
 	SubscriptionSetServiceName = "hitch.cluster.v1.SubscriptionSetService"
 	// AssignmentServiceName is the fully-qualified name of the AssignmentService service.
 	AssignmentServiceName = "hitch.cluster.v1.AssignmentService"
+	// AssignmentBatchServiceName is the fully-qualified name of the AssignmentBatchService service.
+	AssignmentBatchServiceName = "hitch.cluster.v1.AssignmentBatchService"
+	// AssignmentWatchServiceName is the fully-qualified name of the AssignmentWatchService service.
+	AssignmentWatchServiceName = "hitch.cluster.v1.AssignmentWatchService"
+	// TopicMetadataServiceName is the fully-qualified name of the TopicMetadataService service.
+	TopicMetadataServiceName = "hitch.cluster.v1.TopicMetadataService"
+	// TopicAdminServiceName is the fully-qualified name of the TopicAdminService service.
+	TopicAdminServiceName = "hitch.cluster.v1.TopicAdminService"
 )
 
 // These constants are the fully-qualified names of the RPCs defined in this package. They're
@@ -61,6 +69,24 @@ const (
 	// AssignmentServiceReleaseAssignmentProcedure is the fully-qualified name of the
 	// AssignmentService's ReleaseAssignment RPC.
 	AssignmentServiceReleaseAssignmentProcedure = "/hitch.cluster.v1.AssignmentService/ReleaseAssignment"
+	// AssignmentBatchServiceInspectManyProcedure is the fully-qualified name of the
+	// AssignmentBatchService's InspectMany RPC.
+	AssignmentBatchServiceInspectManyProcedure = "/hitch.cluster.v1.AssignmentBatchService/InspectMany"
+	// AssignmentBatchServiceReleaseAssignmentsProcedure is the fully-qualified name of the
+	// AssignmentBatchService's ReleaseAssignments RPC.
+	AssignmentBatchServiceReleaseAssignmentsProcedure = "/hitch.cluster.v1.AssignmentBatchService/ReleaseAssignments"
+	// AssignmentWatchServiceWatchAssignmentsProcedure is the fully-qualified name of the
+	// AssignmentWatchService's WatchAssignments RPC.
+	AssignmentWatchServiceWatchAssignmentsProcedure = "/hitch.cluster.v1.AssignmentWatchService/WatchAssignments"
+	// TopicMetadataServiceGetTopicProcedure is the fully-qualified name of the TopicMetadataService's
+	// GetTopic RPC.
+	TopicMetadataServiceGetTopicProcedure = "/hitch.cluster.v1.TopicMetadataService/GetTopic"
+	// TopicAdminServiceChangeTopicProcedure is the fully-qualified name of the TopicAdminService's
+	// ChangeTopic RPC.
+	TopicAdminServiceChangeTopicProcedure = "/hitch.cluster.v1.TopicAdminService/ChangeTopic"
+	// TopicAdminServiceInstallTopicProcedure is the fully-qualified name of the TopicAdminService's
+	// InstallTopic RPC.
+	TopicAdminServiceInstallTopicProcedure = "/hitch.cluster.v1.TopicAdminService/InstallTopic"
 )
 
 // MessagingServiceClient is a client for the hitch.cluster.v1.MessagingService service.
@@ -448,4 +474,351 @@ type UnimplementedAssignmentServiceHandler struct{}
 
 func (UnimplementedAssignmentServiceHandler) ReleaseAssignment(context.Context, *connect.Request[v1.ReleaseAssignmentRequest]) (*connect.Response[v1.ReleaseAssignmentResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.AssignmentService.ReleaseAssignment is not implemented"))
+}
+
+// AssignmentBatchServiceClient is a client for the hitch.cluster.v1.AssignmentBatchService service.
+type AssignmentBatchServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v1.InspectManyResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v1.ReleaseAssignmentsResponse], error)
+}
+
+// NewAssignmentBatchServiceClient constructs a client for the
+// hitch.cluster.v1.AssignmentBatchService service. By default, it uses the Connect protocol with
+// the binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use
+// the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewAssignmentBatchServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) AssignmentBatchServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	assignmentBatchServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("AssignmentBatchService").Methods()
+	return &assignmentBatchServiceClient{
+		inspectMany: connect.NewClient[v1.InspectManyRequest, v1.InspectManyResponse](
+			httpClient,
+			baseURL+AssignmentBatchServiceInspectManyProcedure,
+			connect.WithSchema(assignmentBatchServiceMethods.ByName("InspectMany")),
+			connect.WithClientOptions(opts...),
+		),
+		releaseAssignments: connect.NewClient[v1.ReleaseAssignmentsRequest, v1.ReleaseAssignmentsResponse](
+			httpClient,
+			baseURL+AssignmentBatchServiceReleaseAssignmentsProcedure,
+			connect.WithSchema(assignmentBatchServiceMethods.ByName("ReleaseAssignments")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// assignmentBatchServiceClient implements AssignmentBatchServiceClient.
+type assignmentBatchServiceClient struct {
+	inspectMany        *connect.Client[v1.InspectManyRequest, v1.InspectManyResponse]
+	releaseAssignments *connect.Client[v1.ReleaseAssignmentsRequest, v1.ReleaseAssignmentsResponse]
+}
+
+// InspectMany calls hitch.cluster.v1.AssignmentBatchService.InspectMany.
+func (c *assignmentBatchServiceClient) InspectMany(ctx context.Context, req *connect.Request[v1.InspectManyRequest]) (*connect.Response[v1.InspectManyResponse], error) {
+	return c.inspectMany.CallUnary(ctx, req)
+}
+
+// ReleaseAssignments calls hitch.cluster.v1.AssignmentBatchService.ReleaseAssignments.
+func (c *assignmentBatchServiceClient) ReleaseAssignments(ctx context.Context, req *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v1.ReleaseAssignmentsResponse], error) {
+	return c.releaseAssignments.CallUnary(ctx, req)
+}
+
+// AssignmentBatchServiceHandler is an implementation of the hitch.cluster.v1.AssignmentBatchService
+// service.
+type AssignmentBatchServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v1.InspectManyResponse], error)
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v1.ReleaseAssignmentsResponse], error)
+}
+
+// NewAssignmentBatchServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewAssignmentBatchServiceHandler(svc AssignmentBatchServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	assignmentBatchServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("AssignmentBatchService").Methods()
+	assignmentBatchServiceInspectManyHandler := connect.NewUnaryHandler(
+		AssignmentBatchServiceInspectManyProcedure,
+		svc.InspectMany,
+		connect.WithSchema(assignmentBatchServiceMethods.ByName("InspectMany")),
+		connect.WithHandlerOptions(opts...),
+	)
+	assignmentBatchServiceReleaseAssignmentsHandler := connect.NewUnaryHandler(
+		AssignmentBatchServiceReleaseAssignmentsProcedure,
+		svc.ReleaseAssignments,
+		connect.WithSchema(assignmentBatchServiceMethods.ByName("ReleaseAssignments")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.AssignmentBatchService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case AssignmentBatchServiceInspectManyProcedure:
+			assignmentBatchServiceInspectManyHandler.ServeHTTP(w, r)
+		case AssignmentBatchServiceReleaseAssignmentsProcedure:
+			assignmentBatchServiceReleaseAssignmentsHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedAssignmentBatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAssignmentBatchServiceHandler struct{}
+
+func (UnimplementedAssignmentBatchServiceHandler) InspectMany(context.Context, *connect.Request[v1.InspectManyRequest]) (*connect.Response[v1.InspectManyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.AssignmentBatchService.InspectMany is not implemented"))
+}
+
+func (UnimplementedAssignmentBatchServiceHandler) ReleaseAssignments(context.Context, *connect.Request[v1.ReleaseAssignmentsRequest]) (*connect.Response[v1.ReleaseAssignmentsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.AssignmentBatchService.ReleaseAssignments is not implemented"))
+}
+
+// AssignmentWatchServiceClient is a client for the hitch.cluster.v1.AssignmentWatchService service.
+type AssignmentWatchServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest]) (*connect.ServerStreamForClient[v1.WatchAssignmentsResponse], error)
+}
+
+// NewAssignmentWatchServiceClient constructs a client for the
+// hitch.cluster.v1.AssignmentWatchService service. By default, it uses the Connect protocol with
+// the binary Protobuf Codec, asks for gzipped responses, and sends uncompressed requests. To use
+// the gRPC or gRPC-Web protocols, supply the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewAssignmentWatchServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) AssignmentWatchServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	assignmentWatchServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("AssignmentWatchService").Methods()
+	return &assignmentWatchServiceClient{
+		watchAssignments: connect.NewClient[v1.WatchAssignmentsRequest, v1.WatchAssignmentsResponse](
+			httpClient,
+			baseURL+AssignmentWatchServiceWatchAssignmentsProcedure,
+			connect.WithSchema(assignmentWatchServiceMethods.ByName("WatchAssignments")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// assignmentWatchServiceClient implements AssignmentWatchServiceClient.
+type assignmentWatchServiceClient struct {
+	watchAssignments *connect.Client[v1.WatchAssignmentsRequest, v1.WatchAssignmentsResponse]
+}
+
+// WatchAssignments calls hitch.cluster.v1.AssignmentWatchService.WatchAssignments.
+func (c *assignmentWatchServiceClient) WatchAssignments(ctx context.Context, req *connect.Request[v1.WatchAssignmentsRequest]) (*connect.ServerStreamForClient[v1.WatchAssignmentsResponse], error) {
+	return c.watchAssignments.CallServerStream(ctx, req)
+}
+
+// AssignmentWatchServiceHandler is an implementation of the hitch.cluster.v1.AssignmentWatchService
+// service.
+type AssignmentWatchServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest], *connect.ServerStream[v1.WatchAssignmentsResponse]) error
+}
+
+// NewAssignmentWatchServiceHandler builds an HTTP handler from the service implementation. It
+// returns the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewAssignmentWatchServiceHandler(svc AssignmentWatchServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	assignmentWatchServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("AssignmentWatchService").Methods()
+	assignmentWatchServiceWatchAssignmentsHandler := connect.NewServerStreamHandler(
+		AssignmentWatchServiceWatchAssignmentsProcedure,
+		svc.WatchAssignments,
+		connect.WithSchema(assignmentWatchServiceMethods.ByName("WatchAssignments")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.AssignmentWatchService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case AssignmentWatchServiceWatchAssignmentsProcedure:
+			assignmentWatchServiceWatchAssignmentsHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedAssignmentWatchServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedAssignmentWatchServiceHandler struct{}
+
+func (UnimplementedAssignmentWatchServiceHandler) WatchAssignments(context.Context, *connect.Request[v1.WatchAssignmentsRequest], *connect.ServerStream[v1.WatchAssignmentsResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.AssignmentWatchService.WatchAssignments is not implemented"))
+}
+
+// TopicMetadataServiceClient is a client for the hitch.cluster.v1.TopicMetadataService service.
+type TopicMetadataServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v1.GetTopicRequest]) (*connect.Response[v1.GetTopicResponse], error)
+}
+
+// NewTopicMetadataServiceClient constructs a client for the hitch.cluster.v1.TopicMetadataService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewTopicMetadataServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) TopicMetadataServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	topicMetadataServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("TopicMetadataService").Methods()
+	return &topicMetadataServiceClient{
+		getTopic: connect.NewClient[v1.GetTopicRequest, v1.GetTopicResponse](
+			httpClient,
+			baseURL+TopicMetadataServiceGetTopicProcedure,
+			connect.WithSchema(topicMetadataServiceMethods.ByName("GetTopic")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// topicMetadataServiceClient implements TopicMetadataServiceClient.
+type topicMetadataServiceClient struct {
+	getTopic *connect.Client[v1.GetTopicRequest, v1.GetTopicResponse]
+}
+
+// GetTopic calls hitch.cluster.v1.TopicMetadataService.GetTopic.
+func (c *topicMetadataServiceClient) GetTopic(ctx context.Context, req *connect.Request[v1.GetTopicRequest]) (*connect.Response[v1.GetTopicResponse], error) {
+	return c.getTopic.CallUnary(ctx, req)
+}
+
+// TopicMetadataServiceHandler is an implementation of the hitch.cluster.v1.TopicMetadataService
+// service.
+type TopicMetadataServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	GetTopic(context.Context, *connect.Request[v1.GetTopicRequest]) (*connect.Response[v1.GetTopicResponse], error)
+}
+
+// NewTopicMetadataServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewTopicMetadataServiceHandler(svc TopicMetadataServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	topicMetadataServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("TopicMetadataService").Methods()
+	topicMetadataServiceGetTopicHandler := connect.NewUnaryHandler(
+		TopicMetadataServiceGetTopicProcedure,
+		svc.GetTopic,
+		connect.WithSchema(topicMetadataServiceMethods.ByName("GetTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.TopicMetadataService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case TopicMetadataServiceGetTopicProcedure:
+			topicMetadataServiceGetTopicHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedTopicMetadataServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedTopicMetadataServiceHandler struct{}
+
+func (UnimplementedTopicMetadataServiceHandler) GetTopic(context.Context, *connect.Request[v1.GetTopicRequest]) (*connect.Response[v1.GetTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopicMetadataService.GetTopic is not implemented"))
+}
+
+// TopicAdminServiceClient is a client for the hitch.cluster.v1.TopicAdminService service.
+type TopicAdminServiceClient interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ChangeTopic(context.Context, *connect.Request[v1.ChangeTopicRequest]) (*connect.Response[v1.ChangeTopicResponse], error)
+	// Store peers coordinate the admission fence across active data shards.
+	InstallTopic(context.Context, *connect.Request[v1.InstallTopicRequest]) (*connect.Response[v1.InstallTopicResponse], error)
+}
+
+// NewTopicAdminServiceClient constructs a client for the hitch.cluster.v1.TopicAdminService
+// service. By default, it uses the Connect protocol with the binary Protobuf Codec, asks for
+// gzipped responses, and sends uncompressed requests. To use the gRPC or gRPC-Web protocols, supply
+// the connect.WithGRPC() or connect.WithGRPCWeb() options.
+//
+// The URL supplied here should be the base URL for the Connect or gRPC server (for example,
+// http://api.acme.com or https://acme.com/grpc).
+func NewTopicAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts ...connect.ClientOption) TopicAdminServiceClient {
+	baseURL = strings.TrimRight(baseURL, "/")
+	topicAdminServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("TopicAdminService").Methods()
+	return &topicAdminServiceClient{
+		changeTopic: connect.NewClient[v1.ChangeTopicRequest, v1.ChangeTopicResponse](
+			httpClient,
+			baseURL+TopicAdminServiceChangeTopicProcedure,
+			connect.WithSchema(topicAdminServiceMethods.ByName("ChangeTopic")),
+			connect.WithClientOptions(opts...),
+		),
+		installTopic: connect.NewClient[v1.InstallTopicRequest, v1.InstallTopicResponse](
+			httpClient,
+			baseURL+TopicAdminServiceInstallTopicProcedure,
+			connect.WithSchema(topicAdminServiceMethods.ByName("InstallTopic")),
+			connect.WithClientOptions(opts...),
+		),
+	}
+}
+
+// topicAdminServiceClient implements TopicAdminServiceClient.
+type topicAdminServiceClient struct {
+	changeTopic  *connect.Client[v1.ChangeTopicRequest, v1.ChangeTopicResponse]
+	installTopic *connect.Client[v1.InstallTopicRequest, v1.InstallTopicResponse]
+}
+
+// ChangeTopic calls hitch.cluster.v1.TopicAdminService.ChangeTopic.
+func (c *topicAdminServiceClient) ChangeTopic(ctx context.Context, req *connect.Request[v1.ChangeTopicRequest]) (*connect.Response[v1.ChangeTopicResponse], error) {
+	return c.changeTopic.CallUnary(ctx, req)
+}
+
+// InstallTopic calls hitch.cluster.v1.TopicAdminService.InstallTopic.
+func (c *topicAdminServiceClient) InstallTopic(ctx context.Context, req *connect.Request[v1.InstallTopicRequest]) (*connect.Response[v1.InstallTopicResponse], error) {
+	return c.installTopic.CallUnary(ctx, req)
+}
+
+// TopicAdminServiceHandler is an implementation of the hitch.cluster.v1.TopicAdminService service.
+type TopicAdminServiceHandler interface {
+	// buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+	ChangeTopic(context.Context, *connect.Request[v1.ChangeTopicRequest]) (*connect.Response[v1.ChangeTopicResponse], error)
+	// Store peers coordinate the admission fence across active data shards.
+	InstallTopic(context.Context, *connect.Request[v1.InstallTopicRequest]) (*connect.Response[v1.InstallTopicResponse], error)
+}
+
+// NewTopicAdminServiceHandler builds an HTTP handler from the service implementation. It returns
+// the path on which to mount the handler and the handler itself.
+//
+// By default, handlers support the Connect, gRPC, and gRPC-Web protocols with the binary Protobuf
+// and JSON codecs. They also support gzip compression.
+func NewTopicAdminServiceHandler(svc TopicAdminServiceHandler, opts ...connect.HandlerOption) (string, http.Handler) {
+	topicAdminServiceMethods := v1.File_hitch_cluster_v1_messaging_proto.Services().ByName("TopicAdminService").Methods()
+	topicAdminServiceChangeTopicHandler := connect.NewUnaryHandler(
+		TopicAdminServiceChangeTopicProcedure,
+		svc.ChangeTopic,
+		connect.WithSchema(topicAdminServiceMethods.ByName("ChangeTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	topicAdminServiceInstallTopicHandler := connect.NewUnaryHandler(
+		TopicAdminServiceInstallTopicProcedure,
+		svc.InstallTopic,
+		connect.WithSchema(topicAdminServiceMethods.ByName("InstallTopic")),
+		connect.WithHandlerOptions(opts...),
+	)
+	return "/hitch.cluster.v1.TopicAdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case TopicAdminServiceChangeTopicProcedure:
+			topicAdminServiceChangeTopicHandler.ServeHTTP(w, r)
+		case TopicAdminServiceInstallTopicProcedure:
+			topicAdminServiceInstallTopicHandler.ServeHTTP(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+}
+
+// UnimplementedTopicAdminServiceHandler returns CodeUnimplemented from all methods.
+type UnimplementedTopicAdminServiceHandler struct{}
+
+func (UnimplementedTopicAdminServiceHandler) ChangeTopic(context.Context, *connect.Request[v1.ChangeTopicRequest]) (*connect.Response[v1.ChangeTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopicAdminService.ChangeTopic is not implemented"))
+}
+
+func (UnimplementedTopicAdminServiceHandler) InstallTopic(context.Context, *connect.Request[v1.InstallTopicRequest]) (*connect.Response[v1.InstallTopicResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("hitch.cluster.v1.TopicAdminService.InstallTopic is not implemented"))
 }

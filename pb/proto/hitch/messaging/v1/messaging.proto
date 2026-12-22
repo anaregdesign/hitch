@@ -35,7 +35,7 @@ service SubscriptionSetService {
 }
 
 message SubscribeManyRequest {
-  // Exactly one Open followed by controls indexed into its subscriptions.
+  // One or more consecutive Open pages, then controls indexed across the complete set.
   oneof command {
     SubscribeManyOpen open = 1;
     hitch.cluster.v1.SubscribeManyCredit credit = 2;
@@ -45,7 +45,7 @@ message SubscribeManyRequest {
 }
 
 message SubscribeManyOpen {
-  // 1..8192 unique (Topic partition, Group) pairs. Each includes its
+  // 1..8192 unique (Topic partition, Group) pairs on this page. Each includes its
   // Keyspace, Consumer and the current cluster incarnation.
   repeated SubscribeRequest subscriptions = 1;
   // Total outstanding delivery credit. Respect each member's window too.
@@ -53,6 +53,7 @@ message SubscribeManyOpen {
   uint32 max_bytes = 3;
   uint32 max_in_flight = 4;
   repeated uint32 initially_parked = 5;
+  bool more = 6;
 }
 
 // Release requires a live lease owned by the authenticated caller.
@@ -69,6 +70,7 @@ message ReleaseAssignmentRequest {
   uint64 generation = 4;
   bytes incarnation = 5;
   uint64 epoch = 6;
+  uint64 routing_revision = 7;
 }
 
 message SubscribeRequest {
@@ -90,6 +92,7 @@ message SubscribeRequest {
   // Check once on opening against the observed epoch, including zero.
   // An admitted waiter can then wait through a release or a new lease.
   optional uint64 expected_assignment_epoch = 11;
+  uint64 routing_revision = 12;
 }
 
 message AckRequest {
@@ -118,4 +121,33 @@ message InspectRequest {
   string group = 2;
   // Optional pin from a previous Inspect or Subscribe.
   bytes incarnation = 3;
+  uint64 routing_revision = 4;
+}
+
+service AssignmentBatchService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc InspectMany(InspectManyRequest) returns (hitch.cluster.v1.InspectManyResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ReleaseAssignments(ReleaseAssignmentsRequest) returns (hitch.cluster.v1.ReleaseAssignmentsResponse);
+}
+message InspectManyRequest {
+  repeated InspectRequest items = 1;
+}
+message ReleaseAssignmentsRequest {
+  repeated ReleaseAssignmentRequest items = 1;
+}
+
+service AssignmentWatchService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc WatchAssignments(WatchAssignmentsRequest) returns (stream hitch.cluster.v1.WatchAssignmentsResponse);
+}
+message WatchAssignmentsRequest {
+  repeated InspectRequest items = 1;
+  repeated string consumers = 2;
+  uint64 resume_revision = 3;
+}
+
+service TopicMetadataService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc GetTopic(hitch.cluster.v1.GetTopicRequest) returns (hitch.cluster.v1.GetTopicResponse);
 }

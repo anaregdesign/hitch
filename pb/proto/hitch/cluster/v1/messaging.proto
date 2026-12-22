@@ -36,17 +36,18 @@ service SubscriptionSetService {
 }
 
 message SubscribeManyRequest {
-  // Exactly one Open followed by controls indexed into its subscriptions.
+  // One or more consecutive Open pages, then controls indexed across the complete set.
   oneof command {
     SubscribeManyOpen open = 1;
     SubscribeManyCredit credit = 2;
     uint32 resume = 3;
     SubscribeManyRefresh refresh = 4;
+    SubscribeManyGrant grant = 5;
   }
 }
 
 message SubscribeManyOpen {
-  // 1..8192 unique (Topic partition, Group) pairs. Each includes its
+  // 1..8192 unique (Topic partition, Group) pairs on this page. Each includes its
   // Keyspace, Consumer and the current cluster incarnation.
   repeated SubscribeRequest subscriptions = 1;
   // Total outstanding delivery credit. Respect each member's window too.
@@ -54,6 +55,7 @@ message SubscribeManyOpen {
   uint32 max_bytes = 3;
   uint32 max_in_flight = 4;
   repeated uint32 initially_parked = 5;
+  bool more = 6;
 }
 
 // Release requires a live lease owned by the authenticated caller.
@@ -70,6 +72,7 @@ message ReleaseAssignmentRequest {
   string consumer = 4;
   uint64 generation = 5;
   uint64 epoch = 6;
+  uint64 routing_revision = 7;
 }
 
 message SubscribeRequest {
@@ -90,6 +93,7 @@ message SubscribeRequest {
   // Check once on opening against the observed epoch, including zero.
   // An admitted waiter can then wait through a release or a new lease.
   optional uint64 expected_assignment_epoch = 11;
+  uint64 routing_revision = 12;
 }
 
 message AckRequest {
@@ -260,12 +264,14 @@ message ControlRequest {
   optional uint64 expected_next = 14;
   bool release_protection = 15;
   bytes dead_letter_id = 16;
+  uint64 routing_revision = 17;
 }
 
 message InspectRequest {
   ShardTarget target = 1;
   TopicPartition topic = 2;
   string group = 3;
+  uint64 routing_revision = 4;
 }
 
 message NackRequest {
@@ -296,4 +302,54 @@ message NegativeAck {
   bool quarantined = 7;
   uint64 next_offset = 8;
   int64 unix_millis = 9;
+}
+
+message SubscribeManyGrant {
+  uint32 index = 1;
+  uint64 notice_id = 2;
+}
+
+service AssignmentBatchService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc InspectMany(InspectManyRequest) returns (InspectManyResponse);
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ReleaseAssignments(ReleaseAssignmentsRequest) returns (ReleaseAssignmentsResponse);
+}
+message InspectManyRequest {
+  repeated InspectRequest items = 1;
+}
+message ReleaseAssignmentsRequest {
+  repeated ReleaseAssignmentRequest items = 1;
+}
+
+service AssignmentWatchService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc WatchAssignments(WatchAssignmentsRequest) returns (stream WatchAssignmentsResponse);
+}
+message WatchAssignmentsRequest {
+  repeated InspectRequest items = 1;
+  repeated string consumers = 2;
+  uint64 resume_revision = 3;
+}
+
+service TopicMetadataService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc GetTopic(GetTopicRequest) returns (GetTopicResponse);
+}
+
+service TopicAdminService {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc ChangeTopic(ChangeTopicRequest) returns (ChangeTopicResponse);
+  // Store peers coordinate the admission fence across active data shards.
+  rpc InstallTopic(InstallTopicRequest) returns (InstallTopicResponse);
+}
+message InstallTopicRequest {
+  ShardTarget target = 1;
+  ChangeTopicRequest change = 2;
+  uint64 revision = 3;
+  // Fence, check for drain, activate or cancel.
+  string phase = 4;
+}
+message InstallTopicResponse {
+  bool ready = 1;
 }

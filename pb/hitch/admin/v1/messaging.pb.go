@@ -23,11 +23,12 @@ const (
 )
 
 type InspectRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Topic         *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
-	Group         string                 `protobuf:"bytes,2,opt,name=group,proto3" json:"group,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Topic           *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
+	Group           string                 `protobuf:"bytes,2,opt,name=group,proto3" json:"group,omitempty"`
+	RoutingRevision uint64                 `protobuf:"varint,3,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *InspectRequest) Reset() {
@@ -74,6 +75,13 @@ func (x *InspectRequest) GetGroup() string {
 	return ""
 }
 
+func (x *InspectRequest) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
+	}
+	return 0
+}
+
 type ControlRequest struct {
 	state               protoimpl.MessageState `protogen:"open.v1"`
 	Topic               *v1.TopicPartition     `protobuf:"bytes,1,opt,name=topic,proto3" json:"topic,omitempty"`
@@ -96,6 +104,7 @@ type ControlRequest struct {
 	ExpectedNext      *uint64                `protobuf:"varint,13,opt,name=expected_next,json=expectedNext,proto3,oneof" json:"expected_next,omitempty"`
 	ReleaseProtection bool                   `protobuf:"varint,14,opt,name=release_protection,json=releaseProtection,proto3" json:"release_protection,omitempty"`
 	DeadLetterId      []byte                 `protobuf:"bytes,15,opt,name=dead_letter_id,json=deadLetterId,proto3" json:"dead_letter_id,omitempty"`
+	RoutingRevision   uint64                 `protobuf:"varint,16,opt,name=routing_revision,json=routingRevision,proto3" json:"routing_revision,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -250,6 +259,13 @@ func (x *ControlRequest) GetDeadLetterId() []byte {
 	return nil
 }
 
+func (x *ControlRequest) GetRoutingRevision() uint64 {
+	if x != nil {
+		return x.RoutingRevision
+	}
+	return 0
+}
+
 type isControlRequest_Start interface {
 	isControlRequest_Start()
 }
@@ -282,10 +298,11 @@ var File_hitch_admin_v1_messaging_proto protoreflect.FileDescriptor
 
 const file_hitch_admin_v1_messaging_proto_rawDesc = "" +
 	"\n" +
-	"\x1ehitch/admin/v1/messaging.proto\x12\x0ehitch.admin.v1\x1a'hitch/cluster/v1/messaging_public.proto\"^\n" +
+	"\x1ehitch/admin/v1/messaging.proto\x12\x0ehitch.admin.v1\x1a'hitch/cluster/v1/messaging_public.proto\"\x89\x01\n" +
 	"\x0eInspectRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
-	"\x05group\x18\x02 \x01(\tR\x05group\"\x9a\x05\n" +
+	"\x05group\x18\x02 \x01(\tR\x05group\x12)\n" +
+	"\x10routing_revision\x18\x03 \x01(\x04R\x0froutingRevision\"\xc5\x05\n" +
 	"\x0eControlRequest\x126\n" +
 	"\x05topic\x18\x01 \x01(\v2 .hitch.cluster.v1.TopicPartitionR\x05topic\x12\x14\n" +
 	"\x05group\x18\x02 \x01(\tR\x05group\x121\n" +
@@ -305,12 +322,16 @@ const file_hitch_admin_v1_messaging_proto_rawDesc = "" +
 	"\bearliest\x18\f \x01(\bH\x00R\bearliest\x12(\n" +
 	"\rexpected_next\x18\r \x01(\x04H\x01R\fexpectedNext\x88\x01\x01\x12-\n" +
 	"\x12release_protection\x18\x0e \x01(\bR\x11releaseProtection\x12$\n" +
-	"\x0edead_letter_id\x18\x0f \x01(\fR\fdeadLetterIdB\a\n" +
+	"\x0edead_letter_id\x18\x0f \x01(\fR\fdeadLetterId\x12)\n" +
+	"\x10routing_revision\x18\x10 \x01(\x04R\x0froutingRevisionB\a\n" +
 	"\x05startB\x10\n" +
 	"\x0e_expected_next2\xb3\x01\n" +
 	"\x15MessagingAdminService\x12L\n" +
 	"\aInspect\x12\x1e.hitch.admin.v1.InspectRequest\x1a!.hitch.cluster.v1.InspectResponse\x12L\n" +
-	"\aControl\x12\x1e.hitch.admin.v1.ControlRequest\x1a!.hitch.cluster.v1.ControlResponseB9Z7github.com/anaregdesign/hitch/pb/hitch/admin/v1;adminv1b\x06proto3"
+	"\aControl\x12\x1e.hitch.admin.v1.ControlRequest\x1a!.hitch.cluster.v1.ControlResponse2\xc2\x01\n" +
+	"\x11TopicAdminService\x12Q\n" +
+	"\bGetTopic\x12!.hitch.cluster.v1.GetTopicRequest\x1a\".hitch.cluster.v1.GetTopicResponse\x12Z\n" +
+	"\vChangeTopic\x12$.hitch.cluster.v1.ChangeTopicRequest\x1a%.hitch.cluster.v1.ChangeTopicResponseB9Z7github.com/anaregdesign/hitch/pb/hitch/admin/v1;adminv1b\x06proto3"
 
 var (
 	file_hitch_admin_v1_messaging_proto_rawDescOnce sync.Once
@@ -326,30 +347,38 @@ func file_hitch_admin_v1_messaging_proto_rawDescGZIP() []byte {
 
 var file_hitch_admin_v1_messaging_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_hitch_admin_v1_messaging_proto_goTypes = []any{
-	(*InspectRequest)(nil),        // 0: hitch.admin.v1.InspectRequest
-	(*ControlRequest)(nil),        // 1: hitch.admin.v1.ControlRequest
-	(*v1.TopicPartition)(nil),     // 2: hitch.cluster.v1.TopicPartition
-	(v1.ControlAction)(0),         // 3: hitch.cluster.v1.ControlAction
-	(*v1.SubscriptionPolicy)(nil), // 4: hitch.cluster.v1.SubscriptionPolicy
-	(*v1.Assignment)(nil),         // 5: hitch.cluster.v1.Assignment
-	(*v1.InspectResponse)(nil),    // 6: hitch.cluster.v1.InspectResponse
-	(*v1.ControlResponse)(nil),    // 7: hitch.cluster.v1.ControlResponse
+	(*InspectRequest)(nil),         // 0: hitch.admin.v1.InspectRequest
+	(*ControlRequest)(nil),         // 1: hitch.admin.v1.ControlRequest
+	(*v1.TopicPartition)(nil),      // 2: hitch.cluster.v1.TopicPartition
+	(v1.ControlAction)(0),          // 3: hitch.cluster.v1.ControlAction
+	(*v1.SubscriptionPolicy)(nil),  // 4: hitch.cluster.v1.SubscriptionPolicy
+	(*v1.Assignment)(nil),          // 5: hitch.cluster.v1.Assignment
+	(*v1.GetTopicRequest)(nil),     // 6: hitch.cluster.v1.GetTopicRequest
+	(*v1.ChangeTopicRequest)(nil),  // 7: hitch.cluster.v1.ChangeTopicRequest
+	(*v1.InspectResponse)(nil),     // 8: hitch.cluster.v1.InspectResponse
+	(*v1.ControlResponse)(nil),     // 9: hitch.cluster.v1.ControlResponse
+	(*v1.GetTopicResponse)(nil),    // 10: hitch.cluster.v1.GetTopicResponse
+	(*v1.ChangeTopicResponse)(nil), // 11: hitch.cluster.v1.ChangeTopicResponse
 }
 var file_hitch_admin_v1_messaging_proto_depIdxs = []int32{
-	2, // 0: hitch.admin.v1.InspectRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	2, // 1: hitch.admin.v1.ControlRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
-	3, // 2: hitch.admin.v1.ControlRequest.action:type_name -> hitch.cluster.v1.ControlAction
-	4, // 3: hitch.admin.v1.ControlRequest.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
-	5, // 4: hitch.admin.v1.ControlRequest.assignment:type_name -> hitch.cluster.v1.Assignment
-	0, // 5: hitch.admin.v1.MessagingAdminService.Inspect:input_type -> hitch.admin.v1.InspectRequest
-	1, // 6: hitch.admin.v1.MessagingAdminService.Control:input_type -> hitch.admin.v1.ControlRequest
-	6, // 7: hitch.admin.v1.MessagingAdminService.Inspect:output_type -> hitch.cluster.v1.InspectResponse
-	7, // 8: hitch.admin.v1.MessagingAdminService.Control:output_type -> hitch.cluster.v1.ControlResponse
-	7, // [7:9] is the sub-list for method output_type
-	5, // [5:7] is the sub-list for method input_type
-	5, // [5:5] is the sub-list for extension type_name
-	5, // [5:5] is the sub-list for extension extendee
-	0, // [0:5] is the sub-list for field type_name
+	2,  // 0: hitch.admin.v1.InspectRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	2,  // 1: hitch.admin.v1.ControlRequest.topic:type_name -> hitch.cluster.v1.TopicPartition
+	3,  // 2: hitch.admin.v1.ControlRequest.action:type_name -> hitch.cluster.v1.ControlAction
+	4,  // 3: hitch.admin.v1.ControlRequest.policy:type_name -> hitch.cluster.v1.SubscriptionPolicy
+	5,  // 4: hitch.admin.v1.ControlRequest.assignment:type_name -> hitch.cluster.v1.Assignment
+	0,  // 5: hitch.admin.v1.MessagingAdminService.Inspect:input_type -> hitch.admin.v1.InspectRequest
+	1,  // 6: hitch.admin.v1.MessagingAdminService.Control:input_type -> hitch.admin.v1.ControlRequest
+	6,  // 7: hitch.admin.v1.TopicAdminService.GetTopic:input_type -> hitch.cluster.v1.GetTopicRequest
+	7,  // 8: hitch.admin.v1.TopicAdminService.ChangeTopic:input_type -> hitch.cluster.v1.ChangeTopicRequest
+	8,  // 9: hitch.admin.v1.MessagingAdminService.Inspect:output_type -> hitch.cluster.v1.InspectResponse
+	9,  // 10: hitch.admin.v1.MessagingAdminService.Control:output_type -> hitch.cluster.v1.ControlResponse
+	10, // 11: hitch.admin.v1.TopicAdminService.GetTopic:output_type -> hitch.cluster.v1.GetTopicResponse
+	11, // 12: hitch.admin.v1.TopicAdminService.ChangeTopic:output_type -> hitch.cluster.v1.ChangeTopicResponse
+	9,  // [9:13] is the sub-list for method output_type
+	5,  // [5:9] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_hitch_admin_v1_messaging_proto_init() }
@@ -371,7 +400,7 @@ func file_hitch_admin_v1_messaging_proto_init() {
 			NumEnums:      0,
 			NumMessages:   2,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_hitch_admin_v1_messaging_proto_goTypes,
 		DependencyIndexes: file_hitch_admin_v1_messaging_proto_depIdxs,
