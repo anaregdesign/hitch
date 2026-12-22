@@ -15,7 +15,7 @@ const (
 	assignmentBatchCount = 256
 	assignmentBatchBytes = 256 << 10
 	assignmentReplyBytes = 8 << 20
-	assignmentParallel   = 4
+	assignmentParallel   = 16
 )
 
 type batchItem interface {

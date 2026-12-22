@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-var TopicRegistryKey = []byte{0, 7}
+var TopicRegistryKey = []byte{0, 9}
 
 func (m *Machine) Messaging() *messaging.Policy { return m.policy }
 

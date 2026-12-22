@@ -2,7 +2,7 @@
 
 [Concurrent execution](design/concurrent-pipeline.md) defines bounded-time 1PC, Journal scheduling, persistence budgets and incremental transfer.
 
-The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs v0.22.0. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md), [messaging](design/messaging.md) and [SubscribeMany](design/subscribe-many.md) contracts.
+The [durable decisions contract](design/durable-decisions.md) adopted in [#119](https://github.com/anaregdesign/hitch/issues/119) governs v0.23.0. The serving contract below incorporates the new read, replay and journal rules. Performance thresholds require separate measurements. See also the [Journal](design/journal.md), [messaging](design/messaging.md) and [SubscribeMany](design/subscribe-many.md) contracts.
 [Durable subscriptions](design/subscriptions.md) define the Group lifecycle
 and atomic local projections. [Producer progress](design/producer-sequence.md)
 defines pipelined transfers, batched FIFO proofs and fixed producer lanes.
@@ -11,7 +11,7 @@ Hitch is a distributed key-value store written in Go. It uses Tarp for local per
 
 See the [glossary](glossary.md) for the terms used in this specification and in the implementation. The [Lean specification](../formal/README.md) links the requirements to their models, proofs, and runtime verification procedures.
 
-[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.17.1` and `pb/v0.16.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
+[Issue #160](https://github.com/anaregdesign/hitch/issues/160) defines the unified SDK, authenticated public RPCs and per-principal Store grants for `sdk/v0.18.0` and `pb/v0.17.0`. The [shared Raft journal](#shared-raft-journal-and-recovery) contract covers [#102](https://github.com/anaregdesign/hitch/issues/102) and [#110](https://github.com/anaregdesign/hitch/issues/110).
 
 | Question | Read |
 | --- | --- |
@@ -495,10 +495,10 @@ tails, outcome counts, replication and apply timings on persistent
 volumes. Count journal file and directory syncs separately from Tarp
 application persistence, including delayed work after the final reply.
 
-**Storage transition.** Use format 12 for Store identity, bootstrap layout,
+**Storage transition.** Use format 13 for Store identity, bootstrap layout,
 replica assignments, Raft transport and chunked snapshots. Reject incompatible
-formats before opening Tarp. Advertise only format 12. Every `ReconcileStore`
-request must include capabilities with the exact range [12, 12] before
+formats before opening Tarp. Advertise only format 13. Every `ReconcileStore`
+request must include capabilities with the exact range [13, 13] before
 recording contact or assigning work. A Store
 from an earlier format cannot reopen this layout. Reject the retired Catalog barrier
 and pair-allocation opcodes (1, 5), the proofless MVCC split opcode (10),
@@ -506,17 +506,13 @@ the retired combined-primary opcode (25) and every unsupported MVCC state
 encoding.
 Keep retired opcode numbers unassigned. Require a generation-bound proof
 for a split.
-Store format 12 requires a fresh cluster. Reject earlier layouts and
-backup manifests. Earlier formats lack grouped receipts and the
-collection watermark. Format 6 logical backups reconstruct immutable rows,
-original queue ordinals, producer progress and Group positions with the same messaging policy under a new incarnation.
-For a move from an older release, stop writes, drain all Groups and
-verify their final cursors. Keep the source volumes and a verified
-source backup. Export application data using the source service, import
-it into an empty cluster and verify values before cutover. Establish
-new subscriptions at the new origin. There is no cross-format replay,
-mixed rollout or automatic migration of private messaging state.
-Reconcile post-cut writes and external effects before rollback.
+Store format 13 requires a fresh cluster. Reject earlier layouts and
+backup manifests. Format 7 logical backups reconstruct immutable rows,
+original queue ordinals, producer progress, online Topic definitions,
+operation decisions and Group positions. Require the same bootstrap
+messaging policy and a new incarnation. See
+[online Topic admission](design/online-topics.md) and
+[retained history](design/retained-history.md).
 
 #### StoreWAL decision boundaries
 
@@ -600,9 +596,9 @@ For v0.1, report healthy throughput and p50/p95/p99 latency separately for reads
 
 ## Cluster backup and restore
 
-Hitch captures online, snapshot-consistent cluster backups at a pinned `backup_ts`. Before returning a pin, [fence every current owner](design/snapshot.md#scope-and-ordering) at the cut and revalidate routing and pin lifetime. Foreground commits above the cut continue during export (`BackupAdminService` + `StoreBackupService`). An active `BeginOnlineBackup` ID returns its original pin without renewing it if the cut is valid for format 6. For both new cuts and retries, require `backup_ts <= MaxUint64 - 2` to reserve a usable successor after restore. A successful fresh Begin allocates `backup_ts` strictly above `Catalog`'s `TimestampHighWater` under a bounded-TTL `BackupPin` lease (`expires_unix_ms`) and propagates `min_active_backup_ts` via `ReconcileStore` so every shard holds its MVCC `readFloor <= min_active_backup_ts` while active pins exist, deterministically reclaiming expired leases if a backup coordinator crashes. Each shard exports its clipped physical range `[start, end)` at `backup_ts` after applying a non-blocking `ReadFence(backup_ts)` barrier (`t > backup_ts` `1PC` and `2PC` commits proceed unblocked), resolving only pre-existing intents with `start_ts <= backup_ts` and `lowerBound <= backup_ts`. The backup coordinator renews its lease in the background and advances a physical `[cursor, end)` cursor across `covered_end` boundaries so concurrent `SplitShard` and `MergeShard` transitions produce an exact, duplicate-free, gap-free ordered format-6 cut, releasing the pin via `ReleaseOnlineBackup` once `manifest.json` is durably published.
+Hitch captures online, snapshot-consistent cluster backups at a pinned `backup_ts`. Before returning a pin, [fence every current owner](design/snapshot.md#scope-and-ordering) at the cut and revalidate routing and pin lifetime. Foreground commits above the cut continue during export (`BackupAdminService` + `StoreBackupService`). An active `BeginOnlineBackup` ID returns its original pin without renewing it if the cut is valid for format 7. For both new cuts and retries, require `backup_ts <= MaxUint64 - 2` to reserve a usable successor after restore. A successful fresh Begin allocates `backup_ts` strictly above `Catalog`'s `TimestampHighWater` under a bounded-TTL `BackupPin` lease (`expires_unix_ms`) and propagates `min_active_backup_ts` via `ReconcileStore` so every shard holds its MVCC `readFloor <= min_active_backup_ts` while active pins exist, deterministically reclaiming expired leases if a backup coordinator crashes. Each shard exports its clipped physical range `[start, end)` at `backup_ts` after applying a non-blocking `ReadFence(backup_ts)` barrier (`t > backup_ts` `1PC` and `2PC` commits proceed unblocked), resolving only pre-existing intents with `start_ts <= backup_ts` and `lowerBound <= backup_ts`. The backup coordinator renews its lease in the background and advances a physical `[cursor, end)` cursor across `covered_end` boundaries so concurrent `SplitShard` and `MergeShard` transitions produce an exact, duplicate-free, gap-free ordered format-7 cut, releasing the pin via `ReleaseOnlineBackup` once `manifest.json` is durably published.
 
-Publish a versioned format-6 manifest last, after all range images and directory entries are verified and durable. Include the source incarnation, catalog state, pinned `backup_ts` / timestamp high-water mark, full contiguous set of exported physical ranges, and the size and SHA-256 digest of each immutable image. A cut with its published manifest remains identifiable after an interruption. A collection of uncoordinated local Store snapshots without a Catalog-pinned `backup_ts` cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
+Publish a versioned format-7 manifest last, after all range images and directory entries are verified and durable. Include the source incarnation, catalog state, pinned `backup_ts` / timestamp high-water mark, full contiguous set of exported physical ranges, and the size and SHA-256 digest of each immutable image. A cut with its published manifest remains identifiable after an interruption. A collection of uncoordinated local Store snapshots without a Catalog-pinned `backup_ts` cannot establish this cut. [Tarp backup and restore](https://github.com/anaregdesign/tarp#backup-restore-and-maintenance)
 
 Verify all backup images, format versions and complete range coverage before publishing a restore. Use the captured application state to seed the catalog Raft group and each shard Raft group in fresh directories under a new incarnation. Allocate fresh Raft hard state, membership and bootstrap positions. Resume timestamp allocation above all retained timestamps and fences. Fence old peer messages and routed requests, and invalidate old read views and scan continuations. Issue revisions under the new incarnation while preserving the stored version timestamps. Keep the destination isolated from ordinary SDK and Gateway traffic, including existing connections and cached Store origins, throughout verification. Compare the live incarnation, ordered shard map, and each shard’s count and digest against the backup cut (`hitch-verify-restore`), with a Catalog recheck before reporting success. In manifest shard order, digest KV, Topic and Outbox records in physical key order within each family. Frame the address and value separately with four-byte big-endian lengths. The KV address is the physical key. Private addresses prepend a zero byte and the family byte. See the [format and byte example](operations.md#online-backup-and-isolated-restore). Run an isolated revision-guarded write, then restart from the restored directories without the cut mounted and read it through both client paths before opening ingress. A failed restore leaves the source backup usable. A verified backup recovers writes through its cut. Report the age of that cut and the measured time to restore service in the release drill.
 

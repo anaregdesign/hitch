@@ -21,11 +21,11 @@ import (
 func TestMessagingSignalsAreBoundedAndWakeEverySubscriber(t *testing.T) {
 	var m messageSignals
 	m.init()
-	policy := &messaging.Topic{Partitions: 2}
+	policy := &messaging.Topic{ID: "first", Partitions: 2}
 	gate := m.gate(policy, 0)
 	if cap(gate) != 1 ||
 		m.gate(policy, 0) != gate || m.gate(policy, 1) == gate ||
-		m.gate(&messaging.Topic{Partitions: 2}, 0) == gate {
+		m.gate(&messaging.Topic{ID: "second", Partitions: 2}, 0) == gate {
 		t.Fatal("the gate must serialize only the same partition of the same topic")
 	}
 	topic := &cluster.TopicPartition{Keyspace: "default", TopicId: "events"}

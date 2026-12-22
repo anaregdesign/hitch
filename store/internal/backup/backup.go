@@ -368,7 +368,7 @@ func CaptureOnline(ctx context.Context, cfg OnlineConfig) (_ *Manifest, err erro
 		}
 	}()
 
-	// An older Catalog can issue a cut that format 6 rejects. Release
+	// An older Catalog can issue a cut that format 7 rejects. Release
 	// that pin before returning and never publish an unusable manifest.
 	if pin.BackupTs > catalog.MaxBackupTimestamp {
 		return nil, catalog.ErrExhausted

@@ -76,4 +76,24 @@ def update (revision incoming current delta snapshot : Nat) : Nat :=
 theorem gap_resnapshot (r i c d s : Nat) (gap : i ≠ r + 1) :
     update r i c d s = s := by simp [update, gap]
 
+theorem aba_fenced (s : Owner) (r t w : Nat) (first : s.roster < r)
+    (second : r < t) (moved : w ≠ s.consumer) :
+    (assign (assign s r w) t s.consumer).epoch = s.epoch + 2 := by
+  simp [assign, Nat.not_le.mpr first, Nat.not_le.mpr second, moved, Ne.symm moved]
+
+theorem stale_roster (s : Owner) (r w : Nat) (stale : r ≤ s.roster) :
+    assign s r w = s := by simp [assign, stale]
+
+-- A cutover coordinator can be lost between commit and any delivery of
+-- the decision. A completed serial is never an enabled install again.
+def install (serial proposed : Nat) : Option Nat :=
+  if proposed = serial + 1 then some proposed else none
+
+theorem delayed_install_fenced (serial proposed : Nat) (stale : proposed ≤ serial) :
+    install serial proposed = none := by
+  unfold install
+  split
+  · omega
+  · rfl
+
 end Hitch.TopicLifecycle

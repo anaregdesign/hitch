@@ -98,7 +98,7 @@ func (i storeInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc
 func (o *Operations) startRequest(operation string) (time.Time, func()) {
 	start := time.Now()
 	switch operation {
-	case "send_messages", "lookup_shard", "reconcile_store", "get_topology_change", "subscribe":
+	case "send_messages", "lookup_shard", "reconcile_store", "get_topology_change", "subscribe", "subscribe_many", "watch_assignments":
 		// Routine heartbeats and topology polling should leave an idle
 		// Store eligible for occasional checkpointing.
 		return start, func() {}
@@ -142,6 +142,28 @@ func metricOperation(procedure string) string {
 		return "apply"
 	case "Subscribe":
 		return "subscribe"
+	case "SubscribeMany":
+		return "subscribe_many"
+	case "WatchAssignments":
+		return "watch_assignments"
+	case "Inspect":
+		return "inspect"
+	case "InspectMany":
+		return "inspect_many"
+	case "ReleaseAssignment":
+		return "release_assignment"
+	case "ReleaseAssignments":
+		return "release_assignments"
+	case "Control":
+		return "control"
+	case "Nack":
+		return "nack"
+	case "GetTopic":
+		return "get_topic"
+	case "ChangeTopic":
+		return "change_topic"
+	case "InstallTopic":
+		return "install_topic"
 	case "Ack":
 		return "ack"
 	case "Relay":

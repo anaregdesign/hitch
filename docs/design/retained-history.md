@@ -1,4 +1,4 @@
-## Retention and record boundaries
+# Retention and record boundaries
 
 [H-RET-01 through H-RET-03](online-topics.md) use distinct byte units.
 
@@ -38,7 +38,11 @@ and incomplete series before publication. No single page changes a
 cursor. Fresh initialization is required for the new Store format.
 
 
-## Verification boundaries
+## Verification
+
+- `Hitch.TopicLifecycle.admitted_capacity` bounds a successful append by its configured quota.
+- `Hitch.TopicLifecycle.protected_preserved` keeps the protected suffix in a successful result.
+- `Hitch.TopicLifecycle.rolling_length` recovers the exact byte count across an unsigned wrap.
 
 | ID | Proven in Hitch.TopicLifecycle | Tested in Go |
 | --- | --- | --- |

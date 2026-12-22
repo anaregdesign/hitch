@@ -296,11 +296,22 @@ Unacknowledged ranges can be redelivered. After an uncertain release,
 Inspect before retrying the same request. See
 [graceful Group handoff](../docs/design/assignment-release.md).
 
+Call `space.TopicMetadata(ctx, topicID)` to validate the current definition.
+Pin its `Revision` on publications, subscriptions and Group control.
+Only an authorized `MessagingAdmin` can call `ChangeTopic`. See
+[cutover and restart](../docs/design/online-topics.md). Use `Client.InspectMany`
+for authorized partition usage, `CapacityBytes` and `RetainedBytes`.
+`WatchAssignments` returns complete snapshots of eligible input indexes.
+Close the watch to cancel and join its transports. Do not open a delivery
+set for an empty snapshot. After draining handlers, conditionally release
+the observed leases with `ReleaseAssignments`. Check every result.
+A batch can finish partially.
+
 For discovery-driven assignment, collect `admin.Inspect` for each partition
 in one incarnation. Pass `admin.Rebalance` an `sdk.RebalancePlan` with
 `Keyspace`, `TopicID`, `Group`, `Reason`, `ClusterIncarnation`, a strictly
 increasing roster `Revision`, the observed `ExpectedRevisions` indexed by
-partition and up to 256 distinct `sdk.Worker{Principal, Consumer}` pairs.
+partition, the observed Topic `RoutingRevision` and distinct `sdk.Worker{Principal, Consumer}` pairs.
 An empty roster parks every partition. On partial failure, the result
 contains the confirmed prefix. Keep the entire plan unchanged for a
 transient retry. A competing change requires a fresh inspection and

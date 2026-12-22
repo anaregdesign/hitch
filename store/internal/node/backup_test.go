@@ -286,8 +286,8 @@ func sampleRestore(dir string, done <-chan struct{}, result chan<- restoreSample
 func writeOnlineCut(t *testing.T, dir string, records, valueBytes int) uint64 {
 	t.Helper()
 	manifest := backup.Manifest{
-		Format: 6, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
-		Timestamp: 2, Incarnation: []byte("format-6-source!"), BackupID: []byte("format-6-backup!"),
+		Format: 7, CutID: "test-cut", CreatedAt: time.Unix(1, 0).UTC(),
+		Timestamp: 2, Incarnation: []byte("format-7-source!"), BackupID: []byte("format-7-backup!"),
 	}
 	artifact := func(name string, size uint64, digest [32]byte) backup.Artifact {
 		return backup.Artifact{File: name, Bytes: size, SHA256: digest}

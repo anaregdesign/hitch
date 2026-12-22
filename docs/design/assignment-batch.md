@@ -51,7 +51,8 @@ The Gateway client leaves ambiguous downstream transport failures visible.
 A chunk fits up to 256 items and 256 KiB of encoded request including
 embedded field overhead. Split before the next item would exceed either
 limit. An exact fit is valid. Keep the reply within 8 MiB and enforce
-per-position limits at the Store. Use at most four concurrent chunk calls
+per-position limits at the Store. Each incoming chunk uses at most
+16 concurrent position operations. Use at most four concurrent chunk calls
 per SDK invocation and one caller deadline through planning, resubmission
 and join. A cancelled call stops admitting chunks and joins issued calls.
 A missing Leader hint can require a separate read barrier per shard.
