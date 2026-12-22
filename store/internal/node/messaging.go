@@ -104,6 +104,9 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 		if err != nil {
 			return nil, false, nil, stateError(err, r)
 		}
+		if !r.shardState.Messaging().Current(t) {
+			return nil, false, nil, messageFailure(messaging.ErrFenced)
+		}
 		s, expired, err := t.OpenForUpdate(topic, raw, time.Now().UnixMilli())
 		return s, expired, digest, messageFailure(err)
 	}
@@ -134,7 +137,7 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	if err != nil {
 		return err
 	}
-	if current != r || !r.raft.StillLeader(term) {
+	if current != r || !r.raft.StillLeader(term) || !r.shardState.Messaging().Current(t) {
 		return rpcError(connect.CodeUnavailable, "messaging authority changed")
 	}
 	// Always start the proposal at the latest applied state. ACKs and
@@ -153,7 +156,7 @@ func (n *Node) partitionCommand(ctx context.Context, target *cluster.ShardTarget
 	// the quorum read. An append advances Next. Other transitions only
 	// modify Group positions or trim expired history.
 	before := proto.CloneOf(&cluster.TopicPartitionState{Next: state.Next, Groups: state.Groups})
-	cmd := &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: digest}
+	cmd := &cluster.MessageCommand{Target: target, Keyspace: topic.Keyspace, Key: anchor, ExpectedDigest: mvcc.RevisionDigest(digest, t.Revision())}
 	if err := update(state, cmd); err != nil {
 		return messageFailure(err)
 	}
@@ -191,7 +194,7 @@ func (n *Node) Ack(ctx context.Context, req *connect.Request[cluster.AckRequest]
 		return nil, err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
 	if err != nil {
 		return nil, messageFailure(err)
 	}
@@ -402,7 +405,10 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 	}
 	in := req.Msg
 	topic := in.Topic
-	t := n.cfg.Messaging.Topic(topic.GetKeyspace(), topic.GetTopicId())
+	t, err := n.messageTopic(in.Target, topic)
+	if err != nil {
+		return nil, messageFailure(err)
+	}
 	if t == nil || in.SourceTerm == 0 || in.Source == nil || t.ValidateOffer(topic, in.Batches) != nil {
 		return nil, messageFailure(messaging.ErrInvalid)
 	}

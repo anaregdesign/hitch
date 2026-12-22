@@ -116,7 +116,7 @@ func (n *Node) openSet(ctx context.Context, open *cluster.SubscribeManyOpen) (*s
 		if !bytes.Equal(in.Target.ClusterIncarnation, n.cfg.Incarnation) {
 			return nil, rpcError(connect.CodeAborted, "different cluster incarnation")
 		}
-		t, err := n.messageTopic(in.Topic)
+		t, err := n.messageTopic(in.Target, in.Topic)
 		if err != nil {
 			return nil, messageFailure(err)
 		}

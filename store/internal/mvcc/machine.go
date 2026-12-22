@@ -94,6 +94,7 @@ func decodeState(raw []byte) (state, error) {
 type Machine struct {
 	policy         *messaging.Policy
 	registry       *messaging.Registry
+	topicApplied   func(*cluster.ChangeTopicRequest)
 	messageApplied func(*cluster.TopicPartitionState)
 	persist        *persistence
 	mu             sync.Mutex
@@ -446,10 +447,14 @@ func (m *Machine) applyLocked(index uint64, raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	if installed != nil && failure == nil {
+		prior := m.registry
 		m.registry = installed
 		if err := m.policy.Install(installed); err != nil {
 			m.readMu.Unlock()
 			return nil, err
+		}
+		if prior != nil && prior.Pending != nil && installed.Pending == nil && m.topicApplied != nil {
+			m.topicApplied(prior.Pending)
 		}
 	}
 	if topology != nil {

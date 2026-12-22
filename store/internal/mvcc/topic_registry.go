@@ -234,3 +234,5 @@ func (m *Machine) checkDestinations(q *cluster.ChangeTopicRequest, retire *tarp.
 	}
 	return nil
 }
+
+func (m *Machine) ObserveTopics(fn func(*cluster.ChangeTopicRequest)) { m.topicApplied = fn }

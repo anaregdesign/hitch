@@ -28,7 +28,7 @@ type messageSignals struct {
 	sets          int
 	members       int
 	byPartition   map[subscriptionPartition]map[*subscriptionWaiter]struct{}
-	gates         map[partitionKey]chan struct{}
+	gates         map[subscriptionPartition]chan struct{}
 	relay         chan struct{}
 	scans, checks atomic.Uint64
 }
@@ -38,12 +38,12 @@ type partitionKey struct {
 	partition uint32
 }
 
-// The immutable Store policy owns the Topic pointers. Only validated
+// Keep the gate identity stable across definition revisions. Only validated
 // partition numbers reach this map, so the policy bounds its size.
 func (m *messageSignals) gate(t *messaging.Topic, partition uint32) chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	k := partitionKey{t, partition}
+	k := subscriptionPartition{t.Keyspace, t.ID, partition}
 	if m.gates[k] == nil {
 		m.gates[k] = make(chan struct{}, 1)
 	}
@@ -75,7 +75,7 @@ func (m *messageSignals) init() {
 	m.budget.init(config.DefaultSubscriptionLimits())
 	m.streams = make(map[*subscriptionWaiter]struct{})
 	m.byPartition = make(map[subscriptionPartition]map[*subscriptionWaiter]struct{})
-	m.gates = make(map[partitionKey]chan struct{})
+	m.gates = make(map[subscriptionPartition]chan struct{})
 	m.relay = make(chan struct{}, 1)
 }
 
@@ -226,6 +226,9 @@ type subscriptionRead struct {
 // checkSubscription runs one serialized transition shared by Subscribe
 // and SubscribeMany. It never sleeps on a lease or retains a snapshot.
 func (n *Node) checkSubscription(ctx context.Context, w *subscriptionWaiter, in *cluster.SubscribeRequest, t *messaging.Topic, principal string, epoch, sent uint64) (subscriptionRead, error) {
+	if !t.MatchesRevision(in.RoutingRevision) {
+		return subscriptionRead{}, messageFailure(messaging.ErrFenced)
+	}
 	if err := n.messages.budget.enter(ctx); err != nil {
 		return subscriptionRead{}, err
 	}
@@ -294,7 +297,7 @@ func (n *Node) Subscribe(ctx context.Context, req *connect.Request[cluster.Subsc
 		return err
 	}
 	in := req.Msg
-	t, err := n.messageTopic(in.Topic)
+	t, err := n.messageTopic(in.Target, in.Topic)
 	if err != nil {
 		return messageFailure(err)
 	}
@@ -400,5 +403,32 @@ func (w *subscriptionWaiter) waitUntil(ctx context.Context, wakeAt int64, outsta
 			return rpcError(connect.CodeDeadlineExceeded, "subscription ACK overdue")
 		}
 		return nil
+	}
+}
+
+// Wake only readers whose Topic was replaced or removed. As with ordinary
+// Group updates, notices are hints and require a new authorized read.
+func (m *messageSignals) changedTopic(q *cluster.ChangeTopicRequest) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := func(p subscriptionPartition) bool { return p.keyspace == q.Keyspace && p.topic == q.TopicId }
+	for w := range m.streams {
+		if changed(partitionOf(w.topic)) {
+			signal(w.wake)
+		}
+	}
+	for k, positions := range m.assignments {
+		if changed(k.partition) {
+			for w := range positions {
+				w.notify()
+			}
+		}
+	}
+	for k, members := range m.byPartition {
+		if changed(k) {
+			for w := range members {
+				w.notice()
+			}
+		}
 	}
 }

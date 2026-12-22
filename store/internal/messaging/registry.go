@@ -195,3 +195,8 @@ func (r *Registry) Finish(accept bool) *Registry {
 	next.Receipts[index(q.Keyspace, q.TopicId)+"\x00"+q.OperationId] = Receipt{Digest: digest, Accepted: accept}
 	return &next
 }
+
+func (p *Policy) Current(t *Topic) bool {
+	actual := p.Topic(t.Keyspace, t.ID)
+	return actual != nil && actual.Revision() == t.Revision()
+}

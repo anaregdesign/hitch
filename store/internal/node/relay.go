@@ -54,7 +54,7 @@ func (p *relayPool) dispatch(n *Node, r *raftReplica, target *cluster.ShardTarge
 			continue
 		}
 		ks, key, ok := mvcc.SplitPhysicalPosition(head.Address)
-		t := n.cfg.Messaging.Topic(ks, head.TopicID)
+		t := r.shardState.Messaging().Topic(ks, head.TopicID)
 		if !ok || t == nil {
 			n.relayFailures.Add(1)
 			continue

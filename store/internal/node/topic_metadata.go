@@ -29,7 +29,14 @@ func (n *Node) GetTopic(ctx context.Context, req *connect.Request[cluster.GetTop
 	if _, err = local.raft.QuorumLeaderTerm(ctx); err != nil {
 		return nil, proposalError(err)
 	}
-	t := n.cfg.Messaging.Topic(q.Keyspace, q.TopicId)
+	reg := n.catalog.Topics()
+	if reg.Frozen(q.Keyspace, q.TopicId) && reg.Decision == "activate" {
+		return nil, rpcError(connect.CodeUnavailable, "Topic installation in progress")
+	}
+	t, rev, err := reg.Current(n.cfg.Messaging, q.Keyspace, q.TopicId)
+	if err != nil {
+		return nil, messageFailure(err)
+	}
 	if id.Role != identity.OperatorRole {
 		if t == nil {
 			return nil, messageFailure(messaging.ErrDenied)
@@ -42,12 +49,16 @@ func (n *Node) GetTopic(ctx context.Context, req *connect.Request[cluster.GetTop
 			return nil, messageFailure(messaging.ErrDenied)
 		}
 	}
-	if t == nil {
+	if rev == 0 {
 		return nil, rpcError(connect.CodeNotFound, "Topic not found")
 	}
-	r := &cluster.GetTopicResponse{Incarnation: n.cfg.Incarnation, Revision: t.Revision()}
+	r := &cluster.GetTopicResponse{Incarnation: n.cfg.Incarnation, Revision: rev}
 	if q.Offset != 0 && q.Revision == 0 || q.Revision != 0 && (q.Revision != r.Revision || !bytes.Equal(q.Incarnation, r.Incarnation)) {
 		return nil, messageFailure(messaging.ErrFenced)
+	}
+	if t == nil {
+		r.Deleted = true
+		return connect.NewResponse(r), nil
 	}
 	b, err := json.Marshal(t)
 	if err != nil || int(q.Offset) >= len(b) || q.Offset%topicPage != 0 {

@@ -102,11 +102,11 @@ func (v *assignmentView) refresh(ctx context.Context, dirty []int) error {
 		if err != nil {
 			return rpcError(connect.CodeUnavailable, "assignment route changed")
 		}
-		t, err := v.n.messageTopic(q.Topic)
+		t, err := v.n.messageTopic(q.Target, q.Topic)
 		if err != nil {
 			return messageFailure(err)
 		}
-		if q.RoutingRevision != 0 && t.Revision() != q.RoutingRevision {
+		if !t.MatchesRevision(q.RoutingRevision) {
 			return messageFailure(messaging.ErrFenced)
 		}
 		if !checked[r] {
