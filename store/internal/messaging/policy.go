@@ -317,3 +317,11 @@ func (p *Policy) Project(tx *cluster.TxnRef, m *kv.Mutation, explicit []*kv.Publ
 }
 
 func isPut(m *kv.Mutation) bool { _, ok := m.Operation.(*kv.Mutation_PutValue); return ok }
+
+// ValidName checks the spelling of a Topic, Group or Consumer.
+func ValidName(name string) bool { return valid(name) }
+
+// ValidPosition checks identifiers independently of mutable authorization.
+func ValidPosition(topic *cluster.TopicPartition, group string) bool {
+	return valid(topic.GetKeyspace()) && valid(topic.GetTopicId()) && valid(group)
+}
