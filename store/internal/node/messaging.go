@@ -373,6 +373,29 @@ func (n *Node) Relay(ctx context.Context, req *connect.Request[cluster.RelayRequ
 	var remote *storePeer
 	if sender != n.cfg.StoreID {
 		remote = n.storePeer(sender)
+		// After a move, non-seed Stores need not have shared a replica.
+		// Resolve only authenticated Catalog endpoints. VerifySource still
+		// checks the actual prefix under the claimed term before any write.
+		if remote == nil && len(req.Msg.Batches) > 0 {
+			ks, key := req.Msg.GetTopic().GetKeyspace(), req.Msg.Batches[0].GetKey()
+			pos := mvcc.PhysicalPosition(ks, key)
+			if !mvcc.ValidPhysicalPosition(pos) {
+				return nil, messageFailure(messaging.ErrInvalid)
+			}
+			route, err := n.lookupTxnRoute(ctx, pos)
+			if err != nil {
+				return nil, err
+			}
+			if !proto.Equal(route.Target, req.Msg.Source) {
+				return nil, messageFailure(messaging.ErrFenced)
+			}
+			for _, replica := range route.Replicas {
+				if !replica.Learner && replica.Store.StoreId == sender {
+					remote = n.storePeer(sender)
+					break
+				}
+			}
+		}
 		if remote == nil {
 			return nil, messageFailure(messaging.ErrDenied)
 		}
